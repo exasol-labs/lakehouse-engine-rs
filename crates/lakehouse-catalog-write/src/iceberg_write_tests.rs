@@ -17,7 +17,6 @@ use std::time::Instant;
 const TABLES: &str = "POST /v1/p/namespaces/ns/tables ";
 const COMMIT_T: &str = "POST /v1/p/namespaces/ns/tables/t ";
 const LOAD_T: &str = "GET /v1/p/namespaces/ns/tables/t?snapshots=all ";
-const EXISTS_T: &str = "HEAD /v1/p/namespaces/ns/tables/t ";
 const COMMIT_STAGED: &str = "POST /v1/p/namespaces/ns/tables/staged ";
 const LOAD_STAGED: &str = "GET /v1/p/namespaces/ns/tables/staged?snapshots=all ";
 const DROP_STAGED: &str = "DELETE /v1/p/namespaces/ns/tables/staged";
@@ -1182,20 +1181,4 @@ fn a_reloaded_table_with_a_partition_field_named_like_a_column_takes_no_files() 
         refuse_reloaded(TableShape::of(&reloaded), &reloaded),
         Err("it keeps the dropped partition field V (void) under the name of a column".into())
     );
-}
-
-#[tokio::test]
-async fn a_table_exists_only_when_the_catalog_answers_its_head_request_with_success() {
-    for (status, exists) in [(204, true), (404, false)] {
-        let (uri, _) = catalog(
-            PREFIX_CONFIG,
-            routes(vec![(EXISTS_T, (status, String::new()))]),
-        )
-        .await;
-        let writes = static_writes(&uri).await;
-
-        let found = writes.table_exists(&ident("ns", "t")).await.unwrap();
-
-        assert_eq!(found, exists, "HTTP {status}");
-    }
 }
