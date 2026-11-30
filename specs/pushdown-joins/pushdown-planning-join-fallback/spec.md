@@ -85,7 +85,8 @@ A join with no eligible broadcast pair scans each involved table through its own
 * *THEN* the adapter SHALL render the request's join tree node by node, each node with its own join type (`INNER JOIN`, `LEFT OUTER JOIN`) and its WHOLE condition as its `ON`, and a node's right side that is itself a join in parentheses
 * *AND* the adapter MUST NOT attach a condition to another join point than its own node's, because a condition that reads a null-supplying leg, such as `a JOIN (b LEFT JOIN c ON b.k = c.k) ON a.k = COALESCE(c.k, b.k)`, has no join point in a chain that returns the same rows
 * *AND* a fan-out that is a broadcast pair SHALL stand in the tree for the node that joins its two legs (`pushdown-joins/pushdown-planning-join-multi-way`)
-* *AND* the fan-out of a null-supplying leg SHALL carry no filter and its files MUST NOT be pruned by a WHERE conjunct, and every WHERE conjunct that reads a null-supplying leg outside a broadcast pair SHALL be applied in the outer wrapper's `WHERE`
+* *AND* the fan-out of a null-supplying leg SHALL carry no WHERE conjunct as its filter and its files MUST NOT be pruned by a WHERE conjunct, and every WHERE conjunct that reads a null-supplying leg outside a broadcast pair SHALL be applied in the outer wrapper's `WHERE`
+* *AND* the only filter of such a fan-out SHALL be the one its own left outer join's `ON` gives it (`pushdown-joins/pushdown-planning-join-condition-filters`)
 * *AND* a WHERE conjunct that reads only a leg that no outer join's null-supplying side holds SHALL still be pushed into that leg's fan-out and prune its files
 * *AND* an all-inner join tree SHALL keep the `INNER JOIN … ON` chain unchanged
 * *AND* the returned rows SHALL equal native Exasol evaluation of the same query, for each example above, an outer `ON` that reads three legs, a WHERE conjunct on a null-supplying leg, and an aggregate over the join

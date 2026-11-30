@@ -25,4 +25,3 @@ Once a join tree holds an outer join, two legs are a broadcast pair only when on
 
 - `a JOIN b ON … LEFT JOIN c ON a.k = c.k` broadcasts `a` and `b` or nothing, never `a` and `c`.
 - Broadcasting a pair that no single node joins needs a regrouping rule per join-type combination, each compared with native Exasol.
-- A right or full outer node renders in Exasol SQL with its own join type, and no pair over one is broadcast. Neither join type is advertised.

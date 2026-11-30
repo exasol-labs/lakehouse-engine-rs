@@ -1122,7 +1122,7 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
 
     let pair = JoinPlan::broadcasting(3, &LegGroup::pair(2, 1));
     let placement = place_conditions(Some(&filter), &conditions, &legs, &pair);
-    assert_eq!(placement.pair_keys, Some(orders_lineitem.clone()));
+    assert_eq!(placement.pair_condition, Some(orders_lineitem.clone()));
     assert_eq!(placement.on, [vec![], vec![customer_orders.clone()]]);
     assert_eq!(
         placement.local,
@@ -1139,7 +1139,7 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
     assert_eq!(placement.residual, Some(across.clone()));
 
     let n_scan = place_conditions(Some(&filter), &conditions, &legs, &JoinPlan::n_scan(3));
-    assert_eq!(n_scan.pair_keys, None);
+    assert_eq!(n_scan.pair_condition, None);
     assert_eq!(
         n_scan.on,
         [vec![], vec![customer_orders], vec![orders_lineitem]]
@@ -1159,13 +1159,20 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
 }
 
 /// `(CUSTOMER LEFT JOIN ORDERS) JOIN LINEITEM`. Beside the outer join no condition splits or
-/// moves: the pair's scan runs its node's whole `ON`, and a conjunct over the padded leg runs
-/// after that join, in the pair's filter or in Exasol's WHERE.
+/// moves: the pair's scan runs its node's whole `ON`, and a WHERE conjunct over the padded leg
+/// runs after that join, in the pair's filter or in Exasol's WHERE. The `ON` conjunct that reads
+/// the padded leg alone is also that leg's own scan filter.
 #[test]
 fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
+    let recent_orders = compare(
+        "predicate_greater",
+        table_col("ORDERS", "O_ORDERKEY"),
+        num_lit(5),
+    );
     let customer_orders = ast(&and([
         equi_condition(),
         string_equal("CUSTOMER", "C_NAME", "ACME"),
+        recent_orders.clone(),
     ]));
     let orders_lineitem = ast(&orders_lineitem_condition());
     let orders_unmatched = ast(&is_null(table_col("ORDERS", "O_CUSTKEY")));
@@ -1183,17 +1190,19 @@ fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
     let pair = JoinPlan::broadcasting(3, &LegGroup::left_outer_pair(0, 1));
     let broadcast = place_conditions(filter, &nodes, &legs, &pair);
     assert_eq!(broadcast.layout, JoinLayout::Tree);
-    assert_eq!(broadcast.pair_keys, Some(customer_orders.clone()));
+    assert_eq!(broadcast.pair_condition, Some(customer_orders.clone()));
     assert_eq!(broadcast.on, [vec![], vec![orders_lineitem.clone()]]);
     assert_eq!(broadcast.local, [Some(orders_unmatched.clone()), None]);
+    assert_eq!(broadcast.on_local, [None, None]);
     assert_eq!(broadcast.residual, None);
 
     let n_scan = place_conditions(filter, &nodes, &legs, &JoinPlan::n_scan(3));
-    assert_eq!(n_scan.pair_keys, None);
+    assert_eq!(n_scan.pair_condition, None);
     assert_eq!(
         n_scan.on,
         [vec![], vec![customer_orders], vec![orders_lineitem]]
     );
     assert_eq!(n_scan.local, [None, None, None]);
+    assert_eq!(n_scan.on_local, [None, Some(ast(&recent_orders)), None]);
     assert_eq!(n_scan.residual, Some(orders_unmatched));
 }

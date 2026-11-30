@@ -1,6 +1,6 @@
 use super::super::super::request::FromClause;
 use super::super::attribution::JoinLegs;
-use super::super::planning::{DetectedJoin, JoinLeaf};
+use super::super::planning::{DetectedJoin, JoinLeaf, JoinNode};
 use super::*;
 use crate::adapter::pushdown::test_support::{
     aliased_col, and, ast, compare, num_lit, or, parse_pushdown, predicate_equal, scalar_fn,
@@ -417,4 +417,46 @@ fn condition(pushdown: &PushdownRequest) -> &Expr {
         Some(FromClause::Join { condition, .. }) => condition,
         other => panic!("not a join: {other:?}"),
     }
+}
+
+/// `A <join> B ON a.k = b.k AND b.r = 'x' AND a.r = 'y' AND a.v < b.v`: only the conjunct that
+/// reads the right leg alone filters it, and only under a left outer join, whose unmatched right
+/// rows the join drops.
+#[test]
+fn only_a_left_outer_join_filters_its_right_leg_by_the_conjuncts_that_read_it_alone() {
+    let right_only = predicate_equal(table_col("B", "R"), str_lit("x"));
+    let condition = ast(&and([
+        predicate_equal(table_col("A", "K"), table_col("B", "K")),
+        right_only.clone(),
+        predicate_equal(table_col("A", "R"), str_lit("y")),
+        compare("predicate_less", table_col("A", "V"), table_col("B", "V")),
+    ]));
+    let legs = three_legs();
+    let joined = |kind, right: std::ops::Range<usize>| {
+        [JoinNode {
+            kind,
+            condition: condition.clone(),
+            left: 0..1,
+            right,
+        }]
+    };
+
+    let left_outer = joined(JoinKind::LeftOuter, 1..2);
+    assert_eq!(
+        null_supplying_leg_filter(&left_outer, &legs, 1),
+        Some(ast(&right_only))
+    );
+    assert_eq!(null_supplying_leg_filter(&left_outer, &legs, 0), None);
+    for kind in [JoinKind::Inner, JoinKind::RightOuter, JoinKind::FullOuter] {
+        assert_eq!(
+            null_supplying_leg_filter(&joined(kind, 1..2), &legs, 1),
+            None,
+            "{kind:?}"
+        );
+    }
+    // The right side is a join of B and C: filtering B there is not the join's own filter.
+    assert_eq!(
+        null_supplying_leg_filter(&joined(JoinKind::LeftOuter, 1..3), &legs, 1),
+        None
+    );
 }

@@ -262,6 +262,67 @@ fn e2e_left_outer_join_with_an_empty_table_matches_native() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+/// The data files `plan` names: each shard's file lists and a broadcast pair's dimension files.
+fn scanned_files(plan: &str) -> usize {
+    plan.matches(".parquet").count()
+}
+
+/// Scenario: An ON conjunct on the null-supplying leg of a left outer join prunes and filters that leg
+#[test]
+fn e2e_left_join_on_conjunct_prunes_and_filters_the_right_table() {
+    setup();
+    // FACT_ORDERS holds orders 1 to 5 in one file and 6 to 10 in the other, so `b.O_ORDERKEY > 5`
+    // rules out one of b's two files, written in `ON` or in a subquery.
+    let in_on = "{T}.FACT_ORDERS a LEFT JOIN {T}.FACT_ORDERS b \
+                 ON a.O_ORDERKEY = b.O_CUSTKEY AND b.O_ORDERKEY > 5";
+    let in_subquery = "{T}.FACT_ORDERS a LEFT JOIN \
+                       (SELECT * FROM {T}.FACT_ORDERS WHERE O_ORDERKEY > 5) b \
+                       ON a.O_ORDERKEY = b.O_CUSTKEY";
+    let cases = [in_on, in_subquery].map(|from| {
+        case(
+            "a.O_ORDERKEY, b.O_ORDERKEY",
+            from,
+            "",
+            2,
+            PathCheck::JoinRows,
+        )
+    });
+
+    let mut failures = mismatches(&cases);
+    let mut conn = exa_conn();
+    for case in &cases {
+        for vs in [VS, VS_LOW] {
+            let query = case.query.replace("{T}", vs);
+            let plan = crate::fixtures::explain_virtual_pushdown_sql(&mut conn, &query);
+            if scanned_files(&plan) != 3 {
+                failures.push(format!(
+                    "[{vs}] `{query}` must scan both files of a and one file of b: {plan}"
+                ));
+            }
+        }
+        // On the N-scan, b's own scan also drops the rows the conjunct rejects.
+        let query = case.query.replace("{T}", VS_LOW);
+        let plan = crate::fixtures::explain_virtual_pushdown_sql(&mut conn, &query);
+        if !plan.contains(r#""filter":"(5 < \"O_ORDERKEY\")""#) {
+            failures.push(format!("`{query}` must filter b's scan: {plan}"));
+        }
+    }
+    // A `WITH` clause on the right table is no join request: Exasol sends each table on its own.
+    let in_with = format!(
+        "WITH b AS (SELECT * FROM {VS}.FACT_ORDERS WHERE O_ORDERKEY > 5) \
+         SELECT a.O_ORDERKEY, b.O_ORDERKEY FROM {VS}.FACT_ORDERS a \
+         LEFT JOIN b ON a.O_ORDERKEY = b.O_CUSTKEY"
+    );
+    let requests = crate::fixtures::echoed_pushdown_requests(&mut conn, &in_with);
+    if requests.len() != 2 || requests.iter().any(|r| r["from"]["type"] != "table") {
+        failures.push(format!(
+            "a WITH clause on the right table must arrive as two single-table requests: \
+             {requests:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 /// Scenario: Adapter advertises inner and left outer equi-join capabilities
 #[test]
 fn e2e_right_and_full_outer_joins_reach_the_adapter_one_table_at_a_time() {

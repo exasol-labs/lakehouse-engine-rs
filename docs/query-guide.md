@@ -35,7 +35,7 @@ release: when the engine learns to run more, a rule gets relaxed and this page i
 | `SELECT p.p_partkey, ...` from the small table of a join | `SELECT p.p_comment, ...` | When Exasol works on the joined rows further, a text column of the small table rules the pair out, unless `col = 'x'` or `col IN ('x', 'y')` limits it. An aggregation grouped by small-table columns is an exception, see [Aggregate over a join](#aggregate-over-a-join). |
 | `FROM a JOIN b ON ... JOIN c ON ...` | `FROM a, c, b` where `c` doesn't join `a` | Exasol then sends each table to the engine on its own. |
 | `FROM big LEFT JOIN small ON ...` | `FROM small RIGHT JOIN big ON ...` | The engine joins a `LEFT JOIN` itself when its right table is small. Exasol sends a `RIGHT JOIN` one table at a time. |
-| Filters on the right table of a `LEFT JOIN` in a `WITH` clause, when that table is too large for a broadcast join | The same filters in `ON` or `WHERE` | A filter in `ON` or `WHERE` on that table skips none of its files. |
+| Filters on the right table of a `LEFT JOIN` in `ON` | The same filters in a `WITH` clause | A filter in `ON` on the right table skips its files. With the `WITH` clause, Exasol sends each table on its own. |
 | `JOIN` on a unique key | `IN (SELECT ...)`, `EXISTS` | The engine can't run these. |
 | Filters on the lakehouse table's columns | Filters only on the Exasol table it joins | Exasol keeps the whole lakehouse table in memory before the join. |
 | `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` | `MEDIAN`, `LISTAGG`, `APPROXIMATE_COUNT_DISTINCT` | The engine runs the first ones; the others send every row to Exasol. |
@@ -164,8 +164,8 @@ reads from the smaller table must be one of these:
 - a number, date, timestamp, or boolean
 - text that a filter limits to fixed values: `col = 'x'` or `col IN ('x', 'y')`
 
-A filter in `ON` works like one in `WHERE`: it skips files, also when it compares the two tables
-(`a.x > b.y`). A filter the engine can't run, such as `d LIKE '2024%'` on a date, runs in Exasol
+A filter in the `ON` of an inner join works like one in `WHERE`: it skips files, also when it
+compares the two tables (`a.x > b.y`). A filter the engine can't run, such as `d LIKE '2024%'` on a date, runs in Exasol
 after the join, and the join stays a broadcast join.
 
 Other inner and left joins go to the engine as one request, but the engine reads each table on its
@@ -179,11 +179,10 @@ every node. `big LEFT JOIN small` is a broadcast join. `small LEFT JOIN big` is 
 big table is within `JOIN_BROADCAST_MAX_BYTES`. The engine also reads the whole left table: it can't
 skip the parts that have no match.
 
-A filter on the right table, in `ON` or in `WHERE`, skips none of that table's files, because
-`WHERE small.id IS NULL` must still find the rows without a match. A filter on the left table in
-`WHERE` skips files as usual. In a join of three or more tables with a `LEFT JOIN`, the engine joins
-a pair itself only when the query joins exactly these two tables to each other first, as `a` and
-`b` in `a LEFT JOIN b ON ... JOIN c ON ...`.
+In a join of three or more tables with a `LEFT JOIN`, the engine joins a pair itself only when the
+query joins exactly these two tables to each other first, as `a` and `b` in
+`a LEFT JOIN b ON ... JOIN c ON ...`. [Left joins: filter the right table in `ON`](#left-joins-filter-the-right-table-in-on)
+says where to write a filter.
 
 | Use | Avoid |
 |---|---|
@@ -244,21 +243,28 @@ table. Use `JOIN ... ON`, or change the order:
 
 Only a join sent as one request can run a pair of its tables in the engine.
 
-### Outer joins: filter the optional side in a `WITH` clause
+### Left joins: filter the right table in `ON`
 
-For `LEFT`, `RIGHT`, and `FULL` joins, Exasol sends each table on its own and joins them itself.
-In `customers c LEFT JOIN orders o`, `customers` keeps all its rows and `orders` is the optional
-side. A `WHERE` filter on `customers` still reaches the engine. A filter on `orders` in `ON`
-doesn't, and neither does the same filter in a subquery, because Exasol merges the subquery into
-the join. A `WITH` clause keeps the filter:
+In `customers c LEFT JOIN orders o`, `customers` keeps all its rows and `orders`, the right table,
+is the optional side. Where you write a filter on `orders` decides what it does:
+
+- **In `ON`.** The engine skips the files of `orders` that the filter rules out, and the join stays
+  one request. A filter in a subquery, `LEFT JOIN (SELECT ... FROM orders WHERE status = 'F') o`,
+  does the same, because Exasol merges the subquery into the join.
+- **In a `WITH` clause.** Exasol sends each table on its own and joins them itself, so the join
+  can't be a broadcast join.
+- **In `WHERE`.** A filter that drops the rows without a match, such as `o.status = 'F'`, turns
+  the left join into an inner join, and Exasol sends it as one. If you want an inner join, write
+  `JOIN`. A filter that keeps those rows, such as `o.order_id IS NULL`, skips no files of `orders`.
+
+A `WHERE` filter on `customers` skips files as usual. A filter on `customers` in `ON` skips none,
+because the join returns every row of `customers`.
 
 | Use | Avoid |
 |---|---|
-| `WITH o AS (SELECT customer_id, order_id FROM orders WHERE status = 'F') SELECT ... FROM customers c LEFT JOIN o ON c.customer_id = o.customer_id` | `SELECT ... FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id AND o.status = 'F'` |
-| | `SELECT ... FROM customers c LEFT JOIN (SELECT ... FROM orders WHERE status = 'F') o ON ...` |
+| `SELECT ... FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id AND o.status = 'F'` | `WITH o AS (SELECT customer_id, order_id FROM orders WHERE status = 'F') SELECT ... FROM customers c LEFT JOIN o ON c.customer_id = o.customer_id` |
 
-A `WHERE` filter on the optional side turns the outer join into an inner join, which Exasol then
-sends as one join. If you want an inner join, write `JOIN`.
+For `RIGHT` and `FULL` joins, Exasol sends each table on its own and joins them itself.
 
 ### Use a join instead of `IN` and `EXISTS`
 

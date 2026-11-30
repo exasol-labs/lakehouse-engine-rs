@@ -76,18 +76,21 @@ pub(in super::super) fn render_join_plan(
     if let ([pair], None) = (plan.fan_outs(), placement.wrapper())
         && let Some(aggregate) = ShardAggregate::of(pushdown, &legs, sides, context)?
     {
-        let keys = conditions.pair_keys.as_ref().expect(PLACED_PAIR_KEYS);
+        let pair_condition = conditions
+            .pair_condition
+            .as_ref()
+            .expect(PLACED_PAIR_CONDITION);
         let filter = placement.scan_filter(0);
-        return aggregate.render(pair, keys, filter, &legs, sides, context);
+        return aggregate.render(pair, pair_condition, filter, &legs, sides, context);
     }
     let ConditionPlacement {
         layout,
-        pair_keys,
+        pair_condition,
         on,
         ..
     } = conditions;
 
-    // A conjunct a fan-out's scan applies adds no column to it (#680). The pair keys, the only
+    // A conjunct a fan-out's scan applies adds no column to it (#680). The pair's condition, the only
     // conditions `on` and the residual lack, read only the pair's legs.
     let above: Vec<&Expr> = wrapper_reads(pushdown, &placement)
         .chain(on.iter().flatten())
@@ -114,13 +117,20 @@ pub(in super::super) fn render_join_plan(
             emitted[leg] = Some(columns);
             continue;
         }
-        let keys = pair_keys.as_ref().expect(PLACED_PAIR_KEYS);
-        let pair_emitted = pair_emission(pushdown.output(), &above, &legs, sides, fan_out, keys)?;
+        let pair_condition = pair_condition.as_ref().expect(PLACED_PAIR_CONDITION);
+        let pair_emitted = pair_emission(
+            pushdown.output(),
+            &above,
+            &legs,
+            sides,
+            fan_out,
+            pair_condition,
+        )?;
         let Some(rendered) = render_pair(
             None,
             &legs,
             sides,
-            keys,
+            pair_condition,
             scan_filter,
             &pair_emitted,
             context,
@@ -168,7 +178,7 @@ pub(in super::super) fn render_join_plan(
     Ok(Some(sql))
 }
 
-const PLACED_PAIR_KEYS: &str = "a plan with a broadcast pair places its join keys";
+const PLACED_PAIR_CONDITION: &str = "a plan with a broadcast pair places the pair's condition";
 
 /// The two-leg pair's scan with the request's select list and window in the shards. `Ok(None)`
 /// when Exasol runs the tail ([`exasol_runs_tail`]) or the pair does not render so.
@@ -190,11 +200,22 @@ pub(super) fn render_in_shards(
         return Ok(None);
     }
     let pair = &plan.fan_outs()[0];
-    let keys = conditions.pair_keys.as_ref().expect(PLACED_PAIR_KEYS);
+    let pair_condition = conditions
+        .pair_condition
+        .as_ref()
+        .expect(PLACED_PAIR_CONDITION);
     let above: Vec<&Expr> = pushdown.expressions(&[Clause::SelectList]);
-    let emitted = pair_emission(pushdown.output(), &above, legs, sides, pair, keys)?;
+    let emitted = pair_emission(pushdown.output(), &above, legs, sides, pair, pair_condition)?;
     let filter = placement.scan_filter(0);
-    render_pair(Some(pushdown), legs, sides, keys, filter, &emitted, context)
+    render_pair(
+        Some(pushdown),
+        legs,
+        sides,
+        pair_condition,
+        filter,
+        &emitted,
+        context,
+    )
 }
 
 /// A two-leg request whose aggregation the shards of its broadcast pair split (#639): each shard
@@ -240,13 +261,13 @@ impl ShardAggregate {
     fn render(
         self,
         pair: &LegGroup,
-        keys: &Expr,
+        pair_condition: &Expr,
         filter: Option<String>,
         legs: &JoinLegs,
         sides: &[ResolvedJoinSide],
         context: &PushdownContext<'_>,
     ) -> Result<Option<String>, UdfError> {
-        let condition_tree = legs.qualify(keys);
+        let condition_tree = legs.qualify(pair_condition);
         let scan = ScanTranslator::over(&self.columns, context.version, &[&condition_tree])?;
         let Some(condition) = scan.filter(&condition_tree) else {
             return Ok(None);
@@ -263,7 +284,7 @@ impl ShardAggregate {
     }
 }
 
-/// The pair's scan: its join keys, `filter`, and what it projects of the columns it emits per
+/// The pair's scan: its join condition, `filter`, and what it projects of the columns it emits per
 /// leg. With `in_shards` it projects that request's select list and carries its window;
 /// otherwise it projects every emitted column and Exasol runs the tail. `Ok(None)` when the scan
 /// declines a key (#587) or a select-list item (#196), or an output name exceeds Exasol's
@@ -272,12 +293,12 @@ fn render_pair(
     in_shards: Option<&PushdownRequest>,
     legs: &JoinLegs,
     sides: &[ResolvedJoinSide],
-    keys: &Expr,
+    pair_condition: &Expr,
     filter: Option<String>,
     emitted: &[Emitted],
     context: &PushdownContext<'_>,
 ) -> Result<Option<RenderedJoinPushdown>, UdfError> {
-    let condition_tree = legs.qualify(keys);
+    let condition_tree = legs.qualify(pair_condition);
     let qualified = in_shards.map(|pushdown| legs.qualify_request(pushdown));
     let rendered_clauses = qualified
         .iter()
@@ -324,7 +345,7 @@ fn pair_emission(
     legs: &JoinLegs,
     sides: &[ResolvedJoinSide],
     pair: &LegGroup,
-    keys: &Expr,
+    pair_condition: &Expr,
 ) -> Result<Vec<Emitted>, UdfError> {
     let pair_legs = pair.legs();
     let scanned: Vec<(usize, &ColumnTypes)> = pair_legs
@@ -332,7 +353,7 @@ fn pair_emission(
         .map(|&leg| (leg, &sides[leg].column_types))
         .collect();
     let first = pair_legs[0];
-    let prefer = leg_columns_named_in([keys], legs, first, &sides[first].column_types);
+    let prefer = leg_columns_named_in([pair_condition], legs, first, &sides[first].column_types);
     let named = fan_out_emission(output, above, legs, &scanned, &prefer)?;
     let mut per_leg = sides
         .iter()

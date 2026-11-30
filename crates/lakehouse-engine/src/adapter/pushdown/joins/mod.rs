@@ -44,7 +44,9 @@ use plan::broadcast_serves_window;
 pub(super) use planning::JoinWindowPlan;
 pub(super) use planning::involved_table;
 use planning::resolve_one_join_side;
-use rendering::{fan_out_filter, leg_column_types, possible_side_column_names, screen_pair_filter};
+use rendering::{
+    leg_column_types, leg_pruning_filter, possible_side_column_names, screen_pair_filter,
+};
 use sql_builders::ShardAggregate;
 use sql_builders::qualified_emission;
 
@@ -119,7 +121,8 @@ fn empty_join_sql(
 
 /// Plans the request with each inner join's `ON` filters moved to WHERE
 /// ([`condition_filters::move_condition_filters`]), so every step below reads them there.
-/// Resolves each table once (never per shard), pruned by its leg-local WHERE conjuncts. An
+/// Resolves each table once (never per shard), pruned by its leg-local conjuncts
+/// ([`leg_pruning_filter`]). An
 /// empty side that no outer join NULL-pads short-circuits to the shape-correct empty result,
 /// since the join is then empty.
 ///
@@ -179,7 +182,7 @@ pub(super) async fn plan_join(
     let resolver =
         TableScanResolver::for_request(statement, permission, &identifiers, context).await?;
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
-        .map(|leg| filter.and_then(|f| fan_out_filter(f, &legs, leg)))
+        .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();
     // `try_join_all` preserves leg order, which later steps index by.
     let sides: Vec<ResolvedJoinSide> =

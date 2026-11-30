@@ -118,6 +118,7 @@ Extends pushdown planning (`pushdown/pushdown-planning`) with the broadcast equi
 * *THEN* the dimension SHALL be the null-supplying leg, the right side of the join, and the fact SHALL be the preserved leg, whichever leg has fewer bytes
 * *AND* the pair SHALL be eligible as an inner pair is, with the null-supplying leg's bytes judged against `JOIN_BROADCAST_MAX_BYTES`, so `small LEFT JOIN big` is broadcast only when the big leg is at or below the threshold, and takes the unified unaccelerated fallback otherwise
 * *AND* the join block SHALL carry `"join_type": "left_outer"` and the node's WHOLE `ON` condition, including a conjunct that reads one leg only, and the adapter MUST NOT move any conjunct of that `ON` to a filter
+* *AND* a conjunct of the `ON` that reads only the null-supplying leg SHALL also prune that leg's files (`pushdown-joins/pushdown-planning-join-condition-filters`)
 * *AND* the null-supplying leg's files MUST NOT be pruned by a WHERE conjunct, and a WHERE conjunct that reads only the pair's legs and that the scan renders SHALL be the common spec's filter, which the scan applies after the join, so `WHERE dim.k IS NULL` returns the fact rows without a match
 * *AND* a WHERE conjunct that reads only the preserved leg SHALL still prune that leg's files
 * *AND* the shards SHALL sort, limit, and aggregate the joined rows as they do for an inner pair (`pushdown-joins/pushdown-planning-join-ordering`, `pushdown-joins/pushdown-planning-join-aggregation`)

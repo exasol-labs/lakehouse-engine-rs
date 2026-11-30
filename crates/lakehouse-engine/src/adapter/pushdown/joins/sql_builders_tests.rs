@@ -2819,9 +2819,14 @@ fn a_left_outer_join_on_the_n_scan_keeps_its_on_whole_and_filters_the_padded_leg
             && join.contains(r#""LHS_T1"."O_CUSTKEY" > 5"#),
         "the ON keeps its filter: {join}"
     );
+    assert_eq!(
+        join.matches(r#""filter":"#).count(),
+        1,
+        "only ORDERS' scan filters, by the ON conjunct that reads ORDERS alone: {join}"
+    );
     assert!(
-        !join.contains(r#""filter""#),
-        "no scan filters before the outer join pads: {join}"
+        join.contains(r#""filter":"(\"O_CUSTKEY\" > 5)""#) && !join.contains("IS NULL"),
+        "the WHERE conjunct waits for the outer join to pad: {join}"
     );
     assert!(exasol_where.contains(ORDERS_UNMATCHED), "{exasol_where}");
 }
@@ -2917,26 +2922,6 @@ fn a_broadcast_outer_pair_is_one_relation_of_the_join_tree() {
             && sql.contains(r#"AS "LHS_T0" INNER JOIN (SELECT SCAN("#),
         "the pair joins CUSTOMER as one relation: {sql}"
     );
-}
-
-/// No well-formed request reaches here: Exasol pushes only the join types the adapter advertises.
-#[test]
-fn a_right_or_full_outer_node_renders_with_its_own_join_type() {
-    for (join_type, keyword) in [
-        ("right_outer", "RIGHT OUTER JOIN"),
-        ("full_outer", "FULL OUTER JOIN"),
-    ] {
-        let request = join_request(
-            serde_json::json!({"join_type": join_type}),
-            equi_condition(),
-        );
-        let sql = n_scan_sql(&request).expect("the N-scan renders");
-
-        assert!(
-            sql.contains(&format!(r#"AS "LHS_T0" {keyword} (SELECT SCAN("#)),
-            "{join_type}: {sql}"
-        );
-    }
 }
 
 #[test]

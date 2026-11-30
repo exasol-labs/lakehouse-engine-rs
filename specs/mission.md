@@ -33,7 +33,7 @@ The payoff: open lakehouse data (Iceberg, Databricks) becomes first-class and qu
    - single-group and GROUP BY aggregation with partial/merge decomposition (node-local aggregate, then Exasol final aggregate) to minimize network transfer;
    - COUNT(DISTINCT) via per-shard DISTINCT row-scans counted by an outer Exasol-native COUNT(DISTINCT);
    - partition-equality and min/max range file pruning at plan time;
-   - broadcast-eligible inner equi-join pushdown (small-side broadcast fan-out, planned and executed node-locally): one eligible pair of an inner join of any number of tables is broadcast, every other table keeps its own fan-out that Exasol joins, and a join with no eligible pair takes a safe unaccelerated wrapper. General multi-way join optimization and query rewriting remain out of scope.
+   - broadcast-eligible inner and left outer equi-join pushdown (broadcast fan-out, planned and executed node-locally): one eligible pair of a join of any number of tables is broadcast, every other table keeps its own fan-out that Exasol joins, and a join with no eligible pair takes a safe unaccelerated wrapper. The pair broadcasts the smaller table of an inner join and the right table of a left outer join. Right and full outer joins are not pushed down as joins. General multi-way join optimization and query rewriting remain out of scope.
    - The `EXCLUDED_CAPABILITIES` property withholds named capabilities from the adapter, so Exasol evaluates them itself.
 7. **SQL expression translation**: scalar functions, date functions, and operators are translated into the pushed-down predicate, projection, and select-list shapes above, so pushdown reaches real-world SQL expressions and not only bare column references.
 
