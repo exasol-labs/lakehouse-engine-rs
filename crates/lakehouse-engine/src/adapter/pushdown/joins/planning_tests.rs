@@ -14,7 +14,10 @@ fn genuine_inner_equi_join_is_detected_with_both_idents() {
         leg_identifiers(&join),
         [("CUSTOMER", "lh.customer"), ("ORDERS", "lh.orders")]
     );
-    assert_eq!(join.conditions, vec![ast(&equi_condition())]);
+    assert_eq!(
+        join.conditions().cloned().collect::<Vec<_>>(),
+        vec![ast(&equi_condition())]
+    );
 }
 
 #[test]
@@ -37,7 +40,10 @@ fn a_non_equi_conjunct_stays_in_the_one_join_condition() {
     let join = detected_join(&join_request(Json::Null, condition.clone()));
 
     assert_eq!(join.tables.len(), 2);
-    assert_eq!(join.conditions, vec![ast(&condition)]);
+    assert_eq!(
+        join.conditions().cloned().collect::<Vec<_>>(),
+        vec![ast(&condition)]
+    );
 }
 
 #[test]
@@ -52,7 +58,32 @@ fn three_table_inner_join_is_unified_join() {
             ("LINEITEM", "lh.lineitem")
         ]
     );
-    assert_eq!(join.conditions.len(), 2, "N-1 conditions for N=3 tables");
+    assert_eq!(join.nodes.len(), 2, "N-1 conditions for N=3 tables");
+}
+
+#[test]
+fn each_join_node_keeps_its_kind_condition_and_side_legs() {
+    let join = detected_join(&join_request(
+        serde_json::json!({"join_type": "left_outer"}),
+        equi_condition(),
+    ));
+
+    assert_eq!(
+        join.nodes,
+        [JoinNode {
+            kind: JoinKind::LeftOuter,
+            condition: ast(&equi_condition()),
+            left: 0..1,
+            right: 1..2,
+        }]
+    );
+    let three = detected_join(&three_table_join_request());
+    let sides: Vec<_> = three
+        .nodes
+        .iter()
+        .map(|n| (n.left.clone(), n.right.clone()))
+        .collect();
+    assert_eq!(sides, [(0..1, 1..2), (0..2, 2..3)], "post-order");
 }
 
 /// Scenario: Each join leg resolves its catalog identifier from its own identifier note
@@ -112,7 +143,7 @@ fn four_table_inner_join_is_unified_join() {
             ("NATION", "lh.nation")
         ]
     );
-    assert_eq!(join.conditions.len(), 3, "N-1 conditions for N=4 tables");
+    assert_eq!(join.nodes.len(), 3, "N-1 conditions for N=4 tables");
 }
 
 /// Each leg's table name and catalog identifier, in leg order.
@@ -176,7 +207,7 @@ fn three_leg_left_deep_self_join_collects_one_aliased_leaf_per_occurrence() {
             ("FACT_ORDERS", Some("C")),
         ]
     );
-    assert_eq!(join.conditions.len(), 2, "N-1 conditions for N=3 legs");
+    assert_eq!(join.nodes.len(), 2, "N-1 conditions for N=3 legs");
 }
 
 #[test]

@@ -18,6 +18,7 @@ use super::support::{ColumnTypes, InvolvedColumns, project_columns, pushdown_res
 mod attribution;
 mod broadcast_policy;
 mod condition_filters;
+mod null_padding;
 mod plan;
 mod planning;
 mod rendering;
@@ -118,9 +119,9 @@ fn empty_join_sql(
 
 /// Plans the request with each inner join's `ON` filters moved to WHERE
 /// ([`condition_filters::move_condition_filters`]), so every step below reads them there.
-/// Resolves each table once (never per shard), pruned by its leg-local WHERE conjuncts. Any
-/// empty side short-circuits to the shape-correct empty result, since an inner join is then
-/// empty.
+/// Resolves each table once (never per shard), pruned by its leg-local WHERE conjuncts. An
+/// empty side that no outer join NULL-pads short-circuits to the shape-correct empty result,
+/// since the join is then empty.
 ///
 /// Broadcast is an optimization inside this one path: the first eligible pair whose fan-out
 /// renders is broadcast, and every other leg keeps its own fan-out. The legs may share column
@@ -199,12 +200,20 @@ pub(super) async fn plan_join(
     // result.
     ensure_no_side_refuses_a_referenced_column(request, pushdown.output(), &sides)?;
 
-    if sides.iter().any(|s| s.scan.files.is_empty()) {
+    if empties_join(&sides, &legs) {
         return empty_join_sql(pushdown, join, &sides, context);
     }
 
     let sql = render_resolved_join(pushdown, join, &sides, context)?;
     Ok(pushdown_response(sql))
+}
+
+/// Whether a side without files empties the join: one that no outer join NULL-pads.
+fn empties_join(sides: &[ResolvedJoinSide], legs: &attribution::JoinLegs) -> bool {
+    sides
+        .iter()
+        .enumerate()
+        .any(|(leg, side)| side.scan.files.is_empty() && !legs.null_padded(leg))
 }
 
 /// The SQL of a join whose every leg has files: the plan that broadcasts the first eligible pair
@@ -251,6 +260,7 @@ fn broadcast_candidates(
         return Ok(Vec::new());
     }
     let bytes: Vec<u64> = sides.iter().map(|side| side.total_bytes).collect();
+    let conditions: Vec<Expr> = join.conditions().cloned().collect();
     let columns: Vec<&ColumnTypes> = sides.iter().map(|side| &side.column_types).collect();
     let above: Vec<&Expr> = pushdown.expressions(&Clause::WRAPPER);
     let shards_aggregate = ShardAggregate::of(pushdown, &legs, sides, context)?.is_some();
@@ -258,7 +268,7 @@ fn broadcast_candidates(
         legs: &legs,
         bytes: &bytes,
         columns: &columns,
-        conditions: &join.conditions,
+        conditions: &conditions,
         conjuncts: &conjuncts,
         above: &above,
         output: pushdown.output(),

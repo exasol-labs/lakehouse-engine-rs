@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 use vs_expression::{CompareOp, Expr};
 
-use super::super::request::{FromClause, JoinKind, PushdownRequest};
+use super::super::request::PushdownRequest;
 use super::attribution::JoinLegs;
+use super::null_padding::movable_conditions;
 
 /// The two legs `conjunct` joins, lower first, when it is a join key: an `=` whose sides each read
 /// exactly one leg, different legs, expressions included. A broadcast pair hands DataFusion its
@@ -33,7 +34,21 @@ pub(super) fn move_condition_filters(
 ) -> Option<PushdownRequest> {
     let mut from = pushdown.from()?.clone();
     let mut moved = Vec::new();
-    split_conditions(&mut from, false, legs, &mut moved);
+    for condition in movable_conditions(&mut from) {
+        let (equalities, filters): (Vec<Expr>, Vec<Expr>) = condition
+            .conjuncts()
+            .into_iter()
+            .cloned()
+            .partition(|conjunct| is_join_equality(conjunct, legs));
+        // Exasol sends no condition without a join equality; keeping it whole leaves no join empty.
+        if equalities.is_empty() || filters.is_empty() {
+            continue;
+        }
+        if let Some(equalities) = Expr::conjoin(equalities) {
+            *condition = equalities;
+        }
+        moved.extend(filters);
+    }
     if moved.is_empty() {
         return None;
     }
@@ -45,49 +60,6 @@ pub(super) fn move_condition_filters(
     let filter = Expr::conjoin(conjuncts);
     debug_assert!(filter.is_some(), "at least one moved conjunct");
     Some(pushdown.with_from_and_filter(from, filter))
-}
-
-/// `null_supplying` is set inside an outer join's null-supplying side, where `WHERE` would also
-/// drop the outer join's NULL-extended rows, so no condition there moves.
-fn split_conditions(
-    node: &mut FromClause,
-    null_supplying: bool,
-    legs: &JoinLegs,
-    moved: &mut Vec<Expr>,
-) {
-    let FromClause::Join {
-        kind,
-        left,
-        right,
-        condition,
-    } = node
-    else {
-        return;
-    };
-    let (left_null_supplying, right_null_supplying) = match kind {
-        JoinKind::Inner => (null_supplying, null_supplying),
-        JoinKind::LeftOuter => (null_supplying, true),
-        JoinKind::RightOuter => (true, null_supplying),
-        JoinKind::FullOuter => (true, true),
-    };
-    split_conditions(left, left_null_supplying, legs, moved);
-    split_conditions(right, right_null_supplying, legs, moved);
-    if *kind != JoinKind::Inner || null_supplying {
-        return;
-    }
-    let (equalities, filters): (Vec<Expr>, Vec<Expr>) = condition
-        .conjuncts()
-        .into_iter()
-        .cloned()
-        .partition(|conjunct| is_join_equality(conjunct, legs));
-    // Exasol sends no condition without a join equality; keeping it whole leaves no join empty.
-    if equalities.is_empty() || filters.is_empty() {
-        return;
-    }
-    if let Some(equalities) = Expr::conjoin(equalities) {
-        *condition = equalities;
-    }
-    moved.extend(filters);
 }
 
 /// The conjunct that stays in its join's condition: an `=` whose sides each read at least one leg

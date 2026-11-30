@@ -1,3 +1,4 @@
+use super::super::super::request::FromClause;
 use super::super::attribution::JoinLegs;
 use super::super::planning::{DetectedJoin, JoinLeaf};
 use super::*;
@@ -18,7 +19,7 @@ fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
 fn legs(leaves: &[JoinLeaf]) -> JoinLegs {
     DetectedJoin {
         tables: leaves.to_vec(),
-        conditions: Vec::new(),
+        nodes: Vec::new(),
     }
     .legs()
 }

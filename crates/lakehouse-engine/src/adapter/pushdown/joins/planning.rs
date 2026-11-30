@@ -1,9 +1,10 @@
 use crate::adapter::table_identity::read_identifier;
 use exasol_udf_sdk::error::UdfError;
+use std::ops::Range;
 use vs_expression::Expr;
 
 use super::super::ResolvedScan;
-use super::super::request::{AdapterRequest, FromClause, PushdownRequest};
+use super::super::request::{AdapterRequest, FromClause, JoinKind, PushdownRequest};
 use super::super::scan_resolution::TableScanResolver;
 use super::super::support::{ColumnTypes, InvolvedColumns, involved_columns};
 use super::super::topn::{ParsedSortKey, parse_sort_key_element};
@@ -18,13 +19,29 @@ pub(crate) struct JoinLeaf {
     pub table_identifier: String,
 }
 
-/// `conditions` are AND-conjoined by the N-scan fallback, which is order-agnostic for an
-/// all-inner join.
+/// One join node of the FROM tree, with the legs of each of its sides.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct JoinNode {
+    pub kind: JoinKind,
+    pub condition: Expr,
+    pub left: Range<usize>,
+    pub right: Range<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DetectedJoin {
     /// Stable left-to-right tree order.
     pub tables: Vec<JoinLeaf>,
-    pub conditions: Vec<Expr>,
+    /// Post-order.
+    pub nodes: Vec<JoinNode>,
+}
+
+impl DetectedJoin {
+    /// Every node's condition in post-order. The N-scan AND-conjoins them along its chain, which
+    /// is order-agnostic for an all-inner join only.
+    pub(crate) fn conditions(&self) -> impl Iterator<Item = &Expr> {
+        self.nodes.iter().map(|node| &node.condition)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,24 +50,31 @@ pub(crate) enum JoinShape {
     Join(DetectedJoin),
 }
 
-/// Leaves in left-to-right order, conditions in post-order. A leaf without `alias` is an
-/// alias-less occurrence, a leg identity of its own. Exasol pushes only the inner equi-joins
-/// the adapter advertises, so every join node is inner with both sides and a condition.
+/// Leaves in left-to-right order, nodes in post-order. A leaf without `alias` is an alias-less
+/// occurrence, a leg identity of its own. Exasol pushes only the join types the adapter
+/// advertises, each node with both sides and a condition.
 fn collect_join_tree(
     node: &FromClause,
     leaves: &mut Vec<(String, Option<String>)>,
-    conditions: &mut Vec<Expr>,
+    nodes: &mut Vec<JoinNode>,
 ) {
     match node {
         FromClause::Join {
+            kind,
             left,
             right,
             condition,
-            ..
         } => {
-            collect_join_tree(left, leaves, conditions);
-            collect_join_tree(right, leaves, conditions);
-            conditions.push(condition.clone());
+            let start = leaves.len();
+            collect_join_tree(left, leaves, nodes);
+            let middle = leaves.len();
+            collect_join_tree(right, leaves, nodes);
+            nodes.push(JoinNode {
+                kind: *kind,
+                condition: condition.clone(),
+                left: start..middle,
+                right: middle..leaves.len(),
+            });
         }
         FromClause::Table { name, alias } => leaves.push((name.clone(), alias.clone())),
     }
@@ -68,8 +92,8 @@ pub(crate) fn detect_join(
     };
 
     let mut leaves = Vec::new();
-    let mut conditions = Vec::new();
-    collect_join_tree(from, &mut leaves, &mut conditions);
+    let mut nodes = Vec::new();
+    collect_join_tree(from, &mut leaves, &mut nodes);
 
     let mut tables = Vec::with_capacity(leaves.len());
     for (table_name, table_alias) in leaves {
@@ -81,7 +105,7 @@ pub(crate) fn detect_join(
         });
     }
 
-    Ok(JoinShape::Join(DetectedJoin { tables, conditions }))
+    Ok(JoinShape::Join(DetectedJoin { tables, nodes }))
 }
 
 /// Resolved once per query in the VS layer, never per shard. `total_bytes` sums the
@@ -123,7 +147,7 @@ impl ResolvedJoinSide {
 
 /// All sides share one per-request `resolver`, so a join costs no more catalog auth
 /// round-trips than a single scan. `filter` is the leg-local sub-predicate
-/// ([`super::rendering::fan_out_filter`]); pruning by it is sound for an inner join.
+/// ([`super::rendering::fan_out_filter`]), which a NULL-padded leg never gets.
 pub(super) async fn resolve_one_join_side(
     table_name: &str,
     table_identifier: &str,
