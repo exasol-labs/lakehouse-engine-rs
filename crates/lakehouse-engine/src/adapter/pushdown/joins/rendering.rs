@@ -126,20 +126,24 @@ fn partition_conjuncts(filter: &Expr, keep: impl Fn(&Expr) -> bool) -> Option<Ex
     )
 }
 
-/// The conjuncts that read only leg `leg`, raw, for that leg's file pruning: pruning by them is
-/// sound for an inner join, even when the scan declines one.
+/// The conjuncts that read only leg `leg`, raw, for that leg's file pruning, even when the scan
+/// declines one. A NULL-padded leg gets none ([`fan_out_holds`]).
 pub(super) fn fan_out_filter(filter: &Expr, legs: &JoinLegs, leg: usize) -> Option<Expr> {
     partition_conjuncts(filter, |c| fan_out_holds(legs, &LegGroup::plain(leg), c))
 }
 
 /// Whether the scan of `fan_out` can apply the WHERE conjunct `conjunct`: every leg it reads lies
 /// in the fan-out. A conjunct that reads no column holds for every row or none, so a broadcast
-/// scan applies it, as the two-leg broadcast always has, and the N-scan leaves it to Exasol.
+/// scan applies it, as the two-leg broadcast always has, and the N-scan leaves it to Exasol. A
+/// plain fan-out of a NULL-padded leg holds none: it would filter before the outer join pads.
 pub(super) fn fan_out_holds(legs: &JoinLegs, fan_out: &LegGroup, conjunct: &Expr) -> bool {
     let read = legs.legs_referenced(conjunct);
     match read.is_empty() {
         true => !fan_out.is_plain(),
-        false => read.iter().all(|&leg| fan_out.holds(leg)),
+        false => {
+            read.iter().all(|&leg| fan_out.holds(leg))
+                && !(fan_out.is_plain() && legs.null_padded(fan_out.sharded))
+        }
     }
 }
 

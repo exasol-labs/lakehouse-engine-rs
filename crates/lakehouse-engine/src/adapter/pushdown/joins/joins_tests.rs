@@ -259,7 +259,12 @@ pub(super) fn rendered_pair(
     );
     let legs = join.legs();
     let plan = JoinPlan::broadcasting(2, &LegGroup::pair(1, 0));
-    let conditions = rendering::place_conditions(pushdown.filter(), &join.conditions, &legs, &plan);
+    let conditions = rendering::place_conditions(
+        pushdown.filter(),
+        &join.conditions().cloned().collect::<Vec<_>>(),
+        &legs,
+        &plan,
+    );
     let placement = WherePlacement::of_plan(&conditions, &plan, &legs, sides, &context)
         .expect("a well-formed request places its WHERE");
     sql_builders::render_in_shards(
@@ -304,7 +309,7 @@ pub(super) fn broadcast_projection(request: &Json) -> RowProjection {
 pub(super) fn legs_from_leaves(leaves: Vec<JoinLeaf>) -> JoinLegs {
     DetectedJoin {
         tables: leaves,
-        conditions: Vec::new(),
+        nodes: Vec::new(),
     }
     .legs()
 }
@@ -324,6 +329,33 @@ pub(super) fn legs_of(names: &[&str]) -> JoinLegs {
 
 pub(super) fn customer_orders_legs() -> JoinLegs {
     legs_of(&["CUSTOMER", "ORDERS"])
+}
+
+/// CUSTOMER (leg 0) and ORDERS (leg 1) joined by a join of `join_type`, such as `left_outer`.
+pub(super) fn customer_orders_legs_joined(join_type: &str) -> JoinLegs {
+    detected_join(&join_request(
+        serde_json::json!({"join_type": join_type}),
+        equi_condition(),
+    ))
+    .legs()
+}
+
+/// Only an empty side that no outer join pads empties the join.
+#[test]
+fn only_an_empty_unpadded_side_empties_the_join() {
+    let legs = customer_orders_legs_joined("left_outer");
+    let customer = || resolved_side("CUSTOMER", vec![("c.parquet", 10)]);
+    let orders = || resolved_side("ORDERS", vec![("o.parquet", 10)]);
+
+    assert!(!empties_join(&[customer(), orders()], &legs));
+    assert!(!empties_join(
+        &[customer(), resolved_side("ORDERS", Vec::new())],
+        &legs
+    ));
+    assert!(empties_join(
+        &[resolved_side("CUSTOMER", Vec::new()), orders()],
+        &legs
+    ));
 }
 
 pub(super) fn self_join_legs() -> JoinLegs {
