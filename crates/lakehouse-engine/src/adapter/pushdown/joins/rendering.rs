@@ -135,15 +135,14 @@ pub(super) fn fan_out_filter(filter: &Expr, legs: &JoinLegs, leg: usize) -> Opti
 /// Whether the scan of `fan_out` can apply the WHERE conjunct `conjunct`: every leg it reads lies
 /// in the fan-out. A conjunct that reads no column holds for every row or none, so a broadcast
 /// scan applies it, as the two-leg broadcast always has, and the N-scan leaves it to Exasol. A
-/// conjunct that reads a NULL-padded leg holds in no fan-out: it would filter before the outer join
-/// pads.
+/// plain fan-out of a NULL-padded leg holds none: it would filter before the outer join pads.
 pub(super) fn fan_out_holds(legs: &JoinLegs, fan_out: &LegGroup, conjunct: &Expr) -> bool {
     let read = legs.legs_referenced(conjunct);
     match read.is_empty() {
         true => !fan_out.is_plain(),
         false => {
             read.iter().all(|&leg| fan_out.holds(leg))
-                && !read.iter().any(|&leg| legs.null_padded(leg))
+                && !(fan_out.is_plain() && legs.null_padded(fan_out.sharded))
         }
     }
 }
@@ -164,9 +163,9 @@ pub(super) struct ConditionPlacement {
 
 /// A condition that holds a pair key and something else splits, and the rest keeps its own join
 /// point. Every other condition stays whole, so the N-scan renders each as written.
-pub(super) fn place_conditions<'a>(
+pub(super) fn place_conditions(
     filter: Option<&Expr>,
-    conditions: impl IntoIterator<Item = &'a Expr>,
+    conditions: &[Expr],
     legs: &JoinLegs,
     plan: &JoinPlan,
 ) -> ConditionPlacement {

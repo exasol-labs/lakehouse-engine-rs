@@ -259,8 +259,12 @@ pub(super) fn rendered_pair(
     );
     let legs = join.legs();
     let plan = JoinPlan::broadcasting(2, &LegGroup::pair(1, 0));
-    let conditions =
-        rendering::place_conditions(pushdown.filter(), join.conditions(), &legs, &plan);
+    let conditions = rendering::place_conditions(
+        pushdown.filter(),
+        &join.conditions().cloned().collect::<Vec<_>>(),
+        &legs,
+        &plan,
+    );
     let placement = WherePlacement::of_plan(&conditions, &plan, &legs, sides, &context)
         .expect("a well-formed request places its WHERE");
     sql_builders::render_in_shards(

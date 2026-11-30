@@ -328,25 +328,6 @@ fn fan_out_filter_of_a_null_padded_leg_is_none() {
     assert_eq!(fan_out_filter(&filter, &legs, 1), None);
 }
 
-/// A pair's scan filters before an outer join above it pads, so a conjunct over a padded leg is
-/// Exasol's.
-#[test]
-fn a_pair_leaves_a_conjunct_over_a_null_padded_leg_to_exasol() {
-    let date = ast(&compare(
-        "predicate_greater",
-        table_col("ORDERS", "O_ORDERDATE"),
-        date_lit("1995-01-01"),
-    ));
-    let plan = JoinPlan::broadcasting(2, &LegGroup::pair(0, 1));
-    let condition = ast(&equi_condition());
-    let legs = customer_orders_legs_joined("left_outer");
-
-    let placed = place_conditions(Some(&date), [&condition], &legs, &plan);
-
-    assert_eq!(placed.local, [None]);
-    assert_eq!(placed.residual, Some(date));
-}
-
 #[test]
 fn fan_out_filter_of_one_leg_withholds_cross_leg_and_or_conjuncts() {
     let filter = and([

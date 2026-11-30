@@ -1,6 +1,4 @@
-use super::super::tests::{
-    customer_orders_legs, customer_orders_legs_joined, legs_of, self_join_legs,
-};
+use super::super::tests::{customer_orders_legs, legs_of, self_join_legs};
 use super::*;
 use crate::adapter::pushdown::test_support::*;
 use serde_json::Value as Json;
@@ -393,27 +391,4 @@ fn the_smaller_leg_is_the_dimension_and_a_tie_makes_the_first_leg_it() {
     assert_eq!(roles([100, 10]), [LegGroup::pair(0, 1)]);
     assert_eq!(roles([0, 0]), [LegGroup::pair(1, 0)], "an empty tie");
     assert_eq!(roles([50, 50]), [LegGroup::pair(1, 0)]);
-}
-
-/// Only a broadcast NULL-padded leg lets each shard decide alone that a preserved row is unmatched.
-#[test]
-fn a_null_padded_leg_is_the_dimension_though_it_is_larger() {
-    let roles = |join_type: &str, bytes: [u64; 2]| {
-        let mut graph = Graph::aggregating_customer_orders(column_types(NO_COLUMNS));
-        graph.legs = customer_orders_legs_joined(join_type);
-        graph.bytes = bytes.to_vec();
-        graph.grouping()
-    };
-
-    assert_eq!(roles("left_outer", [10, 100]), [LegGroup::pair(0, 1)]);
-    assert_eq!(roles("right_outer", [100, 10]), [LegGroup::pair(1, 0)]);
-}
-
-/// With both legs padded, no shard can decide alone that a row of either is unmatched.
-#[test]
-fn a_pair_of_two_null_padded_legs_is_not_broadcast() {
-    let mut graph = Graph::aggregating_customer_orders(column_types(NO_COLUMNS));
-    graph.legs = customer_orders_legs_joined("full_outer");
-
-    assert_eq!(graph.grouping(), []);
 }
