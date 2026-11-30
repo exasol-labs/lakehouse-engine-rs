@@ -30,7 +30,7 @@ Project specifics:
 - PR titles follow Conventional Commits, `<type>(<scope>): <description>`, with type one of `feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `perf`. The title describes the final state of the change. A plan-only PR for a new feature is still `feat(...)`.
 - A plan that touches scanning, pushdown, or schema and type handling is checked against the governing Iceberg table spec or Delta Lake protocol. Quote the normative section. Fix each deviation in the same plan, or record it in the spec delta as a scoped exception. A deviation forced by an Exasol type limit (no struct, list, or map) is a named trade-off, not a gap.
 - A removed property, option, or note key leaves no trace. No spec step, test, or doc names it.
-- A change that adds, removes, or renames a CONNECTION field, a virtual schema property, a catalog kind, an install step, or an advertised capability updates `docs/` in the same PR (`catalogs.md`, `tuning.md`, `install.md`, or `capabilities.md` and `capability-matrix.md`). A change that pushes down more, or changes which joins are broadcast, also updates the rules and the verified-against version in `query-guide.md`.
+- A change that adds, removes, or renames a CONNECTION field, a virtual schema property, a catalog kind, an install step, or an advertised capability updates `docs/` in the same PR (`catalogs.md`, `tuning.md`, `install.md`, or `capabilities.md` and `capability-matrix.md`). A change that pushes down more, or changes which joins are broadcast, also updates the rules in `query-guide.md`.
 - Planning never opens GitHub issues. Cite an existing issue as `(#83)`, otherwise mark `(#TBD)` and list it as an open question.
 
 ## Code style
