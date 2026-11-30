@@ -38,9 +38,8 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 ### Scenario: Unsupported date functions fall through as unsupported nodes
 
 * *GIVEN* a VS expression node of type `function_scalar` named with a date-function name that no feature translates: `ADD_YEARS`, `ADD_SECONDS`, `ADD_MONTHS`, `MONTHS_BETWEEN`, `YEARS_BETWEEN`, `DAYOFWEEK`, `CONVERT_TZ`, `POSIX_TIME`, or `LAST_DAY`
-* *WHEN* `render_expression` processes the node
-* *THEN* the translator SHALL return an error naming the unsupported function
-* *AND* `ScanTyping::render_expression` SHALL return an error for the same node without panicking
-* *AND* the adapter SHALL omit the function from the scan spec and let Exasol post-process it, because each named function diverges from its DataFusion equivalent (see Background)
+* *WHEN* the adapter parses a pushdown request that carries the node
+* *THEN* the adapter SHALL fail the request with an error naming the unsupported function
+* *AND* Exasol SHALL evaluate the function itself, because each named function diverges from its DataFusion equivalent (see Background)
 * *AND* the capabilities `FN_ADD_YEARS`, `FN_ADD_SECONDS`, `FN_ADD_MONTHS`, `FN_MONTHS_BETWEEN`, `FN_YEARS_BETWEEN`, `FN_DAYOFWEEK`, and `FN_CONVERT_TZ` MUST NOT be advertised, and no `FN_LAST_DAY` capability SHALL exist to advertise, because Exasol has no `LAST_DAY` function (`function or script LAST_DAY not found`, SQL code 42000) and its `ScalarFunctionCapability` enum has no `LAST_DAY` member
 * *AND* the Exasol-dialect verbatim rule SHALL cover none of these names, because the adapter advertises one capability set for both dialects, and a name advertised for the Exasol wrapper would also be pushed at the DataFusion scan

@@ -9,7 +9,8 @@ use crate::exasol_type::{Decimal, ExasolType, MAX_DECIMAL_PRECISION, MAX_FRACTIO
 use crate::expr::{Column, CompareOp, Expr, JsonValueCall, Literal, ScalarCall};
 use crate::json_value::{ScanJsonValue, returning_type};
 use crate::scalar_functions::{
-    DateResult, IntegerArg, ResultRule, ScalarFunction, TextArgs, UNLISTED, scalar_function,
+    DateResult, IntegerArg, ResultRule, ScalarFunction, ScanForm, ScanRewrite, TextArgs,
+    scalar_function,
 };
 use crate::scan_sql;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
@@ -252,10 +253,12 @@ fn second_argument(node: &Expr) -> Option<(&Expr, bool)> {
         Expr::Extract { field, argument } if field.to_uppercase() == "SECOND" => {
             Some((argument, true))
         }
-        Expr::Scalar(call) if call.name == "SECOND" => match call.arguments.as_slice() {
-            [argument] => Some((argument, false)),
-            _ => None,
-        },
+        Expr::Scalar(call) if call.function.scan == ScanForm::Rewrite(ScanRewrite::Second) => {
+            match call.arguments.as_slice() {
+                [argument] => Some((argument, false)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -348,7 +351,7 @@ impl ScalarFunction {
     }
 
     fn integer_arg(self, position: usize) -> Option<IntegerArg> {
-        self.integer_args()
+        self.integer_args
             .iter()
             .find(|arg| arg.position == position)
             .copied()
@@ -358,7 +361,7 @@ impl ScalarFunction {
         let partial = Inferred::Partial;
         match self.result {
             ResultRule::Text => partial(Partial::Text),
-            ResultRule::Integer | ResultRule::IntegerOverIntegers => partial(Partial::Integer),
+            ResultRule::Integer => partial(Partial::Integer),
             ResultRule::FixedInteger(precision) => {
                 Inferred::Exact(ExasolType::decimal(precision, 0))
             }
@@ -402,10 +405,6 @@ impl ScalarFunction {
             }
         }
     }
-}
-
-fn typed_function(fn_name: &str) -> ScalarFunction {
-    scalar_function(fn_name).unwrap_or(UNLISTED)
 }
 
 /// The widest text an integer of `precision` digits converts to, sign included.
@@ -739,14 +738,15 @@ impl<'a> ScanTyping<'a> {
 
     /// Exasol's type of an `EXTRACT` of any field but SECOND.
     fn extract_type(self, field: &str) -> Inferred {
-        typed_function(field).result_type(&[], self.version)
+        scalar_function(field).map_or(Inferred::Unknown, |function| {
+            function.result_type(&[], self.version)
+        })
     }
 
     /// Exasol's type of a scalar call over arguments of these types, a one-argument `SECOND` aside.
     fn scalar_type(self, call: &ScalarCall, arguments: &[Inferred]) -> Inferred {
-        let function = typed_function(&call.name);
-        let ty = function.result_type(arguments, self.version);
-        match format_digits(call, function) {
+        let ty = call.function.result_type(arguments, self.version);
+        match format_digits(call) {
             Some(digits) => ty.holding(digits),
             None => ty,
         }
@@ -869,8 +869,8 @@ impl BareForm {
 }
 
 /// The `n` of a `TO_TIMESTAMP` format's `FFn`, or 0, when the format is a literal it translates.
-fn format_digits(call: &ScalarCall, function: ScalarFunction) -> Option<u8> {
-    if function.result != ResultRule::Timestamp {
+fn format_digits(call: &ScalarCall) -> Option<u8> {
+    if call.function.result != ResultRule::Timestamp {
         return None;
     }
     call.arguments
@@ -917,7 +917,7 @@ fn scan_scalar(
     arguments: Vec<Operand>,
     ty: Inferred,
 ) -> Result<String, UdfError> {
-    let function = typed_function(&call.name);
+    let function = call.function;
     let types = types(&arguments);
     let arguments = convert_arguments(arguments, |i, argument| {
         if function.takes_text(i) {
@@ -933,9 +933,9 @@ fn scan_scalar(
     let arguments = sqls(arguments);
     if function.result == ResultRule::Unified {
         let arguments = unify_branches(node, arguments, &types, ty)?;
-        return scan_sql::scalar(call, &arguments, None);
+        return scan_sql::scalar(call, &arguments);
     }
-    let arguments = if let ResultRule::DateAddition(_) = function.result {
+    let mut arguments = if let ScanForm::DateAddition(_) = function.scan {
         date_addition(node, call, arguments, &types)?
     } else {
         let converted: Vec<Inferred> = types
@@ -951,26 +951,28 @@ fn scan_scalar(
         refuse_implicit_text(node, &converted)?;
         arguments
     };
-    if function.result == ResultRule::IntegerOverIntegers && !types.iter().all(|ty| ty.is_integer())
-    {
-        return Err(decline(format!(
-            "{} computes over integer operands only: {}",
-            function.name,
-            short(node)
-        )));
+    match function.scan {
+        ScanForm::IntegerDiv if !types.iter().all(|ty| ty.is_integer()) => {
+            return Err(decline(format!(
+                "{} computes over integer operands only: {}",
+                function.name,
+                short(node)
+            )));
+        }
+        // An unknown version proves no digits, so the format's own `FFn` gives them.
+        ScanForm::Rewrite(ScanRewrite::ToTimestamp) => {
+            let digits = ty.value_digits().or_else(|| format_digits(call));
+            arguments.extend(digits.map(|digits| digits.to_string()));
+        }
+        _ => {}
     }
-    // An unknown version proves no digits, so the format's own `FFn` gives them.
-    let timestamp_digits = match function.result {
-        ResultRule::Timestamp => ty.value_digits().or_else(|| format_digits(call, function)),
-        _ => None,
-    };
-    let scalar = scan_sql::scalar(call, &arguments, timestamp_digits)?;
-    match function.result {
+    let scalar = scan_sql::scalar(call, &arguments)?;
+    match function.scan {
         // DataFusion truncates a DATE to a timestamp, so the scan casts the result back to DATE.
-        ResultRule::Truncated if types.get(1) == Some(&DATE) => {
+        ScanForm::DateTrunc if types.get(1) == Some(&DATE) => {
             scan_sql::cast(&scalar, ExasolType::Date)
         }
-        ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
+        _ if function.result == ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
         _ => Ok(scalar),
     }
 }

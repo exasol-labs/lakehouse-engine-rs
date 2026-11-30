@@ -670,3 +670,12 @@ fn every_advertised_function_parses_with_some_argument_count() {
         assert!(parses, "no call of the advertised {capability} parses");
     }
 }
+
+// A row is not a capability: each capability is verified live before it is advertised.
+#[test]
+fn every_translated_scalar_function_is_advertised_or_listed_here() {
+    let unadvertised: Vec<&str> = vs_expression::scalar_function_names()
+        .filter(|name| !CAPABILITIES.contains(&format!("FN_{name}").as_str()))
+        .collect();
+    assert_eq!(unadvertised, ["NULLIF"]);
+}

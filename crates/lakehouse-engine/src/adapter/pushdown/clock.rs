@@ -89,7 +89,7 @@ impl StatementClock {
             _ => return Ok(None),
         };
         let utc = self.instant.naive_utc();
-        Ok(Some(match call.name.as_str() {
+        Ok(Some(match call.name() {
             "CURRENT_DATE" => date_literal(self.folding_zone()?.wall_clock(self.instant)),
             "SYSDATE" => date_literal(self.tz_zone()?.wall_clock(self.instant)),
             "SYSTIMESTAMP" => {
@@ -119,7 +119,7 @@ impl StatementClock {
 
 /// Exasol 2025 sends the precision of `SYSTIMESTAMP(6)` as the one argument; Exasol 8 sends none.
 fn precision(call: &ScalarCall) -> Result<usize, UdfError> {
-    let Some(argument) = call.arguments.first() else {
+    let Some(argument) = call.arguments().first() else {
         return Ok(DEFAULT_DIGITS);
     };
     let digits = match argument.as_literal() {

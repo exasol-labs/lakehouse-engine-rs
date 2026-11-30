@@ -1,7 +1,7 @@
 use super::*;
 use crate::ExasolVersion;
 use crate::parse::parse_expression;
-use crate::scalar_functions::{SCALAR_FUNCTIONS, ScalarFunction};
+use crate::scalar_functions::{SCALAR_FUNCTIONS, ScalarFunction, scalar_function};
 use crate::test_support::*;
 use serde_json::{Value as Json, json};
 
@@ -16,10 +16,26 @@ fn scan_sql(expr: &Expr) -> Result<String, UdfError> {
         .map(|fragment| fragment.sql)
 }
 
-/// A call the request parse refuses, built past it to test the translators' own gate.
-fn unparsed_call(name: &str, arguments: impl IntoIterator<Item = Json>) -> Expr {
-    let arguments = arguments.into_iter().map(|argument| ast(&argument));
-    Expr::Scalar(ScalarCall::new(name, arguments.collect()))
+const CLOCK_FUNCTIONS: [&str; 5] = [
+    "CURRENT_DATE",
+    "SYSDATE",
+    "CURRENT_TIMESTAMP",
+    "LOCALTIMESTAMP",
+    "SYSTIMESTAMP",
+];
+
+/// The error of a call of `name`, which the request parse refuses, so no translator meets it.
+fn untranslated(name: &str, arguments: impl IntoIterator<Item = Json>) -> String {
+    render_expression(&scalar_fn(name, arguments))
+        .unwrap_err()
+        .to_string()
+}
+
+fn untranslated_error(name: &str) -> String {
+    format!(
+        "the pushdown request's expression.name names the scalar function {name}, which the \
+         adapter does not translate"
+    )
 }
 
 fn render_expression_exasol(node: &Json) -> String {
@@ -1294,22 +1310,11 @@ fn renders_date_trunc() {
 }
 
 #[test]
-fn now_family_falls_through() {
-    // Pinned to the generic decline text: an arity-checking arm would also name the function.
-    for name in [
-        "CURRENT_DATE",
-        "SYSDATE",
-        "CURRENT_TIMESTAMP",
-        "LOCALTIMESTAMP",
-        "SYSTIMESTAMP",
-    ] {
+fn unfolded_clock_functions_decline() {
+    for name in CLOCK_FUNCTIONS {
         let expr = scalar_fn(name, []);
         let err = render_expression(&expr).unwrap_err().to_string();
-        assert!(
-            err.contains("unsupported scalar function"),
-            "{name} must fall through the generic unsupported-scalar-function path: {err}"
-        );
-        assert!(err.contains(name), "the error must name '{name}': {err}");
+        assert_eq!(err, format!("unsupported scalar function: {name}"));
     }
 }
 
@@ -1455,7 +1460,7 @@ fn to_char_and_to_number_fall_through_as_unsupported() {
 
 /// Scenario: Regexp scalar functions are deliberately not translated
 #[test]
-fn regexp_scalar_functions_decline_in_the_datafusion_dialect() {
+fn regexp_scalar_functions_fail_the_request_parse() {
     // DataFusion's regexp_like matches anywhere in the value, Exasol's PCRE only
     // when the match spans the whole value; `regex` also lacks look-around.
     let unsupported = [
@@ -1465,19 +1470,16 @@ fn regexp_scalar_functions_decline_in_the_datafusion_dialect() {
         "REGEXP_INSTR",
         "REGEXP_COUNT",
     ];
-    let columns = typed_columns(&[("s", ExasolType::WIDEST_VARCHAR)]);
-    let scan = ScanTyping::new(&columns, ExasolVersion::Exasol2025);
     for name in unsupported {
-        let expr = unparsed_call(name, [col("s"), str_lit("a+")]);
-        assert!(
-            scan.render_expression(&expr).is_err(),
-            "the scan must decline {name}"
+        assert_eq!(
+            untranslated(name, [col("s"), str_lit("a+")]),
+            untranslated_error(name)
         );
     }
 }
 
 #[test]
-fn bitwise_operator_functions_fall_through() {
+fn bitwise_operator_functions_fail_the_request_parse() {
     // Exasol's bit functions use an unsigned 64-bit domain: DataFusion's bitwise operators
     // are signed (`>>` sign-extends) and the rest have no builtin (#108).
     let unsupported = [
@@ -1494,41 +1496,29 @@ fn bitwise_operator_functions_fall_through() {
         "BIT_TO_NUM",
     ];
     for name in unsupported {
-        let err = scan_sql(&unparsed_call(name, [col("a"), col("b")])).unwrap_err();
-        let err_string = err.to_string();
-        // Pinned to the generic text: an arity-checking arm would also name the function.
-        assert!(
-            err_string.contains("unsupported scalar function"),
-            "{name} must fall through the generic unsupported-scalar-function path: {err}"
-        );
-        assert!(
-            err_string.contains(name),
-            "error must name the unsupported function '{name}': {err}"
+        assert_eq!(
+            untranslated(name, [col("a"), col("b")]),
+            untranslated_error(name)
         );
     }
 }
 
 #[test]
-fn undeclared_scalar_function_declines_in_the_datafusion_dialect() {
-    // The last row pins the declaration check before any arity check.
+fn undeclared_scalar_function_fails_the_request_parse() {
+    // The last row pins the declaration check before the argument-count check.
     let cases = [
-        ("SUBSTRING", unparsed_call("SUBSTRING", [col("a")])),
-        ("SOUNDEX", unparsed_call("SOUNDEX", [col("a")])),
-        ("SUBSTRING", unparsed_call("SUBSTRING", [])),
+        ("SUBSTRING", vec![col("a")]),
+        ("SOUNDEX", vec![col("a")]),
+        ("SUBSTRING", vec![]),
     ];
-    for (declined_name, expr) in cases {
-        let expected = format!("unsupported scalar function: {declined_name}");
-        assert_eq!(
-            scan_sql(&expr).unwrap_err().to_string(),
-            expected,
-            "DataFusion dialect must decline the undeclared node {expr:?}"
-        );
+    for (name, arguments) in cases {
+        assert_eq!(untranslated(name, arguments), untranslated_error(name));
     }
 }
 
 /// Scenario: Unsupported date functions fall through as unsupported nodes
 #[test]
-fn unsupported_date_functions_decline_in_the_datafusion_dialect() {
+fn unsupported_date_functions_fail_the_request_parse() {
     let unsupported = [
         "ADD_SECONDS",
         "ADD_MONTHS",
@@ -1541,14 +1531,7 @@ fn unsupported_date_functions_decline_in_the_datafusion_dialect() {
         "POSIX_TIME",
     ];
     for name in unsupported {
-        let expected = format!("unsupported scalar function: {name}");
-        assert_eq!(
-            scan_sql(&unparsed_call(name, [col("x")]))
-                .unwrap_err()
-                .to_string(),
-            expected,
-            "the DataFusion dialect must decline {name}"
-        );
+        assert_eq!(untranslated(name, [col("x")]), untranslated_error(name));
     }
 }
 
@@ -2072,7 +2055,12 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
     ] {
         fixtures.push(verbatim(name, vec![col("a"), col("b")]));
     }
-    fixtures.push(verbatim("DIV", vec![col("a"), col("b")]));
+    for name in ["DIV", "MOD"] {
+        fixtures.push(verbatim(name, vec![col("a"), col("b")]));
+    }
+    for name in CLOCK_FUNCTIONS {
+        fixtures.push(verbatim(name, vec![]));
+    }
 
     for name in ["ADD_DAYS", "ADD_WEEKS", "ADD_HOURS", "ADD_MINUTES"] {
         fixtures.push(verbatim(name, vec![col("d"), col("n")]));
@@ -2101,23 +2089,9 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
         ),
         shaped("NEG", scalar_fn("NEG", vec![col("a")]), r#"(-"A")"#),
         shaped(
-            "MOD",
-            scalar_fn("MOD", vec![col("a"), col("b")]),
-            r#"MOD("A", "B")"#,
-        ),
-        shaped(
             "CONCAT",
             scalar_fn("CONCAT", vec![col("a"), col("b")]),
             r#"("A" || "B")"#,
-        ),
-        shaped(
-            "CAST",
-            json!({
-                "type": "function_scalar", "name": "CAST",
-                "arguments": [col("v")],
-                "dataType": {"type": "VARCHAR", "size": 50}
-            }),
-            r#"CAST("V" AS VARCHAR(50))"#,
         ),
         shaped(
             "CASE",
@@ -2171,24 +2145,27 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
             .iter()
             .find(|f| f.name == *declared_name)
             .expect("fixture completeness is asserted above");
-        // The only call that reaches the per-name arms: Exasol `VerbatimCall`s return
-        // ahead of them.
         let datafusion = typed_scan(&fixture.node);
+        if *form == ExasolForm::Folded {
+            let exasol = crate::render_expression_exasol(&ast(&fixture.node));
+            assert!(
+                datafusion.is_err() && exasol.is_err(),
+                "no dialect computes {declared_name}, which the adapter folds into a literal"
+            );
+            continue;
+        }
         if let Err(err) = datafusion {
             panic!(
-                "{declared_name} is declared in SCALAR_FUNCTIONS, which gates BOTH \
-                 dialects from one lookup, so it MUST render in the DataFusion dialect too; \
-                 it declined with {err:?}. A declared name that has lost its per-name arm \
-                 still renders in the Exasol dialect through the verbatim gate, so this is \
-                 the only assertion that catches it."
+                "{declared_name} MUST render in the DataFusion dialect; it declined with {err:?}"
             );
         }
         let rendered = render_expression_exasol(&fixture.node);
         match form {
-            ExasolForm::VerbatimCall => {
+            ExasolForm::Folded => unreachable!("asserted above"),
+            ExasolForm::Call => {
                 assert!(
                     fixture.shaped_exasol.is_none(),
-                    "{declared_name} is declared VerbatimCall, so its expectation MUST be \
+                    "{declared_name} is declared Call, so its expectation MUST be \
                      derived from the node, never hand-written"
                 );
                 let node_name = fixture
@@ -2211,10 +2188,10 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
                     "the Exasol dialect must re-emit {declared_name} as the call Exasol sent"
                 );
             }
-            ExasolForm::Shaped => {
+            ExasolForm::Infix(_) | ExasolForm::Negation | ExasolForm::InterleavedCase => {
                 let expected = fixture.shaped_exasol.unwrap_or_else(|| {
                     panic!(
-                        "{declared_name} is declared Shaped, so its fixture MUST declare the \
+                        "{declared_name} is no Exasol call, so its fixture MUST declare the \
                          expected Exasol string"
                     )
                 });
@@ -2236,6 +2213,15 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
         ),
         (
             cast_json(json!({"type": "VARCHAR", "size": 50}), col("v")),
+            r#"CAST("V" AS VARCHAR(50))"#,
+            r#"CAST(CAST(CAST("V" AS DECIMAL(38,0)) AS VARCHAR) AS VARCHAR)"#,
+        ),
+        (
+            json!({
+                "type": "function_scalar", "name": "CAST",
+                "arguments": [col("v")],
+                "dataType": {"type": "VARCHAR", "size": 50}
+            }),
             r#"CAST("V" AS VARCHAR(50))"#,
             r#"CAST(CAST(CAST("V" AS DECIMAL(38,0)) AS VARCHAR) AS VARCHAR)"#,
         ),

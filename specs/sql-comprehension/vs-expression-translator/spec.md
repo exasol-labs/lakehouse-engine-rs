@@ -8,9 +8,9 @@ A standalone workspace crate (`crates/vs-expression`) that translates Exasol Vir
 * An aggregate node is not a translated function. Its name is spliced verbatim and its arguments are rendered by recursion, so a scalar expression that wraps aggregates renders in full.
 * The crate's DataFusion entry points are `ScanTyping::render_expression`, which returns `Err` for an unsupported node and for one the scan must not compute (`pushdown-types/pushdown-planning-scan-text-conversion`), and `ScanTyping::render_filter`, which also renders a `NULL` result as `FALSE`. Their fragments are parsed by DataFusion inside the scan UDF. The Exasol entry points (`render_expression_exasol`, `ScanTyping::exasol_fragment`) always return a fragment, spliced into outer wrapper SQL that Exasol parses, because Exasol pushes only the capabilities the adapter advertises and the Exasol dialect renders every one of them.
 * `ScanTyping::render_expression` returns `Err` for exactly the declined case.
-* Each parser has its own writer. The Exasol writer renders what Exasol sent (verbatim name, argument order, and argument count). The typed scan pass writes each node's DataFusion SQL as it types the node, so no DataFusion fragment exists for an expression that was not typed. The two writers share the forms both parsers read alike. A construct that is not an Exasol call form has its own per-name arm: an operator wire name, `MOD`, `CONCAT`, a CAST target, and `CASE`.
+* Each parser has its own writer. The Exasol writer renders what Exasol sent (verbatim name, argument order, and argument count). The typed scan pass writes each node's DataFusion SQL as it types the node, so no DataFusion fragment exists for an expression that was not typed. The two writers share the forms both parsers read alike. A construct that is not an Exasol call renders in a form of its own: an operator wire name, `CONCAT`, a CAST target, and `CASE`.
 * An Exasol-dialect fragment reaches Exasol's parser as a select item, a GROUP BY key, a HAVING operand, an ORDER BY element, an N-scan cross-side residual, or a declined single-table WHERE predicate. An acceptance test for Exasol-dialect rendering uses one of those positions.
-* Every translated `function_scalar` name is declared once in the crate, as `VerbatimCall` (`<NAME>(<rendered args>)`) or `Shaped` (rendered by its own per-name arm). The declaration gates dispatch, so the DataFusion dialect declines an undeclared name with `unsupported scalar function: <name>` before any per-name arm is reached.
+* The adapter fails a pushdown request that carries a `function_scalar` it does not translate (`A function call the adapter does not translate fails the request`).
 
 ## Scenarios
 
@@ -30,15 +30,6 @@ A standalone workspace crate (`crates/vs-expression`) that translates Exasol Vir
 * *AND* any embedded double-quote characters in the name MUST be escaped by doubling
 * *AND* when the `column` node ALSO carries a non-empty `tableAlias`, the translator SHALL render the reference table-qualified as `"ALIAS"."NAME"`, the multi-relation form `pushdown-joins/pushdown-planning-join-fallback` depends on
 * *AND* the translator MUST NOT drop a `tableAlias` on its own; removing a `tableAlias` so a single-relation scan target resolves bare names is the CALLER's responsibility (`pushdown/pushdown-planning`), NOT the translator's
-
-### Scenario: An undeclared scalar function name is not translated
-
-* *GIVEN* a VS expression node of type `function_scalar` whose `name` is absent from the crate's one declaration of translated `function_scalar` names (for example `SUBSTRING`), whether or not a per-name rendering arm exists for that name
-* *WHEN* `render_expression` processes the node
-* *THEN* the translator SHALL return an error reading `unsupported scalar function: <NAME>`, the same error an unrecognised name raises
-* *AND* the scan dialect SHALL return an error for the same node without panicking
-* *AND* a name absent from the declaration SHALL NOT render as DataFusion SQL on the Exasol path, even when a per-name rendering exists for it
-* *AND* the adapter SHALL fail a pushdown request that carries such a node before any translator renders it (`A function call the adapter does not translate fails the request`)
 
 ### Scenario: A function call the adapter does not translate fails the request
 

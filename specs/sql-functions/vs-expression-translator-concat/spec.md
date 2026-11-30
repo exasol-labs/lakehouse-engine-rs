@@ -1,6 +1,6 @@
 # Feature: VS Expression Translator, CONCAT NULL Semantics
 
-Renders `CONCAT`, the wire encoding of Exasol's `||` operator, so the DataFusion dialect reproduces Exasol's NULL handling. The Exasol dialect keeps its `ExasolForm::Shaped` declaration, and `sql-functions/vs-expression-translator-scalar-fns` lists `CONCAT` in its verbatim exclusions.
+Renders `CONCAT`, the wire encoding of Exasol's `||` operator, so the DataFusion dialect reproduces Exasol's NULL handling. The Exasol dialect renders the operator, and `sql-functions/vs-expression-translator-scalar-fns` lists `CONCAT` in its verbatim exclusions.
 
 ## Background
 
@@ -24,7 +24,7 @@ Renders `CONCAT`, the wire encoding of Exasol's `||` operator, so the DataFusion
 * *AND* each argument SHALL be rendered exactly ONCE and referenced exactly once, so no sub-expression is walked or evaluated twice
 * *AND* a nested `CONCAT` argument SHALL render its own `nullif(concat(...), '')`, because Exasol sends `a || b || c` as nested `CONCAT` nodes, so that every level reproduces Exasol's own per-level semantics
 * *AND* a single-argument call SHALL render `nullif(concat(<a1>), '')`, which is Exasol's own single-argument behavior, `CONCAT('a')` is `'a'` and a single NULL argument yields NULL, both captured live
-* *AND* `render_expression_exasol` SHALL render `(<a1> || <a2> ...)`, chained `||`, parenthesized, carrying NO `nullif`/`concat` wrapper and NO boolean rewrite; the `ExasolForm::Shaped` declaration is unchanged, so the declaration-driven verbatim sweep test keeps its `("A" || "B")` expectation and stays green with no edit
+* *AND* `render_expression_exasol` SHALL render `(<a1> || <a2> ...)`, chained `||`, parenthesized, carrying NO `nullif`/`concat` wrapper and NO boolean rewrite
 * *AND* `capabilities.rs` SHALL keep advertising `FN_CONCAT` unchanged, so the fix restores the semantics at the rendering site rather than withdrawing the pushdown
 
 ### Scenario: A pushed-down CONCAT over a NULL operand concatenates the non-NULL parts on the cluster

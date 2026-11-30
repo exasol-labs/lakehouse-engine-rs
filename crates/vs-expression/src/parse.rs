@@ -10,7 +10,7 @@ use crate::expr::{
     AggregateCall, CaseExpr, Column, CompareOp, Expr, JsonBehavior, JsonValueCall, Literal,
     ScalarCall,
 };
-use crate::scalar_functions::{Arguments, MANY, aggregate_arguments, scalar_arguments};
+use crate::scalar_functions::{Arguments, MANY, aggregate_arguments, scalar_function};
 
 /// The node at `path` of the pushdown request, such as `filter` or `selectList[2]`.
 pub(crate) fn parse_expression(node: &Json, path: &str) -> Result<Expr, UdfError> {
@@ -286,16 +286,18 @@ impl<'a> RequestNode<'a> {
         if name.eq_ignore_ascii_case("CAST") {
             return self.cast();
         }
-        let takes = scalar_arguments(name);
-        let arguments = self.call_arguments("scalar function", name, takes)?;
-        Ok(Expr::Scalar(ScalarCall::new(name, arguments)))
+        let function =
+            scalar_function(name).ok_or_else(|| self.untranslated("scalar function", name))?;
+        let arguments = self.call_arguments(name, &function.arguments())?;
+        Ok(Expr::Scalar(ScalarCall::new(function, arguments)))
     }
 
     fn aggregate(&self) -> Result<Expr, UdfError> {
         let name = self.text("name")?;
-        let takes = aggregate_arguments(name);
+        let takes = aggregate_arguments(name)
+            .ok_or_else(|| self.untranslated("aggregate function", name))?;
         Ok(Expr::Aggregate(AggregateCall {
-            arguments: self.call_arguments("aggregate function", name, takes)?,
+            arguments: self.call_arguments(name, &takes)?,
             name: name.to_uppercase(),
             distinct: match self.get("distinct") {
                 None => false,
@@ -305,20 +307,18 @@ impl<'a> RequestNode<'a> {
         }))
     }
 
-    /// The arguments of a call of `name`, whose argument counts are `takes`, `None` for a function
-    /// the adapter does not translate. A missing `arguments` is a call without any.
-    fn call_arguments(
-        &self,
-        function: &str,
-        name: &str,
-        takes: Option<Arguments>,
-    ) -> Result<Vec<Expr>, UdfError> {
-        let Some(takes) = takes else {
-            return Err(self.invalid(
-                "name",
-                &format!("names the {function} {name}, which the adapter does not translate"),
-            ));
-        };
+    /// A call of a `function`, a scalar or an aggregate function, that the adapter does not
+    /// translate.
+    fn untranslated(&self, function: &str, name: &str) -> UdfError {
+        self.invalid(
+            "name",
+            &format!("names the {function} {name}, which the adapter does not translate"),
+        )
+    }
+
+    /// The arguments of a call of `name`, whose argument counts are `takes`. A missing
+    /// `arguments` is a call without any.
+    fn call_arguments(&self, name: &str, takes: &Arguments) -> Result<Vec<Expr>, UdfError> {
         let arguments = self.list("arguments")?;
         if !takes.contains(&arguments.len()) {
             return Err(self.invalid(
@@ -327,7 +327,7 @@ impl<'a> RequestNode<'a> {
                     "holds {} arguments, but {} takes {}",
                     arguments.len(),
                     name.to_uppercase(),
-                    argument_counts(&takes)
+                    argument_counts(takes)
                 ),
             ));
         }
