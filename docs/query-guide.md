@@ -296,9 +296,6 @@ the aggregation from the engine. The engine then returns rows, not groups, and a
 repeats each column the query reads on every joined row, also long text. Write the filter with a
 supported function instead.
 
-Each shard returns its own row per group, so a long text group key reaches Exasol up to once per
-shard. This is one more reason to keep `PARALLELISM_FACTOR` ([Tuning](tuning.md)) at its default.
-
 | Use | Avoid |
 |---|---|
 | `SELECT c.name, SUM(o.amount) FROM orders o JOIN customers c ON ... GROUP BY c.name` | `SELECT c.name, COUNT(DISTINCT o.product) FROM orders o JOIN customers c ON ... GROUP BY c.name` |
