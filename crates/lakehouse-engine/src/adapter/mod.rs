@@ -421,6 +421,7 @@ fn client_of_kind(
         CatalogKind::IcebergRest => Ok(Box::new(IcebergRestCatalogClient::new(
             catalog_uri.clone(),
             creds.clone(),
+            config.allow_http,
             catalog_prefix,
             metadata_read_concurrency,
         ))),
