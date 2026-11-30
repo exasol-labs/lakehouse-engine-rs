@@ -83,7 +83,7 @@ impl ScanCatalog for IcebergRestCatalogClient {
                 self.session().await?,
                 &catalog_props,
                 &connection,
-                self.file_io(),
+                self.http(),
                 self.metadata_read_concurrency(),
             )
             .await?;

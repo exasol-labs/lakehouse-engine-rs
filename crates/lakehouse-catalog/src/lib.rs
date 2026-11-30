@@ -38,7 +38,7 @@ pub use client::{
     TableFormat, catalog_identifier_string,
 };
 pub use creds::{CatalogProps, ConnectionCreds, StorageCreds, StorageProps};
-pub use dns::{adls_store_builder, caching_client_options};
+pub use dns::{SharedHttp, adls_store_builder, caching_client_options};
 pub use error_chain::error_chain;
 pub use expiring::{
     AtRenewalPoint, EpochClock, ExpiringCredential, Lease, RenewalPoint, system_clock,

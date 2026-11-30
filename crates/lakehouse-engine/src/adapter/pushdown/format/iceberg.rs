@@ -10,9 +10,9 @@ use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_catalog::{
-    CatalogProps, CatalogSession, CatalogTable, StaticStoreAddress, StorageBackend, error_chain,
-    load_table_any_auth, parse_table_ident, read_iceberg_metadata_file, redact_credentials,
-    redact_error_text, resolve_vended_storage,
+    CatalogProps, CatalogSession, CatalogTable, SharedHttp, StaticStoreAddress, StorageBackend,
+    error_chain, load_table_any_auth, parse_table_ident, read_iceberg_metadata_file,
+    redact_credentials, redact_error_text, resolve_vended_storage,
 };
 use vs_expression::Expr;
 
@@ -61,16 +61,16 @@ struct CheckedMetadata {
 
 impl IcebergTable {
     /// Loads through an Iceberg REST `loadTable`, whose response may also vend the table's
-    /// credential. `static_io` reads a table that vends none.
+    /// credential. The table's FileIO sends through `http`.
     pub(in crate::adapter::pushdown) async fn from_rest(
         session: &CatalogSession,
         catalog_props: &CatalogProps,
         connection: &ConnectionStorage<'_>,
-        static_io: &FileIO,
+        http: &SharedHttp,
         manifest_concurrency: NonZeroUsize,
     ) -> Result<Self, UdfError> {
         Self::open(
-            rest_metadata(session, catalog_props, connection, static_io).await?,
+            rest_metadata(session, catalog_props, connection, http).await?,
             manifest_concurrency,
         )
     }
@@ -197,7 +197,7 @@ async fn rest_metadata(
     session: &CatalogSession,
     catalog_props: &CatalogProps,
     connection: &ConnectionStorage<'_>,
-    static_io: &FileIO,
+    http: &SharedHttp,
 ) -> Result<CheckedMetadata, UdfError> {
     let ConnectionStorage {
         storage,
@@ -214,18 +214,17 @@ async fn rest_metadata(
              table location, and is not a valid substitute"
         ))
     })?;
-    let (effective_storage, file_io) = if creds.use_vended_credentials {
-        let vended = resolve_vended_storage(
+    let effective_storage = if creds.use_vended_credentials {
+        resolve_vended_storage(
             &result,
             &table_root,
             allow_http,
             &StaticStoreAddress::from(creds),
-        )?;
-        let file_io = vended.file_io();
-        (vended, file_io)
+        )?
     } else {
-        (storage.clone(), static_io.clone())
+        storage.clone()
     };
+    let file_io = effective_storage.file_io_on(http);
     let (namespace, name) = parse_table_ident(table_name)?;
     Ok(CheckedMetadata {
         table_name: table_name.clone(),

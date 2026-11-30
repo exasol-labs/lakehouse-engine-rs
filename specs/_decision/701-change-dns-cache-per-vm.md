@@ -25,4 +25,4 @@ Each UDF VM process keeps one DNS cache for its whole life, the only state a UDF
 
 - `lakehouse-catalog` depends on `object_store`, because it reads Iceberg metadata through the same clients the scan uses.
 - A new HTTP client is built only in the factories that attach the cache; `clippy.toml` bans the other constructors.
-- Each catalog client keeps one FileIO over the CONNECTION's static storage for its statement, so the tables it reads share one connection pool per bucket or container, as OpenDAL's process-wide client did. A table read with vended credentials opens its own pool.
+- Each catalog client keeps one HTTP client for the storage requests of its statement, so the tables it reads share one connection pool, as OpenDAL's process-wide client did. An Iceberg REST catalog's tables share it whether they are read with the CONNECTION's static credentials or with vended ones.

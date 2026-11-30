@@ -46,13 +46,13 @@ async fn resolve_rest(
         table: table.into(),
     };
     let connection = connection_storage(storage, creds);
-    let static_io = storage.file_io();
+    let http = SharedHttp::new(connection.allow_http);
     resolve_from_notes(
         IcebergTable::from_rest(
             &session,
             &catalog_props,
             &connection,
-            &static_io,
+            &http,
             DEFAULT_METADATA_READ_CONCURRENCY,
         ),
         &involved_notes("T", &notes),

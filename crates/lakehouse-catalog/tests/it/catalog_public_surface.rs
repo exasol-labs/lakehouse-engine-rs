@@ -113,7 +113,7 @@ fn both_clients_are_catalog_client_trait_objects() {
     let iceberg: Box<dyn CatalogClient> = Box::new(IcebergRestCatalogClient::new(
         "http://catalog".into(),
         connection_creds(),
-        &StorageBackend::S3(StorageProps::default()),
+        false,
         None,
         std::num::NonZeroUsize::MIN,
     ));

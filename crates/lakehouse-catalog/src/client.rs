@@ -8,7 +8,6 @@ use std::pin::Pin;
 
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
-use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 use iceberg::{NamespaceIdent, TableIdent};
 use tokio::sync::OnceCell;
@@ -16,7 +15,7 @@ use tokio::sync::OnceCell;
 use crate::catalog_http::CatalogRequestError;
 use crate::namespace::list_namespace_tables;
 use crate::session::{CatalogSession, load_table_schema_metadata};
-use crate::{ConnectionCreds, StorageBackend};
+use crate::{ConnectionCreds, SharedHttp};
 
 /// Namespace carried as segments, never a joined dotted string: a segment may
 /// itself contain the separator.
@@ -231,16 +230,18 @@ pub struct IcebergRestCatalogClient {
     catalog_prefix: Option<String>,
     metadata_read_concurrency: NonZeroUsize,
     session: OnceCell<CatalogSession>,
-    /// Built once, so every table read with the static storage shares one client per bucket.
-    file_io: FileIO,
+    /// Every table's FileIO sends through it, so tables read with static or vended credentials
+    /// share one connection pool.
+    http: SharedHttp,
 }
 
 impl IcebergRestCatalogClient {
     /// A `catalog_prefix` found by an earlier client spares the session its `/v1/config` lookup.
+    /// `allow_http` is the CONNECTION's, for the storage requests of the client's tables.
     pub fn new(
         catalog_uri: String,
         creds: ConnectionCreds,
-        storage: &StorageBackend,
+        allow_http: bool,
         catalog_prefix: Option<String>,
         metadata_read_concurrency: NonZeroUsize,
     ) -> Self {
@@ -250,7 +251,7 @@ impl IcebergRestCatalogClient {
             catalog_prefix,
             metadata_read_concurrency,
             session: OnceCell::new(),
-            file_io: storage.file_io(),
+            http: SharedHttp::new(allow_http),
         }
     }
 
@@ -258,9 +259,9 @@ impl IcebergRestCatalogClient {
         self.metadata_read_concurrency
     }
 
-    /// The FileIO that reads the client's tables with the CONNECTION's static storage.
-    pub fn file_io(&self) -> &FileIO {
-        &self.file_io
+    /// The HTTP client the FileIO of each of the client's tables sends through.
+    pub fn http(&self) -> &SharedHttp {
+        &self.http
     }
 
     /// The client's one session, resolved by the first call, so every later request reuses its

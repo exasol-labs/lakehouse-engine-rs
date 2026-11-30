@@ -756,3 +756,18 @@ fn a_stated_false_path_style_beside_a_resolved_endpoint_is_honoured() {
          derivation would have yielded true)"
     );
 }
+
+/// The refusal comes from the client itself, so no request leaves the process.
+#[tokio::test]
+async fn a_shared_http_client_refuses_plain_http_that_its_connection_does_not_allow() {
+    let http = SharedHttp::new(false);
+
+    let error = populated_backend()
+        .file_io_on(&http)
+        .exists("s3://bucket/metadata.json")
+        .await
+        .unwrap_err();
+
+    let chain = crate::error_chain(&error);
+    assert!(chain.contains("URL scheme is not allowed"), "{chain}");
+}

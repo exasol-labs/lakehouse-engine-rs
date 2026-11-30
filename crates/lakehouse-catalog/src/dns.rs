@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use aws_smithy_http_client::proxy::ProxyConfig;
@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
 use object_store::azure::MicrosoftAzureBuilder;
+use object_store::client::{HttpClient, HttpConnector, ReqwestConnector};
 use rand::seq::SliceRandom;
 
 /// The JVM's defaults for `networkaddress.cache.ttl` and `networkaddress.cache.negative.ttl`.
@@ -165,6 +166,36 @@ pub(crate) fn s3_store_builder() -> AmazonS3Builder {
 #[expect(clippy::disallowed_methods, reason = "the factory of ADLS stores")]
 pub fn adls_store_builder() -> MicrosoftAzureBuilder {
     MicrosoftAzureBuilder::new().with_client_options(caching_client_options())
+}
+
+/// One HTTP client for every store built with it, so stores that sign with different credentials
+/// share a connection pool. It replaces each store's client options with
+/// [`caching_client_options`] and its own `allow_http`, the one option the engine varies between
+/// the stores of a CONNECTION. Its owner keeps the runtime that drives the pool's connections.
+#[derive(Clone, Debug)]
+pub struct SharedHttp {
+    allow_http: bool,
+    client: Arc<OnceLock<HttpClient>>,
+}
+
+impl SharedHttp {
+    pub fn new(allow_http: bool) -> Self {
+        Self {
+            allow_http,
+            client: Arc::default(),
+        }
+    }
+}
+
+impl HttpConnector for SharedHttp {
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let options = caching_client_options().with_allow_http(self.allow_http);
+        let client = ReqwestConnector::default().connect(&options)?;
+        Ok(self.client.get_or_init(|| client).clone())
+    }
 }
 
 /// The Glue client of `config`, on the caching HTTP client.

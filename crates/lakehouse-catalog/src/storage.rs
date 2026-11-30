@@ -2,7 +2,7 @@
 //! client and of the vended-storage policy both catalog kinds share, so neither can drift.
 //! Credential values never appear in a returned error.
 
-use crate::dns::{adls_store_builder, caching_client_options, s3_store_builder};
+use crate::dns::{SharedHttp, adls_store_builder, caching_client_options, s3_store_builder};
 use crate::object_storage::object_file_io;
 use crate::{ConnectionCreds, StorageProps};
 use exasol_udf_sdk::error::UdfError;
@@ -80,10 +80,18 @@ impl StorageBackend {
     /// The FileIO that signs with the stored credentials. An ADLS FileIO addresses only the
     /// stored account, so a path of another account never receives its credential.
     pub fn file_io(&self) -> FileIO {
-        let backend = self.clone();
+        let allow_http = matches!(self, Self::S3(storage) if storage.allow_http);
+        self.file_io_on(&SharedHttp::new(allow_http))
+    }
+
+    /// [`Self::file_io`] whose clients send through `http`, so the FileIOs of one statement share
+    /// a connection pool whatever credential each signs with.
+    pub fn file_io_on(&self, http: &SharedHttp) -> FileIO {
+        let (backend, http) = (self.clone(), http.clone());
         object_file_io(Arc::new(move |root: &str| match &backend {
             Self::S3(storage) => {
-                let builder = s3_builder(storage, location_host(root), caching_client_options());
+                let builder = s3_builder(storage, location_host(root), caching_client_options())
+                    .with_http_connector(http.clone());
                 Ok(Arc::new(builder.build()?) as Arc<dyn ObjectStore>)
             }
             Self::Adls { account_name, cred } => {
@@ -98,7 +106,8 @@ impl StorageBackend {
                         .into(),
                     });
                 }
-                let builder = adls_builder(root, cred, caching_client_options());
+                let builder = adls_builder(root, cred, caching_client_options())
+                    .with_http_connector(http.clone());
                 Ok(Arc::new(builder.build()?) as Arc<dyn ObjectStore>)
             }
         }))
