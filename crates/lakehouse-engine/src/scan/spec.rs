@@ -443,11 +443,13 @@ pub enum ScanStorage {
     Inline(StorageBackend),
 }
 
-/// Only `Inner` is ever produced; the adapter declines every other join shape.
+/// How the fact side joins the dimension side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum JoinType {
     Inner,
+    /// `fact LEFT OUTER JOIN dimension`: a fact row without a match stays, NULL-padded.
+    LeftOuter,
 }
 
 /// SHARD-INVARIANT: the dimension side's full file list is resolved once and carried in the

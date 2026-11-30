@@ -46,7 +46,8 @@ impl WherePlacement {
     /// The WHERE of a request over `plan`'s fan-outs, from where `conditions` places each
     /// conjunct. A fan-out's local conjuncts render against its own legs' columns, because two
     /// legs may declare one name with different types, and each one its scan declines is the
-    /// wrapper's, beside the residual no fan-out holds.
+    /// wrapper's, beside the residual no fan-out holds. A NULL-padded leg holds no WHERE
+    /// conjunct, so its scan filter is the part of its join's `ON` that reads only it.
     pub(super) fn of_plan(
         conditions: &ConditionPlacement,
         plan: &JoinPlan,
@@ -56,13 +57,19 @@ impl WherePlacement {
     ) -> Result<Self, UdfError> {
         let mut scans = Vec::with_capacity(plan.fan_outs().len());
         let mut declined = None;
-        for (fan_out, local) in plan.fan_outs().iter().zip(&conditions.local) {
-            let (scan, fan_out_declined) = match local {
-                None => (None, None),
-                Some(local) if fan_out.is_plain() => {
-                    screen_leg_filter(local, &sides[fan_out.sharded].column_types, context)?
+        let placed = conditions.local.iter().zip(&conditions.on_local);
+        for (fan_out, (local, on_local)) in plan.fan_outs().iter().zip(placed) {
+            let leg_columns = &sides[fan_out.sharded].column_types;
+            let (scan, fan_out_declined) = match (local, on_local) {
+                (None, None) => (None, None),
+                // The join's `ON` still runs a conjunct the scan declines, so the wrapper gets none.
+                (None, Some(on_local)) => {
+                    (screen_leg_filter(on_local, leg_columns, context)?.0, None)
                 }
-                Some(local) => screen_pair_filter(local, legs, sides, context)?,
+                (Some(local), _) if fan_out.is_plain() => {
+                    screen_leg_filter(local, leg_columns, context)?
+                }
+                (Some(local), _) => screen_pair_filter(local, legs, sides, context)?,
             };
             // Disjoint by placement, so no conjunct is double-applied.
             declined = conjoin_filters(declined, fan_out_declined);

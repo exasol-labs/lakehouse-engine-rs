@@ -2,14 +2,16 @@
 //! planning, so a filter written in `ON` is planned exactly as the same filter in `WHERE`.
 //! Three rules live here and change independently: which conjuncts stay in a condition
 //! ([`is_join_equality`]), the move ([`move_condition_filters`]), and the broadcast join-key test
-//! ([`join_key_legs`]).
+//! ([`join_key_legs`]). A left outer join's `ON` never moves, and [`null_supplying_leg_filter`]
+//! names the conjuncts of it that its right leg's scan may apply as well.
 
 use std::collections::BTreeSet;
 use vs_expression::{CompareOp, Expr};
 
-use super::super::request::PushdownRequest;
+use super::super::request::{JoinKind, PushdownRequest};
 use super::attribution::JoinLegs;
 use super::null_padding::movable_conditions;
+use super::planning::JoinNode;
 
 /// The two legs `conjunct` joins, lower first, when it is a join key: an `=` whose sides each read
 /// exactly one leg, different legs, expressions included. A broadcast pair hands DataFusion its
@@ -60,6 +62,30 @@ pub(super) fn move_condition_filters(
     let filter = Expr::conjoin(conjuncts);
     debug_assert!(filter.is_some(), "at least one moved conjunct");
     Some(pushdown.with_from_and_filter(from, filter))
+}
+
+/// The conjuncts of the left outer join whose right side is the one leg `leg` that read only
+/// that leg. A row of the leg that fails one matches no row, so the join returns the same rows
+/// over the leg filtered by them: they may prune the leg's files and filter its scan, and the
+/// `ON` keeps them. A full outer join has none, because it returns its unmatched right rows.
+pub(super) fn null_supplying_leg_filter(
+    nodes: &[JoinNode],
+    legs: &JoinLegs,
+    leg: usize,
+) -> Option<Expr> {
+    let node = nodes
+        .iter()
+        .find(|node| node.kind == JoinKind::LeftOuter && node.right == (leg..leg + 1))?;
+    let reads_only_the_leg =
+        |conjunct: &&Expr| Vec::from_iter(legs.legs_referenced(conjunct)) == [leg];
+    Expr::conjoin(
+        node.condition
+            .conjuncts()
+            .into_iter()
+            .filter(reads_only_the_leg)
+            .cloned()
+            .collect(),
+    )
 }
 
 /// The conjunct that stays in its join's condition: an `=` whose sides each read at least one leg

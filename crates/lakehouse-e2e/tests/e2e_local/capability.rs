@@ -23,8 +23,9 @@ use crate::fixtures::{
 /// ~1 ULP (3.17e-16).
 const FLOAT_DIV_ORACLE_REL_TOLERANCE: f64 = 1e-15;
 
+/// Scenario: Adapter advertises inner and left outer equi-join capabilities
 #[test]
-fn e2e_advertises_inner_equi_join_capability() {
+fn e2e_advertises_inner_and_left_outer_equi_join_capabilities() {
     lakehouse_vs();
     let mut conn = exa_conn();
 
@@ -51,6 +52,20 @@ fn e2e_advertises_inner_equi_join_capability() {
         advertised.contains("\"JOIN_CONDITION_EQUI\""),
         "getCapabilities must advertise the JOIN_CONDITION_EQUI capability:\n{advertised}"
     );
+    assert!(
+        advertised.contains("\"JOIN_TYPE_LEFT_OUTER\""),
+        "getCapabilities must advertise the JOIN_TYPE_LEFT_OUTER capability:\n{advertised}"
+    );
+    for withheld in [
+        "JOIN_TYPE_RIGHT_OUTER",
+        "JOIN_TYPE_FULL_OUTER",
+        "JOIN_CONDITION_ALL",
+    ] {
+        assert!(
+            !advertised.contains(withheld),
+            "getCapabilities must not advertise {withheld}:\n{advertised}"
+        );
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Feature: Pushdown Planning, Join Condition Filters
 
-Splits each inner join's condition into its join equalities and its filters before join planning, so a filter written in `ON` prunes files, reaches its leg's scan, and leaves the broadcast join eligible, exactly as the same filter written in `WHERE` does. Both join paths, the broadcast (`pushdown-joins/pushdown-planning-join`) and the unified unaccelerated fallback (`pushdown-joins/pushdown-planning-join-fallback`), plan the split request.
+Splits each inner join's condition into its join equalities and its filters before join planning, so a filter written in `ON` prunes files, reaches its leg's scan, and leaves the broadcast join eligible, exactly as the same filter written in `WHERE` does. Both join paths, the broadcast (`pushdown-joins/pushdown-planning-join`) and the unified unaccelerated fallback (`pushdown-joins/pushdown-planning-join-fallback`), plan the split request. A left outer join's condition stays whole, and its conjuncts on its null-supplying leg also prune and filter that leg.
 
 ## Background
 
@@ -45,3 +45,14 @@ Splits each inner join's condition into its join equalities and its filters befo
 * *THEN* the adapter MUST NOT move any conjunct of a join that is not inner, because moving an outer join's `ON` conjunct to `WHERE` drops or keeps the wrong rows
 * *AND* the adapter MUST NOT move any conjunct of an inner join that lies inside the null-supplying side of an outer join, because `WHERE` would then also drop the outer join's NULL-extended rows
 * *AND* the adapter SHALL still move the filters of an inner join that lies on no outer join's null-supplying side, such as an inner join on the preserved side of a left outer join or an inner join above a right outer join
+
+### Scenario: An ON conjunct on the null-supplying leg of a left outer join prunes and filters that leg
+
+* *GIVEN* a join `pushdown` request with a `left_outer` join whose right side is one leg and whose condition holds a conjunct that reads only that leg, such as `a LEFT JOIN b ON a.k = b.k AND b.x > 5`
+* *WHEN* the adapter plans the request
+* *THEN* the join's condition SHALL stay whole on its join
+* *AND* each such conjunct SHALL also prune the null-supplying leg's files as a WHERE conjunct prunes (`file-planning/pushdown-file-pruning`), because a row of that leg that fails the conjunct matches no row, and the leg's bytes after that pruning SHALL be the bytes judged against `JOIN_BROADCAST_MAX_BYTES`
+* *AND* when the leg keeps its own fan-out, each such conjunct that the scan renders SHALL be that fan-out's scan filter, and one that the scan declines SHALL be applied by the join's `ON` alone
+* *AND* a conjunct that reads the preserved side, or both sides, MUST NOT prune or filter any leg
+* *AND* the conjuncts of a right or full outer join, and those of a left outer join whose right side is itself a join, MUST NOT prune or filter any leg
+* *AND* the returned rows SHALL equal native Exasol evaluation of the same query, on the broadcast path and on the unified unaccelerated fallback

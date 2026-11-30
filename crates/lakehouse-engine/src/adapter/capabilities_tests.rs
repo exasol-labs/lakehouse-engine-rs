@@ -5,7 +5,6 @@ use crate::types::exasol_type::ExasolType;
 fn has_disallowed_join_capability(cap_strs: &[&str]) -> bool {
     cap_strs.iter().any(|c| {
         c.contains("CARTESIAN")
-            || *c == "JOIN_TYPE_LEFT_OUTER"
             || *c == "JOIN_TYPE_RIGHT_OUTER"
             || *c == "JOIN_TYPE_FULL_OUTER"
             || *c == "JOIN_CONDITION_ALL"
@@ -69,7 +68,7 @@ fn reports_group_by_capabilities() {
 
     assert!(
         !has_disallowed_join_capability(&cap_strs),
-        "outer/all-condition/Cartesian join capabilities must not be advertised: {cap_strs:?}"
+        "right/full outer, all-condition, and Cartesian join capabilities must not be advertised: {cap_strs:?}"
     );
 }
 
@@ -344,7 +343,7 @@ fn reports_audited_capability_set() {
     );
     assert!(
         !has_disallowed_join_capability(&cap_strs),
-        "outer/all-condition/Cartesian join capabilities must not be advertised: {cap_strs:?}"
+        "right/full outer, all-condition, and Cartesian join capabilities must not be advertised: {cap_strs:?}"
     );
 
     if cap_strs.contains(&"AGGREGATE_GROUP_BY_TUPLE") {
@@ -443,7 +442,7 @@ fn reports_supported_aggregate_capabilities() {
 
     assert!(
         !has_disallowed_join_capability(&cap_strs),
-        "outer/all-condition/Cartesian join capabilities must not be advertised: {cap_strs:?}"
+        "right/full outer, all-condition, and Cartesian join capabilities must not be advertised: {cap_strs:?}"
     );
 
     assert!(cap_strs.contains(&"SELECTLIST_PROJECTION"));
@@ -472,20 +471,30 @@ fn cast_neg_week_introduce_no_join_capability() {
     let join_caps: Vec<&&str> = cap_strs.iter().filter(|c| c.starts_with("JOIN")).collect();
     assert_eq!(
         join_caps,
-        vec![&"JOIN", &"JOIN_TYPE_INNER", &"JOIN_CONDITION_EQUI"],
-        "join capability set must remain exactly the inner equi-join contract: {cap_strs:?}"
+        vec![
+            &"JOIN",
+            &"JOIN_TYPE_INNER",
+            &"JOIN_TYPE_LEFT_OUTER",
+            &"JOIN_CONDITION_EQUI"
+        ],
+        "join capability set must remain exactly the inner and left outer equi-join contract: {cap_strs:?}"
     );
     assert!(
         !has_disallowed_join_capability(&cap_strs),
-        "outer/all-condition/Cartesian join capabilities must not be advertised: {cap_strs:?}"
+        "right/full outer, all-condition, and Cartesian join capabilities must not be advertised: {cap_strs:?}"
     );
 }
 
 #[test]
-fn advertises_inner_equi_join_capabilities() {
+fn advertises_inner_and_left_outer_equi_join_capabilities() {
     let cap_strs = advertised_names(None);
 
-    for name in &["JOIN", "JOIN_TYPE_INNER", "JOIN_CONDITION_EQUI"] {
+    for name in &[
+        "JOIN",
+        "JOIN_TYPE_INNER",
+        "JOIN_TYPE_LEFT_OUTER",
+        "JOIN_CONDITION_EQUI",
+    ] {
         assert!(
             cap_strs.contains(name),
             "{name} must be advertised: {cap_strs:?}"
@@ -493,7 +502,6 @@ fn advertises_inner_equi_join_capabilities() {
     }
 
     for name in &[
-        "JOIN_TYPE_LEFT_OUTER",
         "JOIN_TYPE_RIGHT_OUTER",
         "JOIN_TYPE_FULL_OUTER",
         "JOIN_CONDITION_ALL",

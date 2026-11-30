@@ -1,6 +1,6 @@
 # Feature: DataFusion Scan Execution, Broadcast Join
 
-The scan UDF executes a node-local broadcast inner equi-join. It registers the fact side's per-shard files and the dimension side's full file list in one DataFusion session, applies the pushed projection, filter, and post-join ordering and cap, and streams the joined rows as Arrow batches through the Arrow C Data Interface. A join spec that carries aggregates emits partial aggregates of the joined rows instead.
+The scan UDF executes a node-local broadcast equi-join, inner or left outer. It registers the fact side's per-shard files and the dimension side's full file list in one DataFusion session, applies the pushed projection, filter, and post-join ordering and cap, and streams the joined rows as Arrow batches through the Arrow C Data Interface. A join spec that carries aggregates emits partial aggregates of the joined rows instead.
 
 ## Background
 
@@ -109,3 +109,14 @@ The scan UDF executes a node-local broadcast inner equi-join. It registers the f
 * *THEN* the UDF SHALL return an error identifying that the assigned data could not be read
 * *AND* the error message MUST NOT contain a storage access key, secret key, session token, or SAS token from EITHER side's storage backend, because one message can be produced while either side's credential is in scope
 * *AND* a dimension-side read that the dimension side's own credential is not authorised to perform SHALL surface as that same read error rather than as a wrong-rows result
+
+### Scenario: Scan executes a left outer join that keeps every fact row
+
+* *GIVEN* a reconstituted join scan spec whose join block carries `"join_type": "left_outer"`
+* *WHEN* the scan UDF runs for that invocation
+* *THEN* the UDF SHALL emit every row of its assigned fact files that passes the spec's filter, joined to each dimension row the rendered join condition matches, and once with every dimension column NULL when it matches none
+* *AND* a conjunct of the join condition that reads one side only MUST NOT drop a fact row
+* *AND* the spec's filter, post-join ordering and cap, and aggregates SHALL apply to the joined rows, the NULL-filled ones included
+* *AND* the bounded dimension side SHALL stay the one collected hash-join build side
+* *AND* the fact scan MUST NOT skip a row group because no dimension join key matches it
+* *AND* a join block whose `join_type` is `inner` SHALL execute as before

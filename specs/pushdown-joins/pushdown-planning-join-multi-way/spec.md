@@ -1,6 +1,6 @@
 # Feature: Pushdown Planning, Multi-Way Join Broadcast
 
-Extends the broadcast inner equi-join (`pushdown-joins/pushdown-planning-join`) to an inner-join tree of three or more legs. The adapter broadcasts the best eligible pair as one fan-out, every other leg keeps its own fan-out, and Exasol joins the fan-outs.
+Extends the broadcast inner equi-join (`pushdown-joins/pushdown-planning-join`) to an inner-join tree of three or more legs. The adapter broadcasts the best eligible pair as one fan-out, every other leg keeps its own fan-out, and Exasol joins the fan-outs. A join tree that holds an outer join narrows which legs are a pair.
 
 ## Background
 
@@ -40,3 +40,15 @@ Extends the broadcast inner equi-join (`pushdown-joins/pushdown-planning-join`) 
 * *AND* when no pair is eligible, the adapter SHALL serve the request through the unified unaccelerated fallback, with one fan-out per leg and no join block (`pushdown-joins/pushdown-planning-join-fallback`)
 * *AND* when the scan cannot render a pair's join keys or emitted columns, or an emitted output name is longer than Exasol's 128-character identifier limit, the adapter SHALL broadcast the next eligible pair in rank order, and every leg SHALL keep its own fan-out when no eligible pair renders
 * *AND* the returned rows SHALL equal native Exasol evaluation of the same query
+
+### Scenario: Beside an outer join only a node that joins exactly two legs is broadcast
+
+* *GIVEN* a `pushdown` request over a join tree of three or more legs that holds a join that is not inner
+* *WHEN* the adapter plans the request
+* *THEN* two legs SHALL be a broadcast pair only when one join node joins exactly those two legs, its left side one leg and its right side the other, such as `a` and `b` in `a LEFT JOIN b ON … JOIN c ON …` or `b` and `c` in `a JOIN (b LEFT JOIN c ON …) ON …`
+* *AND* the pair's node SHALL be an inner or a left outer join whose condition reads only the pair's two legs, and no OTHER join's null-supplying side SHALL hold either leg, because the pair's scan applies its filter after its own join and before every other
+* *AND* a pair over a left outer node SHALL broadcast its null-supplying leg, and a pair over an inner node SHALL choose its dimension by bytes (`pushdown-joins/pushdown-planning-join`)
+* *AND* the pair SHALL be eligible under the same threshold and width-bounded column rules as in an all-inner join
+* *AND* the pair's fan-out SHALL stand in Exasol's join tree for the node it joins, and every other node SHALL keep its own join type and whole `ON` (`pushdown-joins/pushdown-planning-join-fallback`)
+* *AND* legs that a join key joins and that no single node joins exactly, such as `a` and `c` in `a JOIN b ON … LEFT JOIN c ON a.k = c.k`, MUST NOT be broadcast as a pair
+* *AND* the returned rows SHALL equal native Exasol evaluation of the same query, for an inner pair beside a left outer join, a left outer pair joined to a third leg by an inner or a left outer join, and a left outer pair nested in the right side of an inner join

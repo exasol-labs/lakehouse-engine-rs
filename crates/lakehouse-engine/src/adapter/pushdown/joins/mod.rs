@@ -44,7 +44,9 @@ use plan::broadcast_serves_window;
 pub(super) use planning::JoinWindowPlan;
 pub(super) use planning::involved_table;
 use planning::resolve_one_join_side;
-use rendering::{fan_out_filter, leg_column_types, possible_side_column_names, screen_pair_filter};
+use rendering::{
+    leg_column_types, leg_pruning_filter, possible_side_column_names, screen_pair_filter,
+};
 use sql_builders::ShardAggregate;
 use sql_builders::qualified_emission;
 
@@ -119,7 +121,8 @@ fn empty_join_sql(
 
 /// Plans the request with each inner join's `ON` filters moved to WHERE
 /// ([`condition_filters::move_condition_filters`]), so every step below reads them there.
-/// Resolves each table once (never per shard), pruned by its leg-local WHERE conjuncts. An
+/// Resolves each table once (never per shard), pruned by its leg-local conjuncts
+/// ([`leg_pruning_filter`]). An
 /// empty side that no outer join NULL-pads short-circuits to the shape-correct empty result,
 /// since the join is then empty.
 ///
@@ -179,7 +182,7 @@ pub(super) async fn plan_join(
     let resolver =
         TableScanResolver::for_request(statement, permission, &identifiers, context).await?;
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
-        .map(|leg| filter.and_then(|f| fan_out_filter(f, &legs, leg)))
+        .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();
     // `try_join_all` preserves leg order, which later steps index by.
     let sides: Vec<ResolvedJoinSide> =
@@ -216,8 +219,8 @@ fn empties_join(sides: &[ResolvedJoinSide], legs: &attribution::JoinLegs) -> boo
         .any(|(leg, side)| side.scan.files.is_empty() && !legs.null_padded(leg))
 }
 
-/// The SQL of a join whose every leg has files: the plan that broadcasts the first eligible pair
-/// whose fan-out renders, else the N-scan.
+/// The SQL of a join that no fileless leg empties: the plan that broadcasts the first eligible
+/// pair whose fan-out renders, else the N-scan.
 fn render_resolved_join(
     pushdown: &PushdownRequest,
     join: &DetectedJoin,
@@ -260,22 +263,25 @@ fn broadcast_candidates(
         return Ok(Vec::new());
     }
     let bytes: Vec<u64> = sides.iter().map(|side| side.total_bytes).collect();
-    let conditions: Vec<Expr> = join.conditions().cloned().collect();
     let columns: Vec<&ColumnTypes> = sides.iter().map(|side| &side.column_types).collect();
     let above: Vec<&Expr> = pushdown.expressions(&Clause::WRAPPER);
     let shards_aggregate = ShardAggregate::of(pushdown, &legs, sides, context)?.is_some();
-    Ok(group_legs(&JoinGraph {
+    let mut pairs = group_legs(&JoinGraph {
         legs: &legs,
         bytes: &bytes,
         columns: &columns,
-        conditions: &conditions,
+        nodes: &join.nodes,
         conjuncts: &conjuncts,
         above: &above,
         output: pushdown.output(),
         aggregates: pushdown.aggregation_type().is_some(),
         shard_keys: shards_aggregate.then(|| pushdown.group_by()),
         max_bytes: context.tuning.join_broadcast_max_bytes,
-    }))
+    });
+    // A NULL-padded dimension without files has nothing to broadcast: its own fan-out is the
+    // empty relation, and Exasol pads.
+    pairs.retain(|pair| !sides[pair.broadcast[0]].scan.files.is_empty());
+    Ok(pairs)
 }
 
 #[cfg(test)]

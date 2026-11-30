@@ -4,7 +4,7 @@ use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::ExecutionPlan;
 use exasol_udf_sdk::error::UdfError;
 
-use crate::scan::spec::{JoinSpec, ProjectionItem, ScanSpec};
+use crate::scan::spec::{JoinSpec, JoinType, ProjectionItem, ScanSpec};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
 use super::raw_scan::{
@@ -94,8 +94,13 @@ pub(super) async fn join_source(
         .map_err(|e| UdfError::User(format!("cannot resolve registered dimension table: {e}")))?;
 
     let binary_as_string = spec.common.binary_as_string;
+    // The dimension stays on the left, so the join that keeps every fact row is a right join.
+    let join_keyword = match join.join_type {
+        JoinType::Inner => "INNER JOIN",
+        JoinType::LeftOuter => "RIGHT OUTER JOIN",
+    };
     let from = format!(
-        "({}) AS {} INNER JOIN ({}) AS {} ON {}",
+        "({}) AS {} {join_keyword} ({}) AS {} ON {}",
         aliased_select(JOIN_DIM_TABLE, dim.schema(), binary_as_string),
         quote_ident(&join.dimension_alias),
         aliased_select(JOIN_FACT_TABLE, fact.schema(), binary_as_string),

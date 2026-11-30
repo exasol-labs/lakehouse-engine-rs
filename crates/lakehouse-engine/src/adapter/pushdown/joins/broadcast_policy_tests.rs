@@ -1,7 +1,9 @@
-use super::super::tests::{customer_orders_legs, legs_of, self_join_legs};
+use super::super::tests::{customer_orders_legs, inner_chain, legs_of, self_join_legs};
 use super::*;
+use crate::adapter::pushdown::joins::planning::JoinNode;
 use crate::adapter::pushdown::test_support::*;
 use serde_json::Value as Json;
+use std::ops::Range;
 use vs_expression::Expr;
 
 /// A join graph over owned inputs. Every conjunct renders unless listed in `declined`.
@@ -9,7 +11,7 @@ struct Graph {
     legs: JoinLegs,
     bytes: Vec<u64>,
     columns: Vec<ColumnTypes>,
-    conditions: Vec<Expr>,
+    nodes: Vec<JoinNode>,
     conjuncts: Vec<Expr>,
     declined: Vec<Expr>,
     above: Vec<Expr>,
@@ -17,7 +19,8 @@ struct Graph {
 }
 
 impl Graph {
-    /// A row scan of `legs` with no WHERE, reading no column above the join.
+    /// A row scan of `legs`, inner-joined left-deep on `conditions`, with no WHERE, reading no
+    /// column above the join.
     fn new(
         legs: JoinLegs,
         bytes: &[u64],
@@ -28,7 +31,7 @@ impl Graph {
             legs,
             bytes: bytes.to_vec(),
             columns,
-            conditions: conditions.iter().map(ast).collect(),
+            nodes: inner_chain(conditions.iter().map(ast)),
             conjuncts: Vec::new(),
             declined: Vec::new(),
             above: Vec::new(),
@@ -92,7 +95,7 @@ impl Graph {
             legs: &self.legs,
             bytes: &self.bytes,
             columns: &columns,
-            conditions: &self.conditions,
+            nodes: &self.nodes,
             conjuncts: &conjuncts,
             above: &above,
             output: &OutputContract::Items(self.above.clone()),
@@ -315,15 +318,19 @@ fn ranks_candidate_pairs_by_filter_then_fact_bytes_then_dimension_bytes_then_ord
     let brand = || string_equal("PART", "P_BRAND", "Brand#23");
     let reading_brand = || star([90, 50, 10]).reading([table_col("PART", "P_BRAND")]);
     let mut chain = star([90, 50, 10]);
-    chain.conditions[1] = ast(&predicate_equal(
+    chain.nodes[1].condition = ast(&predicate_equal(
         table_col("PART", "P_SUPPKEY"),
         table_col("SUPPLIER", "S_SUPPKEY"),
     ));
     let mut cross_dimension = star([90, 50, 10]);
-    cross_dimension.conditions.push(ast(&predicate_equal(
-        table_col("PART", "P_BRAND"),
-        table_col("SUPPLIER", "S_SUPPKEY"),
-    )));
+    let second = &mut cross_dimension.nodes[1].condition;
+    *second = Expr::And(vec![
+        second.clone(),
+        ast(&predicate_equal(
+            table_col("PART", "P_BRAND"),
+            table_col("SUPPLIER", "S_SUPPKEY"),
+        )),
+    ]);
     let cases = [
         (
             "the filtered dimension ranks first, though the other is smaller",
@@ -391,4 +398,141 @@ fn the_smaller_leg_is_the_dimension_and_a_tie_makes_the_first_leg_it() {
     assert_eq!(roles([100, 10]), [LegGroup::pair(0, 1)]);
     assert_eq!(roles([0, 0]), [LegGroup::pair(1, 0)], "an empty tie");
     assert_eq!(roles([50, 50]), [LegGroup::pair(1, 0)]);
+}
+
+fn node(kind: JoinKind, left: Range<usize>, right: Range<usize>, condition: &Json) -> JoinNode {
+    JoinNode {
+        kind,
+        condition: ast(condition),
+        left,
+        right,
+    }
+}
+
+/// CUSTOMER (leg 0, 10 bytes), ORDERS (leg 1, 50 bytes), and LINEITEM (leg 2, 90 bytes) joined
+/// as the tree `nodes`.
+fn customer_orders_lineitem(nodes: Vec<JoinNode>) -> Graph {
+    Graph {
+        nodes,
+        ..Graph::new(
+            legs_of(&["CUSTOMER", "ORDERS", "LINEITEM"]),
+            &[10, 50, 90],
+            vec![column_types(NO_COLUMNS); 3],
+            Vec::new(),
+        )
+    }
+}
+
+/// A left outer join broadcasts the leg it pads, whichever leg is smaller, and only within the
+/// budget: the small preserved leg is never broadcast in its place.
+#[test]
+fn a_left_outer_join_broadcasts_only_the_leg_it_pads() {
+    let condition = predicate_equal(
+        table_col("CUSTOMER", "C_CUSTKEY"),
+        table_col("ORDERS", "O_CUSTKEY"),
+    );
+    let customer_left_join_orders = |orders_bytes| Graph {
+        nodes: vec![node(JoinKind::LeftOuter, 0..1, 1..2, &condition)],
+        ..Graph::new(
+            customer_orders_legs(),
+            &[10, orders_bytes],
+            vec![column_types(NO_COLUMNS); 2],
+            Vec::new(),
+        )
+    };
+
+    assert_eq!(
+        customer_left_join_orders(100).grouping(),
+        [LegGroup::left_outer_pair(0, 1)]
+    );
+    assert_eq!(customer_left_join_orders(101).grouping(), []);
+}
+
+#[test]
+fn beside_an_outer_join_only_the_node_that_joins_exactly_two_unpadded_legs_is_a_pair() {
+    use JoinKind::{FullOuter, Inner, LeftOuter, RightOuter};
+    let customer_orders = predicate_equal(
+        table_col("CUSTOMER", "C_CUSTKEY"),
+        table_col("ORDERS", "O_CUSTKEY"),
+    );
+    let orders_lineitem = predicate_equal(
+        table_col("ORDERS", "O_ORDERKEY"),
+        table_col("LINEITEM", "L_ORDERKEY"),
+    );
+    let reading_customer = and([
+        orders_lineitem.clone(),
+        predicate_equal(
+            table_col("CUSTOMER", "C_CUSTKEY"),
+            table_col("LINEITEM", "L_ORDERKEY"),
+        ),
+    ]);
+    let cases = [
+        (
+            "(C JOIN O) LEFT JOIN L: the inner pair, by size",
+            vec![
+                node(Inner, 0..1, 1..2, &customer_orders),
+                node(LeftOuter, 0..2, 2..3, &orders_lineitem),
+            ],
+            vec![LegGroup::pair(1, 0)],
+        ),
+        (
+            "(C LEFT JOIN O) JOIN L: the outer pair, its padded leg broadcast",
+            vec![
+                node(LeftOuter, 0..1, 1..2, &customer_orders),
+                node(Inner, 0..2, 2..3, &orders_lineitem),
+            ],
+            vec![LegGroup::left_outer_pair(0, 1)],
+        ),
+        (
+            "(C LEFT JOIN O) LEFT JOIN L: the second node joins more than two legs",
+            vec![
+                node(LeftOuter, 0..1, 1..2, &customer_orders),
+                node(LeftOuter, 0..2, 2..3, &orders_lineitem),
+            ],
+            vec![LegGroup::left_outer_pair(0, 1)],
+        ),
+        (
+            "C JOIN (O LEFT JOIN L): the nested outer pair",
+            vec![
+                node(LeftOuter, 1..2, 2..3, &orders_lineitem),
+                node(Inner, 0..1, 1..3, &customer_orders),
+            ],
+            vec![LegGroup::left_outer_pair(1, 2)],
+        ),
+        (
+            "C LEFT JOIN (O JOIN L): another node pads both legs of the inner pair",
+            vec![
+                node(Inner, 1..2, 2..3, &orders_lineitem),
+                node(LeftOuter, 0..1, 1..3, &customer_orders),
+            ],
+            vec![],
+        ),
+        (
+            "C JOIN (O LEFT JOIN L): the outer ON reads a leg outside the pair",
+            vec![
+                node(LeftOuter, 1..2, 2..3, &reading_customer),
+                node(Inner, 0..1, 1..3, &customer_orders),
+            ],
+            vec![],
+        ),
+        (
+            "(C RIGHT JOIN O) JOIN L: no pair preserves a broadcast leg",
+            vec![
+                node(RightOuter, 0..1, 1..2, &customer_orders),
+                node(Inner, 0..2, 2..3, &orders_lineitem),
+            ],
+            vec![],
+        ),
+        (
+            "(C FULL JOIN O) JOIN L",
+            vec![
+                node(FullOuter, 0..1, 1..2, &customer_orders),
+                node(Inner, 0..2, 2..3, &orders_lineitem),
+            ],
+            vec![],
+        ),
+    ];
+    for (case, nodes, pairs) in cases {
+        assert_eq!(customer_orders_lineitem(nodes).grouping(), pairs, "{case}");
+    }
 }

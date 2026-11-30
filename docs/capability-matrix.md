@@ -24,12 +24,12 @@ The names come from the Exasol
 | `AGGREGATE_SINGLE_GROUP` | ✓ | Partials per shard, merged in Exasol SQL. |
 | `FILTER_EXPRESSIONS` | ✓ | Some forms run in Exasol SQL. |
 | `JOIN` | ✓ |  |
-| `JOIN_CONDITION_ALL` |  | Only inner equi-joins push down. |
+| `JOIN_CONDITION_ALL` |  | Only equi-joins push down. |
 | `JOIN_CONDITION_EQUI` | ✓ | Composite and expression keys; `ON` filters act as `WHERE`. |
-| `JOIN_TYPE_FULL_OUTER` |  | Only inner equi-joins push down. |
+| `JOIN_TYPE_FULL_OUTER` |  | Only inner and left outer joins push down. |
 | `JOIN_TYPE_INNER` | ✓ | Broadcasts one small table per join. |
-| `JOIN_TYPE_LEFT_OUTER` |  | Only inner equi-joins push down. |
-| `JOIN_TYPE_RIGHT_OUTER` |  | Only inner equi-joins push down. |
+| `JOIN_TYPE_LEFT_OUTER` | ✓ | Broadcasts the right table when it is small. |
+| `JOIN_TYPE_RIGHT_OUTER` |  | Only inner and left outer joins push down. |
 | `LIMIT` | ✓ | Stops each shard early. |
 | `LIMIT_WITH_OFFSET` | ✓ | Offset runs in Exasol SQL. |
 | `ORDER_BY_COLUMN` | ✓ | Per-shard top-N for some shapes. |

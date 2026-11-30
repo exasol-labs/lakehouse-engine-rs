@@ -1,14 +1,16 @@
 use crate::scan::spec::{
-    CommonScanSpec, FileEntry, JoinSpec, JoinType, ProjectionItem, ScanSpec, SortKey,
-    relation_alias, render_ordered,
+    CommonScanSpec, FileEntry, JoinSpec, ProjectionItem, ScanSpec, SortKey, relation_alias,
+    render_ordered,
 };
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
+use std::ops::Range;
 use vs_expression::{Expr, SqlFragment};
 
 use super::super::context::{PushdownContext, Shards};
+use super::super::empty_result::empty_pushdown_sql;
 use super::super::request::{
-    AdapterRequest, AggregationType, Clause, OutputContract, PushdownRequest,
+    AdapterRequest, AggregationType, Clause, JoinKind, OutputContract, PushdownRequest,
 };
 use super::super::request_shape::{RequestShape, classify_request_shape, split_aggregate_sql};
 use super::super::shard_paths::relativize_shards_to_root;
@@ -20,10 +22,13 @@ use super::super::support::{
 use super::super::topn::{ParsedSortKey, wrap_declined_order_by};
 use super::attribution::JoinLegs;
 use super::plan::{JoinPlan, LegGroup, exasol_runs_tail};
-use super::planning::{DetectedJoin, JoinWindowPlan, ResolvedJoinSide, classify_join_window};
+use super::planning::{
+    DetectedJoin, JoinNode, JoinWindowPlan, ResolvedJoinSide, classify_join_window,
+};
 use super::rendering::{
-    ConditionPlacement, LegNaming, fan_out_emission, leg_column_types, leg_columns_named_in,
-    leg_emission, place_conditions, projection_item_select_sql, select_item_type,
+    ConditionPlacement, JoinLayout, LegNaming, fan_out_emission, leg_column_types,
+    leg_columns_named_in, leg_emission, place_conditions, projection_item_select_sql,
+    select_item_type,
 };
 use super::where_placement::WherePlacement;
 
@@ -43,9 +48,10 @@ pub(crate) struct RenderedJoinPushdown {
     pub(in super::super) window: JoinWindowPlan,
 }
 
-/// The SQL of `plan`: one fan-out per entry of the plan, joined by Exasol's `INNER JOIN … ON`
-/// chain, with each conjunct a fan-out's scan cannot run in Exasol's WHERE. `Ok(None)` when the
-/// plan's broadcast pair does not render ([`render_pair`]); the N-scan always renders.
+/// The SQL of `plan`: one fan-out per entry of the plan, joined by Exasol in an `INNER JOIN … ON`
+/// chain, or as the request's join tree once a node is an outer join ([`join_tree`]), with each
+/// conjunct a fan-out's scan cannot run in Exasol's WHERE. `Ok(None)` when the plan's broadcast
+/// pair does not render ([`render_pair`]); the N-scan always renders.
 pub(in super::super) fn render_join_plan(
     pushdown: &PushdownRequest,
     join: &DetectedJoin,
@@ -54,8 +60,7 @@ pub(in super::super) fn render_join_plan(
     context: &PushdownContext<'_>,
 ) -> Result<Option<String>, UdfError> {
     let legs = join.legs();
-    let join_conditions: Vec<Expr> = join.conditions().cloned().collect();
-    let conditions = place_conditions(pushdown.filter(), &join_conditions, &legs, plan);
+    let conditions = place_conditions(pushdown.filter(), &join.nodes, &legs, plan);
     let placement = WherePlacement::of_plan(&conditions, plan, &legs, sides, context)?;
     if let Some(rendered) = render_in_shards(
         pushdown,
@@ -71,13 +76,21 @@ pub(in super::super) fn render_join_plan(
     if let ([pair], None) = (plan.fan_outs(), placement.wrapper())
         && let Some(aggregate) = ShardAggregate::of(pushdown, &legs, sides, context)?
     {
-        let keys = conditions.pair_keys.as_ref().expect(PLACED_PAIR_KEYS);
+        let pair_condition = conditions
+            .pair_condition
+            .as_ref()
+            .expect(PLACED_PAIR_CONDITION);
         let filter = placement.scan_filter(0);
-        return aggregate.render(pair, keys, filter, &legs, sides, context);
+        return aggregate.render(pair, pair_condition, filter, &legs, sides, context);
     }
-    let ConditionPlacement { pair_keys, on, .. } = conditions;
+    let ConditionPlacement {
+        layout,
+        pair_condition,
+        on,
+        ..
+    } = conditions;
 
-    // A conjunct a fan-out's scan applies adds no column to it (#680). The pair keys, the only
+    // A conjunct a fan-out's scan applies adds no column to it (#680). The pair's condition, the only
     // conditions `on` and the residual lack, read only the pair's legs.
     let above: Vec<&Expr> = wrapper_reads(pushdown, &placement)
         .chain(on.iter().flatten())
@@ -104,13 +117,20 @@ pub(in super::super) fn render_join_plan(
             emitted[leg] = Some(columns);
             continue;
         }
-        let keys = pair_keys.as_ref().expect(PLACED_PAIR_KEYS);
-        let pair_emitted = pair_emission(pushdown.output(), &above, &legs, sides, fan_out, keys)?;
+        let pair_condition = pair_condition.as_ref().expect(PLACED_PAIR_CONDITION);
+        let pair_emitted = pair_emission(
+            pushdown.output(),
+            &above,
+            &legs,
+            sides,
+            fan_out,
+            pair_condition,
+        )?;
         let Some(rendered) = render_pair(
             None,
             &legs,
             sides,
-            keys,
+            pair_condition,
             scan_filter,
             &pair_emitted,
             context,
@@ -136,7 +156,19 @@ pub(in super::super) fn render_join_plan(
         outer_wrapper_clauses(pushdown, &legs, &emitted, &naming, context)?;
     let from = match fan_out_sqls.as_slice() {
         [single] => format!("({single})"),
-        _ => join_chain(plan, &fan_out_sqls, &on, &legs, &naming)?,
+        _ => {
+            let relations = FanOutRelations {
+                plan,
+                sqls: &fan_out_sqls,
+                on: &on,
+                legs: &legs,
+                naming: &naming,
+            };
+            match layout {
+                JoinLayout::Tree => relations.join_tree(&join.nodes, 0..sides.len())?,
+                JoinLayout::Chain => relations.join_chain()?,
+            }
+        }
     };
     let mut sql = format!("SELECT {select} FROM {from}");
     if let Some(residual) = placement.wrapper() {
@@ -146,7 +178,7 @@ pub(in super::super) fn render_join_plan(
     Ok(Some(sql))
 }
 
-const PLACED_PAIR_KEYS: &str = "a plan with a broadcast pair places its join keys";
+const PLACED_PAIR_CONDITION: &str = "a plan with a broadcast pair places the pair's condition";
 
 /// The two-leg pair's scan with the request's select list and window in the shards. `Ok(None)`
 /// when Exasol runs the tail ([`exasol_runs_tail`]) or the pair does not render so.
@@ -168,11 +200,22 @@ pub(super) fn render_in_shards(
         return Ok(None);
     }
     let pair = &plan.fan_outs()[0];
-    let keys = conditions.pair_keys.as_ref().expect(PLACED_PAIR_KEYS);
+    let pair_condition = conditions
+        .pair_condition
+        .as_ref()
+        .expect(PLACED_PAIR_CONDITION);
     let above: Vec<&Expr> = pushdown.expressions(&[Clause::SelectList]);
-    let emitted = pair_emission(pushdown.output(), &above, legs, sides, pair, keys)?;
+    let emitted = pair_emission(pushdown.output(), &above, legs, sides, pair, pair_condition)?;
     let filter = placement.scan_filter(0);
-    render_pair(Some(pushdown), legs, sides, keys, filter, &emitted, context)
+    render_pair(
+        Some(pushdown),
+        legs,
+        sides,
+        pair_condition,
+        filter,
+        &emitted,
+        context,
+    )
 }
 
 /// A two-leg request whose aggregation the shards of its broadcast pair split (#639): each shard
@@ -218,13 +261,13 @@ impl ShardAggregate {
     fn render(
         self,
         pair: &LegGroup,
-        keys: &Expr,
+        pair_condition: &Expr,
         filter: Option<String>,
         legs: &JoinLegs,
         sides: &[ResolvedJoinSide],
         context: &PushdownContext<'_>,
     ) -> Result<Option<String>, UdfError> {
-        let condition_tree = legs.qualify(keys);
+        let condition_tree = legs.qualify(pair_condition);
         let scan = ScanTranslator::over(&self.columns, context.version, &[&condition_tree])?;
         let Some(condition) = scan.filter(&condition_tree) else {
             return Ok(None);
@@ -241,7 +284,7 @@ impl ShardAggregate {
     }
 }
 
-/// The pair's scan: its join keys, `filter`, and what it projects of the columns it emits per
+/// The pair's scan: its join condition, `filter`, and what it projects of the columns it emits per
 /// leg. With `in_shards` it projects that request's select list and carries its window;
 /// otherwise it projects every emitted column and Exasol runs the tail. `Ok(None)` when the scan
 /// declines a key (#587) or a select-list item (#196), or an output name exceeds Exasol's
@@ -250,12 +293,12 @@ fn render_pair(
     in_shards: Option<&PushdownRequest>,
     legs: &JoinLegs,
     sides: &[ResolvedJoinSide],
-    keys: &Expr,
+    pair_condition: &Expr,
     filter: Option<String>,
     emitted: &[Emitted],
     context: &PushdownContext<'_>,
 ) -> Result<Option<RenderedJoinPushdown>, UdfError> {
-    let condition_tree = legs.qualify(keys);
+    let condition_tree = legs.qualify(pair_condition);
     let qualified = in_shards.map(|pushdown| legs.qualify_request(pushdown));
     let rendered_clauses = qualified
         .iter()
@@ -302,7 +345,7 @@ fn pair_emission(
     legs: &JoinLegs,
     sides: &[ResolvedJoinSide],
     pair: &LegGroup,
-    keys: &Expr,
+    pair_condition: &Expr,
 ) -> Result<Vec<Emitted>, UdfError> {
     let pair_legs = pair.legs();
     let scanned: Vec<(usize, &ColumnTypes)> = pair_legs
@@ -310,7 +353,7 @@ fn pair_emission(
         .map(|&leg| (leg, &sides[leg].column_types))
         .collect();
     let first = pair_legs[0];
-    let prefer = leg_columns_named_in([keys], legs, first, &sides[first].column_types);
+    let prefer = leg_columns_named_in([pair_condition], legs, first, &sides[first].column_types);
     let named = fan_out_emission(output, above, legs, &scanned, &prefer)?;
     let mut per_leg = sides
         .iter()
@@ -341,33 +384,76 @@ fn exceeds_identifier_limit(item: &ProjectionItem) -> bool {
     }
 }
 
-/// Each fan-out is a relation aliased by its sharded leg, joined at its chain position with the
-/// conditions placed there. A join point with none renders `ON 1=1`.
-fn join_chain(
-    plan: &JoinPlan,
-    fan_out_sqls: &[String],
-    on: &[Vec<Expr>],
-    legs: &JoinLegs,
-    naming: &LegNaming,
-) -> Result<String, UdfError> {
-    let alias = |position: usize| quote_ident(&relation_alias(plan.fan_outs()[position].sharded));
-    let mut from = format!("({}) AS {}", fan_out_sqls[0], alias(0));
-    for (position, fan_out_sql) in fan_out_sqls.iter().enumerate().skip(1) {
-        let conditions = if on[position].is_empty() {
-            "1=1".to_string()
-        } else {
-            on[position]
-                .iter()
-                .map(|condition| Ok(format!("({})", naming.render(condition, legs)?)))
-                .collect::<Result<Vec<_>, UdfError>>()?
-                .join(" AND ")
-        };
-        from.push_str(&format!(
-            " INNER JOIN ({fan_out_sql}) AS {} ON {conditions}",
-            alias(position)
-        ));
+/// A plan's fan-outs as the relations of Exasol's FROM clause, each aliased by its sharded leg,
+/// with the conditions placed at each ([`ConditionPlacement::on`]).
+struct FanOutRelations<'a> {
+    plan: &'a JoinPlan,
+    sqls: &'a [String],
+    on: &'a [Vec<Expr>],
+    legs: &'a JoinLegs,
+    naming: &'a LegNaming,
+}
+
+impl FanOutRelations<'_> {
+    fn relation(&self, position: usize) -> String {
+        let alias = relation_alias(self.plan.fan_outs()[position].sharded);
+        format!("({}) AS {}", self.sqls[position], quote_ident(&alias))
     }
-    Ok(from)
+
+    /// The `ON` that joins the fan-out at `position`. A join point without a condition renders
+    /// `1=1`.
+    fn on_clause(&self, position: usize) -> Result<String, UdfError> {
+        if self.on[position].is_empty() {
+            return Ok("1=1".to_string());
+        }
+        Ok(self.on[position]
+            .iter()
+            .map(|condition| Ok(format!("({})", self.naming.render(condition, self.legs)?)))
+            .collect::<Result<Vec<_>, UdfError>>()?
+            .join(" AND "))
+    }
+
+    /// Each fan-out joined at its chain position.
+    fn join_chain(&self) -> Result<String, UdfError> {
+        let mut from = self.relation(0);
+        for position in 1..self.sqls.len() {
+            from.push_str(&format!(
+                " INNER JOIN {} ON {}",
+                self.relation(position),
+                self.on_clause(position)?
+            ));
+        }
+        Ok(from)
+    }
+
+    /// The fan-outs over the legs `range` joined as the request's join tree, each node with its
+    /// own join type and whole `ON`. A chain would move a condition to a later join point, which
+    /// changes the rows an outer join pads. The node one fan-out spans is that fan-out.
+    fn join_tree(&self, nodes: &[JoinNode], range: Range<usize>) -> Result<String, UdfError> {
+        let spanned_by_one = |legs: &Range<usize>| {
+            self.plan.position(legs.start) == self.plan.position(legs.end - 1)
+        };
+        if spanned_by_one(&range) {
+            return Ok(self.relation(self.plan.position(range.start)));
+        }
+        let node = nodes
+            .iter()
+            .find(|node| node.left.start == range.start && node.right.end == range.end)
+            .expect("each side of a join node is one leg or one join node");
+        let left = self.join_tree(nodes, node.left.clone())?;
+        let mut right = self.join_tree(nodes, node.right.clone())?;
+        if !spanned_by_one(&node.right) {
+            right = format!("({right})");
+        }
+        let keyword = match node.kind {
+            JoinKind::Inner => "INNER JOIN",
+            JoinKind::LeftOuter => "LEFT OUTER JOIN",
+            JoinKind::RightOuter => "RIGHT OUTER JOIN",
+            JoinKind::FullOuter => "FULL OUTER JOIN",
+        };
+        let on = self.on_clause(self.plan.position(node.right.start))?;
+        Ok(format!("{left} {keyword} {right} ON {on}"))
+    }
 }
 
 fn n_full_row_items(emitted: &[Emitted], naming: &LegNaming) -> Vec<ProjectionItem> {
@@ -566,6 +652,10 @@ pub(super) fn build_side_fan_out_sql(
     context: &PushdownContext<'_>,
 ) -> Result<String, UdfError> {
     let projection = columns.projection();
+    // Only a leg an outer join NULL-pads gets here without files. It has no shard to scan.
+    if side.scan.files.is_empty() {
+        return Ok(empty_pushdown_sql(&projection));
+    }
 
     let shards = shard_side(side, context);
     let spec = join_fan_out_scan_spec(side, filter, None, context)?;
@@ -663,7 +753,7 @@ fn pair_scan_spec(
         files: relativize_files_to_root(dimension.scan.files.clone(), &dimension.scan.table_root),
         logical_schema: dimension.scan.logical_schema.clone(),
         name_mapping: dimension.scan.name_mapping.clone(),
-        join_type: JoinType::Inner,
+        join_type: pair.join_type.clone(),
         fact_alias: relation_alias(fact_leg),
         dimension_alias: relation_alias(dimension_leg),
         condition,

@@ -16,16 +16,23 @@ fn padded_sides(kind: JoinKind) -> (bool, bool) {
     }
 }
 
+/// Whether `node` NULL-pads `leg`.
+pub(super) fn pads(node: &JoinNode, leg: usize) -> bool {
+    let (left, right) = padded_sides(node.kind);
+    (left && node.left.contains(&leg)) || (right && node.right.contains(&leg))
+}
+
 /// Per leg, whether some node NULL-pads it. All false for an all-inner join.
 pub(super) fn null_padded_legs(nodes: &[JoinNode], leg_count: usize) -> Vec<bool> {
     (0..leg_count)
-        .map(|leg| {
-            nodes.iter().any(|node| {
-                let (left, right) = padded_sides(node.kind);
-                (left && node.left.contains(&leg)) || (right && node.right.contains(&leg))
-            })
-        })
+        .map(|leg| nodes.iter().any(|node| pads(node, leg)))
         .collect()
+}
+
+/// Whether some node is an outer join. Its condition then decides which rows are padded, so no
+/// condition of the tree moves to another node.
+pub(super) fn has_outer_join(nodes: &[JoinNode]) -> bool {
+    nodes.iter().any(|node| node.kind != JoinKind::Inner)
 }
 
 /// The condition of every inner join outside an outer join's NULL-padded side, whose filters may

@@ -1,6 +1,8 @@
 use super::attribution::JoinLegs;
+use super::planning::JoinNode;
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
+use crate::adapter::pushdown::request::JoinKind;
 use crate::adapter::pushdown::support::RowProjection;
 use crate::adapter::pushdown::test_support::*;
 use crate::adapter::pushdown::{ResolvedScan, ScanUdfs};
@@ -92,6 +94,22 @@ pub(super) fn equi_condition() -> Json {
 
 /// `(CUSTOMER ⋈ ORDERS) ⋈ LINEITEM`.
 pub(super) fn three_table_join_request() -> Json {
+    three_table_request_over(inner_join(
+        customer_orders_join(),
+        table_ref("LINEITEM"),
+        orders_lineitem_condition(),
+    ))
+}
+
+pub(super) fn orders_lineitem_condition() -> Json {
+    predicate_equal(
+        table_col("ORDERS", "O_ORDERKEY"),
+        table_col("LINEITEM", "L_ORDERKEY"),
+    )
+}
+
+/// CUSTOMER, ORDERS, and LINEITEM joined as the tree `from`, selecting `C_NAME` and `L_QUANTITY`.
+pub(super) fn three_table_request_over(from: Json) -> Json {
     with_identifier_notes(
         pushdown_request(
             "CUSTOMER",
@@ -115,17 +133,7 @@ pub(super) fn three_table_join_request() -> Json {
             ],
         )
         .field("type", serde_json::json!("select"))
-        .field(
-            "from",
-            inner_join(
-                customer_orders_join(),
-                table_ref("LINEITEM"),
-                predicate_equal(
-                    table_col("ORDERS", "O_ORDERKEY"),
-                    table_col("LINEITEM", "L_ORDERKEY"),
-                ),
-            ),
-        )
+        .field("from", from)
         .column(table_col("CUSTOMER", "C_NAME"))
         .column(table_col("LINEITEM", "L_QUANTITY"))
         .request_field("schemaMetadataInfo", serde_json::json!({"properties": {}}))
@@ -259,12 +267,7 @@ pub(super) fn rendered_pair(
     );
     let legs = join.legs();
     let plan = JoinPlan::broadcasting(2, &LegGroup::pair(1, 0));
-    let conditions = rendering::place_conditions(
-        pushdown.filter(),
-        &join.conditions().cloned().collect::<Vec<_>>(),
-        &legs,
-        &plan,
-    );
+    let conditions = rendering::place_conditions(pushdown.filter(), &join.nodes, &legs, &plan);
     let placement = WherePlacement::of_plan(&conditions, &plan, &legs, sides, &context)
         .expect("a well-formed request places its WHERE");
     sql_builders::render_in_shards(
@@ -325,6 +328,29 @@ pub(super) fn legs_of(names: &[&str]) -> JoinLegs {
         })
         .collect();
     legs_from_leaves(leaves)
+}
+
+/// A left-deep join tree: join `i` joins the legs before it to leg `i + 1`.
+pub(super) fn left_deep(joins: impl IntoIterator<Item = (JoinKind, Expr)>) -> Vec<JoinNode> {
+    joins
+        .into_iter()
+        .enumerate()
+        .map(|(i, (kind, condition))| JoinNode {
+            kind,
+            condition,
+            left: 0..i + 1,
+            right: i + 1..i + 2,
+        })
+        .collect()
+}
+
+/// [`left_deep`] with every join an inner join.
+pub(super) fn inner_chain(conditions: impl IntoIterator<Item = Expr>) -> Vec<JoinNode> {
+    left_deep(
+        conditions
+            .into_iter()
+            .map(|condition| (JoinKind::Inner, condition)),
+    )
 }
 
 pub(super) fn customer_orders_legs() -> JoinLegs {

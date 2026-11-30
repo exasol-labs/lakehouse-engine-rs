@@ -10,7 +10,7 @@ use super::*;
 use crate::scan::raw_scan::{
     NESTED_JSON_RENDER_UDF_NAME, build_row_sql, register_nested_json_render_udf,
 };
-use crate::scan::spec::{ColumnRef, JoinSpec, ProjectionItem, SortKey};
+use crate::scan::spec::{ColumnRef, JoinSpec, JoinType, ProjectionItem, SortKey};
 use crate::scan::test_support::{join_spec, minimal_spec};
 
 async fn build_join_sql(ctx: &SessionContext, spec: &ScanSpec) -> Result<String, UdfError> {
@@ -358,4 +358,56 @@ async fn build_join_sql_rejects_a_column_without_a_relation_alias() {
         matches!(&error, UdfError::User(message) if message.contains("no relation alias")),
         "{error:?}"
     );
+}
+
+/// The dimension holds key 1 only, so the fact rows with keys 2 and 3 have no match.
+#[tokio::test]
+async fn a_left_outer_join_keeps_every_fact_row_and_builds_on_the_dimension() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "f_key",
+        DataType::Int64,
+        false,
+    )]));
+    let fact = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1i64, 2, 3]))])
+        .expect("a fact batch");
+    let ctx = join_session(fact);
+    let mut spec = minimal_spec();
+    spec.common.projection = vec![
+        ProjectionItem::Column(ColumnRef::qualified(FACT_ALIAS, "F_KEY")),
+        ProjectionItem::Column(ColumnRef::qualified(DIM_ALIAS, "D_KEY")),
+    ];
+    spec.common.join = Some(JoinSpec {
+        join_type: JoinType::LeftOuter,
+        ..join_spec(spec.common.storage.clone())
+    });
+
+    let sql = build_join_sql(&ctx, &spec).await.expect("build_join_sql");
+    let frame = ctx.sql(&sql).await.expect("plan join SQL");
+    let plan = frame
+        .clone()
+        .create_physical_plan()
+        .await
+        .expect("a physical plan");
+    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        plan.contains("mode=CollectLeft") && plan.contains("join_type=Right"),
+        "the dimension stays the collected build side: {plan}"
+    );
+
+    let batches = frame.collect().await.expect("collect");
+    let mut rows: Vec<(i64, Option<i64>)> = batches
+        .iter()
+        .flat_map(|batch| {
+            let fact = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            let dim = batch.column(1).as_any().downcast_ref::<Int64Array>();
+            let (fact, dim) = (fact.expect("F_KEY"), dim.expect("D_KEY"));
+            (0..batch.num_rows())
+                .map(|row| (fact.value(row), dim.is_valid(row).then(|| dim.value(row))))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [(1, Some(1)), (2, None), (3, None)]);
 }

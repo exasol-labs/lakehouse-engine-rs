@@ -22,6 +22,7 @@ mod harness_row_cap;
 mod identity_partition;
 mod int96_timestamp;
 mod join;
+mod left_join;
 mod name_mapping;
 mod non_ascii_identifier;
 mod order_by_constant;

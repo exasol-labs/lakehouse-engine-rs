@@ -833,7 +833,23 @@ pub async fn seed_star_schema_with_auth(
     let catalog =
         build_seed_catalog_with_auth(catalog_url, warehouse, "lakehouse-e2e-seed-star", auth)
             .await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
+    seed_star_tables(&catalog, E2E_NAMESPACE).await
+}
+
+fn dim_customer_schema() -> Result<IcebergSchema> {
+    IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "C_CUSTKEY", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::required(2, "C_NAME", Type::Primitive(PrimitiveType::String)).into(),
+        ])
+        .build()
+        .context("build dim_customer Iceberg schema")
+}
+
+/// `dim_customer` and `fact_orders` in `namespace`.
+async fn seed_star_tables(catalog: &impl Catalog, namespace: &str) -> Result<()> {
+    let ns = NamespaceIdent::new(namespace.to_string());
     if !catalog
         .namespace_exists(&ns)
         .await
@@ -842,19 +858,11 @@ pub async fn seed_star_schema_with_auth(
         let _ = catalog.create_namespace(&ns, HashMap::new()).await;
     }
 
-    let dim_schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            NestedField::required(1, "C_CUSTKEY", Type::Primitive(PrimitiveType::Long)).into(),
-            NestedField::required(2, "C_NAME", Type::Primitive(PrimitiveType::String)).into(),
-        ])
-        .build()
-        .context("build dim_customer Iceberg schema")?;
     create_and_append_files(
-        &catalog,
-        E2E_NAMESPACE,
+        catalog,
+        namespace,
         E2E_DIM_TABLE,
-        dim_schema,
+        dim_customer_schema()?,
         vec![vec![make_customer_batch(1, DIM_CUSTOMER_ROWS)]],
     )
     .await
@@ -881,8 +889,8 @@ pub async fn seed_star_schema_with_auth(
         .context("build fact_orders Iceberg schema")?;
     let mid = FACT_ORDERS_ROWS / 2;
     create_and_append_files(
-        &catalog,
-        E2E_NAMESPACE,
+        catalog,
+        namespace,
         E2E_FACT_TABLE,
         fact_schema,
         vec![
@@ -897,6 +905,33 @@ pub async fn seed_star_schema_with_auth(
 
 pub async fn seed_star_schema(catalog_url: &str, warehouse: &str) -> Result<()> {
     seed_star_schema_with_auth(catalog_url, warehouse, SeedCatalogAuth::default()).await
+}
+
+pub const LEFT_JOIN_NAMESPACE: &str = "e2e_left_join";
+/// A `dim_customer` that holds no data file.
+pub const E2E_EMPTY_DIM_TABLE: &str = "no_customer";
+
+/// The star schema beside [`E2E_EMPTY_DIM_TABLE`], in a namespace of its own so that no other
+/// suite enumerates the empty table.
+pub async fn seed_left_join(catalog_url: &str, warehouse: &str) -> Result<()> {
+    let catalog = build_seed_catalog_with_auth(
+        catalog_url,
+        warehouse,
+        "lakehouse-e2e-seed-left-join",
+        SeedCatalogAuth::default(),
+    )
+    .await?;
+    seed_star_tables(&catalog, LEFT_JOIN_NAMESPACE).await?;
+    create_and_append_files(
+        &catalog,
+        LEFT_JOIN_NAMESPACE,
+        E2E_EMPTY_DIM_TABLE,
+        dim_customer_schema()?,
+        Vec::<Vec<RecordBatch>>::new(),
+    )
+    .await
+    .context("create the empty no_customer table")?;
+    Ok(())
 }
 
 fn make_customer_batch(first_key: usize, last_key: usize) -> RecordBatch {
