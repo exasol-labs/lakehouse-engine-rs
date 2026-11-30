@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
 use exasol_udf_sdk::error::UdfError;
 use vs_expression::timestamp::TimestampLiteral;
-use vs_expression::{Expr, Literal, ScalarCall, short};
+use vs_expression::{Clock, Expr, Literal, ScalarCall, short};
 
 use crate::adapter::time_zone::TimeZone;
 use crate::types::exasol_type::ExasolType;
@@ -88,18 +88,20 @@ impl StatementClock {
             ) => return tstz(parse_tstz(value)?).map(Some),
             _ => return Ok(None),
         };
+        let Some(clock) = call.clock() else {
+            return Ok(None);
+        };
         let utc = self.instant.naive_utc();
-        Ok(Some(match call.name.as_str() {
-            "CURRENT_DATE" => date_literal(self.folding_zone()?.wall_clock(self.instant)),
-            "SYSDATE" => date_literal(self.tz_zone()?.wall_clock(self.instant)),
-            "SYSTIMESTAMP" => {
+        Ok(Some(match clock {
+            Clock::CurrentDate => date_literal(self.folding_zone()?.wall_clock(self.instant)),
+            Clock::Sysdate => date_literal(self.tz_zone()?.wall_clock(self.instant)),
+            Clock::Systimestamp => {
                 timestamp_literal(self.tz_zone()?.wall_clock(self.instant), precision(call)?)
             }
-            "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" => tstz(Tstz {
+            Clock::CurrentTimestamp | Clock::LocalTimestamp => tstz(Tstz {
                 utc,
                 digits: precision(call)?,
             })?,
-            _ => return Ok(None),
         }))
     }
 
@@ -119,7 +121,7 @@ impl StatementClock {
 
 /// Exasol 2025 sends the precision of `SYSTIMESTAMP(6)` as the one argument; Exasol 8 sends none.
 fn precision(call: &ScalarCall) -> Result<usize, UdfError> {
-    let Some(argument) = call.arguments.first() else {
+    let Some(argument) = call.arguments().first() else {
         return Ok(DEFAULT_DIGITS);
     };
     let digits = match argument.as_literal() {

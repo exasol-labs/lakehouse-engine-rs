@@ -1,5 +1,5 @@
 use crate::scan::spec::AggregatePlan;
-use vs_expression::Expr;
+use vs_expression::{AggregateFunction, Expr};
 
 use super::grouped_agg::is_literal_selectlist_item;
 use super::request::PushdownRequest;
@@ -150,7 +150,7 @@ fn parse_count_distinct(item: &Expr, scan: ScanTranslator<'_>) -> Option<Distinc
     let Expr::Aggregate(call) = item else {
         return None;
     };
-    if !call.distinct || call.name != "COUNT" {
+    if !call.distinct || call.function != AggregateFunction::Count {
         return None;
     }
     let (column, arg_expr) = arg_column_or_expr(&call.arguments, scan)?;

@@ -8,7 +8,7 @@ The translator serves two SQL parsers through one recursive walker. The DataFusi
 
 In the DataFusion dialect, most Exasol `FN_*` names lower-case to the DataFusion function of the same name. These need explicit aliasing: `SIGN`→`signum`, `LENGTH`→`character_length`, `MOD`→`%` operator, `INSTR`/`LOCATE`→`strpos` (with operand reorder), `UNICODE`→`ascii`, `UNICODECHR`→`chr`, `NULLIFZERO`→`nullif(x,0)`, `ZEROIFNULL`→`coalesce(x,0)`.
 
-In the Exasol dialect every one of those aliases is wrong, because Exasol has no function of the aliased name: `SIGNUM` and `STRPOS` return `function or script <NAME> not found` (SQL code 42000), and Exasol's parser rejects `%`. An Exasol scalar function therefore renders verbatim, with its original name, argument order and argument count, because Exasol's compiler emitted the call. The crate declares every translated `function_scalar` name once, with its Exasol-dialect form. That declaration gates the dispatch and drives the enforcing sweep test (see `sql-comprehension/vs-expression-translator`). A name with a DataFusion arm but no declaration is not translated. `GREATEST` and `LEAST` keep the `ExasolForm::VerbatimCall` declaration, and `CONCAT` keeps `ExasolForm::Shaped`.
+In the Exasol dialect every one of those aliases is wrong, because Exasol has no function of the aliased name: `SIGNUM` and `STRPOS` return `function or script <NAME> not found` (SQL code 42000), and Exasol's parser rejects `%`. An Exasol scalar function therefore renders verbatim, with its original name, argument order and argument count, because Exasol's compiler emitted the call. The crate declares every translated `function_scalar` name once, with its form in each dialect (see `sql-comprehension/vs-expression-translator`). A name without a declaration is not translated.
 
 These constructs are excluded from the verbatim rule and keep a dedicated rendering, because verbatim is impossible or wrong for them:
 
@@ -16,7 +16,6 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 |---|---|
 | `ADD`, `SUB`, `MULT`, `NEG` | Wire names for operators, not Exasol function names. Both dialects render `(<l> + <r>)` and the rest. |
 | `FLOAT_DIV` | An operator wire name whose rendering differs by dialect: `(CAST(<l> AS DOUBLE) / <r>)` in the DataFusion dialect, `(<l> / <r>)` in the Exasol dialect. Exasol's `/` is always float division, while DataFusion's `/` truncates integer and decimal operands. Specified in `sql-comprehension/vs-expression-translator-float-div`. |
-| `MOD` | Exasol requires `MOD(a, b)`, and DataFusion offers only `%`. Its arm branches on dialect and validates arity. |
 | `CONCAT` | Also the wire encoding of Exasol's `\|\|`, with a different rendering per dialect. Specified in `sql-functions/vs-expression-translator-concat`. |
 | `CAST` | The target type differs: an Exasol character target needs an explicit length, and an Exasol `TIMESTAMP` target needs an explicit precision. Specified in `sql-comprehension/vs-expression-translator-cast`. |
 | `function_scalar` named `CASE` | Exasol's interleaved-argument CASE encoding. Both dialects render `CASE WHEN … THEN … END`. It is distinct from the `function_scalar_case` node type. |
@@ -115,7 +114,6 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 ### Scenario: Regexp scalar functions are deliberately not translated
 
 * *GIVEN* a VS expression node of type `function_scalar` named `REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, or `REGEXP_COUNT`
-* *WHEN* `render_expression` processes the node
-* *THEN* the translator SHALL return the error `unsupported scalar function: <NAME>`
-* *AND* `ScanTyping::render_expression` SHALL return an error for the same node without panicking
+* *WHEN* the adapter parses a pushdown request that carries the node
+* *THEN* the adapter SHALL fail the request as `sql-comprehension/vs-expression-translator` states for a function call the adapter does not translate
 * *AND* the adapter SHALL NOT advertise `FN_PRED_REGEXP_LIKE`, `FN_REGEXP_REPLACE`, `FN_REGEXP_SUBSTR`, `FN_REGEXP_INSTR`, or `FN_REGEXP_COUNT`, so Exasol evaluates each of them

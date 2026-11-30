@@ -5,8 +5,10 @@
 //! emitted columns and aggregate slots.
 
 use std::convert::Infallible;
+use std::fmt;
 
 use crate::exasol_type::ExasolType;
+use crate::scalar_functions::{AggregateFunction, Clock, ExasolForm, ExtractField, ScalarFunction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -38,9 +40,9 @@ pub enum Expr {
         escape: Option<Box<Expr>>,
     },
     Scalar(ScalarCall),
-    /// `EXTRACT(field FROM argument)`, `field` as Exasol spells it.
+    /// `EXTRACT(field FROM argument)`.
     Extract {
-        field: String,
+        field: ExtractField,
         argument: Box<Expr>,
     },
     Case(CaseExpr),
@@ -149,20 +151,47 @@ impl CompareOp {
     }
 }
 
-/// A `function_scalar` call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A `function_scalar` call of a function the adapter translates, with an argument count the
+/// function takes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScalarCall {
-    /// Uppercased.
-    pub name: String,
-    pub arguments: Vec<Expr>,
+    pub(crate) function: &'static ScalarFunction,
+    pub(crate) arguments: Vec<Expr>,
 }
 
 impl ScalarCall {
-    pub fn new(name: &str, arguments: Vec<Expr>) -> Self {
+    pub(crate) fn new(function: &'static ScalarFunction, arguments: Vec<Expr>) -> Self {
         Self {
-            name: name.to_uppercase(),
+            function,
             arguments,
         }
+    }
+
+    /// Uppercase.
+    pub fn name(&self) -> &'static str {
+        self.function.name
+    }
+
+    pub fn arguments(&self) -> &[Expr] {
+        &self.arguments
+    }
+
+    /// The clock function this calls, `None` for any other function.
+    pub fn clock(&self) -> Option<Clock> {
+        match self.function.exasol {
+            ExasolForm::Folded(clock) => Some(clock),
+            _ => None,
+        }
+    }
+}
+
+// Prints the name, not the function's whole row, in the errors that quote a node.
+impl fmt::Debug for ScalarCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScalarCall")
+            .field("name", &self.name())
+            .field("arguments", &self.arguments)
+            .finish()
     }
 }
 
@@ -203,8 +232,7 @@ pub enum JsonBehavior {
 /// A `function_aggregate` call. No argument means `<NAME>(*)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggregateCall {
-    /// Uppercased.
-    pub name: String,
+    pub function: AggregateFunction,
     pub arguments: Vec<Expr>,
     pub distinct: bool,
 }

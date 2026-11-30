@@ -28,7 +28,8 @@ pub use request::{
     AggregationType, FromClause, InvolvedColumn, InvolvedTable, JoinKind, ParsedPushdown,
     ParsedRequest, SortElement, parse_request,
 };
-use scalar_functions::{ExasolForm, scalar_function};
+use scalar_functions::ExasolForm;
+pub use scalar_functions::{AggregateFunction, Clock, ExtractField, scalar_function_names};
 pub use scan_sql::{
     ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN, CHECKED_FLOAT_DIV_FN,
     CHECKED_INT_DIV_FN, TO_TIMESTAMP_FN,
@@ -122,31 +123,15 @@ pub(crate) fn case_sql(basis: Option<&str>, whens: &[String], results: &[String]
     format!("({sql} END)")
 }
 
-/// The aggregate name Exasol pushed is valid in both engines, so it is spliced verbatim; no
-/// arguments means `<NAME>(*)`.
+/// Both engines parse the aggregate's Exasol name. No arguments means `<NAME>(*)`.
 pub(crate) fn aggregate_sql(call: &AggregateCall, args: &[String]) -> String {
-    let name = &call.name;
+    let name = call.function.name();
     if args.is_empty() {
         format!("{name}(*)")
     } else {
         let distinct_kw = if call.distinct { "DISTINCT " } else { "" };
         format!("{name}({distinct_kw}{})", args.join(", "))
     }
-}
-
-pub(crate) fn arity(
-    fn_name: &str,
-    args: &[String],
-    ok: bool,
-    expected: &str,
-) -> Result<(), UdfError> {
-    if ok {
-        return Ok(());
-    }
-    Err(UdfError::User(format!(
-        "function_scalar {fn_name} requires {expected}, got {}",
-        args.len()
-    )))
 }
 
 /// Shared by `literal_timestamp` and `literal_timestamp_utc` so they cannot drift.
@@ -257,11 +242,7 @@ fn exasol_sql(expr: &Expr) -> Result<String, UdfError> {
             }
         }
         Expr::Extract { field, argument } => {
-            format!(
-                "EXTRACT({} FROM {})",
-                field.to_uppercase(),
-                render(argument)?
-            )
+            format!("EXTRACT({} FROM {})", field.name(), render(argument)?)
         }
         Expr::Case(case) => {
             let basis = case.basis.as_deref().map(render).transpose()?;
@@ -272,88 +253,45 @@ fn exasol_sql(expr: &Expr) -> Result<String, UdfError> {
         // Character targets are length-qualified, since Exasol has no length-less character type.
         Expr::Cast { target, argument } => format!("CAST({} AS {target})", render(argument)?),
         Expr::Scalar(call) => {
-            let name = call.name.as_str();
-            let Some(function) = scalar_function(name) else {
-                return Err(UdfError::User(format!(
-                    "unsupported scalar function: {name}"
-                )));
-            };
             let args = exasol_sql_all(&call.arguments)?;
-            match function.exasol {
-                ExasolForm::VerbatimCall => format!("{name}({})", args.join(", ")),
-                ExasolForm::Shaped => shaped_scalar(name, &args)?,
+            // Node names equal the capability names minus `FN_` (multiplication is `MULT`).
+            match call.function.exasol {
+                ExasolForm::Call => format!("{}({})", call.name(), args.join(", ")),
+                ExasolForm::Infix(operator) => infix_sql(operator, &args),
+                ExasolForm::Negation => negation_sql(&args),
+                ExasolForm::InterleavedCase => interleaved_case_sql(&args),
+                ExasolForm::Folded(_) => return Err(unfolded_clock(call)),
             }
         }
         Expr::Aggregate(call) => aggregate_sql(call, &exasol_sql_all(&call.arguments)?),
     })
 }
 
-/// A `Shaped` function over its rendered arguments, as Exasol parses it. The scan writes `ADD`,
-/// `SUB`, `MULT`, `NEG`, and `CASE` the same way.
-pub(crate) fn shaped_scalar(fn_name: &str, args: &[String]) -> Result<String, UdfError> {
-    Ok(match fn_name {
-        // Node names equal the capability names minus `FN_` and must stay
-        // in lockstep with capabilities.rs (multiplication is `MULT`, not `MUL`).
-        "ADD" | "SUB" | "MULT" | "FLOAT_DIV" => {
-            arity(fn_name, args, args.len() >= 2, "2 arguments")?;
-            let op = match fn_name {
-                "ADD" => "+",
-                "SUB" => "-",
-                "MULT" => "*",
-                _ => "/",
-            };
-            format!("({} {op} {})", args[0], args[1])
-        }
-        "NEG" => {
-            let [operand, ..] = args else {
-                return Err(UdfError::User(
-                    "function_scalar NEG requires 1 argument".into(),
-                ));
-            };
-            format!("(-{operand})")
-        }
-        "CAST" => {
-            return Err(UdfError::User(
-                "function_scalar CAST renders only as a CAST node".into(),
-            ));
-        }
-        "MOD" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            format!("MOD({}, {})", args[0], args[1])
-        }
-        "CONCAT" => {
-            if args.is_empty() {
-                return Err(UdfError::User(
-                    "function_scalar CONCAT requires at least 1 argument, got 0".into(),
-                ));
-            }
-            format!("({})", args.join(" || "))
-        }
-        // Arguments interleave [cond, result, ...], with a trailing ELSE on an
-        // odd count.
-        "CASE" => {
-            if args.len() < 2 {
-                return Err(UdfError::User(format!(
-                    "function_scalar CASE requires at least one WHEN branch (2 arguments), got {}",
-                    args.len()
-                )));
-            }
-            let mut sql = "CASE".to_string();
-            let (branches, else_result) = args.as_chunks::<2>();
-            for [when, then] in branches {
-                sql.push_str(&format!(" WHEN {when} THEN {then}"));
-            }
-            if let [else_result] = else_result {
-                sql.push_str(&format!(" ELSE {else_result}"));
-            }
-            sql + " END"
-        }
-        other => {
-            return Err(UdfError::User(format!(
-                "unsupported scalar function: {other}"
-            )));
-        }
-    })
+/// `(<a> <operator> <b>)`, over any number of arguments.
+pub(crate) fn infix_sql(operator: &str, args: &[String]) -> String {
+    format!("({})", args.join(&format!(" {operator} ")))
+}
+
+pub(crate) fn negation_sql(args: &[String]) -> String {
+    format!("(-{})", args[0])
+}
+
+/// Arguments interleave [cond, result, ...], with a trailing ELSE on an odd count.
+pub(crate) fn interleaved_case_sql(args: &[String]) -> String {
+    let mut sql = "CASE".to_string();
+    let (branches, else_result) = args.as_chunks::<2>();
+    for [when, then] in branches {
+        sql.push_str(&format!(" WHEN {when} THEN {then}"));
+    }
+    if let [else_result] = else_result {
+        sql.push_str(&format!(" ELSE {else_result}"));
+    }
+    sql + " END"
+}
+
+/// The decline of a clock call the adapter did not fold into a literal.
+pub(crate) fn unfolded_clock(call: &ScalarCall) -> UdfError {
+    UdfError::User(format!("unsupported scalar function: {}", call.name()))
 }
 
 /// A CHAR or VARCHAR CAST renders unsized, so its fragment type is the widest VARCHAR.

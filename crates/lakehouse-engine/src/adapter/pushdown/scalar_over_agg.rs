@@ -2,7 +2,7 @@
 //! planners. This module names neither planner, so the two cannot drift apart.
 
 use crate::scan::spec::{AggKind, AggregatePlan, PartialAggColumn, partial_column_name};
-use vs_expression::{Column, Expr, SqlFragment};
+use vs_expression::{AggregateFunction, Column, Expr, SqlFragment};
 
 use super::grouped_agg::partial_emits_items;
 use super::support::{ColumnTypes, ScanTranslator, quote_ident};
@@ -139,22 +139,6 @@ pub(super) fn render_scalar_over_merge(
     Some(SqlFragment::new(sql, ty))
 }
 
-const EXPR_CAPABLE_AGG_KINDS: &[(&str, AggKind)] = &[
-    ("SUM", AggKind::Sum),
-    ("MIN", AggKind::Min),
-    ("MAX", AggKind::Max),
-    ("AVG", AggKind::Avg),
-];
-
-const STAT_AGG_KINDS: &[(&str, AggKind)] = &[
-    ("STDDEV", AggKind::Stddev),
-    ("STDDEV_SAMP", AggKind::StddevSamp),
-    ("STDDEV_POP", AggKind::StddevPop),
-    ("VARIANCE", AggKind::Variance),
-    ("VAR_SAMP", AggKind::VarSamp),
-    ("VAR_POP", AggKind::VarPop),
-];
-
 /// `None` when there is no argument or it cannot be rendered. A column a join leg qualifies is a
 /// rendered fragment, because the plan's `column` is a bare name that two legs can share.
 pub(super) fn arg_column_or_expr(
@@ -184,8 +168,7 @@ fn aggregate_argument(
     arg_column_or_expr(args, scan)
 }
 
-/// `None` for any `distinct: true` item, an unsupported function, or an aggregate the scan does
-/// not compute. STDDEV/VARIANCE accept only a column argument, and a plan with no argument would
+/// `None` for any `distinct: true` item or an aggregate the scan does not compute. STDDEV/VARIANCE accept only a column argument, and a plan with no argument would
 /// fail inside the scan.
 pub(super) fn parse_agg_item(item: &Expr, scan: ScanTranslator<'_>) -> Option<AggregatePlan> {
     let Expr::Aggregate(call) = item else {
@@ -197,50 +180,35 @@ pub(super) fn parse_agg_item(item: &Expr, scan: ScanTranslator<'_>) -> Option<Ag
     // Typed as a whole, so a bare-column argument meets the same checks as an expression (#587).
     scan.expression(item)?;
 
-    let fn_name = call.name.as_str();
     let args = call.arguments.as_slice();
-
-    if fn_name == "COUNT" {
-        return Some(match args.first() {
-            None => AggregatePlan {
-                kind: AggKind::Count,
-                column: None,
-                arg_expr: None,
-            },
-            Some(_) => {
-                let (column, arg_expr) = aggregate_argument(args, scan)?;
-                AggregatePlan {
-                    kind: AggKind::CountCol,
-                    column,
-                    arg_expr,
-                }
-            }
-        });
-    }
-
-    if let Some((_, kind)) = EXPR_CAPABLE_AGG_KINDS
-        .iter()
-        .find(|(name, _)| *name == fn_name)
-    {
-        let (column, arg_expr) = aggregate_argument(args, scan)?;
-        return Some(AggregatePlan {
-            kind: kind.clone(),
-            column,
-            arg_expr,
-        });
-    }
-
-    if let Some((_, kind)) = STAT_AGG_KINDS.iter().find(|(name, _)| *name == fn_name) {
-        args.first()?.as_column()?;
-        let (column, arg_expr) = arg_column_or_expr(args, scan)?;
-        return Some(AggregatePlan {
-            kind: kind.clone(),
-            column,
-            arg_expr,
-        });
-    }
-
-    None
+    use AggregateFunction as A;
+    let kind = match call.function {
+        A::Count if args.is_empty() => AggKind::Count,
+        A::Count => AggKind::CountCol,
+        A::Sum => AggKind::Sum,
+        A::Min => AggKind::Min,
+        A::Max => AggKind::Max,
+        A::Avg => AggKind::Avg,
+        A::Stddev => AggKind::Stddev,
+        A::StddevSamp => AggKind::StddevSamp,
+        A::StddevPop => AggKind::StddevPop,
+        A::Variance => AggKind::Variance,
+        A::VarSamp => AggKind::VarSamp,
+        A::VarPop => AggKind::VarPop,
+    };
+    let (column, arg_expr) = match call.function {
+        A::Count if args.is_empty() => (None, None),
+        A::Count | A::Sum | A::Min | A::Max | A::Avg => aggregate_argument(args, scan)?,
+        A::Stddev | A::StddevSamp | A::StddevPop | A::Variance | A::VarSamp | A::VarPop => {
+            args.first()?.as_column()?;
+            arg_column_or_expr(args, scan)?
+        }
+    };
+    Some(AggregatePlan {
+        kind,
+        column,
+        arg_expr,
+    })
 }
 
 fn stat_grand_mean_name(i: usize) -> String {

@@ -9,10 +9,13 @@ use crate::expr::{Expr, Literal, ScalarCall};
 use crate::json_value::{
     Fallback, JSON_VALUE_BOOLEAN_FN, JSON_VALUE_TEXT_FN, Returning, ScanJsonValue,
 };
-use crate::scalar_functions::scalar_function;
+use crate::scalar_functions::{ExtractField, ScanForm, ScanRewrite};
 use crate::scan_typing::seconds_type;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
-use crate::{arity, exasol_literal, quote_literal, shaped_scalar, sql_escape};
+use crate::{
+    exasol_literal, infix_sql, interleaved_case_sql, negation_sql, quote_literal, sql_escape,
+    unfolded_clock,
+};
 
 /// The scalar UDF the scan renders `FLOAT_DIV` as, registered by `lakehouse-engine`. It MUST take
 /// two arguments coerced to `Float64` (Exasol's `FN_FLOAT_DIV` is always float division), return
@@ -198,8 +201,8 @@ pub(crate) fn seconds(arg: &str, fraction: u8) -> Result<String, UdfError> {
 
 /// DataFusion has no `EXTRACT(field FROM expr)` planner by default. The typed pass renders SECOND
 /// through [`seconds`].
-pub(crate) fn extract(field: &str, argument: &str) -> String {
-    format!("date_part('{}', {argument})", field.to_uppercase())
+pub(crate) fn extract(field: ExtractField, argument: &str) -> String {
+    format!("date_part('{}', {argument})", field.name())
 }
 
 /// `pattern_sql` renders `pattern`, the node the request sent.
@@ -260,226 +263,109 @@ pub(crate) fn json_value(call: &ScanJsonValue, document: &str) -> String {
     }
 }
 
-/// Renders only a `literal_string` format the translation covers, and errs otherwise so the
-/// caller declines. `digits` are the fractional digits a `TO_TIMESTAMP` keeps.
-fn to_datetime(
-    target: FormatTarget,
-    call: &ScalarCall,
-    args: &[String],
-    digits: Option<u8>,
-) -> Result<String, UdfError> {
-    let node = match target {
-        FormatTarget::Date => "TO_DATE",
-        FormatTarget::Timestamp => "TO_TIMESTAMP",
-    };
-    match (args, call.arguments.as_slice()) {
-        ([], _) => Err(UdfError::User(format!(
-            "function_scalar {node} requires at least 1 argument"
-        ))),
-        ([_], _) => Err(UdfError::User(format!(
-            "function_scalar {node} without a format parses by the session's NLS settings"
-        ))),
-        ([source, _], [_, format]) => {
-            let pattern = format
-                .as_string_literal()
-                .and_then(|model| strftime_pattern(model, target))
-                .ok_or_else(|| {
-                    UdfError::User(format!(
-                        "function_scalar {node} format {format:?} is not a string literal with an exact strftime equivalent"
-                    ))
-                })?;
-            let pattern = sql_escape(&pattern);
-            Ok(match target {
-                FormatTarget::Date => format!("to_date({source}, '{pattern}')"),
-                FormatTarget::Timestamp => {
-                    let digits = digits.ok_or_else(|| {
-                        UdfError::User(format!("function_scalar {node} carries no typed digits"))
-                    })?;
-                    format!("{TO_TIMESTAMP_FN}({source}, '{pattern}', {digits})")
-                }
-            })
-        }
-        _ => Err(UdfError::User(format!(
-            "function_scalar {node} accepts at most 2 arguments, got {}",
-            args.len()
-        ))),
-    }
-}
-
-/// `call` over its rendered arguments. `timestamp_digits` are the fractional digits a
-/// `TO_TIMESTAMP` keeps.
-pub(crate) fn scalar(
-    call: &ScalarCall,
-    args: &[String],
-    timestamp_digits: Option<u8>,
-) -> Result<String, UdfError> {
-    let fn_name = call.name.as_str();
-    let Some(function) = scalar_function(fn_name) else {
+/// The strftime pattern of the format a `TO_DATE` or `TO_TIMESTAMP` call carries, as the content
+/// of a SQL string literal. Declines a call without a format and a format that is no
+/// `literal_string` with an exact strftime equivalent.
+fn strftime_argument(target: FormatTarget, call: &ScalarCall) -> Result<String, UdfError> {
+    let name = call.name();
+    let Some(format) = call.arguments.get(1) else {
         return Err(UdfError::User(format!(
-            "unsupported scalar function: {fn_name}"
+            "function_scalar {name} without a format parses by the session's NLS settings"
         )));
     };
-    // A same-arity call renders here, ahead of the per-name arms, so arm order carries no
-    // precedence.
-    if let Some(call_name) = function.datafusion_call {
-        return Ok(format!("{call_name}({})", args.join(", ")));
-    }
-    Ok(match fn_name {
-        "ADD" | "SUB" | "MULT" | "NEG" | "CASE" | "CAST" => shaped_scalar(fn_name, args)?,
-        "FLOAT_DIV" => {
-            arity(fn_name, args, args.len() >= 2, "2 arguments")?;
-            format!("{CHECKED_FLOAT_DIV_FN}({}, {})", args[0], args[1])
+    let pattern = format
+        .as_string_literal()
+        .and_then(|model| strftime_pattern(model, target))
+        .ok_or_else(|| {
+            UdfError::User(format!(
+                "function_scalar {name} format {format:?} is not a string literal with an exact strftime equivalent"
+            ))
+        })?;
+    Ok(sql_escape(&pattern))
+}
+
+/// `call` over its rendered arguments, of the count the request parse held the call to.
+pub(crate) fn scalar(call: &ScalarCall, args: &[String]) -> Result<String, UdfError> {
+    Ok(match call.function.scan {
+        ScanForm::Call(function) | ScanForm::DateAddition(function) => {
+            format!("{function}({})", args.join(", "))
         }
-        "ABS" | "FLOOR" | "CEIL" | "SQRT" | "EXP" | "LN" | "SIGN" | "DEGREES" | "RADIANS"
-        | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "SINH" | "COSH" | "TANH" | "COT" => {
-            arity(fn_name, args, args.len() == 1, "1 argument")?;
-            let df_name = match fn_name {
-                "SIGN" => "signum".to_string(),
-                other => other.to_lowercase(),
-            };
-            format!("{df_name}({})", args[0])
-        }
-        "ROUND" | "TRUNC" | "LOG" => {
-            arity(
-                fn_name,
-                args,
-                !args.is_empty() && args.len() <= 2,
-                "1 or 2 arguments",
-            )?;
-            format!("{}({})", fn_name.to_lowercase(), args.join(", "))
-        }
-        "POWER" | "ATAN2" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            format!("{}({})", fn_name.to_lowercase(), args.join(", "))
-        }
-        "MOD" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            format!("({} % {})", args[0], args[1])
-        }
-        // DataFusion's `concat` skips a NULL argument as Exasol's `||` does. The typed
-        // pass reads its empty result as NULL.
-        "CONCAT" => {
-            if args.is_empty() {
-                return Err(UdfError::User(
-                    "function_scalar CONCAT requires at least 1 argument, got 0".into(),
-                ));
-            }
-            format!("concat({})", args.join(", "))
-        }
-        // Exasol reads a NULL search text as "replace nothing" and a NULL replacement as the
-        // empty string, and sends the two-argument form with a NULL replacement. DataFusion's
-        // `replace` returns NULL for either (#203).
-        "REPLACE" => {
-            let (subject, search, replacement) = match args {
-                [subject, search] => (subject, search, "NULL"),
-                [subject, search, replacement] => (subject, search, replacement.as_str()),
-                _ => {
-                    return Err(UdfError::User(format!(
-                        "function_scalar REPLACE requires 2 or 3 arguments, got {}",
-                        args.len()
-                    )));
-                }
-            };
+        ScanForm::IntegerDiv => format!("{CHECKED_INT_DIV_FN}({})", args.join(", ")),
+        ScanForm::Infix(operator) => infix_sql(operator, args),
+        ScanForm::Negation => negation_sql(args),
+        ScanForm::InterleavedCase => interleaved_case_sql(args),
+        ScanForm::DatePart(field) => format!("date_part('{field}', {})", args[0]),
+        ScanForm::DateTrunc => format!("date_trunc({})", args.join(", ")),
+        ScanForm::Rewrite(rewrite) => scalar_rewrite(rewrite, call, args)?,
+        ScanForm::Folded => return Err(unfolded_clock(call)),
+    })
+}
+
+fn scalar_rewrite(
+    rewrite: ScanRewrite,
+    call: &ScalarCall,
+    args: &[String],
+) -> Result<String, UdfError> {
+    let name = call.name();
+    Ok(match rewrite {
+        ScanRewrite::Replace => {
+            let (subject, search) = (&args[0], &args[1]);
+            let replacement = args.get(2).map_or("NULL", String::as_str);
             format!(
                 "CASE WHEN {search} IS NULL THEN {subject} ELSE replace({subject}, {search}, coalesce({replacement}, '')) END"
             )
         }
-        // INSTR(s, sub) and LOCATE(sub, s) both map to strpos(s, sub), which takes no start or
-        // occurrence argument (#228).
-        "INSTR" | "LOCATE" => {
+        ScanRewrite::Strpos { subject } => {
+            // A decline: Exasol sends a start or an occurrence argument as it stands.
             if args.len() != 2 {
                 return Err(UdfError::User(format!(
-                    "function_scalar {fn_name} renders exactly 2 arguments, got {}",
+                    "function_scalar {name} renders exactly 2 arguments, got {}",
                     args.len()
                 )));
             }
-            let (string, substr) = if fn_name == "INSTR" { (0, 1) } else { (1, 0) };
-            format!("strpos({}, {})", args[string], args[substr])
+            format!("strpos({}, {})", args[subject], args[1 - subject])
         }
-        "GREATEST" | "LEAST" => {
-            if args.is_empty() {
-                return Err(UdfError::User(format!(
-                    "function_scalar {fn_name} requires at least 1 argument"
-                )));
-            }
+        ScanRewrite::NullGuarded(function) => {
             let guard = args
                 .iter()
                 .map(|a| format!("{a} IS NULL"))
                 .collect::<Vec<_>>()
                 .join(" OR ");
             format!(
-                "CASE WHEN {guard} THEN NULL ELSE {}({}) END",
-                fn_name.to_lowercase(),
+                "CASE WHEN {guard} THEN NULL ELSE {function}({}) END",
                 args.join(", ")
             )
         }
-        "NULLIFZERO" => {
-            arity(fn_name, args, args.len() == 1, "1 argument")?;
-            format!("nullif({}, 0)", args[0])
-        }
-        "ZEROIFNULL" => {
-            arity(fn_name, args, args.len() == 1, "1 argument")?;
-            format!("coalesce({}, 0)", args[0])
-        }
-        "NULLIF" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            format!("nullif({}, {})", args[0], args[1])
-        }
-        // The typed pass renders the one-argument call, whose fraction it knows.
-        "SECOND" => {
+        ScanRewrite::NullIfZero => format!("nullif({}, 0)", args[0]),
+        ScanRewrite::ZeroIfNull => format!("coalesce({}, 0)", args[0]),
+        ScanRewrite::Second => {
             return Err(UdfError::User(
                 "SECOND renders only as a one-argument call, whose argument's precision gives its fraction".into(),
             ));
         }
-        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" => {
-            arity(fn_name, args, args.len() == 1, "1 argument")?;
-            format!("date_part('{fn_name}', {})", args[0])
-        }
-        // Exasol WEEK and DataFusion `date_part('week')` are both ISO-8601, so
-        // year-boundary weeks agree.
-        "WEEK" => {
-            arity(fn_name, args, args.len() == 1, "1 argument")?;
-            format!("date_part('week', {})", args[0])
-        }
-        "DATE_TRUNC" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            format!("date_trunc({}, {})", args[0], args[1])
-        }
-        "TO_DATE" => to_datetime(FormatTarget::Date, call, args, None)?,
-        "TO_TIMESTAMP" => to_datetime(FormatTarget::Timestamp, call, args, timestamp_digits)?,
-        "ADD_DAYS" | "ADD_WEEKS" | "ADD_HOURS" | "ADD_MINUTES" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            let scan_fn = match fn_name {
-                "ADD_DAYS" => ADD_DAYS_FN,
-                "ADD_WEEKS" => ADD_WEEKS_FN,
-                "ADD_HOURS" => ADD_HOURS_FN,
-                _ => ADD_MINUTES_FN,
-            };
-            format!("{scan_fn}({})", args.join(", "))
-        }
-        // DATE - DATE yields an Int64 day count in DataFusion; Exasol uses only
-        // the date part of a timestamp.
-        "DAYS_BETWEEN" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
+        ScanRewrite::DaysBetween => {
             format!("(CAST({} AS DATE) - CAST({} AS DATE))", args[0], args[1])
         }
-        "HOURS_BETWEEN" | "MINUTES_BETWEEN" | "SECONDS_BETWEEN" => {
-            arity(fn_name, args, args.len() == 2, "2 arguments")?;
-            let diff = format!(
+        ScanRewrite::EpochDifference { unit_seconds } => {
+            let seconds = format!(
                 "(date_part('epoch', {}) - date_part('epoch', {}))",
                 args[0], args[1]
             );
-            match fn_name {
-                "HOURS_BETWEEN" => format!("({diff} / 3600)"),
-                "MINUTES_BETWEEN" => format!("({diff} / 60)"),
-                _ => diff,
+            match unit_seconds {
+                1 => seconds,
+                unit_seconds => format!("({seconds} / {unit_seconds})"),
             }
         }
-        // Backstop: reachable only if a declared name loses its per-name arm.
-        other => {
-            return Err(UdfError::User(format!(
-                "unsupported scalar function: {other}"
-            )));
+        ScanRewrite::ToDate => {
+            let pattern = strftime_argument(FormatTarget::Date, call)?;
+            format!("to_date({}, '{pattern}')", args[0])
+        }
+        ScanRewrite::ToTimestamp => {
+            let pattern = strftime_argument(FormatTarget::Timestamp, call)?;
+            let digits = args.get(2).ok_or_else(|| {
+                UdfError::User(format!("function_scalar {name} carries no typed digits"))
+            })?;
+            format!("{TO_TIMESTAMP_FN}({}, '{pattern}', {digits})", args[0])
         }
     })
 }

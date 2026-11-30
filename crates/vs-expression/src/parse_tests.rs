@@ -1,4 +1,5 @@
 use super::*;
+use crate::AggregateFunction;
 use crate::test_support::*;
 use serde_json::json;
 
@@ -92,7 +93,7 @@ fn an_aggregate_without_arguments_is_a_star_call() {
     assert_eq!(
         parse_expression(&count_star(), "selectList[0]").unwrap(),
         Expr::Aggregate(AggregateCall {
-            name: "COUNT".into(),
+            function: AggregateFunction::Count,
             arguments: Vec::new(),
             distinct: false,
         })
@@ -192,6 +193,14 @@ fn a_call_of_an_unknown_function_or_of_a_wrong_argument_count_fails_naming_the_f
         (
             scalar_fn("CURRENT_DATE", [num_lit(3)]),
             "the pushdown request's filter.arguments holds 1 arguments, but CURRENT_DATE takes 0",
+        ),
+        (
+            json!({"type": "function_scalar_extract", "toExtract": "WEEK", "arguments": [col("A")]}),
+            "the pushdown request's filter.toExtract names the field WEEK, which the adapter does not translate",
+        ),
+        (
+            json!({"type": "function_scalar_extract", "toExtract": "YEAR FROM A) OR (1=1", "arguments": [col("A")]}),
+            "the pushdown request's filter.toExtract names the field YEAR FROM A) OR (1=1, which the adapter does not translate",
         ),
         (
             agg_item_expr("NO_SUCH_AGG", col("A"), false),
