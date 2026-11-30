@@ -21,9 +21,9 @@ use object_store::azure::MicrosoftAzureBuilder;
 use object_store::client::{HttpClient, HttpConnector, ReqwestConnector};
 use rand::seq::SliceRandom;
 
-/// The JVM's defaults for `networkaddress.cache.ttl` and `networkaddress.cache.negative.ttl`.
+/// The JVM's default for `networkaddress.cache.ttl`. A failure is never kept: a client's retries
+/// end within seconds, so a kept failure would answer every one of them.
 const ANSWER_TTL: Duration = Duration::from_secs(30);
-const FAILURE_TTL: Duration = Duration::from_secs(10);
 
 /// Holds only data and locks, no Tokio handle, so every invocation's runtime can use it.
 static CACHE: LazyLock<DnsCache> = LazyLock::new(|| DnsCache::new(system_lookup));
@@ -46,17 +46,7 @@ struct DnsCache {
 
 struct Answer {
     at: Instant,
-    addresses: Result<Arc<[IpAddr]>, String>,
-}
-
-impl Answer {
-    fn ttl(&self) -> Duration {
-        if self.addresses.is_ok() {
-            ANSWER_TTL
-        } else {
-            FAILURE_TTL
-        }
-    }
+    addresses: Arc<[IpAddr]>,
 }
 
 impl DnsCache {
@@ -77,12 +67,14 @@ impl DnsCache {
             .clone();
         let mut answer = slot.lock().await;
         let held = match answer.as_ref() {
-            Some(held) if held.at.elapsed() < held.ttl() => held.addresses.clone(),
+            Some(held) if held.at.elapsed() < ANSWER_TTL => held.addresses.clone(),
             _ => {
-                let addresses: Result<Arc<[IpAddr]>, String> = (self.lookup)(host.to_string())
+                let addresses: Arc<[IpAddr]> = (self.lookup)(host.to_string())
                     .await
-                    .map(Arc::from)
-                    .map_err(|error| format!("could not resolve the host {host}: {error}"));
+                    .map_err(|error| {
+                        io::Error::other(format!("could not resolve the host {host}: {error}"))
+                    })?
+                    .into();
                 *answer = Some(Answer {
                     at: Instant::now(),
                     addresses: addresses.clone(),
@@ -91,7 +83,7 @@ impl DnsCache {
             }
         };
         drop(answer);
-        let mut addresses = held.map_err(io::Error::other)?.to_vec();
+        let mut addresses = held.to_vec();
         // Spreads connections across a host's addresses, as object_store's own resolver does.
         addresses.shuffle(&mut rand::thread_rng());
         Ok(addresses)

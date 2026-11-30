@@ -6,7 +6,7 @@ Every outbound client of `LAKEHOUSE_ADAPTER`, `LAKEHOUSE_SCAN`, and `LAKEHOUSE_E
 
 * A client covered here is any catalog client, Iceberg metadata reader, table-file reader or writer, object-store client, the AWS Glue client, or the AWS STS client, including clients added later.
 * A lookup goes through the node's system resolver, so `/etc/nsswitch.conf`, `/etc/hosts`, and `/etc/resolv.conf` apply as for any other process on the node.
-* The cache keeps an answer for 30 seconds and a failed lookup for 10 seconds. A client receives a host's addresses in random order, so its connections spread across them.
+* The cache keeps an answer for 30 seconds. It keeps no failed lookup, so a retry looks the host up again. A client receives a host's addresses in random order, so its connections spread across them.
 * No virtual schema property or CONNECTION field configures the cache.
 
 ## Scenarios
@@ -25,9 +25,9 @@ Every outbound client of `LAKEHOUSE_ADAPTER`, `LAKEHOUSE_SCAN`, and `LAKEHOUSE_E
 * *THEN* the process SHALL look the host up once
 * *AND* every connection SHALL receive that lookup's addresses
 
-### Scenario: A failed lookup is cached and names the host
+### Scenario: A failed lookup is not cached and names the host
 
 * *GIVEN* a host name the node's resolver cannot resolve
-* *WHEN* a client connects to it twice within 10 seconds
-* *THEN* the process SHALL look the host up once
+* *WHEN* a client connects to it twice
+* *THEN* the process SHALL look the host up for each connection
 * *AND* each connection SHALL fail with an error that names the host

@@ -66,15 +66,15 @@ fn failing(_: String) -> BoxFuture<'static, io::Result<Vec<IpAddr>>> {
     Box::pin(async { Err(io::Error::other("Name or service not known")) })
 }
 
-/// Scenario: A failed lookup is cached and names the host
+/// Scenario: A failed lookup is not cached and names the host
 #[tokio::test]
-async fn a_failed_lookup_is_cached_and_names_the_host() {
+async fn a_failed_lookup_is_not_cached_and_names_the_host() {
     let cache = DnsCache::new(failing);
 
     let first = cache.lookup("missing.example").await.unwrap_err();
     let second = cache.lookup("missing.example").await.unwrap_err();
 
-    assert_eq!(FAILED.load(Ordering::SeqCst), 1);
+    assert_eq!(FAILED.load(Ordering::SeqCst), 2);
     for error in [first, second] {
         assert_eq!(
             error.to_string(),

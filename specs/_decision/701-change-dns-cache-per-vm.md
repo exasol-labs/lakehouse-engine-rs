@@ -12,7 +12,7 @@ UDFs keep no state, so a cache owned by a client lasts one scan shard, and a sta
 
 ### Decision
 
-Each UDF VM process keeps one DNS cache for its whole life, the only state a UDF keeps across calls. It looks names up through the system resolver (`getaddrinfo`), keeps an answer for 30 seconds and a failure for 10 seconds, and sends one lookup per host at a time. Every client of the `.so` resolves through it, so the Iceberg `FileIO` runs on object_store clients instead of OpenDAL, whose process-wide HTTP client cannot take a resolver.
+Each UDF VM process keeps one DNS cache for its whole life, the only state a UDF keeps across calls. It looks names up through the system resolver (`getaddrinfo`), keeps an answer for 30 seconds and no failure, and sends one lookup per host at a time. Every client of the `.so` resolves through it, so the Iceberg `FileIO` runs on object_store clients instead of OpenDAL, whose process-wide HTTP client cannot take a resolver.
 
 ### Options Considered
 
