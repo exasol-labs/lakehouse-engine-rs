@@ -846,8 +846,11 @@ async fn a_table_loads_if_it_exists_is_absent_on_404_and_any_other_answer_fails(
         (404, "{}", Ok(false)),
         (
             403,
-            "{}",
-            Err("checking whether table 'ns.t' exists failed: the catalog {uri} answered HTTP 403"),
+            r#"{"error":{"message":"no read grant on ns.t","type":"ForbiddenException","code":403}}"#,
+            Err(concat!(
+                "failed to load table 'ns.t': catalog request failed with HTTP 403: ",
+                r#"{"error":{"message":"no read grant on ns.t","type":"ForbiddenException","code":403}}"#
+            )),
         ),
     ] {
         let (uri, _) = spawn_server("application/json", move |_| (status, answer.into())).await;

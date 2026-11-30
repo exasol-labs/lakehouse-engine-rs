@@ -362,7 +362,7 @@ impl CatalogSession {
     }
 
     /// Table `ident` with every snapshot, `None` when the catalog answers 404. Any other answer
-    /// fails as the existence check does.
+    /// fails with the catalog's own error.
     pub async fn load_table_if_exists(
         &self,
         ident: &TableIdent,
@@ -378,15 +378,7 @@ impl CatalogSession {
         match loaded {
             Ok(table) => Ok(Some(table)),
             Err(error) if error.is_not_found() => Ok(None),
-            Err(error) => Err(match error.status() {
-                Some(status) => UdfError::User(format!(
-                    "checking whether table '{}' exists failed: the catalog {} answered HTTP {}",
-                    ident,
-                    self.catalog_uri,
-                    status.as_u16()
-                )),
-                None => error.into(),
-            }),
+            Err(error) => Err(error.into()),
         }
     }
 

@@ -84,10 +84,9 @@ impl BatchBuilder {
         }
         let columns = bound_pairs(&names)
             .map(|(field, column)| {
-                let values = Values::filling(table.schema.field(field), &source.columns[column])
-                    .ok_or_else(|| {
-                        mismatch_error(table, &[type_mismatch(table, source, field, column)])
-                    })?;
+                let values = Values::filling(table.schema.field(field)).ok_or_else(|| {
+                    mismatch_error(table, &[type_mismatch(table, source, field, column)])
+                })?;
                 Ok(ColumnBuilder {
                     name: table_names[field].to_string(),
                     described: format!(
@@ -317,11 +316,8 @@ impl Values {
             UdfColumnType::Known(source) if writable(field.data_type(), &source))
     }
 
-    /// The builder of `field` for `source` values, `None` for a refused pair.
-    fn filling(field: &Field, source: &ColumnInfo) -> Option<Self> {
-        if !Self::accepts(field, source) {
-            return None;
-        }
+    /// The builder of `field`, for a pair `accepts` passed; `None` for a type it cannot build.
+    fn filling(field: &Field) -> Option<Self> {
         Some(match field.data_type() {
             DataType::Decimal128(precision, scale) => Self::Decimal {
                 builder: Decimal128Builder::with_capacity(BATCH_ROWS)
