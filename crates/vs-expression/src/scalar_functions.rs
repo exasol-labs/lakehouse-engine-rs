@@ -22,7 +22,117 @@ pub(crate) enum ExasolForm {
     InterleavedCase,
     /// A clock function. The adapter folds it into a literal before any renderer sees it, so a
     /// call left over is declined, never computed.
-    Folded,
+    Folded(Clock),
+}
+
+/// A clock function, by the zone and the type of the literal it folds into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clock {
+    CurrentDate,
+    Sysdate,
+    CurrentTimestamp,
+    LocalTimestamp,
+    Systimestamp,
+}
+
+/// The field of an `EXTRACT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl ExtractField {
+    const ALL: [Self; 6] = [
+        Self::Year,
+        Self::Month,
+        Self::Day,
+        Self::Hour,
+        Self::Minute,
+        Self::Second,
+    ];
+
+    /// As Exasol spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Year => "YEAR",
+            Self::Month => "MONTH",
+            Self::Day => "DAY",
+            Self::Hour => "HOUR",
+            Self::Minute => "MINUTE",
+            Self::Second => "SECOND",
+        }
+    }
+
+    /// Exasol types `EXTRACT(<field> FROM x)` and the function of the field's name alike.
+    pub(crate) const fn result(self) -> ResultRule {
+        match self {
+            Self::Year => ResultRule::FixedInteger(4),
+            Self::Month | Self::Day | Self::Hour | Self::Minute => ResultRule::FixedInteger(2),
+            Self::Second => ResultRule::Number,
+        }
+    }
+}
+
+/// An aggregate the adapter advertises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateFunction {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    Stddev,
+    StddevPop,
+    StddevSamp,
+    Variance,
+    VarPop,
+    VarSamp,
+}
+
+impl AggregateFunction {
+    const ALL: [Self; 11] = [
+        Self::Count,
+        Self::Sum,
+        Self::Min,
+        Self::Max,
+        Self::Avg,
+        Self::Stddev,
+        Self::StddevPop,
+        Self::StddevSamp,
+        Self::Variance,
+        Self::VarPop,
+        Self::VarSamp,
+    ];
+
+    /// As Exasol spells it, which both engines parse.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+            Self::Avg => "AVG",
+            Self::Stddev => "STDDEV",
+            Self::StddevPop => "STDDEV_POP",
+            Self::StddevSamp => "STDDEV_SAMP",
+            Self::Variance => "VARIANCE",
+            Self::VarPop => "VAR_POP",
+            Self::VarSamp => "VAR_SAMP",
+        }
+    }
+
+    /// Exasol sends `COUNT(*)` with no arguments and refuses a `COUNT` of two.
+    pub(crate) const fn arguments(self) -> Arguments {
+        match self {
+            Self::Count => 0..=1,
+            _ => 1..=1,
+        }
+    }
 }
 
 /// How a call renders in the scan's DataFusion SQL.
@@ -206,8 +316,8 @@ impl ScalarFunction {
 
     /// Exasol 8 sends a TIMESTAMP clock without the precision argument that Exasol 2025 always
     /// sends.
-    const fn clock(name: &'static str, arguments: Arguments) -> Self {
-        Self::new(name, arguments, ExasolForm::Folded, ScanForm::Folded)
+    const fn clock(name: &'static str, arguments: Arguments, clock: Clock) -> Self {
+        Self::new(name, arguments, ExasolForm::Folded(clock), ScanForm::Folded)
     }
 
     const fn typed(self, text_args: TextArgs, result: ResultRule) -> Self {
@@ -240,22 +350,6 @@ pub(crate) type Arguments = RangeInclusive<usize>;
 
 /// The upper bound of a function that takes any number of arguments.
 pub(crate) const MANY: usize = usize::MAX;
-
-/// The aggregates the adapter advertises. Exasol sends `COUNT(*)` with no arguments and refuses a
-/// `COUNT` of two.
-const AGGREGATE_FUNCTIONS: &[(&str, Arguments)] = &[
-    ("COUNT", 0..=1),
-    ("SUM", 1..=1),
-    ("MIN", 1..=1),
-    ("MAX", 1..=1),
-    ("AVG", 1..=1),
-    ("STDDEV", 1..=1),
-    ("STDDEV_POP", 1..=1),
-    ("STDDEV_SAMP", 1..=1),
-    ("VARIANCE", 1..=1),
-    ("VAR_POP", 1..=1),
-    ("VAR_SAMP", 1..=1),
-];
 
 /// A `function_scalar` named `CAST` has no row: it parses as a CAST node.
 pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
@@ -356,12 +450,14 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("NULLIF", 2..=2, S::Call("nullif")).typed(T::Never, R::Unified),
         F::call("NULLIFZERO", 1..=1, S::Rewrite(W::NullIfZero)).typed(T::Never, R::FirstArgument),
         F::call("ZEROIFNULL", 1..=1, S::Rewrite(W::ZeroIfNull)).typed(T::Never, R::FirstArgument),
-        F::call("YEAR", 1..=1, S::DatePart("YEAR")).typed(T::Never, R::FixedInteger(4)),
-        F::call("MONTH", 1..=1, S::DatePart("MONTH")).typed(T::Never, R::FixedInteger(2)),
-        F::call("DAY", 1..=1, S::DatePart("DAY")).typed(T::Never, R::FixedInteger(2)),
-        F::call("HOUR", 1..=1, S::DatePart("HOUR")).typed(T::Never, R::FixedInteger(2)),
-        F::call("MINUTE", 1..=1, S::DatePart("MINUTE")).typed(T::Never, R::FixedInteger(2)),
-        F::call("SECOND", 1..=2, S::Rewrite(W::Second)).typed(T::Never, R::Number),
+        F::call("YEAR", 1..=1, S::DatePart("YEAR")).typed(T::Never, ExtractField::Year.result()),
+        F::call("MONTH", 1..=1, S::DatePart("MONTH")).typed(T::Never, ExtractField::Month.result()),
+        F::call("DAY", 1..=1, S::DatePart("DAY")).typed(T::Never, ExtractField::Day.result()),
+        F::call("HOUR", 1..=1, S::DatePart("HOUR")).typed(T::Never, ExtractField::Hour.result()),
+        F::call("MINUTE", 1..=1, S::DatePart("MINUTE"))
+            .typed(T::Never, ExtractField::Minute.result()),
+        F::call("SECOND", 1..=2, S::Rewrite(W::Second))
+            .typed(T::Never, ExtractField::Second.result()),
         F::call("WEEK", 1..=1, S::DatePart("week")).typed(T::Never, R::FixedInteger(2)),
         F::call("DATE_TRUNC", 2..=2, S::DateTrunc)
             .typed(T::Never, R::Truncated)
@@ -399,11 +495,11 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
             .typed(T::Never, R::DateAddition(DateResult::Timestamp)),
         F::call("ADD_MINUTES", 2..=2, S::DateAddition(ADD_MINUTES_FN))
             .typed(T::Never, R::DateAddition(DateResult::Timestamp)),
-        F::clock("CURRENT_DATE", 0..=0),
-        F::clock("SYSDATE", 0..=0),
-        F::clock("CURRENT_TIMESTAMP", 0..=1),
-        F::clock("LOCALTIMESTAMP", 0..=1),
-        F::clock("SYSTIMESTAMP", 0..=1),
+        F::clock("CURRENT_DATE", 0..=0, Clock::CurrentDate),
+        F::clock("SYSDATE", 0..=0, Clock::Sysdate),
+        F::clock("CURRENT_TIMESTAMP", 0..=1, Clock::CurrentTimestamp),
+        F::clock("LOCALTIMESTAMP", 0..=1, Clock::LocalTimestamp),
+        F::clock("SYSTIMESTAMP", 0..=1, Clock::Systimestamp),
     ]
 };
 
@@ -418,13 +514,18 @@ pub fn scalar_function_names() -> impl Iterator<Item = &'static str> {
     SCALAR_FUNCTIONS.iter().map(|function| function.name)
 }
 
-/// The argument counts a `function_aggregate` call of `name` takes, `None` for a name the adapter
-/// does not translate.
-pub(crate) fn aggregate_arguments(name: &str) -> Option<Arguments> {
-    AGGREGATE_FUNCTIONS
-        .iter()
-        .find(|(declared, _)| declared.eq_ignore_ascii_case(name))
-        .map(|(_, arguments)| arguments.clone())
+/// The `EXTRACT` field of this name, `None` for a name that is no field.
+pub(crate) fn extract_field(name: &str) -> Option<ExtractField> {
+    ExtractField::ALL
+        .into_iter()
+        .find(|field| field.name().eq_ignore_ascii_case(name))
+}
+
+/// The aggregate of this name, `None` for a name the adapter does not translate.
+pub(crate) fn aggregate_function(name: &str) -> Option<AggregateFunction> {
+    AggregateFunction::ALL
+        .into_iter()
+        .find(|function| function.name().eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]

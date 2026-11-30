@@ -9,8 +9,8 @@ use crate::exasol_type::{Decimal, ExasolType, MAX_DECIMAL_PRECISION, MAX_FRACTIO
 use crate::expr::{Column, CompareOp, Expr, JsonValueCall, Literal, ScalarCall};
 use crate::json_value::{ScanJsonValue, returning_type};
 use crate::scalar_functions::{
-    DateResult, IntegerArg, ResultRule, ScalarFunction, ScanForm, ScanRewrite, TextArgs,
-    scalar_function,
+    AggregateFunction, DateResult, ExtractField, IntegerArg, ResultRule, ScalarFunction, ScanForm,
+    ScanRewrite, TextArgs,
 };
 use crate::scan_sql;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
@@ -250,9 +250,10 @@ impl Seconds {
 /// node is the EXTRACT. `None` for any other node, `SECOND(x, n)` included.
 fn second_argument(node: &Expr) -> Option<(&Expr, bool)> {
     match node {
-        Expr::Extract { field, argument } if field.to_uppercase() == "SECOND" => {
-            Some((argument, true))
-        }
+        Expr::Extract {
+            field: ExtractField::Second,
+            argument,
+        } => Some((argument, true)),
         Expr::Scalar(call) if call.function.scan == ScanForm::Rewrite(ScanRewrite::Second) => {
             match call.arguments.as_slice() {
                 [argument] => Some((argument, false)),
@@ -356,10 +357,12 @@ impl ScalarFunction {
             .find(|arg| arg.position == position)
             .copied()
     }
+}
 
+impl ResultRule {
     fn result_type(self, args: &[Inferred], version: ExasolVersion) -> Inferred {
         let partial = Inferred::Partial;
-        match self.result {
+        match self {
             ResultRule::Text => partial(Partial::Text),
             ResultRule::Integer => partial(Partial::Integer),
             ResultRule::FixedInteger(precision) => {
@@ -514,12 +517,12 @@ impl<'a> ScanTyping<'a> {
             | Expr::InList { .. }
             | Expr::Between { .. }
             | Expr::Like { .. } => BOOLEAN,
-            Expr::Extract { field, .. } => self.extract_type(field),
+            Expr::Extract { field, .. } => self.extract_type(*field),
             Expr::Case(case) => union_of(&types(&case.results), self.version),
             Expr::JsonValue(call) => Inferred::Exact(returning_type(call)),
             Expr::Cast { target, .. } => Inferred::Exact(*target),
             Expr::Scalar(call) => self.scalar_type(call, &types(&call.arguments)),
-            Expr::Aggregate(call) => aggregate_type(&call.name, &types(&call.arguments)),
+            Expr::Aggregate(call) => aggregate_type(call.function, &types(&call.arguments)),
         }
     }
 
@@ -638,8 +641,8 @@ impl<'a> ScanTyping<'a> {
                 let argument = operand(argument)?;
                 refuse_implicit_text(node, &[argument.ty])?;
                 (
-                    scan_sql::extract(field, &argument.sql),
-                    self.extract_type(field),
+                    scan_sql::extract(*field, &argument.sql),
+                    self.extract_type(*field),
                 )
             }
             Expr::Case(case) => {
@@ -684,10 +687,10 @@ impl<'a> ScanTyping<'a> {
             Expr::Aggregate(call) => {
                 let arguments = operands(&call.arguments)?;
                 let types = types(&arguments);
-                check_aggregate(node, &call.name, &types)?;
+                check_aggregate(node, call.function, &types)?;
                 (
                     aggregate_sql(call, &sqls(arguments)),
-                    aggregate_type(&call.name, &types),
+                    aggregate_type(call.function, &types),
                 )
             }
         };
@@ -737,15 +740,13 @@ impl<'a> ScanTyping<'a> {
     }
 
     /// Exasol's type of an `EXTRACT` of any field but SECOND.
-    fn extract_type(self, field: &str) -> Inferred {
-        scalar_function(field).map_or(Inferred::Unknown, |function| {
-            function.result_type(&[], self.version)
-        })
+    fn extract_type(self, field: ExtractField) -> Inferred {
+        field.result().result_type(&[], self.version)
     }
 
     /// Exasol's type of a scalar call over arguments of these types, a one-argument `SECOND` aside.
     fn scalar_type(self, call: &ScalarCall, arguments: &[Inferred]) -> Inferred {
-        let ty = call.function.result_type(arguments, self.version);
+        let ty = call.function.result.result_type(arguments, self.version);
         match format_digits(call) {
             Some(digits) => ty.holding(digits),
             None => ty,
@@ -1040,26 +1041,13 @@ fn refuse_constant_count_beyond_scan_limit(node: &Expr, call: &ScalarCall) -> Re
     )))
 }
 
-fn is_numeric_aggregate(name: &str) -> bool {
-    matches!(
-        name,
-        "SUM"
-            | "AVG"
-            | "STDDEV"
-            | "STDDEV_POP"
-            | "STDDEV_SAMP"
-            | "VARIANCE"
-            | "VAR_POP"
-            | "VAR_SAMP"
-    )
-}
-
 /// Exasol's result type of an aggregate, each rule checked live (#476).
-fn aggregate_type(name: &str, args: &[Inferred]) -> Inferred {
-    match name {
-        "COUNT" => Inferred::Exact(ExasolType::decimal(18, 0)),
-        "MIN" | "MAX" => args.first().copied().unwrap_or(Inferred::Unknown),
-        "SUM" => match args {
+fn aggregate_type(function: AggregateFunction, args: &[Inferred]) -> Inferred {
+    use AggregateFunction as A;
+    match function {
+        A::Count => Inferred::Exact(ExasolType::decimal(18, 0)),
+        A::Min | A::Max => args.first().copied().unwrap_or(Inferred::Unknown),
+        A::Sum => match args {
             [Inferred::Exact(ExasolType::Decimal(d))] => Inferred::Exact(ExasolType::decimal(
                 (d.precision() + 11).min(MAX_DECIMAL_PRECISION),
                 d.scale(),
@@ -1071,18 +1059,38 @@ fn aggregate_type(name: &str, args: &[Inferred]) -> Inferred {
             _ if args.iter().all(|ty| ty.is_numeric()) => Inferred::Partial(Partial::Number),
             _ => Inferred::Unknown,
         },
-        _ if is_numeric_aggregate(name) && args.iter().all(|ty| ty.is_numeric()) => {
-            Inferred::Exact(ExasolType::DoublePrecision)
+        A::Avg
+        | A::Stddev
+        | A::StddevPop
+        | A::StddevSamp
+        | A::Variance
+        | A::VarPop
+        | A::VarSamp => {
+            if args.iter().all(|ty| ty.is_numeric()) {
+                Inferred::Exact(ExasolType::DoublePrecision)
+            } else {
+                Inferred::Unknown
+            }
         }
-        _ => Inferred::Unknown,
     }
 }
 
-fn check_aggregate(node: &Expr, name: &str, args: &[Inferred]) -> Result<(), UdfError> {
-    match name {
-        "COUNT" | "MIN" | "MAX" => Ok(()),
-        n if is_numeric_aggregate(n) => check_numeric_aggregate(node, n, args),
-        _ => refuse_implicit_text(node, args),
+fn check_aggregate(
+    node: &Expr,
+    function: AggregateFunction,
+    args: &[Inferred],
+) -> Result<(), UdfError> {
+    use AggregateFunction as A;
+    match function {
+        A::Count | A::Min | A::Max => Ok(()),
+        A::Sum
+        | A::Avg
+        | A::Stddev
+        | A::StddevPop
+        | A::StddevSamp
+        | A::Variance
+        | A::VarPop
+        | A::VarSamp => check_numeric_aggregate(node, function.name(), args),
     }
 }
 

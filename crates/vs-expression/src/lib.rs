@@ -29,7 +29,7 @@ pub use request::{
     ParsedRequest, SortElement, parse_request,
 };
 use scalar_functions::ExasolForm;
-pub use scalar_functions::scalar_function_names;
+pub use scalar_functions::{AggregateFunction, Clock, ExtractField, scalar_function_names};
 pub use scan_sql::{
     ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN, CHECKED_FLOAT_DIV_FN,
     CHECKED_INT_DIV_FN, TO_TIMESTAMP_FN,
@@ -123,10 +123,9 @@ pub(crate) fn case_sql(basis: Option<&str>, whens: &[String], results: &[String]
     format!("({sql} END)")
 }
 
-/// The aggregate name Exasol pushed is valid in both engines, so it is spliced verbatim; no
-/// arguments means `<NAME>(*)`.
+/// Both engines parse the aggregate's Exasol name. No arguments means `<NAME>(*)`.
 pub(crate) fn aggregate_sql(call: &AggregateCall, args: &[String]) -> String {
-    let name = &call.name;
+    let name = call.function.name();
     if args.is_empty() {
         format!("{name}(*)")
     } else {
@@ -243,11 +242,7 @@ fn exasol_sql(expr: &Expr) -> Result<String, UdfError> {
             }
         }
         Expr::Extract { field, argument } => {
-            format!(
-                "EXTRACT({} FROM {})",
-                field.to_uppercase(),
-                render(argument)?
-            )
+            format!("EXTRACT({} FROM {})", field.name(), render(argument)?)
         }
         Expr::Case(case) => {
             let basis = case.basis.as_deref().map(render).transpose()?;
@@ -265,7 +260,7 @@ fn exasol_sql(expr: &Expr) -> Result<String, UdfError> {
                 ExasolForm::Infix(operator) => infix_sql(operator, &args),
                 ExasolForm::Negation => negation_sql(&args),
                 ExasolForm::InterleavedCase => interleaved_case_sql(&args),
-                ExasolForm::Folded => return Err(unfolded_clock(call)),
+                ExasolForm::Folded(_) => return Err(unfolded_clock(call)),
             }
         }
         Expr::Aggregate(call) => aggregate_sql(call, &exasol_sql_all(&call.arguments)?),

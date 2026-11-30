@@ -8,7 +8,7 @@ use std::convert::Infallible;
 use std::fmt;
 
 use crate::exasol_type::ExasolType;
-use crate::scalar_functions::ScalarFunction;
+use crate::scalar_functions::{AggregateFunction, Clock, ExasolForm, ExtractField, ScalarFunction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -40,9 +40,9 @@ pub enum Expr {
         escape: Option<Box<Expr>>,
     },
     Scalar(ScalarCall),
-    /// `EXTRACT(field FROM argument)`, `field` as Exasol spells it.
+    /// `EXTRACT(field FROM argument)`.
     Extract {
-        field: String,
+        field: ExtractField,
         argument: Box<Expr>,
     },
     Case(CaseExpr),
@@ -175,6 +175,14 @@ impl ScalarCall {
     pub fn arguments(&self) -> &[Expr] {
         &self.arguments
     }
+
+    /// The clock function this calls, `None` for any other function.
+    pub fn clock(&self) -> Option<Clock> {
+        match self.function.exasol {
+            ExasolForm::Folded(clock) => Some(clock),
+            _ => None,
+        }
+    }
 }
 
 // Prints the name, not the function's whole row, in the errors that quote a node.
@@ -224,8 +232,7 @@ pub enum JsonBehavior {
 /// A `function_aggregate` call. No argument means `<NAME>(*)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggregateCall {
-    /// Uppercased.
-    pub name: String,
+    pub function: AggregateFunction,
     pub arguments: Vec<Expr>,
     pub distinct: bool,
 }

@@ -2146,7 +2146,7 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
             .find(|f| f.name == *declared_name)
             .expect("fixture completeness is asserted above");
         let datafusion = typed_scan(&fixture.node);
-        if *form == ExasolForm::Folded {
+        if matches!(form, ExasolForm::Folded(_)) {
             let exasol = crate::render_expression_exasol(&ast(&fixture.node));
             assert!(
                 datafusion.is_err() && exasol.is_err(),
@@ -2161,7 +2161,7 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
         }
         let rendered = render_expression_exasol(&fixture.node);
         match form {
-            ExasolForm::Folded => unreachable!("asserted above"),
+            ExasolForm::Folded(_) => unreachable!("asserted above"),
             ExasolForm::Call => {
                 assert!(
                     fixture.shaped_exasol.is_none(),

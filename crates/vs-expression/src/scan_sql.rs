@@ -9,7 +9,7 @@ use crate::expr::{Expr, Literal, ScalarCall};
 use crate::json_value::{
     Fallback, JSON_VALUE_BOOLEAN_FN, JSON_VALUE_TEXT_FN, Returning, ScanJsonValue,
 };
-use crate::scalar_functions::{ScanForm, ScanRewrite};
+use crate::scalar_functions::{ExtractField, ScanForm, ScanRewrite};
 use crate::scan_typing::seconds_type;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::{
@@ -201,8 +201,8 @@ pub(crate) fn seconds(arg: &str, fraction: u8) -> Result<String, UdfError> {
 
 /// DataFusion has no `EXTRACT(field FROM expr)` planner by default. The typed pass renders SECOND
 /// through [`seconds`].
-pub(crate) fn extract(field: &str, argument: &str) -> String {
-    format!("date_part('{}', {argument})", field.to_uppercase())
+pub(crate) fn extract(field: ExtractField, argument: &str) -> String {
+    format!("date_part('{}', {argument})", field.name())
 }
 
 /// `pattern_sql` renders `pattern`, the node the request sent.

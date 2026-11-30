@@ -33,12 +33,12 @@ A standalone workspace crate (`crates/vs-expression`) that translates Exasol Vir
 
 ### Scenario: A function call the adapter does not translate fails the request
 
-* *GIVEN* a `function_scalar` node whose `name` is neither a translated scalar function nor a clock function the adapter folds into a literal, or a `function_aggregate` node whose `name` is not an aggregate the adapter advertises, or a call whose `arguments` hold a count its function does not take, where a missing `arguments` counts as none
+* *GIVEN* a `function_scalar` node whose `name` is neither a translated scalar function nor a clock function the adapter folds into a literal, or a `function_aggregate` node whose `name` is not an aggregate the adapter advertises, or a `function_scalar_extract` node whose `toExtract` is not `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, or `SECOND`, or a call whose `arguments` hold a count its function does not take, where a missing `arguments` counts as none
 * *WHEN* the adapter parses the pushdown request
-* *THEN* the adapter SHALL fail the query with an error that names the node's `name` field and the function for an untranslated name, or the node's `arguments` field, the function, and the argument counts it takes for a wrong argument count
-* *AND* the adapter MUST NOT render the call, so no name or argument list it did not check reaches the Exasol or the scan SQL
+* *THEN* the adapter SHALL fail the query with an error that names the node's `name` field and the function for an untranslated name, the node's `toExtract` field and its value for an untranslated EXTRACT field, or the node's `arguments` field, the function, and the argument counts it takes for a wrong argument count
+* *AND* the adapter MUST NOT render the call, so no name, EXTRACT field, or argument list it did not check reaches the Exasol or the scan SQL
 * *AND* only `COUNT`, for `COUNT(*)`, and the clock functions `CURRENT_DATE`, `SYSDATE`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, and `SYSTIMESTAMP` SHALL take no arguments
-* *AND* this state SHALL be unreachable for a request Exasol sends, because Exasol sends only the functions the adapter advertises, with argument counts Exasol itself accepts
+* *AND* this state SHALL be unreachable for a request Exasol sends, because Exasol sends only the functions the adapter advertises, with argument counts and EXTRACT fields Exasol itself accepts
 
 ### Scenario: Aggregate function nodes render with the aggregate name spliced verbatim
 

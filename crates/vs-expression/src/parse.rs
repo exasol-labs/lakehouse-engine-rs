@@ -10,7 +10,9 @@ use crate::expr::{
     AggregateCall, CaseExpr, Column, CompareOp, Expr, JsonBehavior, JsonValueCall, Literal,
     ScalarCall,
 };
-use crate::scalar_functions::{Arguments, MANY, aggregate_arguments, scalar_function};
+use crate::scalar_functions::{
+    Arguments, ExtractField, MANY, aggregate_function, extract_field, scalar_function,
+};
 
 /// The node at `path` of the pushdown request, such as `filter` or `selectList[2]`.
 pub(crate) fn parse_expression(node: &Json, path: &str) -> Result<Expr, UdfError> {
@@ -245,7 +247,7 @@ impl<'a> RequestNode<'a> {
             "function_scalar" => self.scalar()?,
             "function_scalar_cast" => self.cast()?,
             "function_scalar_extract" => Expr::Extract {
-                field: self.text("toExtract")?.to_string(),
+                field: self.extract_field()?,
                 argument: self.single_argument()?,
             },
             "function_scalar_case" => self.case()?,
@@ -292,13 +294,23 @@ impl<'a> RequestNode<'a> {
         Ok(Expr::Scalar(ScalarCall::new(function, arguments)))
     }
 
+    fn extract_field(&self) -> Result<ExtractField, UdfError> {
+        let name = self.text("toExtract")?;
+        extract_field(name).ok_or_else(|| {
+            self.invalid(
+                "toExtract",
+                &format!("names the field {name}, which the adapter does not translate"),
+            )
+        })
+    }
+
     fn aggregate(&self) -> Result<Expr, UdfError> {
         let name = self.text("name")?;
-        let takes = aggregate_arguments(name)
+        let function = aggregate_function(name)
             .ok_or_else(|| self.untranslated("aggregate function", name))?;
         Ok(Expr::Aggregate(AggregateCall {
-            arguments: self.call_arguments(name, &takes)?,
-            name: name.to_uppercase(),
+            arguments: self.call_arguments(name, &function.arguments())?,
+            function,
             distinct: match self.get("distinct") {
                 None => false,
                 Some(Json::Bool(distinct)) => *distinct,
