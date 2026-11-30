@@ -544,8 +544,6 @@ impl TableWriteSession {
         }
     }
 
-    /// Iceberg Java's `CommitErrorHandler` reads 500, 502, 503, and 504 as a commit of unknown
-    /// state, and the REST spec marks 500, 502, and 504 so.
     fn classify(&self, answer: CatalogResponse) -> Sent {
         if (200..=299).contains(&answer.status) {
             return Sent::Applied(answer.body);
@@ -556,12 +554,7 @@ impl TableWriteSession {
             answer.status,
             self.session.quote(&answer)
         );
-        match answer.status {
-            409 => Sent::Conflict(cause),
-            429 => Sent::Busy(cause),
-            500 | 502 | 503 | 504 => Sent::NoAnswer(cause),
-            _ => Sent::Refused(cause),
-        }
+        failure(answer.status, cause)
     }
 
     /// A create or stage answer. The reason for an unreadable one quotes none of it, because it
@@ -810,3 +803,14 @@ fn exhausted_commit_error(table: &TableIdent, retries: &Retries, last: &Retryabl
 #[cfg(test)]
 #[path = "iceberg_write_tests.rs"]
 mod tests;
+
+/// What a non-2xx `status` says about the request. Iceberg Java's `CommitErrorHandler` reads 500,
+/// 502, 503, and 504 as a commit of unknown state, and the REST spec marks 500, 502, and 504 so.
+fn failure(status: u16, cause: String) -> Sent {
+    match status {
+        409 => Sent::Conflict(cause),
+        429 => Sent::Busy(cause),
+        500 | 502 | 503 | 504 => Sent::NoAnswer(cause),
+        _ => Sent::Refused(cause),
+    }
+}

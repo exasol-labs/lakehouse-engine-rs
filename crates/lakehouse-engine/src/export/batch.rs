@@ -240,7 +240,7 @@ fn mismatches(table: &TableColumns, source: &SourceColumns, names: &NameMatch) -
         ));
     }
     for (field, column) in bound_pairs(names) {
-        if Values::filling(table.schema.field(field), &source.columns[column]).is_none() {
+        if !Values::accepts(table.schema.field(field), &source.columns[column]) {
             found.push(type_mismatch(table, source, field, column));
         }
     }
@@ -311,12 +311,15 @@ impl ColumnBuilder {
 }
 
 impl Values {
+    /// Whether `field` takes `source` values; checks the pair without allocating a builder.
+    fn accepts(field: &Field, source: &ColumnInfo) -> bool {
+        matches!(exasol_type_from_column_info(source),
+            UdfColumnType::Known(source) if writable(field.data_type(), &source))
+    }
+
     /// The builder of `field` for `source` values, `None` for a refused pair.
     fn filling(field: &Field, source: &ColumnInfo) -> Option<Self> {
-        let UdfColumnType::Known(source) = exasol_type_from_column_info(source) else {
-            return None;
-        };
-        if !writable(field.data_type(), &source) {
+        if !Self::accepts(field, source) {
             return None;
         }
         Some(match field.data_type() {

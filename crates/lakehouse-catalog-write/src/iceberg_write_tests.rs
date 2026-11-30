@@ -586,23 +586,9 @@ fn a_stage_request_asks_for_staged_creation() {
     assert_eq!(sent["stage-create"], true);
 }
 
-#[tokio::test]
-async fn a_status_maps_to_what_it_says_about_the_request() {
-    let (uri, _) = catalog(PREFIX_CONFIG, |line| {
-        let status = line
-            .split("/s")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next());
-        (
-            status.map_or(404, |status| status.parse().unwrap()),
-            "{}".into(),
-        )
-    })
-    .await;
-    let writes = static_writes(&uri).await;
+#[test]
+fn a_failure_status_maps_to_what_it_says_about_the_request() {
     let cases = [
-        (200, "Applied"),
-        (204, "Applied"),
         (409, "Conflict"),
         (429, "Busy"),
         (500, "NoAnswer"),
@@ -617,14 +603,7 @@ async fn a_status_maps_to_what_it_says_about_the_request() {
     ];
 
     for (status, expected) in cases {
-        let sent = writes
-            .send(
-                &format!("s{status}"),
-                &serde_json::json!({}),
-                RepeatSafety::Unsafe,
-            )
-            .await;
-        let kind = match sent {
+        let kind = match failure(status, String::new()) {
             Sent::Applied(_) => "Applied",
             Sent::Conflict(_) => "Conflict",
             Sent::Busy(_) => "Busy",
