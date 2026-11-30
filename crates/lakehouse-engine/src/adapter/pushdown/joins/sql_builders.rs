@@ -54,7 +54,7 @@ pub(in super::super) fn render_join_plan(
     context: &PushdownContext<'_>,
 ) -> Result<Option<String>, UdfError> {
     let legs = join.legs();
-    let conditions = place_conditions(pushdown.filter(), &join.conditions, &legs, plan);
+    let conditions = place_conditions(pushdown.filter(), join.conditions(), &legs, plan);
     let placement = WherePlacement::of_plan(&conditions, plan, &legs, sides, context)?;
     if let Some(rendered) = render_in_shards(
         pushdown,
@@ -498,8 +498,7 @@ pub(in super::super) fn n_scan_emission(
 ) -> Result<Vec<Emitted>, UdfError> {
     let legs = join.legs();
     let above: Vec<&Expr> = join
-        .conditions
-        .iter()
+        .conditions()
         .chain(wrapper_reads(pushdown, placement))
         .collect();
     sides

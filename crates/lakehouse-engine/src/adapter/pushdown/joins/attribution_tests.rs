@@ -23,8 +23,12 @@ fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
     }
 }
 
+fn unpadded(leaves: &[JoinLeaf]) -> JoinLegs {
+    JoinLegs::from_leaves(leaves, &vec![false; leaves.len()])
+}
+
 fn two_table_legs() -> JoinLegs {
-    JoinLegs::from_leaves(&[leaf("CUSTOMER", Some("C")), leaf("ORDERS", Some("O"))])
+    unpadded(&[leaf("CUSTOMER", Some("C")), leaf("ORDERS", Some("O"))])
 }
 
 #[test]
@@ -40,7 +44,7 @@ fn exact_table_name_and_alias_pair_selects_its_own_leg() {
 
 #[test]
 fn absent_alias_is_a_distinct_leg_key() {
-    let legs = JoinLegs::from_leaves(&[leaf("FACT_ORDERS", None), leaf("FACT_ORDERS", Some("B"))]);
+    let legs = unpadded(&[leaf("FACT_ORDERS", None), leaf("FACT_ORDERS", Some("B"))]);
 
     let unaliased = legs.resolve(&table_col("FACT_ORDERS", "O_ORDERKEY"));
     let aliased = legs.resolve(&aliased_col("FACT_ORDERS", "B", "O_ORDERKEY"));
@@ -62,7 +66,7 @@ fn single_leg_table_name_resolves_without_consulting_an_alias() {
 
 #[test]
 fn alias_matching_is_verbatim_not_case_folded() {
-    let legs = JoinLegs::from_leaves(&[
+    let legs = unpadded(&[
         leaf("FACT_ORDERS", Some("myAlias")),
         leaf("FACT_ORDERS", Some("B")),
     ]);
@@ -125,7 +129,7 @@ fn qualify_reaches_columns_nested_in_arrays_and_function_nodes() {
 
 #[test]
 fn leg_alias_is_the_wrapper_subquery_alias_of_that_leg() {
-    let legs = JoinLegs::from_leaves(&[
+    let legs = unpadded(&[
         leaf("FACT_ORDERS", Some("A")),
         leaf("FACT_ORDERS", Some("B")),
         leaf("DIM_CUSTOMER", Some("C")),

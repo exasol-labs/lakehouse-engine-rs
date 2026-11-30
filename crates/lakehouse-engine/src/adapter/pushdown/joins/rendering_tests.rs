@@ -4,8 +4,9 @@ use super::super::plan::{JoinPlan, LegGroup};
 use super::super::planning::involved_table;
 use super::super::sql_builders::{build_pair_fan_out_sql, build_side_fan_out_sql};
 use super::super::tests::{
-    broadcast_projection, customer_orders_legs, customer_orders_sides, equi_condition,
-    join_request, legs_of, rendered_pair, resolved_side, self_join_legs, two_scan_tuning,
+    broadcast_projection, customer_orders_legs, customer_orders_legs_joined, customer_orders_sides,
+    equi_condition, join_request, legs_of, rendered_pair, resolved_side, self_join_legs,
+    two_scan_tuning,
 };
 use super::*;
 use crate::adapter::pushdown::support::RowProjection;
@@ -309,6 +310,41 @@ fn fan_out_filter_of_one_leg_attributes_conjuncts_to_owning_leg() {
     let legs = customer_orders_legs();
     assert_eq!(fan_out_filter(&ast(&filter), &legs, 0), Some(ast(&name)));
     assert_eq!(fan_out_filter(&ast(&filter), &legs, 1), Some(ast(&date)));
+}
+
+/// Pruning or pre-filtering a NULL-padded leg would turn its rejected rows into NULL-padded ones.
+#[test]
+fn fan_out_filter_of_a_null_padded_leg_is_none() {
+    let name = string_equal("CUSTOMER", "C_NAME", "ACME");
+    let date = compare(
+        "predicate_greater",
+        table_col("ORDERS", "O_ORDERDATE"),
+        date_lit("1995-01-01"),
+    );
+    let filter = ast(&and([name.clone(), date]));
+
+    let legs = customer_orders_legs_joined("left_outer");
+    assert_eq!(fan_out_filter(&filter, &legs, 0), Some(ast(&name)));
+    assert_eq!(fan_out_filter(&filter, &legs, 1), None);
+}
+
+/// A pair's scan filters before an outer join above it pads, so a conjunct over a padded leg is
+/// Exasol's.
+#[test]
+fn a_pair_leaves_a_conjunct_over_a_null_padded_leg_to_exasol() {
+    let date = ast(&compare(
+        "predicate_greater",
+        table_col("ORDERS", "O_ORDERDATE"),
+        date_lit("1995-01-01"),
+    ));
+    let plan = JoinPlan::broadcasting(2, &LegGroup::pair(0, 1));
+    let condition = ast(&equi_condition());
+    let legs = customer_orders_legs_joined("left_outer");
+
+    let placed = place_conditions(Some(&date), [&condition], &legs, &plan);
+
+    assert_eq!(placed.local, [None]);
+    assert_eq!(placed.residual, Some(date));
 }
 
 #[test]

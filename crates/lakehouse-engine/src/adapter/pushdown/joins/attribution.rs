@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use super::null_padding::null_padded_legs;
 use super::planning::{DetectedJoin, JoinLeaf};
 use crate::adapter::pushdown::request::{AdapterRequest, Clause, PushdownRequest};
 use crate::adapter::pushdown::support::InvolvedColumns;
@@ -15,6 +16,7 @@ struct LegKey {
     table_name: String,
     table_alias: Option<String>,
     leg: usize,
+    null_padded: bool,
 }
 
 /// The sole resolver of which join leg (one occurrence of a table in the FROM tree) a
@@ -34,14 +36,16 @@ pub(super) struct JoinLegs {
 impl JoinLegs {
     /// Private: [`DetectedJoin::legs`] is the only production constructor of a multi-leg
     /// binding, so legs cannot be bound to another request's leaves.
-    fn from_leaves(leaves: &[JoinLeaf]) -> Self {
+    fn from_leaves(leaves: &[JoinLeaf], null_padded: &[bool]) -> Self {
         let keys = leaves
             .iter()
+            .zip(null_padded)
             .enumerate()
-            .map(|(leg, leaf)| LegKey {
+            .map(|(leg, (leaf, &null_padded))| LegKey {
                 table_name: leaf.table_name.clone(),
                 table_alias: leaf.table_alias.clone(),
                 leg,
+                null_padded,
             })
             .collect();
         Self { keys }
@@ -56,10 +60,16 @@ impl JoinLegs {
                 table_name: table.name.clone(),
                 table_alias: None,
                 leg: 0,
+                null_padded: false,
             })
             .into_iter()
             .collect();
         Self { keys }
+    }
+
+    /// Whether an outer join can NULL-pad leg `leg`'s rows ([`super::null_padding`]).
+    pub(super) fn null_padded(&self, leg: usize) -> bool {
+        self.keys[leg].null_padded
     }
 
     pub(super) fn leg_alias(&self, leg: usize) -> String {
@@ -176,7 +186,10 @@ impl DetectedJoin {
     /// One leg per FROM-tree leaf in left-to-right order, so a self-join's occurrences stay
     /// distinct legs.
     pub(super) fn legs(&self) -> JoinLegs {
-        JoinLegs::from_leaves(&self.tables)
+        JoinLegs::from_leaves(
+            &self.tables,
+            &null_padded_legs(&self.nodes, self.tables.len()),
+        )
     }
 }
 

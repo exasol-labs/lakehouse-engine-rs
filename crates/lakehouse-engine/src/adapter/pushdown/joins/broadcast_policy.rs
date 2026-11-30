@@ -66,10 +66,16 @@ fn candidate_pairs(graph: &JoinGraph<'_>) -> BTreeSet<(usize, usize)> {
         .collect()
 }
 
-/// The smaller leg by bytes is the dimension. On a tie the first leg in FROM-tree order is, so
-/// the choice of the sharded leg is deterministic.
+/// A NULL-padded leg of a pair whose other leg is not is the dimension, so each shard holds every
+/// row a preserved row could match. Otherwise, for two unpadded legs, the smaller leg by bytes is. On a tie the first
+/// leg in FROM-tree order is, so the choice of the sharded leg is deterministic.
 fn pair_roles(graph: &JoinGraph<'_>, a: usize, b: usize) -> LegGroup {
-    match graph.bytes[a] <= graph.bytes[b] {
+    let a_is_dimension = match (graph.legs.null_padded(a), graph.legs.null_padded(b)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => graph.bytes[a] <= graph.bytes[b],
+    };
+    match a_is_dimension {
         true => LegGroup::pair(b, a),
         false => LegGroup::pair(a, b),
     }
@@ -81,7 +87,7 @@ fn has_own_filter(graph: &JoinGraph<'_>, leg: usize) -> bool {
     })
 }
 
-/// The dimension is within `JOIN_BROADCAST_MAX_BYTES`, and every column Exasol reads of it over
+/// The pair has an unpadded leg, the dimension is within `JOIN_BROADCAST_MAX_BYTES`, and every column Exasol reads of it over
 /// the pair is width-bounded when the pair emits up to one row per joined row and Exasol
 /// aggregates those rows, joins them with another leg, or filters them.
 fn eligible(graph: &JoinGraph<'_>, pair: &LegGroup) -> bool {
@@ -94,7 +100,10 @@ fn eligible(graph: &JoinGraph<'_>, pair: &LegGroup) -> bool {
         legs.into_iter().all(|leg| leg == dimension)
     });
     let aggregates = graph.aggregates && !shards_bound_rows;
-    graph.bytes[dimension] <= graph.max_bytes
+    // With both legs padded, no shard can decide alone that a row of either is unmatched.
+    let both_padded = graph.legs.null_padded(pair.sharded) && graph.legs.null_padded(dimension);
+    !both_padded
+        && graph.bytes[dimension] <= graph.max_bytes
         && (!exasol_runs_tail(plan.fan_outs().len(), aggregates, declined)
             || width_bounded(graph, dimension, &dimension_reads(graph, &plan, dimension)))
 }
