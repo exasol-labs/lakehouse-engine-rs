@@ -24,7 +24,7 @@ A query runs well when:
 This page lists the rules that follow from this. Each rule shows a form to use and a form to
 avoid. [Capabilities](capabilities.md) has the technical details. The rules describe the current
 release: when the engine learns to run more, a rule gets relaxed and this page is updated. Last
-verified against lakehouse-engine 0.61.0 on Exasol 2025.1.
+verified against lakehouse-engine 0.62.0 on Exasol 2025.1.
 
 ## Quick reference
 
@@ -33,7 +33,7 @@ verified against lakehouse-engine 0.61.0 on Exasol 2025.1.
 | `d >= DATE '2024-01-01' AND d < DATE '2025-01-01'` | `YEAR(d) = 2024` | A function around a column can't skip files. |
 | `d = DATE '2024-01-02'` | `d = '2024-01-02'` | Comparing a date with text runs in Exasol. |
 | `WHERE p.p_brand = 'Brand#23'` on the small table of a join | `WHERE p.p_brand REGEXP_LIKE 'Brand#23'` | The engine joins one pair itself and prefers a small table it can filter. It can't run `REGEXP_LIKE`. |
-| `SELECT p.p_partkey, ...` from the small table of a join | `SELECT p.p_comment, ...` | When Exasol works on the joined rows further, a text column of the small table rules the pair out, unless `col = 'x'` or `col IN ('x', 'y')` limits it. |
+| `SELECT p.p_partkey, ...` from the small table of a join | `SELECT p.p_comment, ...` | When Exasol works on the joined rows further, a text column of the small table rules the pair out, unless `col = 'x'` or `col IN ('x', 'y')` limits it. An aggregation grouped by small-table columns is an exception, see [Aggregate over a join](#aggregate-over-a-join). |
 | `FROM a JOIN b ON ... JOIN c ON ...` | `FROM a, c, b` where `c` doesn't join `a` | Exasol then sends each table to the engine on its own. |
 | Filters on the optional side of a `LEFT JOIN` in a `WITH` clause | The same filters in `ON` | A filter in `ON` on that side doesn't reach the engine. |
 | `JOIN` on a unique key | `IN (SELECT ...)`, `EXISTS` | The engine can't run these. |
@@ -156,9 +156,10 @@ every other table on its own. A pair of tables is a broadcast join when:
   128 MiB by default.
 - The smaller table passes the column rule below, when that rule applies.
 
-The column rule applies when Exasol works on the joined rows further: the query has an aggregate,
-`GROUP BY`, `HAVING`, or a third table, or a filter the engine can't run (see [Filters](#filters)).
-Then every column Exasol reads from the smaller table must be one of these:
+The column rule applies when Exasol works on the joined rows further: the query has a third table,
+a filter the engine can't run (see [Filters](#filters)), or an aggregation that can leave about one
+row per joined row (see [Aggregate over a join](#aggregate-over-a-join)). Then every column Exasol
+reads from the smaller table must be one of these:
 
 - a number, date, timestamp, or boolean
 - text that a filter limits to fixed values: `col = 'x'` or `col IN ('x', 'y')`
@@ -274,15 +275,32 @@ An aggregate that appears only in `ORDER BY`, as in
 keys, such as `GROUP BY qty * 2`, need a `CAST` to a fixed type. See
 [Aggregation](capabilities.md#aggregation).
 
-### Aggregate over a join with short columns
+### Aggregate over a join
 
-If the aggregation uses a text column of the smaller table, such as a name or a description, the
-join is not a broadcast join, because that text would be copied to every joined row. Group by a
-number column instead, or limit the text column to fixed values with a filter.
+Over a broadcast join of two tables the engine splits an aggregation the same way: every node
+joins and aggregates its own rows, and Exasol combines one row per group from each node. This
+needs aggregates the engine can split and only filters the engine can run. A query with a
+`COUNT(DISTINCT ...)` doesn't split over a join.
+
+A text column of the smaller table, such as a name or a description, stops the broadcast join
+when the aggregation would copy it to about every joined row. That happens in two cases:
+
+- Exasol aggregates the joined rows, because the engine can't split the aggregation.
+- The query groups by a column of the larger table, because there can be one group per joined row.
+
+Use an aggregate the engine can split and group only by columns of the smaller table, or limit the
+text column to fixed values with a filter.
+
+A filter with a function the engine doesn't support, such as `TO_CHAR`, keeps both the filter and
+the aggregation from the engine. The engine then returns rows, not groups, and a broadcast join
+repeats each column the query reads on every joined row, also long text. Write the filter with a
+supported function instead.
 
 | Use | Avoid |
 |---|---|
-| `SELECT c.country, SUM(o.amount) FROM orders o JOIN customers c ON ... WHERE c.country IN ('DE', 'FR') GROUP BY c.country` | `SELECT c.name, SUM(o.amount) FROM orders o JOIN customers c ON ... GROUP BY c.name` |
+| `SELECT c.name, SUM(o.amount) FROM orders o JOIN customers c ON ... GROUP BY c.name` | `SELECT c.name, COUNT(DISTINCT o.product) FROM orders o JOIN customers c ON ... GROUP BY c.name` |
+| `SELECT c.id, c.name, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.id, c.name` | `SELECT o.customer_id, c.name, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY o.customer_id, c.name` |
+| `... WHERE MONTH(o.order_date) = 3 GROUP BY c.name` | `... WHERE TO_CHAR(o.order_date, 'MM') = '03' GROUP BY c.name` |
 
 ## `ORDER BY ... LIMIT`
 
