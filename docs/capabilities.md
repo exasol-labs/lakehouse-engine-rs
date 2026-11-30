@@ -175,8 +175,9 @@ Exasol SQL combines these partial values into the final result.
 | Capability group | Capabilities | Example |
 |---|---|---|
 | Inner equi-join | `JOIN`, `JOIN_TYPE_INNER`, `JOIN_CONDITION_EQUI` | `FROM a JOIN b ON a.id = b.id` |
+| Left outer equi-join | `JOIN_TYPE_LEFT_OUTER` | `FROM a LEFT JOIN b ON a.id = b.id` |
 
-The adapter picks one pair of the joined tables that a join key connects, and broadcasts the pair's smaller table, by file size after pruning, into every shard of the larger one. DataFusion joins them there. A table joined to itself counts as two tables. In a join of three or more tables, every other table keeps its own scan, and Exasol joins the scans in an `INNER JOIN ... ON` chain. A join with no pair to broadcast scans every table separately.
+The adapter picks one pair of the joined tables that a join key connects, and broadcasts the pair's smaller table, by file size after pruning, into every shard of the larger one. DataFusion joins them there. A table joined to itself counts as two tables. In a join of three or more tables, every other table keeps its own scan, and Exasol joins the scans in an `INNER JOIN ... ON` chain. A join with no pair to broadcast scans every table separately. [Left outer joins](#left-outer-joins) differ in which table is broadcast and in how Exasol joins the scans.
 
 - A join key may be composite (`ON a.k1 = b.k1 AND a.k2 = b.k2`) or an expression over one side (`ON a.k = b.k + 1`).
 - Every other `ON` condition of an inner join acts as a `WHERE` condition: it prunes files and filters its table's scan.
@@ -195,13 +196,27 @@ A filter or select-list item that the scan cannot compute runs in Exasol SQL ove
 - Without aggregation, each shard sorts and limits its own rows.
 - An aggregation that splits over one table ([Aggregation](#aggregation)) splits over the join too. Each shard joins its rows and computes the partial aggregate, so it emits one row per group, and Exasol SQL merges them and applies `HAVING`, `ORDER BY`, and `LIMIT`. The column rule above does not apply when every `GROUP BY` key is a smaller-table column, or the query has no `GROUP BY`, because a shard then emits at most one row per smaller-table row. With a group key of the larger table the rule applies, because there can be one group per joined row. A select list with a `COUNT(DISTINCT ...)` does not split over a join.
 
+### Left outer joins
+
+`a LEFT JOIN b` keeps every row of `a`, the left table, and fills the columns of `b`, the right table, with NULL where no row of `b` matches. The rules above apply, with these differences:
+
+- The pair broadcasts the right table, whichever table is smaller. Only a shard that holds every row of the right table can tell that a left row has no match. So `fact LEFT JOIN dim` is broadcast when `dim` is at or below `JOIN_BROADCAST_MAX_BYTES`, and `dim LEFT JOIN fact` only when `fact` is. In the rules above, read "smaller table" as the right table.
+- The whole `ON` condition of a `LEFT JOIN` stays in the join. It prunes no files and filters no scan, because a row it rejects is still returned, with NULLs.
+- A `WHERE` condition on the right table prunes none of that table's files, because it must see the NULL-filled rows: `WHERE b.id IS NULL` returns the left rows without a match. In a broadcast pair the scan applies it after the join. Otherwise it runs in Exasol SQL. A `WHERE` condition on the left table prunes files and filters its scan as in an inner join.
+- The scan of the left table skips no row groups by join key, because the join returns every left row.
+- In a join of three or more tables that holds a `LEFT JOIN`, two tables are a pair only when one `JOIN` or `LEFT JOIN` joins exactly these two, such as `a` and `b` in `a LEFT JOIN b ON ... JOIN c ON ...` or `b` and `c` in `a JOIN (b LEFT JOIN c ON ...) ON ...`. Neither table may be in the right side of another `LEFT JOIN`.
+- Exasol joins the scans as the query wrote the joins, each with its own `INNER JOIN` or `LEFT OUTER JOIN` and its own `ON`, instead of in an `INNER JOIN ... ON` chain.
+- A right table without data files is not broadcast. The left table's rows are returned with NULLs.
+
+When a `WHERE` condition rejects the NULL-filled rows, such as `WHERE b.name = 'x'`, Exasol sends the join as an inner join, and the adapter plans it as one.
+
 ## Handled by Exasol
 
 The adapter does not advertise these capabilities, so Exasol evaluates them itself over the rows the scan returns. Results are correct, but a predicate that Exasol keeps prunes no files. A capability is unadvertised for one of three reasons: (a) it does not decompose into a partial/merge plan, (b) the scan lacks the session context it needs, or (c) DataFusion's result differs from Exasol's. Advertised capabilities that the adapter renders in Exasol SQL are described in the sections above.
 
 | Capability | Example | Where it runs |
 |---|---|---|
-| Outer, non-equi, and Cartesian joins (`JOIN_TYPE_LEFT_OUTER`, `JOIN_TYPE_RIGHT_OUTER`, `JOIN_TYPE_FULL_OUTER`, `JOIN_CONDITION_ALL`) | `FROM a LEFT JOIN b ON a.id = b.id` | Usable via multi-table VS: Exasol pushes down each table separately, then joins the result sets |
+| Right and full outer, non-equi, and Cartesian joins (`JOIN_TYPE_RIGHT_OUTER`, `JOIN_TYPE_FULL_OUTER`, `JOIN_CONDITION_ALL`) | `FROM a FULL OUTER JOIN b ON a.id = b.id` | Usable via multi-table VS: Exasol pushes down each table separately, then joins the result sets |
 | `REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT` | `WHERE name REGEXP_LIKE 'event-0[1-3]'` | Exasol evaluates them over the returned rows, because DataFusion's regex matching differs from Exasol's PCRE matching. The other `AND` conjuncts and the projection still push down, and an `OR` that contains one pushes no filter |
 | `MEDIAN`, `APPROXIMATE_COUNT_DISTINCT` | `SELECT k, MEDIAN(v) FROM t GROUP BY k` | Not decomposable into partial/merge. Exasol computes on the returned rows |
 | `LISTAGG` / `GROUP_CONCAT` | `LISTAGG(name)` | Exasol-side |

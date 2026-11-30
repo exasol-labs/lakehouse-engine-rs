@@ -1,14 +1,15 @@
 use super::super::super::RefusedColumn;
 use super::super::super::support::collect_all_column_names;
 use super::super::plan::{JoinPlan, LegGroup};
-use super::super::planning::involved_table;
+use super::super::planning::{DetectedJoin, involved_table};
 use super::super::sql_builders::{build_pair_fan_out_sql, build_side_fan_out_sql};
 use super::super::tests::{
     broadcast_projection, customer_orders_legs, customer_orders_legs_joined, customer_orders_sides,
-    equi_condition, join_request, legs_of, rendered_pair, resolved_side, self_join_legs,
-    two_scan_tuning,
+    equi_condition, inner_chain, join_request, left_deep, legs_of, orders_lineitem_condition,
+    rendered_pair, resolved_side, self_join_legs, three_table_join_request, two_scan_tuning,
 };
 use super::*;
+use crate::adapter::pushdown::request::JoinKind;
 use crate::adapter::pushdown::support::RowProjection;
 use crate::adapter::pushdown::test_support::*;
 use crate::adapter::pushdown::{ProjectedColumn, PushdownContext};
@@ -1117,7 +1118,7 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
         bool_lit(true),
     ]
     .map(|node| ast(&node));
-    let conditions = [customer_orders.clone(), orders_lineitem.clone()];
+    let conditions = inner_chain([customer_orders.clone(), orders_lineitem.clone()]);
 
     let pair = JoinPlan::broadcasting(3, &LegGroup::pair(2, 1));
     let placement = place_conditions(Some(&filter), &conditions, &legs, &pair);
@@ -1155,4 +1156,44 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
         n_scan.residual,
         Some(Expr::And(vec![in_pair, across, true_literal]))
     );
+}
+
+/// `(CUSTOMER LEFT JOIN ORDERS) JOIN LINEITEM`. Beside the outer join no condition splits or
+/// moves: the pair's scan runs its node's whole `ON`, and a conjunct over the padded leg runs
+/// after that join, in the pair's filter or in Exasol's WHERE.
+#[test]
+fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
+    let customer_orders = ast(&and([
+        equi_condition(),
+        string_equal("CUSTOMER", "C_NAME", "ACME"),
+    ]));
+    let orders_lineitem = ast(&orders_lineitem_condition());
+    let orders_unmatched = ast(&is_null(table_col("ORDERS", "O_CUSTKEY")));
+    let nodes = left_deep([
+        (JoinKind::LeftOuter, customer_orders.clone()),
+        (JoinKind::Inner, orders_lineitem.clone()),
+    ]);
+    let legs = DetectedJoin {
+        tables: detected_join(&three_table_join_request()).tables,
+        nodes: nodes.clone(),
+    }
+    .legs();
+    let filter = Some(&orders_unmatched);
+
+    let pair = JoinPlan::broadcasting(3, &LegGroup::left_outer_pair(0, 1));
+    let broadcast = place_conditions(filter, &nodes, &legs, &pair);
+    assert_eq!(broadcast.layout, JoinLayout::Tree);
+    assert_eq!(broadcast.pair_keys, Some(customer_orders.clone()));
+    assert_eq!(broadcast.on, [vec![], vec![orders_lineitem.clone()]]);
+    assert_eq!(broadcast.local, [Some(orders_unmatched.clone()), None]);
+    assert_eq!(broadcast.residual, None);
+
+    let n_scan = place_conditions(filter, &nodes, &legs, &JoinPlan::n_scan(3));
+    assert_eq!(n_scan.pair_keys, None);
+    assert_eq!(
+        n_scan.on,
+        [vec![], vec![customer_orders], vec![orders_lineitem]]
+    );
+    assert_eq!(n_scan.local, [None, None, None]);
+    assert_eq!(n_scan.residual, Some(orders_unmatched));
 }

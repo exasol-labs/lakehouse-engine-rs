@@ -637,6 +637,13 @@ pub(crate) fn inner_join(left: Json, right: Json, condition: Json) -> Json {
     })
 }
 
+/// [`inner_join`] as a left outer join: `left` is preserved and `right` is NULL-padded.
+pub(crate) fn left_outer_join(left: Json, right: Json, condition: Json) -> Json {
+    let mut join = inner_join(left, right, condition);
+    join["join_type"] = "left_outer".into();
+    join
+}
+
 pub(crate) fn customer_orders_join() -> Json {
     inner_join(
         table_ref("CUSTOMER"),

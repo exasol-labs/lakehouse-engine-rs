@@ -3,11 +3,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use vs_expression::{CompareOp, Expr};
 
-use super::super::request::OutputContract;
+use super::super::request::{JoinKind, OutputContract};
 use super::super::support::ColumnTypes;
 use super::attribution::JoinLegs;
 use super::condition_filters::join_key_legs;
+use super::null_padding::{has_outer_join, pads};
 use super::plan::{JoinPlan, LegGroup, exasol_runs_tail};
+use super::planning::JoinNode;
 use super::rendering::{fan_out_holds, leg_columns_named_in, place_conditions};
 
 /// One top-level conjunct of the WHERE, and whether the scan renders it.
@@ -24,8 +26,8 @@ pub(super) struct JoinGraph<'a> {
     pub bytes: &'a [u64],
     /// Per leg, its declared columns.
     pub columns: &'a [&'a ColumnTypes],
-    /// Every join condition, its filters already moved to WHERE.
-    pub conditions: &'a [Expr],
+    /// Every join node, the filters of its condition already moved to WHERE where they may.
+    pub nodes: &'a [JoinNode],
     pub conjuncts: &'a [WhereConjunct<'a>],
     /// The select list, `GROUP BY`, `HAVING`, and `ORDER BY`.
     pub above: &'a [&'a Expr],
@@ -42,7 +44,7 @@ pub(super) struct JoinGraph<'a> {
 pub(super) fn group_legs(graph: &JoinGraph<'_>) -> Vec<LegGroup> {
     let mut ranked: Vec<LegGroup> = candidate_pairs(graph)
         .into_iter()
-        .map(|(a, b)| pair_roles(graph, a, b))
+        .filter_map(|(a, b)| pair_roles(graph, a, b))
         .filter(|pair| eligible(graph, pair))
         .collect();
     ranked.sort_by_key(|pair| {
@@ -59,19 +61,49 @@ pub(super) fn group_legs(graph: &JoinGraph<'_>) -> Vec<LegGroup> {
 
 fn candidate_pairs(graph: &JoinGraph<'_>) -> BTreeSet<(usize, usize)> {
     graph
-        .conditions
+        .nodes
         .iter()
-        .flat_map(Expr::conjuncts)
+        .flat_map(|node| node.condition.conjuncts())
         .filter_map(|conjunct| join_key_legs(conjunct, graph.legs))
         .collect()
 }
 
 /// The smaller leg by bytes is the dimension. On a tie the first leg in FROM-tree order is, so
 /// the choice of the sharded leg is deterministic.
-fn pair_roles(graph: &JoinGraph<'_>, a: usize, b: usize) -> LegGroup {
-    match graph.bytes[a] <= graph.bytes[b] {
+///
+/// Beside an outer join the tree keeps its shape, so only the node that joins exactly `a` and `b`
+/// is a pair, and only when its condition reads no other leg and no other node NULL-pads `a` or
+/// `b`: the pair's scan filters after its own join and before every other. A left outer node
+/// broadcasts the leg it pads, whatever the sizes, because only a shard that holds every row of
+/// that leg can tell that a row of the other has no match.
+fn pair_roles(graph: &JoinGraph<'_>, a: usize, b: usize) -> Option<LegGroup> {
+    let by_size = match graph.bytes[a] <= graph.bytes[b] {
         true => LegGroup::pair(b, a),
         false => LegGroup::pair(a, b),
+    };
+    if !has_outer_join(graph.nodes) {
+        return Some(by_size);
+    }
+    let own = graph
+        .nodes
+        .iter()
+        .find(|node| node.left == (a..a + 1) && node.right == (b..b + 1))?;
+    let reads_only_the_pair = graph
+        .legs
+        .legs_referenced(&own.condition)
+        .iter()
+        .all(|&leg| leg == a || leg == b);
+    let padded_elsewhere = graph
+        .nodes
+        .iter()
+        .any(|node| node != own && (pads(node, a) || pads(node, b)));
+    if !reads_only_the_pair || padded_elsewhere {
+        return None;
+    }
+    match own.kind {
+        JoinKind::Inner => Some(by_size),
+        JoinKind::LeftOuter => Some(LegGroup::left_outer_pair(a, b)),
+        JoinKind::RightOuter | JoinKind::FullOuter => None,
     }
 }
 
@@ -106,7 +138,7 @@ fn dimension_reads(graph: &JoinGraph<'_>, plan: &JoinPlan, dimension: usize) -> 
         return graph.columns[dimension].narrowed(|_| true);
     }
     let filter = Expr::conjoin(graph.conjuncts.iter().map(|c| c.tree.clone()).collect());
-    let placed = place_conditions(filter.as_ref(), graph.conditions, graph.legs, plan);
+    let placed = place_conditions(filter.as_ref(), graph.nodes, graph.legs, plan);
     let declined = graph
         .conjuncts
         .iter()

@@ -8,8 +8,9 @@ use super::super::request::{Clause, OutputContract, PushdownRequest};
 use super::super::support::{ColumnTypes, Emitted, ScanTranslator, quote_ident};
 use super::attribution::JoinLegs;
 use super::condition_filters::join_key_legs;
+use super::null_padding::has_outer_join;
 use super::plan::{JoinPlan, LegGroup};
-use super::planning::ResolvedJoinSide;
+use super::planning::{JoinNode, ResolvedJoinSide};
 
 /// Types a raw request column by the leg it belongs to, so a name two legs share takes its own
 /// leg's type.
@@ -147,13 +148,24 @@ pub(super) fn fan_out_holds(legs: &JoinLegs, fan_out: &LegGroup, conjunct: &Expr
     }
 }
 
+/// How Exasol joins a plan's fan-outs, which decides what [`ConditionPlacement::on`] indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JoinLayout {
+    /// An all-inner join: a left-to-right chain, `on` per chain position.
+    Chain,
+    /// A tree with an outer join: the request's tree, `on` per fan-out the conditions of the
+    /// node whose right side starts with it.
+    Tree,
+}
+
 /// Where each join condition and WHERE conjunct of a join runs under a plan, before the scan
 /// screen. Every WHERE conjunct lies in exactly one fan-out's local filter or in the residual.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ConditionPlacement {
+    pub layout: JoinLayout,
     /// The broadcast pair's join keys, which its join block runs. `None` without a pair.
     pub pair_keys: Option<Expr>,
-    /// Per chain position, the join conditions its `ON` runs.
+    /// Per fan-out, the conditions of the `ON` that joins it ([`JoinLayout`]).
     pub on: Vec<Vec<Expr>>,
     /// Per fan-out, the WHERE conjuncts whose legs all lie in it.
     pub local: Vec<Option<Expr>>,
@@ -161,14 +173,68 @@ pub(super) struct ConditionPlacement {
     pub residual: Option<Expr>,
 }
 
-/// A condition that holds a pair key and something else splits, and the rest keeps its own join
-/// point. Every other condition stays whole, so the N-scan renders each as written.
+/// In an all-inner join a condition that holds a pair key and something else splits, and the
+/// rest keeps its own join point. Every other condition stays whole, so the N-scan renders each
+/// as written. Beside an outer join every condition stays whole on its node
+/// ([`tree_conditions`]).
 pub(super) fn place_conditions(
     filter: Option<&Expr>,
-    conditions: &[Expr],
+    nodes: &[JoinNode],
     legs: &JoinLegs,
     plan: &JoinPlan,
 ) -> ConditionPlacement {
+    let layout = match has_outer_join(nodes) {
+        true => JoinLayout::Tree,
+        false => JoinLayout::Chain,
+    };
+    let (pair_keys, on, unattached) = match layout {
+        JoinLayout::Tree => tree_conditions(nodes, plan),
+        JoinLayout::Chain => chain_conditions(nodes, legs, plan),
+    };
+
+    let local = plan
+        .fan_outs()
+        .iter()
+        .map(|fan_out| {
+            filter.and_then(|f| partition_conjuncts(f, |c| fan_out_holds(legs, fan_out, c)))
+        })
+        .collect();
+    let structural = filter.and_then(|f| {
+        partition_conjuncts(f, |c| {
+            !plan
+                .fan_outs()
+                .iter()
+                .any(|fan_out| fan_out_holds(legs, fan_out, c))
+        })
+    });
+    ConditionPlacement {
+        layout,
+        pair_keys: Expr::conjoin(pair_keys),
+        on,
+        local,
+        residual: conjoin_filters(structural, Expr::conjoin(unattached)),
+    }
+}
+
+/// The pair's keys, the conditions per fan-out, and the conditions no join point runs.
+type PlacedConditions = (Vec<Expr>, Vec<Vec<Expr>>, Vec<Expr>);
+
+/// Each node's condition whole: the pair's scan runs the condition of the node the pair spans,
+/// and Exasol runs every other where its node joins.
+fn tree_conditions(nodes: &[JoinNode], plan: &JoinPlan) -> PlacedConditions {
+    let mut pair_keys = Vec::new();
+    let mut on = vec![Vec::new(); plan.fan_outs().len()];
+    for node in nodes {
+        let position = plan.position(node.right.start);
+        match plan.position(node.left.start) == position {
+            true => pair_keys.push(node.condition.clone()),
+            false => on[position].push(node.condition.clone()),
+        }
+    }
+    (pair_keys, on, Vec::new())
+}
+
+fn chain_conditions(nodes: &[JoinNode], legs: &JoinLegs, plan: &JoinPlan) -> PlacedConditions {
     let pair = plan.fan_outs().iter().find(|fan_out| !fan_out.is_plain());
     let is_pair_key = |conjunct: &Expr| {
         pair.is_some_and(|pair| {
@@ -177,7 +243,7 @@ pub(super) fn place_conditions(
     };
     let mut pair_keys = Vec::new();
     let mut chained = Vec::new();
-    for condition in conditions {
+    for condition in nodes.iter().map(|node| &node.condition) {
         let (keys, rest): (Vec<&Expr>, Vec<&Expr>) = condition
             .conjuncts()
             .into_iter()
@@ -207,28 +273,7 @@ pub(super) fn place_conditions(
             _ => on[position].push(condition),
         }
     }
-
-    let local = plan
-        .fan_outs()
-        .iter()
-        .map(|fan_out| {
-            filter.and_then(|f| partition_conjuncts(f, |c| fan_out_holds(legs, fan_out, c)))
-        })
-        .collect();
-    let structural = filter.and_then(|f| {
-        partition_conjuncts(f, |c| {
-            !plan
-                .fan_outs()
-                .iter()
-                .any(|fan_out| fan_out_holds(legs, fan_out, c))
-        })
-    });
-    ConditionPlacement {
-        pair_keys: Expr::conjoin(pair_keys),
-        on,
-        local,
-        residual: conjoin_filters(structural, Expr::conjoin(unattached)),
-    }
+    (pair_keys, on, unattached)
 }
 
 /// Returns `(leg_filter_sql, declined)` through [`ScanTranslator::screen_conjuncts`] against the

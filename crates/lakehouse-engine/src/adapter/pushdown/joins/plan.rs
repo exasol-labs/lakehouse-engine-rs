@@ -1,3 +1,5 @@
+use crate::scan::spec::JoinType;
+
 use super::super::request::{OutputContract, PushdownRequest};
 use super::super::support::column_ref;
 use super::super::topn::ParsedSortKey;
@@ -10,6 +12,8 @@ use super::planning::{JoinWindowPlan, classify_join_window};
 pub(in super::super) struct LegGroup {
     pub sharded: usize,
     pub broadcast: Vec<usize>,
+    /// How the scan joins the broadcast legs to the sharded one.
+    pub join_type: JoinType,
 }
 
 impl LegGroup {
@@ -17,13 +21,23 @@ impl LegGroup {
         Self {
             sharded: leg,
             broadcast: Vec::new(),
+            join_type: JoinType::Inner,
         }
     }
 
     pub(in super::super) fn pair(fact: usize, dimension: usize) -> Self {
         Self {
-            sharded: fact,
             broadcast: vec![dimension],
+            ..Self::plain(fact)
+        }
+    }
+
+    /// The pair of `fact LEFT OUTER JOIN dimension`: a fact row without a match stays, its
+    /// dimension columns NULL. Every shard holds the whole dimension, so it decides that alone.
+    pub(in super::super) fn left_outer_pair(fact: usize, dimension: usize) -> Self {
+        Self {
+            join_type: JoinType::LeftOuter,
+            ..Self::pair(fact, dimension)
         }
     }
 
@@ -45,8 +59,8 @@ impl LegGroup {
     }
 }
 
-/// Every leg in exactly one fan-out. The fan-outs are in Exasol's join-chain order, each at the
-/// position of its lowest leg, so a condition comes into scope no later than in the N-scan.
+/// Every leg in exactly one fan-out. The fan-outs are in FROM-tree order, each at the position of
+/// its lowest leg, so a condition comes into scope no later than in the N-scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) struct JoinPlan {
     fan_outs: Vec<LegGroup>,

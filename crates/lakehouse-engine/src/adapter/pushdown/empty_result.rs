@@ -45,7 +45,8 @@ fn empty_select_list_typed_sql(select_types: &[ExasolType]) -> String {
     format!("SELECT {} FROM DUAL WHERE 1=0", items.join(", "))
 }
 
-fn empty_pushdown_sql(projection: &[ProjectedColumn]) -> String {
+/// The relation of no rows that carries `projection`'s column names and types.
+pub(super) fn empty_pushdown_sql(projection: &[ProjectedColumn]) -> String {
     let items: Vec<String> = projection
         .iter()
         .enumerate()

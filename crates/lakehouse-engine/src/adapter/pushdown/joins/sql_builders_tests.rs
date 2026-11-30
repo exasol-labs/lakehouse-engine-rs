@@ -4,8 +4,9 @@ use super::super::rendering::LegNaming;
 use super::super::tests::{
     broadcast_projection, built_join, customer_orders_request, customer_orders_request_declaring,
     customer_orders_request_over, customer_orders_sides, equi_condition, join_request,
-    legs_from_leaves, nq3_join_request, rendered_pair, request_legs, resolved_side,
-    self_join_request, three_table_join_request, two_scan_tuning,
+    legs_from_leaves, nq3_join_request, orders_lineitem_condition, rendered_pair, request_legs,
+    resolved_side, self_join_request, three_table_join_request, three_table_request_over,
+    two_scan_tuning,
 };
 use super::*;
 use crate::adapter::pushdown::test_support::*;
@@ -2785,4 +2786,185 @@ fn aggregating_broadcast_keeps_a_column_free_aggregation_over_a_text_keyed_leadi
         .expect("CUSTOMER, the dimension and first leg, lends only its join key");
 
     assert_eq!(emits_clause(&sql), r#""LHS_T0_CODE" VARCHAR(100)"#, "{sql}");
+}
+
+/// `CUSTOMER LEFT JOIN ORDERS ON <keys> AND <an ORDERS filter> WHERE <ORDERS is unmatched>`.
+fn customer_left_join_orders_request() -> Json {
+    let on = and([
+        equi_condition(),
+        compare(
+            "predicate_greater",
+            table_col("ORDERS", "O_CUSTKEY"),
+            num_lit(5),
+        ),
+    ]);
+    let mut request = join_request(serde_json::json!({"join_type": "left_outer"}), on);
+    request["pushdownRequest"]["filter"] = is_null(table_col("ORDERS", "O_CUSTKEY"));
+    request
+}
+
+const ORDERS_UNMATCHED: &str = r#""O_CUSTKEY" IS NULL"#;
+
+#[test]
+fn a_left_outer_join_on_the_n_scan_keeps_its_on_whole_and_filters_the_padded_leg_in_exasol() {
+    let sql = n_scan_sql(&customer_left_join_orders_request()).expect("the N-scan renders");
+
+    assert!(
+        sql.contains(r#"AS "LHS_T0" LEFT OUTER JOIN (SELECT SCAN("#) && !sql.contains("INNER JOIN"),
+        "{sql}"
+    );
+    let (join, exasol_where) = sql.split_once(" WHERE ").expect("an Exasol WHERE");
+    assert!(
+        join.contains(r#"("LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY")"#)
+            && join.contains(r#""LHS_T1"."O_CUSTKEY" > 5"#),
+        "the ON keeps its filter: {join}"
+    );
+    assert!(
+        !join.contains(r#""filter""#),
+        "no scan filters before the outer join pads: {join}"
+    );
+    assert!(exasol_where.contains(ORDERS_UNMATCHED), "{exasol_where}");
+}
+
+#[test]
+fn a_left_outer_join_broadcasts_the_padded_leg_and_filters_after_its_join() {
+    let sql = broadcast_plan(&customer_left_join_orders_request(), 100, 10)
+        .expect("the padded leg is broadcast though it is the smaller one's partner");
+
+    let common = broadcast_common_blob(&sql);
+    let join = &common["join"];
+    assert_eq!(join["join_type"], "left_outer");
+    assert_eq!(join["fact_alias"], "LHS_T0");
+    assert_eq!(join["dimension_alias"], "LHS_T1");
+    let condition = join["condition"].as_str().expect("a rendered condition");
+    assert!(
+        condition.contains(r#""LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY""#)
+            && condition.contains(r#""LHS_T1"."O_CUSTKEY" > 5"#),
+        "the pair's scan runs the whole ON: {condition}"
+    );
+    let filter = common["filter"].as_str().expect("a scan filter");
+    assert!(filter.contains(ORDERS_UNMATCHED), "{filter}");
+    assert!(!sql.contains(" WHERE "), "{sql}");
+}
+
+/// `CUSTOMER JOIN (ORDERS LEFT JOIN LINEITEM)`, one file per leg.
+fn nested_left_join_sql(context: &PushdownContext<'_>) -> String {
+    let request = three_table_request_over(inner_join(
+        table_ref("CUSTOMER"),
+        left_outer_join(
+            table_ref("ORDERS"),
+            table_ref("LINEITEM"),
+            orders_lineitem_condition(),
+        ),
+        equi_condition(),
+    ));
+    let sides = request_typed(
+        &request,
+        &[
+            resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 10)]),
+            resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 100)]),
+            resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 1000)]),
+        ],
+    );
+    render_resolved_join(
+        &parsed_pushdown(&request),
+        &detected_join(&request),
+        &sides,
+        context,
+    )
+    .expect("a nested join plans without error")
+}
+
+#[test]
+fn a_join_tree_with_an_outer_join_renders_nested_with_each_nodes_own_on() {
+    let no_broadcast = PushdownContext {
+        tuning: Tuning {
+            join_broadcast_max_bytes: 1,
+            ..two_scan_tuning().tuning
+        },
+        ..two_scan_tuning()
+    };
+    let sql = nested_left_join_sql(&no_broadcast);
+
+    assert!(
+        sql.contains(r#"AS "LHS_T0" INNER JOIN ((SELECT SCAN("#),
+        "the right side is a join, so it is parenthesized: {sql}"
+    );
+    assert!(
+        sql.contains(r#"AS "LHS_T1" LEFT OUTER JOIN (SELECT SCAN("#),
+        "{sql}"
+    );
+    assert!(
+        sql.ends_with(
+            r#"AS "LHS_T2" ON (("LHS_T1"."O_ORDERKEY" = "LHS_T2"."L_ORDERKEY"))) ON (("LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY"))"#
+        ),
+        "{sql}"
+    );
+}
+
+#[test]
+fn a_broadcast_outer_pair_is_one_relation_of_the_join_tree() {
+    let sql = nested_left_join_sql(&two_scan_tuning());
+
+    assert!(
+        sql.contains(
+            r#""join_type":"left_outer","fact_alias":"LHS_T1","dimension_alias":"LHS_T2""#
+        ),
+        "{sql}"
+    );
+    assert!(
+        sql.ends_with(r#"AS "LHS_T1" ON (("LHS_T0"."C_CUSTKEY" = "LHS_T1"."LHS_T1_O_CUSTKEY"))"#)
+            && sql.contains(r#"AS "LHS_T0" INNER JOIN (SELECT SCAN("#),
+        "the pair joins CUSTOMER as one relation: {sql}"
+    );
+}
+
+/// No well-formed request reaches here: Exasol pushes only the join types the adapter advertises.
+#[test]
+fn a_right_or_full_outer_node_renders_with_its_own_join_type() {
+    for (join_type, keyword) in [
+        ("right_outer", "RIGHT OUTER JOIN"),
+        ("full_outer", "FULL OUTER JOIN"),
+    ] {
+        let request = join_request(
+            serde_json::json!({"join_type": join_type}),
+            equi_condition(),
+        );
+        let sql = n_scan_sql(&request).expect("the N-scan renders");
+
+        assert!(
+            sql.contains(&format!(r#"AS "LHS_T0" {keyword} (SELECT SCAN("#)),
+            "{join_type}: {sql}"
+        );
+    }
+}
+
+#[test]
+fn a_fileless_padded_leg_is_the_empty_relation_and_is_never_broadcast() {
+    let request = join_request(
+        serde_json::json!({"join_type": "left_outer"}),
+        equi_condition(),
+    );
+    let sides = request_typed(
+        &request,
+        &[
+            resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 100)]),
+            resolved_side("ORDERS", Vec::new()),
+        ],
+    );
+    let sql = render_resolved_join(
+        &parsed_pushdown(&request),
+        &detected_join(&request),
+        &sides,
+        &two_scan_tuning(),
+    )
+    .expect("an empty padded leg plans without error");
+
+    assert!(!sql.contains(r#""join":{"#), "{sql}");
+    assert!(
+        sql.contains(
+            r#"LEFT OUTER JOIN (SELECT CAST(NULL AS DECIMAL(20,0)) AS "O_CUSTKEY", CAST(NULL AS DATE) AS "O_ORDERDATE" FROM DUAL WHERE 1=0) AS "LHS_T1" ON "#
+        ),
+        "{sql}"
+    );
 }

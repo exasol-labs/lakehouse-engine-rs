@@ -34,7 +34,8 @@ release: when the engine learns to run more, a rule gets relaxed and this page i
 | `WHERE p.p_brand = 'Brand#23'` on the small table of a join | `WHERE p.p_brand REGEXP_LIKE 'Brand#23'` | The engine joins one pair itself and prefers a small table it can filter. It can't run `REGEXP_LIKE`. |
 | `SELECT p.p_partkey, ...` from the small table of a join | `SELECT p.p_comment, ...` | When Exasol works on the joined rows further, a text column of the small table rules the pair out, unless `col = 'x'` or `col IN ('x', 'y')` limits it. An aggregation grouped by small-table columns is an exception, see [Aggregate over a join](#aggregate-over-a-join). |
 | `FROM a JOIN b ON ... JOIN c ON ...` | `FROM a, c, b` where `c` doesn't join `a` | Exasol then sends each table to the engine on its own. |
-| Filters on the optional side of a `LEFT JOIN` in a `WITH` clause | The same filters in `ON` | A filter in `ON` on that side doesn't reach the engine. |
+| `FROM big LEFT JOIN small ON ...` | `FROM small RIGHT JOIN big ON ...` | The engine joins a `LEFT JOIN` itself when its right table is small. Exasol sends a `RIGHT JOIN` one table at a time. |
+| Filters on the right table of a `LEFT JOIN` in a `WITH` clause, when that table is too large for a broadcast join | The same filters in `ON` or `WHERE` | A filter in `ON` or `WHERE` on that table skips none of its files. |
 | `JOIN` on a unique key | `IN (SELECT ...)`, `EXISTS` | The engine can't run these. |
 | Filters on the lakehouse table's columns | Filters only on the Exasol table it joins | Exasol keeps the whole lakehouse table in memory before the join. |
 | `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` | `MEDIAN`, `LISTAGG`, `APPROXIMATE_COUNT_DISTINCT` | The engine runs the first ones; the others send every row to Exasol. |
@@ -148,7 +149,7 @@ tables to every node, joins it there with the larger one, and skips parts of the
 can't match. In a join of three or more tables, one pair is a broadcast join and the engine reads
 every other table on its own. A pair of tables is a broadcast join when:
 
-- They are inner-joined (`JOIN`). A table joined with itself counts too.
+- They are joined by `JOIN` or `LEFT JOIN`. A table joined with itself counts too.
 - They join on columns, or on calculations the engine can run: `a.k = b.k`,
   `a.k1 = b.k1 AND a.k2 = b.k2`, `a.k = b.k + 1`.
 - The smaller table's files are at most `JOIN_BROADCAST_MAX_BYTES` ([Tuning](tuning.md)),
@@ -167,8 +168,26 @@ A filter in `ON` works like one in `WHERE`: it skips files, also when it compare
 (`a.x > b.y`). A filter the engine can't run, such as `d LIKE '2024%'` on a date, runs in Exasol
 after the join, and the join stays a broadcast join.
 
-Other inner joins go to the engine as one request, but the engine reads each table on its own and
-Exasol joins them. Outer joins, `IN`, and `EXISTS` go to the engine one table at a time.
+Other inner and left joins go to the engine as one request, but the engine reads each table on its
+own and Exasol joins them. `RIGHT JOIN`, `FULL OUTER JOIN`, `IN`, and `EXISTS` go to the engine one
+table at a time.
+
+### Put the small table on the right of a LEFT JOIN
+
+A `LEFT JOIN` returns every row of its left table, so the engine can only copy its right table to
+every node. `big LEFT JOIN small` is a broadcast join. `small LEFT JOIN big` is one only when the
+big table is within `JOIN_BROADCAST_MAX_BYTES`. The engine also reads the whole left table: it can't
+skip the parts that have no match.
+
+A filter on the right table, in `ON` or in `WHERE`, skips none of that table's files, because
+`WHERE small.id IS NULL` must still find the rows without a match. A filter on the left table in
+`WHERE` skips files as usual. In a join of three or more tables with a `LEFT JOIN`, the engine joins
+a pair itself only when the query joins exactly these two tables to each other first, as `a` and
+`b` in `a LEFT JOIN b ON ... JOIN c ON ...`.
+
+| Use | Avoid |
+|---|---|
+| `FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id` | `FROM customers c RIGHT JOIN orders o ON o.customer_id = c.customer_id` |
 
 ### Join on plain columns
 

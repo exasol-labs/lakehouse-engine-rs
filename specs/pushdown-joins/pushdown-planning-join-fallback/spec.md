@@ -1,13 +1,13 @@
 # Feature: Pushdown Planning, Unified Unaccelerated Join Fallback
 
-A join with no eligible broadcast pair scans each involved table through its own sharded fan-out subquery (a nested `LAKEHOUSE_DISTRIBUTE_FILES` distributor over an ungrouped `LAKEHOUSE_SCAN` SCALAR EMIT UDF) and rebuilds the join in Exasol's core engine as a left-to-right `INNER JOIN ... ON` chain, with leg-local `WHERE` conjuncts pushed into each leg. A join with a broadcast pair (`pushdown-joins/pushdown-planning-join`) replaces the pair's two fan-outs with one and renders its other legs, its Exasol join chain, and its Exasol `WHERE` the same way.
+A join with no eligible broadcast pair scans each involved table through its own sharded fan-out subquery (a nested `LAKEHOUSE_DISTRIBUTE_FILES` distributor over an ungrouped `LAKEHOUSE_SCAN` SCALAR EMIT UDF) and rebuilds the join in Exasol's core engine, as a left-to-right `INNER JOIN ... ON` chain for an all-inner join tree and node by node once the tree holds an outer join, with leg-local `WHERE` conjuncts pushed into each leg. A join with a broadcast pair (`pushdown-joins/pushdown-planning-join`) replaces the pair's two fan-outs with one and renders its other legs, its Exasol join chain, and its Exasol `WHERE` the same way.
 
 ## Background
 
 * The N-scan is the join plan in which no leg is broadcast. It serves all N >= 2 legs, and a join with a broadcast pair differs from it only in the pair's fan-out.
 * A leg is one occurrence of a table in the FROM tree, and column-to-leg attribution is owned by `pushdown-joins/pushdown-planning-join-fallback-self-join`. Legs are numbered in the FROM tree's left-to-right traversal order, and subquery aliases follow that order.
-* The adapter advertises `JOIN`, `JOIN_TYPE_INNER`, and `JOIN_CONDITION_EQUI` with no per-query opt-out, and Exasol never re-plans on an adapter error. Every advertised join shape must therefore render by broadcast or by this fallback. Exasol pushes only those inner equi-joins, and the Exasol dialect renders every condition and clause Exasol sends, so the fallback has no join shape to refuse.
-* The wrapper has four entry points: an inner equi-join of N >= 2 legs, a grouped request that did not decompose into the partial/merge shape, a single-group request with more than one `COUNT(DISTINCT)` or a distinct mixed with an ordinary aggregate (`pushdown-aggregates/pushdown-planning-count-distinct`), and a row scan whose derived projection was widened. All four render `ORDER BY`, `LIMIT`, and `OFFSET` alike.
+* The adapter advertises `JOIN`, `JOIN_TYPE_INNER`, `JOIN_TYPE_LEFT_OUTER`, and `JOIN_CONDITION_EQUI` with no per-query opt-out, and Exasol never re-plans on an adapter error. Every advertised join shape must therefore render by broadcast or by this fallback. Exasol pushes only those inner and left outer equi-joins, and the Exasol dialect renders every condition and clause Exasol sends, so the fallback has no join shape to refuse.
+* The wrapper has four entry points: an equi-join of N >= 2 legs, a grouped request that did not decompose into the partial/merge shape, a single-group request with more than one `COUNT(DISTINCT)` or a distinct mixed with an ordinary aggregate (`pushdown-aggregates/pushdown-planning-count-distinct`), and a row scan whose derived projection was widened. All four render `ORDER BY`, `LIMIT`, and `OFFSET` alike.
 * A top-level WHERE conjunct reaches a fan-out only if every leg it reads lies in that fan-out and the scan renders it against those legs' own column types (`pushdown-types/pushdown-planning-scan-text-conversion`). Every other conjunct is residual and lands in the outer wrapper's `WHERE`, and the leg and residual sets are exact complements (`pushdown/pushdown-declined-filter-self-apply`). An absent residual set emits no `WHERE`, and any other renders through the qualified Exasol-dialect render as it is.
 
 ## Scenarios
@@ -77,3 +77,24 @@ A join with no eligible broadcast pair scans each involved table through its own
 * *THEN* each leg SHALL take its catalog identifier from the identifier note of the `involvedTables` entry whose `name` equals the leg's table name
 * *AND* every leg of a self-join, for which Exasol lists the table once per leg, SHALL resolve to the same catalog identifier
 * *AND* a leg without a readable identifier note SHALL fail the request with the error of `file-planning/pushdown-planning-file-resolution`, and the adapter MUST NOT plan the join as a different shape
+
+### Scenario: A join tree with an outer join is rendered node by node
+
+* *GIVEN* a join `pushdown` request whose join tree holds a join that is not inner, such as `a LEFT JOIN b ON …`, `a JOIN b ON … LEFT JOIN c ON …`, or `a JOIN (b LEFT JOIN c ON …) ON …`
+* *WHEN* the adapter renders the fan-outs' join in Exasol SQL
+* *THEN* the adapter SHALL render the request's join tree node by node, each node with its own join type (`INNER JOIN`, `LEFT OUTER JOIN`) and its WHOLE condition as its `ON`, and a node's right side that is itself a join in parentheses
+* *AND* the adapter MUST NOT attach a condition to another join point than its own node's, because a condition that reads a null-supplying leg, such as `a JOIN (b LEFT JOIN c ON b.k = c.k) ON a.k = COALESCE(c.k, b.k)`, has no join point in a chain that returns the same rows
+* *AND* a fan-out that is a broadcast pair SHALL stand in the tree for the node that joins its two legs (`pushdown-joins/pushdown-planning-join-multi-way`)
+* *AND* the fan-out of a null-supplying leg SHALL carry no filter and its files MUST NOT be pruned by a WHERE conjunct, and every WHERE conjunct that reads a null-supplying leg outside a broadcast pair SHALL be applied in the outer wrapper's `WHERE`
+* *AND* a WHERE conjunct that reads only a leg that no outer join's null-supplying side holds SHALL still be pushed into that leg's fan-out and prune its files
+* *AND* an all-inner join tree SHALL keep the `INNER JOIN … ON` chain unchanged
+* *AND* the returned rows SHALL equal native Exasol evaluation of the same query, for each example above, an outer `ON` that reads three legs, a WHERE conjunct on a null-supplying leg, and an aggregate over the join
+
+### Scenario: An empty null-supplying leg keeps every row of the preserved side
+
+* *GIVEN* a join `pushdown` request with a leg that has no data files
+* *WHEN* the adapter plans the request
+* *THEN* the request SHALL return the shape-correct empty result (`file-planning/pushdown-planning-empty-result`) only when the leg lies in no outer join's null-supplying side, such as the preserved leg of a left outer join or any leg of an all-inner join
+* *AND* a leg without data files that lies in a null-supplying side SHALL be rendered as a relation of no rows that carries the columns and types its fan-out would emit, with no `LAKEHOUSE_SCAN` call, and the join SHALL be rendered around it
+* *AND* such a leg MUST NOT be the dimension of a broadcast pair
+* *AND* the returned rows SHALL equal native Exasol evaluation of the same query: every row of the preserved side, its null-supplying columns NULL, also under `WHERE <null-supplying column> IS NULL` and under `COUNT`

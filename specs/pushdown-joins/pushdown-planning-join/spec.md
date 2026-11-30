@@ -1,10 +1,11 @@
-# Feature: Pushdown Planning, Broadcast Inner Equi-Join
+# Feature: Pushdown Planning, Broadcast Equi-Join
 
-Extends pushdown planning (`pushdown/pushdown-planning`) with the broadcast inner equi-join. The adapter broadcasts one eligible pair of join legs: it shards the pair's larger (fact) leg across the scan fan-out and replicates its smaller (dimension) leg into the shard-invariant common spec, and a node-local DataFusion join runs inside the scan UDF (`scan-aggregation/scan-execution-join`). In a two-leg join the pair is the whole join. In a join of three or more legs every other leg keeps its own fan-out, and Exasol joins the fan-outs (`pushdown-joins/pushdown-planning-join-multi-way`). The legs may be one table joined to itself, and they may share column names. A join with no eligible pair is served by the unified unaccelerated fallback (`pushdown-joins/pushdown-planning-join-fallback`).
+Extends pushdown planning (`pushdown/pushdown-planning`) with the broadcast equi-join of an inner or a left outer join. The adapter broadcasts one eligible pair of join legs: it shards the pair's fact leg across the scan fan-out and replicates its dimension leg into the shard-invariant common spec, and a node-local DataFusion join runs inside the scan UDF (`scan-aggregation/scan-execution-join`). In an inner join the larger leg is the fact and the smaller leg the dimension. In a left outer join the preserved leg is the fact and the null-supplying leg the dimension. In a two-leg join the pair is the whole join. In a join of three or more legs every other leg keeps its own fan-out, and Exasol joins the fan-outs (`pushdown-joins/pushdown-planning-join-multi-way`). The legs may be one table joined to itself, and they may share column names. A join with no eligible pair is served by the unified unaccelerated fallback (`pushdown-joins/pushdown-planning-join-fallback`).
 
 ## Background
 
-* A broadcast pair is two legs of an all-inner join tree that one or more join keys join, each key reading only those two legs (`pushdown-joins/pushdown-planning-join-condition-filters`). Its smaller leg by bytes after its own pruning is the dimension, and the other is the fact.
+* A broadcast pair is two legs that one or more join keys join, each key reading only those two legs (`pushdown-joins/pushdown-planning-join-condition-filters`). In an all-inner join tree its smaller leg by bytes after its own pruning is the dimension, and the other is the fact. A join tree that holds an outer join narrows which legs are a pair (`pushdown-joins/pushdown-planning-join-multi-way`).
+* The null-supplying side of an outer join is defined in `pushdown-joins/pushdown-planning-join-condition-filters`. The other side of a left or right outer join is its preserved side: the join returns every row of it.
 * A pair is eligible when its dimension is at or below `JOIN_BROADCAST_MAX_BYTES` and, when Exasol processes the pair's rows further (it aggregates them under Exasol postprocessing, unless the shards aggregate them and every group key reads only the dimension, per `pushdown-joins/pushdown-planning-join-aggregation`, joins them with other legs, or applies a filter conjunct to them), every dimension column that the select list, the other join conditions, Exasol's `WHERE`, `GROUP BY`, `HAVING`, and `ORDER BY` read is width-bounded. A request meets the broadcast contract when it is a two-leg join with an eligible pair and the scan renders every WHERE conjunct and every select-list item, so its broadcast fan-out is the whole plan.
 * Exasol postprocessing means a non-null `aggregationType`, `group_by` or `single_group`. Exasol sets it on every request that aggregates, groups, or carries a HAVING, including one whose aggregates it stripped from the select list. A pushed `LIMIT` and a pushed `ORDER BY` do not force it.
 * A width-bounded column has a fixed-width type (`DECIMAL`, `DOUBLE`, `DATE`, `TIMESTAMP`, or `BOOLEAN`), or is a text column that a top-level WHERE conjunct limits to string literals (`col = 'x'` or `col IN ('x', 'y')`). Every text column the adapter declares has the same declared length, so the type alone cannot tell a short code from a long description.
@@ -12,12 +13,12 @@ Extends pushdown planning (`pushdown/pushdown-planning`) with the broadcast inne
 
 ## Scenarios
 
-### Scenario: Adapter advertises inner equi-join capabilities
+### Scenario: Adapter advertises inner and left outer equi-join capabilities
 
 * *GIVEN* an Exasol session that has installed the VS adapter script
 * *WHEN* Exasol sends a `getCapabilities` request to the adapter
-* *THEN* the capabilities list SHALL include `JOIN`, `JOIN_TYPE_INNER`, and `JOIN_CONDITION_EQUI`
-* *AND* the capabilities list MUST NOT include `JOIN_TYPE_LEFT_OUTER`, `JOIN_TYPE_RIGHT_OUTER`, `JOIN_TYPE_FULL_OUTER`, `JOIN_CONDITION_ALL`, or any Cartesian-product capability
+* *THEN* the capabilities list SHALL include `JOIN`, `JOIN_TYPE_INNER`, `JOIN_TYPE_LEFT_OUTER`, and `JOIN_CONDITION_EQUI`
+* *AND* the capabilities list MUST NOT include `JOIN_TYPE_RIGHT_OUTER`, `JOIN_TYPE_FULL_OUTER`, `JOIN_CONDITION_ALL`, or any Cartesian-product capability
 * *AND* each advertised join capability SHALL be backed by the join-planning path in this feature and its fallback counterpart, so an advertised capability is never a shape the planner cannot serve either by broadcast or by the unified unaccelerated fallback
 
 ### Scenario: Broadcast-eligible inner equi-join is planned as a broadcast fan-out
@@ -109,3 +110,16 @@ Extends pushdown planning (`pushdown/pushdown-planning`) with the broadcast inne
 * *AND* a moved conjunct on one occurrence of a self-join SHALL prune only that occurrence's files
 * *AND* a moved conjunct that the scan translator declines SHALL be applied in Exasol's `WHERE` over the broadcast fan-out, as a declined WHERE conjunct is
 * *AND* the returned rows SHALL equal native Exasol evaluation of the same query
+
+### Scenario: A two-leg left outer join broadcasts its null-supplying leg
+
+* *GIVEN* a `pushdown` request whose `from` clause is one `left_outer` join of two legs, such as `fact LEFT JOIN dim ON fact.k = dim.k`, with or without further conjuncts in its `ON`
+* *WHEN* Exasol sends the `pushdown` request
+* *THEN* the dimension SHALL be the null-supplying leg, the right side of the join, and the fact SHALL be the preserved leg, whichever leg has fewer bytes
+* *AND* the pair SHALL be eligible as an inner pair is, with the null-supplying leg's bytes judged against `JOIN_BROADCAST_MAX_BYTES`, so `small LEFT JOIN big` is broadcast only when the big leg is at or below the threshold, and takes the unified unaccelerated fallback otherwise
+* *AND* the join block SHALL carry `"join_type": "left_outer"` and the node's WHOLE `ON` condition, including a conjunct that reads one leg only, and the adapter MUST NOT move any conjunct of that `ON` to a filter
+* *AND* the null-supplying leg's files MUST NOT be pruned by a WHERE conjunct, and a WHERE conjunct that reads only the pair's legs and that the scan renders SHALL be the common spec's filter, which the scan applies after the join, so `WHERE dim.k IS NULL` returns the fact rows without a match
+* *AND* a WHERE conjunct that reads only the preserved leg SHALL still prune that leg's files
+* *AND* the shards SHALL sort, limit, and aggregate the joined rows as they do for an inner pair (`pushdown-joins/pushdown-planning-join-ordering`, `pushdown-joins/pushdown-planning-join-aggregation`)
+* *AND* a null-supplying leg without data files MUST NOT be broadcast (`pushdown-joins/pushdown-planning-join-fallback`)
+* *AND* the returned rows SHALL equal native Exasol evaluation of the same query, for rows without a match, `WHERE dim.k IS NULL`, `COALESCE` over a null-supplying column, a WHERE conjunct on either leg, a further `ON` conjunct on either leg, `COUNT(*)`, `COUNT(dim.x)`, `GROUP BY` a null-supplying column, `ORDER BY` a null-supplying column with `NULLS FIRST` or `NULLS LAST` and `LIMIT` and `OFFSET`, and a table left-joined to itself

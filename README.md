@@ -48,7 +48,7 @@ SELECT id, name, score FROM MY_LAKEHOUSE.EVENTS WHERE score > 15.0 LIMIT 5;
   and each node scans its share with DataFusion threads on every core. Cluster parallelism and the vectorized
   execution of DataFusion therefore compound. No node scans the files of another node.
 - **Pushdown.** Pushed-down projection, filter, LIMIT, Top-N, aggregation, and broadcast-eligible
-  inner equi-joins keep each scan lean. The same path serves every catalog kind, including
+  inner and left outer equi-joins keep each scan lean. The same path serves every catalog kind, including
   Databricks-managed tables.
 - **No materialization.** Every query starts from source metadata. The engine materializes nothing
   and copies nothing out.
