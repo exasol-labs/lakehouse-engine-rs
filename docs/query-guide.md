@@ -24,7 +24,7 @@ A query runs well when:
 This page lists the rules that follow from this. Each rule shows a form to use and a form to
 avoid. [Capabilities](capabilities.md) has the technical details. The rules describe the current
 release: when the engine learns to run more, a rule gets relaxed and this page is updated. Last
-verified against lakehouse-engine 0.61.0 on Exasol 2025.1.
+verified against lakehouse-engine 0.62.0 on Exasol 2025.1.
 
 ## Quick reference
 
@@ -33,7 +33,7 @@ verified against lakehouse-engine 0.61.0 on Exasol 2025.1.
 | `d >= DATE '2024-01-01' AND d < DATE '2025-01-01'` | `YEAR(d) = 2024` | A function around a column can't skip files. |
 | `d = DATE '2024-01-02'` | `d = '2024-01-02'` | Comparing a date with text runs in Exasol. |
 | `WHERE p.p_brand = 'Brand#23'` on the small table of a join | `WHERE p.p_brand REGEXP_LIKE 'Brand#23'` | The engine joins one pair itself and prefers a small table it can filter. It can't run `REGEXP_LIKE`. |
-| `SELECT p.p_partkey, ...` from the small table of a join | `SELECT p.p_comment, ...` | When Exasol works on the joined rows further, a text column of the small table rules the pair out, unless `col = 'x'` or `col IN ('x', 'y')` limits it. |
+| `SELECT p.p_partkey, ...` from the small table of a join | `SELECT p.p_comment, ...` | When Exasol works on the joined rows further, a text column of the small table rules the pair out, unless `col = 'x'` or `col IN ('x', 'y')` limits it. An aggregation grouped by small-table columns is an exception, see [Aggregate over a join](#aggregate-over-a-join). |
 | `FROM a JOIN b ON ... JOIN c ON ...` | `FROM a, c, b` where `c` doesn't join `a` | Exasol then sends each table to the engine on its own. |
 | Filters on the optional side of a `LEFT JOIN` in a `WITH` clause | The same filters in `ON` | A filter in `ON` on that side doesn't reach the engine. |
 | `JOIN` on a unique key | `IN (SELECT ...)`, `EXISTS` | The engine can't run these. |
@@ -291,11 +291,19 @@ when the aggregation would copy it to about every joined row. That happens in tw
 Use an aggregate the engine can split and group only by columns of the smaller table, or limit the
 text column to fixed values with a filter.
 
+A filter with a function the engine doesn't support, such as `TO_CHAR`, keeps both the filter and
+the aggregation from the engine. The engine then returns rows, not groups, and a broadcast join
+repeats each column the query reads on every joined row, also long text. Write the filter with a
+supported function instead.
+
+Each shard returns its own row per group, so a long text group key reaches Exasol up to once per
+shard. This is one more reason to keep `PARALLELISM_FACTOR` ([Tuning](tuning.md)) at its default.
+
 | Use | Avoid |
 |---|---|
 | `SELECT c.name, SUM(o.amount) FROM orders o JOIN customers c ON ... GROUP BY c.name` | `SELECT c.name, COUNT(DISTINCT o.product) FROM orders o JOIN customers c ON ... GROUP BY c.name` |
 | `SELECT c.id, c.name, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.id, c.name` | `SELECT o.customer_id, c.name, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY o.customer_id, c.name` |
-| `SELECT c.country, COUNT(DISTINCT o.product) FROM orders o JOIN customers c ON ... WHERE c.country IN ('DE', 'FR') GROUP BY c.country` | The same query without the filter on `c.country` |
+| `... WHERE MONTH(o.order_date) = 3 GROUP BY c.name` | `... WHERE TO_CHAR(o.order_date, 'MM') = '03' GROUP BY c.name` |
 
 ## `ORDER BY ... LIMIT`
 
