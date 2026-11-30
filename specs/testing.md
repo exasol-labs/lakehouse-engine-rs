@@ -82,7 +82,7 @@ Test code gets the same design care as production code. A test reads as the one 
 - A test reads a failing statement's error text only through `error_text`, which asserts the error status and names the statement or case.
 - Async fixture work runs on the harness's one shared Tokio runtime. Only a teardown that runs from `Drop` builds its own runtime, on its own thread.
 - Every seed writes through the one shared seed-catalog configuration, which selects the storage backend. No suite forks the table create, write, and commit logic.
-- No E2E code uses `lakehouse-engine`, `lakehouse-catalog`, or `vs-expression`, because the suites treat the deployed `.so` as a black box. A name the engine emits into pushed SQL is a test-owned constant, so renaming it in the engine fails the test. One exception: the harness compiles `crates/lakehouse-catalog/src/object_storage.rs` as `common::object_storage` to write fixture tables, because iceberg-rust ships no other S3 or ADLS storage.
+- No E2E code uses `lakehouse-engine`, `lakehouse-catalog`, or `vs-expression`, because the suites treat the deployed `.so` as a black box. A name the engine emits into pushed SQL is a test-owned constant, so renaming it in the engine fails the test.
 - The harness resolves fixture file lists in the test process through iceberg-rust's scan planner (`resolve_fixture_files`) and returns harness-owned types.
 
 ### Exasol session client

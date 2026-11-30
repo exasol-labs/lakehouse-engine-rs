@@ -1,7 +1,6 @@
 //! The iceberg storage of every FileIO the engine opens, over object_store clients (#701). It
 //! builds one client per bucket or container a path names, through the closure its FileIO was
-//! opened with, which decides the credentials and which roots it addresses at all. The E2E harness
-//! compiles this file into its own crate, so it names no other module of this crate.
+//! opened with, which decides the credentials and which roots it addresses at all.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -32,14 +31,10 @@ pub type StoreFor = dyn Fn(&str) -> object_store::Result<Arc<dyn ObjectStore>> +
 
 /// The FileIO whose clients `store_for` builds.
 pub fn object_file_io(store_for: Arc<StoreFor>) -> FileIO {
-    FileIOBuilder::new(object_storage_factory(store_for)).build()
-}
-
-/// The storage factory whose clients `store_for` builds, for a catalog that opens its own FileIOs.
-pub fn object_storage_factory(store_for: Arc<StoreFor>) -> Arc<dyn StorageFactory> {
-    Arc::new(ObjectStorageFactory {
+    FileIOBuilder::new(Arc::new(ObjectStorageFactory {
         storage: ObjectStorage::new(store_for),
-    })
+    }))
+    .build()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

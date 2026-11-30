@@ -37,6 +37,8 @@ roaring = { version = "0.11" }
 # because no release is on arrow 60 yet; all three crates must share the rev.
 iceberg              = { git = "https://github.com/apache/iceberg-rust", rev = "a7160a0a2318028df1a8ae88abbb3b5d611fa3d8" }
 iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "a7160a0a2318028df1a8ae88abbb3b5d611fa3d8" }
+# Only the E2E harness writes fixtures through it; no crate of the `.so` depends on it (#701).
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "a7160a0a2318028df1a8ae88abbb3b5d611fa3d8", default-features = false, features = ["opendal-s3"] }
 
 tokio = { version = "1", features = ["rt", "macros"] }
 

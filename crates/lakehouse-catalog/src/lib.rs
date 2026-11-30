@@ -47,7 +47,7 @@ pub use glue::{GlueCatalogSession, parse_glue_table_ident};
 pub use iceberg_io::read_iceberg_metadata_file;
 pub use lakekeeper::{TableReadDecision, lakekeeper_batch_check, lakekeeper_management_url};
 pub use namespace::parse_table_ident;
-pub use object_storage::{StoreFor, object_file_io, object_storage_factory, root_of};
+pub use object_storage::{StoreFor, object_file_io, root_of};
 pub use redaction::{redact_credentials, redact_error_text, redact_secret_values};
 pub use session::{
     CatalogResponse, CatalogSendError, CatalogSession, load_table_any_auth, namespace_tables_path,
