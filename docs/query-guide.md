@@ -23,8 +23,7 @@ A query runs well when:
 
 This page lists the rules that follow from this. Each rule shows a form to use and a form to
 avoid. [Capabilities](capabilities.md) has the technical details. The rules describe the current
-release: when the engine learns to run more, a rule gets relaxed and this page is updated. Last
-verified against lakehouse-engine 0.62.0 on Exasol 2025.1.
+release: when the engine learns to run more, a rule gets relaxed and this page is updated.
 
 ## Quick reference
 
