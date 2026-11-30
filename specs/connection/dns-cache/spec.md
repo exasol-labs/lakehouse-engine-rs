@@ -11,9 +11,9 @@ Every outbound client of `LAKEHOUSE_ADAPTER`, `LAKEHOUSE_SCAN`, and `LAKEHOUSE_E
 
 ## Scenarios
 
-### Scenario: A host name of the node's hosts file resolves on every network path
+### Scenario: A host name the node's resolver knows resolves on every network path
 
-* *GIVEN* a CONNECTION whose catalog, AWS STS, and object-store addresses use host names that only the node's `/etc/hosts` lists
+* *GIVEN* a CONNECTION whose catalog, AWS STS, and object-store addresses use host names that only the node's own resolver configuration resolves
 * *WHEN* `CREATE VIRTUAL SCHEMA` and a `SELECT` run
 * *THEN* both SHALL succeed
 * *AND* the `SELECT` SHALL return the table's rows
