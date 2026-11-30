@@ -113,6 +113,7 @@ fn both_clients_are_catalog_client_trait_objects() {
     let iceberg: Box<dyn CatalogClient> = Box::new(IcebergRestCatalogClient::new(
         "http://catalog".into(),
         connection_creds(),
+        false,
         None,
         std::num::NonZeroUsize::MIN,
     ));
@@ -424,11 +425,12 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
         parse_glue_table_ident("sales.orders").expect("one database, one table"),
         ident
     );
-    let _metadata = read_iceberg_metadata_file(
+    drop(read_iceberg_metadata_file(
+        session.file_io(),
         &storage,
         "s3://bucket/orders/metadata/00001.metadata.json",
         "sales.orders",
-    );
+    ));
     let _ = SkippedTable {
         ident: ident.clone(),
         reason: SkipReason::NotPlannableGlueTable {

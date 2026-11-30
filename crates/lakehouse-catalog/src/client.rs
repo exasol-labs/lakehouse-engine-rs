@@ -12,10 +12,10 @@ use iceberg::spec::TableMetadata;
 use iceberg::{NamespaceIdent, TableIdent};
 use tokio::sync::OnceCell;
 
-use crate::ConnectionCreds;
 use crate::catalog_http::CatalogRequestError;
 use crate::namespace::list_namespace_tables;
 use crate::session::{CatalogSession, load_table_schema_metadata};
+use crate::{ConnectionCreds, SharedHttp};
 
 /// Namespace carried as segments, never a joined dotted string: a segment may
 /// itself contain the separator.
@@ -230,13 +230,18 @@ pub struct IcebergRestCatalogClient {
     catalog_prefix: Option<String>,
     metadata_read_concurrency: NonZeroUsize,
     session: OnceCell<CatalogSession>,
+    /// Every table's FileIO sends through it, so tables read with static or vended credentials
+    /// share one connection pool.
+    http: SharedHttp,
 }
 
 impl IcebergRestCatalogClient {
     /// A `catalog_prefix` found by an earlier client spares the session its `/v1/config` lookup.
+    /// `allow_http` is the CONNECTION's, for the storage requests of the client's tables.
     pub fn new(
         catalog_uri: String,
         creds: ConnectionCreds,
+        allow_http: bool,
         catalog_prefix: Option<String>,
         metadata_read_concurrency: NonZeroUsize,
     ) -> Self {
@@ -246,11 +251,17 @@ impl IcebergRestCatalogClient {
             catalog_prefix,
             metadata_read_concurrency,
             session: OnceCell::new(),
+            http: SharedHttp::new(allow_http),
         }
     }
 
     pub fn metadata_read_concurrency(&self) -> NonZeroUsize {
         self.metadata_read_concurrency
+    }
+
+    /// The HTTP client the FileIO of each of the client's tables sends through.
+    pub fn http(&self) -> &SharedHttp {
+        &self.http
     }
 
     /// The client's one session, resolved by the first call, so every later request reuses its

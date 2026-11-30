@@ -7,6 +7,7 @@ use aws_sdk_glue::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_glue::types::{Column, Table, TableAttributes};
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
+use iceberg::io::FileIO;
 
 use crate::client::iceberg_catalog_table;
 use crate::redaction::redact_error_text;
@@ -27,6 +28,8 @@ use super::trim_location;
 pub struct GlueCatalogSession {
     client: aws_sdk_glue::Client,
     storage: StorageBackend,
+    /// Built once, so every metadata read of the session shares one client per bucket.
+    file_io: FileIO,
     catalog_id: Option<String>,
     secrets: Vec<String>,
     metadata_read_concurrency: NonZeroUsize,
@@ -49,6 +52,7 @@ impl GlueCatalogSession {
             .collect();
         Ok(Self {
             client: glue_client(address, &creds, region),
+            file_io: storage.file_io(),
             storage,
             catalog_id: catalog_id(&creds.warehouse),
             secrets,
@@ -58,6 +62,11 @@ impl GlueCatalogSession {
 
     pub fn metadata_read_concurrency(&self) -> NonZeroUsize {
         self.metadata_read_concurrency
+    }
+
+    /// The FileIO that reads the session's tables with the CONNECTION's static storage.
+    pub fn file_io(&self) -> &FileIO {
+        &self.file_io
     }
 
     /// The registered partitions of a Parquet table, each value keyed by its partition column.
@@ -189,6 +198,7 @@ impl GlueCatalogSession {
             return planned_table(ident, &table, route);
         };
         let metadata = read_iceberg_metadata_file(
+            &self.file_io,
             &self.storage,
             &metadata_location,
             &catalog_identifier_string(&ident),

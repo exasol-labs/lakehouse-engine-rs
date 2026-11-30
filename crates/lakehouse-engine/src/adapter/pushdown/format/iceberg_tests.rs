@@ -46,11 +46,13 @@ async fn resolve_rest(
         table: table.into(),
     };
     let connection = connection_storage(storage, creds);
+    let http = SharedHttp::new(connection.allow_http);
     resolve_from_notes(
         IcebergTable::from_rest(
             &session,
             &catalog_props,
             &connection,
+            &http,
             DEFAULT_METADATA_READ_CONCURRENCY,
         ),
         &involved_notes("T", &notes),
@@ -1204,8 +1206,14 @@ async fn resolve_metadata_file(
     notes: &TableNotes<'_>,
     storage: &StorageBackend,
 ) -> Result<ResolvedScan, UdfError> {
+    let file_io = storage.file_io();
     resolve_from_notes(
-        IcebergTable::from_metadata_file(table, storage, DEFAULT_METADATA_READ_CONCURRENCY),
+        IcebergTable::from_metadata_file(
+            table,
+            &file_io,
+            storage,
+            DEFAULT_METADATA_READ_CONCURRENCY,
+        ),
         notes,
         None,
     )
