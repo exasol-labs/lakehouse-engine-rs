@@ -6,6 +6,7 @@ use crate::catalog_http::{CatalogHttp, CatalogRequestError, RepeatSafety, quote_
 use crate::redaction::redact_error_text;
 use crate::{ConnectionCreds, StorageBackend};
 use exasol_udf_sdk::error::UdfError;
+use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 
 /// A batch-check answer is small, so a larger 2xx answer is refused.
@@ -178,13 +179,15 @@ pub(crate) fn quote_catalog_body(
     })
 }
 
-/// Reads the `metadata.json` a metastore points to (Iceberg § Metastore Tables) through `storage`.
+/// Reads the `metadata.json` a metastore points to (Iceberg § Metastore Tables) through `file_io`,
+/// which signs with `storage`'s credentials.
 pub async fn read_iceberg_metadata_file(
+    file_io: &FileIO,
     storage: &StorageBackend,
     location: &str,
     table_name: &str,
 ) -> Result<TableMetadata, UdfError> {
-    TableMetadata::read_from(&storage.file_io(), location)
+    TableMetadata::read_from(file_io, location)
         .await
         .map_err(|error| {
             let message = format!(

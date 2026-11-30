@@ -83,6 +83,7 @@ impl ScanCatalog for IcebergRestCatalogClient {
                 self.session().await?,
                 &catalog_props,
                 &connection,
+                self.file_io(),
                 self.metadata_read_concurrency(),
             )
             .await?;
@@ -170,8 +171,13 @@ async fn open_glue_table(
 ) -> Result<Arc<dyn LoadedTable>, UdfError> {
     Ok(match table.format {
         TableFormat::Iceberg => Arc::new(
-            IcebergTable::from_metadata_file(table, storage, session.metadata_read_concurrency())
-                .await?,
+            IcebergTable::from_metadata_file(
+                table,
+                session.file_io(),
+                storage,
+                session.metadata_read_concurrency(),
+            )
+            .await?,
         ),
         TableFormat::Parquet => {
             Arc::new(CatalogParquetTable::from_glue(session, table, storage).await?)

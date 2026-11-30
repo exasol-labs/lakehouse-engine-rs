@@ -25,7 +25,13 @@ pub(crate) fn rest_client(
     uri: impl Into<String>,
     creds: ConnectionCreds,
 ) -> crate::IcebergRestCatalogClient {
-    crate::IcebergRestCatalogClient::new(uri.into(), creds, None, METADATA_READ_CONCURRENCY)
+    crate::IcebergRestCatalogClient::new(
+        uri.into(),
+        creds,
+        &crate::StorageBackend::S3(crate::StorageProps::default()),
+        None,
+        METADATA_READ_CONCURRENCY,
+    )
 }
 
 pub(crate) fn base_creds() -> ConnectionCreds {

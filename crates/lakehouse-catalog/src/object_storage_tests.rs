@@ -185,3 +185,33 @@ async fn delete_prefix_removes_the_files_under_the_prefix_and_delete_stream_each
     assert!(!storage.exists(&paths[2]).await.unwrap());
     assert!(!storage.exists(&paths[3]).await.unwrap());
 }
+
+/// A catalog client keeps one FileIO for its statement, so every table it reads shares the
+/// clients that FileIO built: one per root, also through a clone.
+#[tokio::test]
+async fn a_file_io_and_its_clones_build_one_client_per_root() {
+    let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = built.clone();
+    let file_io = object_file_io(Arc::new(move |_root: &str| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>)
+    }));
+    let clone = file_io.clone();
+
+    for (io, path) in [
+        (&file_io, at("metadata/a.json")),
+        (&clone, at("metadata/b.json")),
+        (
+            &file_io,
+            "abfss://other@account.dfs.core.windows.net/t/c.json".to_string(),
+        ),
+        (
+            &clone,
+            "abfss://other@account.dfs.core.windows.net/t/d.json".to_string(),
+        ),
+    ] {
+        assert!(!io.exists(&path).await.unwrap(), "{path}");
+    }
+
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

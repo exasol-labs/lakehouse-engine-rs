@@ -6,6 +6,7 @@ use arrow::array::ArrayRef;
 use datafusion::logical_expr::ColumnarValue;
 use exasol_udf_sdk::error::UdfError;
 use futures::TryStreamExt;
+use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_catalog::{
@@ -54,31 +55,38 @@ struct CheckedMetadata {
     metadata_location: Option<String>,
     table_root: String,
     effective_storage: StorageBackend,
+    /// Reads the table's files through `effective_storage`.
+    file_io: FileIO,
 }
 
 impl IcebergTable {
     /// Loads through an Iceberg REST `loadTable`, whose response may also vend the table's
-    /// credential.
+    /// credential. `static_io` reads a table that vends none.
     pub(in crate::adapter::pushdown) async fn from_rest(
         session: &CatalogSession,
         catalog_props: &CatalogProps,
         connection: &ConnectionStorage<'_>,
+        static_io: &FileIO,
         manifest_concurrency: NonZeroUsize,
     ) -> Result<Self, UdfError> {
         Self::open(
-            rest_metadata(session, catalog_props, connection).await?,
+            rest_metadata(session, catalog_props, connection, static_io).await?,
             manifest_concurrency,
         )
     }
 
     /// Loads from a metastore's pointer to the current `metadata.json` (Iceberg § Metastore
-    /// Tables), read once through the CONNECTION's static storage.
+    /// Tables), read once through the CONNECTION's static storage, which `file_io` signs with.
     pub(in crate::adapter::pushdown) async fn from_metadata_file(
         table: &CatalogTable,
+        file_io: &FileIO,
         storage: &StorageBackend,
         manifest_concurrency: NonZeroUsize,
     ) -> Result<Self, UdfError> {
-        Self::open(file_metadata(table, storage).await?, manifest_concurrency)
+        Self::open(
+            file_metadata(table, file_io, storage).await?,
+            manifest_concurrency,
+        )
     }
 
     /// Errors are redacted against the effective storage's secrets, since its `file_io` is what
@@ -94,6 +102,7 @@ impl IcebergTable {
             metadata_location,
             table_root,
             effective_storage,
+            file_io,
         } = checked;
         let secrets = effective_storage.secret_values();
         let build_error = |e: iceberg::Error| {
@@ -104,7 +113,7 @@ impl IcebergTable {
         };
         let table_builder = iceberg::table::Table::builder()
             .identifier(table_ident)
-            .file_io(effective_storage.file_io())
+            .file_io(file_io)
             .runtime(iceberg::Runtime::try_current().map_err(build_error)?)
             .metadata(metadata);
         let table = match metadata_location {
@@ -188,6 +197,7 @@ async fn rest_metadata(
     session: &CatalogSession,
     catalog_props: &CatalogProps,
     connection: &ConnectionStorage<'_>,
+    static_io: &FileIO,
 ) -> Result<CheckedMetadata, UdfError> {
     let ConnectionStorage {
         storage,
@@ -204,15 +214,17 @@ async fn rest_metadata(
              table location, and is not a valid substitute"
         ))
     })?;
-    let effective_storage = if creds.use_vended_credentials {
-        resolve_vended_storage(
+    let (effective_storage, file_io) = if creds.use_vended_credentials {
+        let vended = resolve_vended_storage(
             &result,
             &table_root,
             allow_http,
             &StaticStoreAddress::from(creds),
-        )?
+        )?;
+        let file_io = vended.file_io();
+        (vended, file_io)
     } else {
-        storage.clone()
+        (storage.clone(), static_io.clone())
     };
     let (namespace, name) = parse_table_ident(table_name)?;
     Ok(CheckedMetadata {
@@ -222,12 +234,14 @@ async fn rest_metadata(
         metadata_location: result.metadata_location,
         table_root,
         effective_storage,
+        file_io,
     })
 }
 
 /// A metadata file vends no credential, so the table is read through the static storage.
 async fn file_metadata(
     table: &CatalogTable,
+    file_io: &FileIO,
     storage: &StorageBackend,
 ) -> Result<CheckedMetadata, UdfError> {
     let table_name = catalog_identifier_string(&table.ident);
@@ -241,7 +255,7 @@ async fn file_metadata(
                  is unknown"
             ))
         })?;
-    let metadata = read_iceberg_metadata_file(storage, location, &table_name).await?;
+    let metadata = read_iceberg_metadata_file(file_io, storage, location, &table_name).await?;
     let table_root = checked_table_root(&metadata, &table_name, || {
         UdfError::User(format!(
             "the Iceberg metadata file '{location}' of table '{table_name}' carries an EMPTY \
@@ -257,6 +271,7 @@ async fn file_metadata(
         metadata_location: Some(location.to_string()),
         table_root,
         effective_storage: storage.clone(),
+        file_io: file_io.clone(),
         table_name,
     })
 }

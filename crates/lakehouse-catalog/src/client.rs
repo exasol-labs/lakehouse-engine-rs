@@ -8,14 +8,15 @@ use std::pin::Pin;
 
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
+use iceberg::io::FileIO;
 use iceberg::spec::TableMetadata;
 use iceberg::{NamespaceIdent, TableIdent};
 use tokio::sync::OnceCell;
 
-use crate::ConnectionCreds;
 use crate::catalog_http::CatalogRequestError;
 use crate::namespace::list_namespace_tables;
 use crate::session::{CatalogSession, load_table_schema_metadata};
+use crate::{ConnectionCreds, StorageBackend};
 
 /// Namespace carried as segments, never a joined dotted string: a segment may
 /// itself contain the separator.
@@ -230,6 +231,8 @@ pub struct IcebergRestCatalogClient {
     catalog_prefix: Option<String>,
     metadata_read_concurrency: NonZeroUsize,
     session: OnceCell<CatalogSession>,
+    /// Built once, so every table read with the static storage shares one client per bucket.
+    file_io: FileIO,
 }
 
 impl IcebergRestCatalogClient {
@@ -237,6 +240,7 @@ impl IcebergRestCatalogClient {
     pub fn new(
         catalog_uri: String,
         creds: ConnectionCreds,
+        storage: &StorageBackend,
         catalog_prefix: Option<String>,
         metadata_read_concurrency: NonZeroUsize,
     ) -> Self {
@@ -246,11 +250,17 @@ impl IcebergRestCatalogClient {
             catalog_prefix,
             metadata_read_concurrency,
             session: OnceCell::new(),
+            file_io: storage.file_io(),
         }
     }
 
     pub fn metadata_read_concurrency(&self) -> NonZeroUsize {
         self.metadata_read_concurrency
+    }
+
+    /// The FileIO that reads the client's tables with the CONNECTION's static storage.
+    pub fn file_io(&self) -> &FileIO {
+        &self.file_io
     }
 
     /// The client's one session, resolved by the first call, so every later request reuses its

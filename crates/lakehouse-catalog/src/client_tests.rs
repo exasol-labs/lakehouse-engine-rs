@@ -616,6 +616,7 @@ async fn catalog_prefix_is_the_resolved_session_prefix() {
         let client = IcebergRestCatalogClient::new(
             "http://127.0.0.1:1".into(),
             sigv4_creds(),
+            &crate::StorageBackend::S3(crate::StorageProps::default()),
             stored.map(str::to_string),
             crate::test_support::METADATA_READ_CONCURRENCY,
         );
