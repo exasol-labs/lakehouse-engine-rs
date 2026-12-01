@@ -88,6 +88,8 @@ const ALL_TYPES_PARQUET_LOCATION: &str = "s3://warehouse/unity_parquet/all_types
 const DELTA_EXTRA_TYPES_LOCATION: &str = "s3://warehouse/unity_delta/delta_extra_types";
 const CM_NAME_MODE_PARTITIONED_LOCATION: &str =
     "s3://warehouse/unity_delta/cm_name_mode_partitioned";
+const UNREADABLE_READER_VERSION_LOCATION: &str =
+    "s3://warehouse/unity_delta/unreadable_reader_version";
 
 const PRUNING_DELTA_LOCATION: &str = "s3://warehouse/delta_pruning/pruning_cases";
 const PRUNING_PARQUET_BASE: &str = "s3://warehouse/parquet_pruning/";
@@ -160,6 +162,7 @@ fn setup() {
         seed_all_types_parquet_table();
         seed_delta_extra_types_table();
         seed_cm_name_mode_partitioned_table();
+        seed_unreadable_reader_version_table();
         seed_pruning_delta_table();
         seed_typed_partitions_table();
 
@@ -645,6 +648,36 @@ fn seed_cm_name_mode_partitioned_table() {
         })
         .collect();
     write_delta_table(&table, &files);
+    register_unity_table(&table);
+}
+
+/// Delta PROTOCOL.md § Protocol Evolution defines no reader version above 3.
+fn seed_unreadable_reader_version_table() {
+    let columns = [("id", json!("long"), "LONG")];
+    let table = UnityTable {
+        namespace: UNITY_NAMESPACE,
+        name: "unreadable_reader_version",
+        format: "DELTA",
+        location: UNREADABLE_READER_VERSION_LOCATION,
+        columns: &columns,
+        partitions: &[],
+        name_mapped: false,
+    };
+    delete_fixture_prefix(UNREADABLE_READER_VERSION_LOCATION);
+    let log = [
+        json!({"protocol": {"minReaderVersion": 4, "minWriterVersion": 7, "writerFeatures": []}}),
+        json!({"metaData": {
+            "id": "unreadable_reader_version", "format": {"provider": "parquet", "options": {}},
+            "schemaString": json!({"type": "struct", "fields": [spark_field("id", &json!("long"))]})
+                .to_string(),
+            "partitionColumns": [], "configuration": {}, "createdTime": 0
+        }}),
+    ];
+    let log: Vec<String> = log.iter().map(Json::to_string).collect();
+    put_fixture_object(
+        &delta_first_commit_uri(UNREADABLE_READER_VERSION_LOCATION),
+        log.join("\n").into(),
+    );
     register_unity_table(&table);
 }
 
@@ -1253,6 +1286,7 @@ fn unity_delta_deletion_vector_table_returns_only_live_rows() {
 }
 
 /// Scenario: Each logical field carries the binding key its column-mapping mode selects
+/// Scenario: A legacy-protocol table carries no explicit reader-feature list
 #[test]
 fn unity_delta_column_mapped_tables_return_logical_column_values() {
     setup();
@@ -1522,6 +1556,21 @@ fn unity_delta_unsupported_reader_feature_fails_the_query_loud() {
         survives, 1,
         "the connection must survive the refusal: a crashed UDF VM would take \
          the session down, not return a clean SQL error"
+    );
+}
+
+/// Scenario: A malformed or unreadable reader protocol version fails at snapshot load
+#[test]
+fn unity_delta_unreadable_reader_version_fails_naming_the_table_root() {
+    setup();
+    let mut conn = exa_conn();
+
+    let sql = format!("SELECT * FROM {}", table_ref("UNREADABLE_READER_VERSION"));
+    let msg = error_text(&conn.try_execute(&sql), &sql);
+    assert!(
+        msg.contains("unity_delta/unreadable_reader_version")
+            && msg.contains("Unsupported minimum reader version 4"),
+        "the error must name the table root and the declared reader version: {msg}"
     );
 }
 

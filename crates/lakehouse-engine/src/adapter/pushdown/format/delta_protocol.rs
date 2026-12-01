@@ -1,32 +1,12 @@
-//! Refuses a Delta table whose reader protocol version or reader features this engine
-//! does not implement, before any log replay.
+//! Refuses a Delta table whose reader features this engine does not implement, before any log
+//! replay.
 
-use delta_kernel::table_features::{
-    MAX_VALID_READER_VERSION, MIN_VALID_RW_VERSION, TABLE_FEATURES_MIN_READER_VERSION, TableFeature,
-};
+use delta_kernel::table_features::TableFeature;
 use exasol_udf_sdk::error::UdfError;
 
-pub(crate) fn ensure_readable(
-    min_reader_version: i32,
-    reader_features: Option<&[TableFeature]>,
-) -> Result<(), UdfError> {
-    if !(MIN_VALID_RW_VERSION..=MAX_VALID_READER_VERSION).contains(&min_reader_version) {
-        return Err(UdfError::User(format!(
-            "Delta table declares min_reader_version {min_reader_version}, outside the range this engine reads ({MIN_VALID_RW_VERSION}..={MAX_VALID_READER_VERSION})"
-        )));
-    }
-    let features = match reader_features {
-        Some(features) => features,
-        // The protocol makes the array mandatory at reader version 3; default-deny refuses an
-        // absent one rather than treating it as feature-free.
-        None if min_reader_version == TABLE_FEATURES_MIN_READER_VERSION => {
-            return Err(UdfError::User(format!(
-                "Delta table declares min_reader_version {TABLE_FEATURES_MIN_READER_VERSION} but carries no readerFeatures list, which the Delta protocol requires at that version"
-            )));
-        }
-        // A legacy protocol (reader version 1 or 2) carries no list at all.
-        None => return Ok(()),
-    };
+/// The kernel already refuses an out-of-range reader version and a version-3 protocol without
+/// `readerFeatures` at snapshot load, so only the feature list is left to check.
+pub(crate) fn ensure_readable(features: &[TableFeature]) -> Result<(), UdfError> {
     let mut refused: Vec<String> = features
         .iter()
         .filter(|f| !is_allow_listed(f))
