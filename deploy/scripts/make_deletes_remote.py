@@ -22,8 +22,8 @@ but an EMR Serverless job runs from a lone S3 entrypoint with no access to other
 runtime, so the CREATE+DELETE pairs are reimplemented here natively. The two MUST be kept in
 lockstep: same 8 tables, same per-table surrogate key, the same `% 20 = 0` deterministic-5%
 predicate, and the same `format-version=2` + `write.{delete,update,merge}.mode=merge-on-read`
-TBLPROPERTIES. See create_tpch_deletes.sql's header for the MOR/position-delete rationale and the
-apache/iceberg-rust#340 drop condition (when #340 lands, delete this file and that .sql together).
+TBLPROPERTIES. See create_tpch_deletes.sql's header for the rationale; once iceberg-rust can commit
+delete files, delete this file and that .sql together.
 """
 import sys
 

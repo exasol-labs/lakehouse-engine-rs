@@ -1,6 +1,7 @@
 -- Authors merge-on-read position deletes (~5% per table) into a separate
--- namespace; Spark is used because iceberg-rust has no position-delete writer
--- and pyiceberg is copy-on-write only (apache/iceberg-rust#340).
+-- namespace; Spark is used because iceberg-rust's transaction API cannot commit
+-- delete files and pyiceberg is copy-on-write only. Once iceberg-rust can commit
+-- delete files, drop this file.
 --
 -- Callers pass -d catalog=, source_ns=, target_ns=.
 --
