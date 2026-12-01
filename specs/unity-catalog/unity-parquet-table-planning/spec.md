@@ -86,6 +86,6 @@ Resolves a Unity Catalog table whose `data_source_format` is `PARQUET` into the 
 
 * *GIVEN* a Unity Parquet table partitioned by `year` (`INT`, `partition_index` 0) and `region` (`STRING`, `partition_index` 1), holding files under `year=2024/region=eu/`, `year=2024/region=us/`, and `year=2025/region=eu/`, and three queries carrying `region = 'eu'`, `year = 2024`, and `region = 'eu' OR amount > 10`
 * *WHEN* the reader resolves each query's scan
-* *THEN* the `region = 'eu'` query SHALL resolve only the `region=eu` files, and the `year = 2024` query only the `year=2024` files, evaluated by the shared predicate of `file-planning/partition-predicate-declared-types` under each partition column's declared type
+* *THEN* the `region = 'eu'` query SHALL resolve only the `region=eu` files, and the `year = 2024` query only the `year=2024` files, evaluated by the shared predicate of `file-pruning/partition-predicate-declared-types` under each partition column's declared type
 * *AND* the `OR` query SHALL keep every file, because its non-partition branch can be TRUE for any file
 * *AND* each query SHALL return the same rows as the same query without pruning, because the full predicate still applies above the scan
