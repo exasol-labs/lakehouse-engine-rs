@@ -1,6 +1,6 @@
 # Feature: Delta Reader-Feature Gating
 
-The adapter refuses a Delta table whose reader protocol version or reader-feature set the engine does not implement, at plan time and before any log replay. An unsupported table returns a named error instead of wrong rows.
+The adapter refuses a Delta table whose reader-feature set the engine does not implement, at plan time and before any log replay. An unsupported table returns a named error instead of wrong rows.
 
 ## Background
 
@@ -11,9 +11,8 @@ The adapter refuses a Delta table whose reader protocol version or reader-featur
 * `TableFeature::Unknown(_)` is the kernel's catch-all for an unrecognized `readerFeatures` name. The gate refuses it and reports the name verbatim.
 * `typeWidening` and `typeWidening-preview` name the same read contract at Reader Version 3 and Writer Version 7. The preview name identifies the client that enabled the feature. The engine's format-neutral column-binding adapter chain performs the widening cast per file (`scan-types/type-relaxation`). `delta_kernel` performs no cast. `delta/delta-type-mapping` refuses a column whose recorded `delta.typeChanges` the engine cannot perform.
 * Writer-only features never appear in `readerFeatures`, so they are not on the allow-list. This includes `domainMetadata` and `inCommitTimestamp`.
-* The protocol-version bounds come from `delta_kernel::table_features::MIN_VALID_RW_VERSION` (1) and `MAX_VALID_READER_VERSION` (3). The version at which `readerFeatures` becomes mandatory is `TABLE_FEATURES_MIN_READER_VERSION` (3). The gate uses those constants, not literals. The kernel's own `check_reader_version_range` already rejects an out-of-range version at snapshot load, so the gate's version check is defense in depth.
-* `delta_kernel` rejects reader version 3 without `readerFeatures` while it parses the log. The gate checks that shape too, so it does not depend on the kernel's validation.
-* The reader-feature accessors (`Snapshot::table_configuration`, `TableConfiguration::protocol`, `Protocol::reader_features`, `Protocol::min_reader_version`, `TableFeature`) need the `internal-api` cargo feature on `delta_kernel`. The kernel's `extract_enabled_reader_features` and `check_reader_version_range` are unreachable, so the engine implements the equivalent logic.
+* `delta_kernel` rejects a `minReaderVersion` outside 1 to 3 at snapshot load, and a version-3 `protocol` action without `readerFeatures` while it parses the log. Such a table fails with the kernel's error wrapped with the table root, so the gate checks only the feature list.
+* The reader-feature accessors (`Snapshot::table_configuration`, `TableConfiguration::protocol`, `Protocol::reader_features`, `TableFeature`) need the `internal-api` cargo feature on `delta_kernel`. The kernel's `extract_enabled_reader_features` is unreachable, so the engine implements the equivalent logic.
 * Every error is a `UdfError`, never a panic, and no error text carries a credential value.
 
 ## Scenarios
@@ -64,39 +63,16 @@ The adapter refuses a Delta table whose reader protocol version or reader-featur
   `TableFeature` variant refuses it rather than admitting it unreviewed
 * *AND* a table that declares `deletionVectors`, `timestampNtz` with `columnMapping`, or `typeWidening` SHALL stay queryable under `scan-read-path/scan-execution-delta-deletion-vectors`, `scan-read-path/scan-execution-partition-values`, `delta/delta-table-planning`, and `delta/delta-type-mapping`
 
-### Scenario: A reader protocol version outside the readable range is refused
-
-* *GIVEN* a Delta table whose `protocol` action declares a `minReaderVersion` below
-  `delta_kernel::table_features::MIN_VALID_RW_VERSION` or above
-  `delta_kernel::table_features::MAX_VALID_READER_VERSION`
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL return a `UdfError` naming the table root and the declared
-  `minReaderVersion`, and stating the range this engine reads
-* *AND* the bounds SHALL be read from those two `delta_kernel` constants rather than from the
-  literals `1` and `3`, so the readable range has ONE owner and a kernel upgrade that widens it does
-  not leave a stale copy behind
-* *AND* the table SHALL fail at snapshot load, before this check runs, because `delta_kernel` rejects
-  such a version there. It fails with the kernel's error wrapped with the table root, and this check stays as defense in depth
-* *AND* the version check SHALL run BEFORE the per-feature check, so a table declaring an unreadable
-  reader version is refused on the version rather than on a feature list the protocol forbids it to
-  carry
-
 ### Scenario: A legacy-protocol table carries no explicit reader-feature list
 
 * *GIVEN* a Delta table whose `protocol` action declares a `minReaderVersion` of 1 or 2 and therefore,
   per the protocol, carries no `readerFeatures` array, the shape of the `basic_partitioned`,
   `cm_id_mode`, and `cm_name_mode` fixtures
 * *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL pass the gate on the version check alone, because the only reader feature a
+* *THEN* the reader SHALL pass the gate, because the only reader feature a
   legacy protocol can imply is `columnMapping` at Reader Version 2 and that feature is allow-listed
-* *AND* the reader MUST NOT treat an absent `readerFeatures` list as an empty list of a
-  version-3 table, and MUST NOT refuse the table for carrying no list, because the protocol makes the
+* *AND* the reader MUST NOT refuse the table for carrying no list, because the protocol makes the
   array exist *"only when `minReaderVersion` is set to `3`"*
-* *AND* conversely, a table declaring `minReaderVersion` equal to
-  `delta_kernel::table_features::TABLE_FEATURES_MIN_READER_VERSION` (`3`) while carrying NO
-  `readerFeatures` array SHALL be refused with a `UdfError` naming the missing list, because the
-  protocol makes the array mandatory at that version, and a default-deny gate fails loud on a malformed
-  `protocol` action rather than reading it as feature-free
 * *AND* a version-3 table carrying an EMPTY `readerFeatures` array SHALL pass the gate, because an
   empty list is a well-formed declaration of no reader features rather than a missing one
 * *AND* the `cm_id_mode` and `cm_name_mode` fixtures, Reader Version 2 with
