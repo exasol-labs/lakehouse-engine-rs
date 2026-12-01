@@ -65,13 +65,11 @@ impl DeltaSnapshot {
                 ))
             })?;
         let protocol = snapshot.table_configuration().protocol();
-        ensure_readable(protocol.min_reader_version(), protocol.reader_features()).map_err(
-            |refusal| {
-                UdfError::User(format!(
-                    "cannot read Delta table root '{table_root}': {refusal}"
-                ))
-            },
-        )?;
+        ensure_readable(protocol.reader_features().unwrap_or_default()).map_err(|refusal| {
+            UdfError::User(format!(
+                "cannot read Delta table root '{table_root}': {refusal}"
+            ))
+        })?;
         Ok(Self { engine, snapshot })
     }
 

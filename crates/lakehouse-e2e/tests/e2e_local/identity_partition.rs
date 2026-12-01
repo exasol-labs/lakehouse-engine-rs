@@ -217,8 +217,8 @@ fn reconstructed_identity_values_equal_stored_values_for_every_type() {
     }));
     assert_type_matrix(&mut conn, LAKEHOUSE_VS, TYPES_TABLE, &cases);
 
-    // Spark cannot author binary identity values, so a Rust-seeded table covers them.
-    let [binary, fixed] = IDENT_PART_BYTES_TEXT;
+    // Spark cannot author binary, fixed, or uuid identity values, so a Rust-seeded table covers them.
+    let [binary, fixed, uuid] = IDENT_PART_BYTES_TEXT;
     assert_type_matrix(
         &mut conn,
         LAKEHOUSE_VS,
@@ -227,6 +227,7 @@ fn reconstructed_identity_values_equal_stored_values_for_every_type() {
             reads("ID", "DECIMAL(20,0)", TYPES_ROW_IDS_TEXT.map(Some)),
             reads("B", "VARCHAR(2000000)", binary),
             reads("F", "VARCHAR(32)", fixed),
+            reads("U", "VARCHAR(32)", uuid),
         ],
     );
 }

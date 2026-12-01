@@ -55,11 +55,11 @@ Defines what the scan UDF emits for an Iceberg field that the file's own partiti
 
 ### Scenario: A reconstructed identity value reads the same as a stored one for every admitted type
 
-* *GIVEN* an Iceberg table identity-partitioned on one column of each of these types: `boolean`, `int`, `long`, `float`, `double`, one `decimal` inside and one outside Exasol's DECIMAL domain, `date`, and `string`, and a second table identity-partitioned on a `binary` and a `fixed(16)` column
+* *GIVEN* an Iceberg table identity-partitioned on one column of each of these types: `boolean`, `int`, `long`, `float`, `double`, one `decimal` inside and one outside Exasol's DECIMAL domain, `date`, and `string`, and a second table identity-partitioned on a `binary`, a `fixed(16)`, and a `uuid` column
 * *AND* the table holds one row in an imported file that holds none of those columns, one row with the same values in a natively written file that holds them, and one imported row whose partition values are all null
 * *WHEN* a query selects every column ordered by `id` through the virtual schema
 * *THEN* the row from the imported file SHALL equal the row from the native file in every column, so a reconstructed value cannot be told apart from a stored one
-* *AND* each column SHALL keep the Exasol type that `scan-types/type-mapping` declares for it
+* *AND* each column SHALL keep the Exasol type that `scan-types/type-mapping` declares for it, and a `binary`, `fixed(16)`, or `uuid` value SHALL read as the lowercase hex of its bytes
 * *AND* the all-null row SHALL be NULL in every partition column
 
 ### Scenario: Every admitted identity value survives the scan-spec round trip at the column's declared type

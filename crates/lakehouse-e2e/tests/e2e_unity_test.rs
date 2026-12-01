@@ -1264,6 +1264,7 @@ fn unity_delta_deletion_vector_table_returns_only_live_rows() {
 }
 
 /// Scenario: Each logical field carries the binding key its column-mapping mode selects
+/// Scenario: A legacy-protocol table carries no explicit reader-feature list
 #[test]
 fn unity_delta_column_mapped_tables_return_logical_column_values() {
     setup();
