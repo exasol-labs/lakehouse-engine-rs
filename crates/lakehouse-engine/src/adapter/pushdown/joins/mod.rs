@@ -40,6 +40,7 @@ pub(super) use sql_builders::{build_pair_fan_out_sql, build_qualified_single_tab
 pub(super) use where_placement::WherePlacement;
 
 use broadcast_policy::{JoinGraph, WhereConjunct, group_legs};
+use exasol_udf_sdk::udf_log;
 use plan::broadcast_serves_window;
 #[cfg(test)]
 pub(super) use planning::JoinWindowPlan;
@@ -50,8 +51,7 @@ use rendering::{
 };
 use sql_builders::ShardAggregate;
 use sql_builders::qualified_emission;
-use statistics::{statistics_columns, statistics_lines};
-use std::io::Write as _;
+use statistics::{statistics_columns, statistics_line};
 
 /// Fails the request unless every `column` node of `pushdown` binds one table of the query, a
 /// leg of `join` or the request's one table, and that table declares it (#615). `declared` holds
@@ -210,9 +210,15 @@ pub(super) async fn plan_join(
     .await?
     .into_iter()
     .unzip();
-    // Best-effort: an unwritable script output never fails the request.
-    for line in statistics_lines(context.debug_level, join, &statistics_columns, &counts) {
-        let _ = writeln!(std::io::stderr(), "[{}] {line}", tracing::Level::DEBUG);
+    // `udf_log!` formats a line only at `debug` and ignores a failed write, so the default level
+    // pays one comparison per leg and the log never fails the request.
+    for (leg, (columns, counts)) in statistics_columns.iter().zip(&counts).enumerate() {
+        udf_log!(
+            context,
+            debug,
+            "{}",
+            statistics_line(join, leg, columns, counts)
+        );
     }
 
     // Both before the zero-files return: a refused column must error, never yield an empty

@@ -25,34 +25,24 @@ pub(super) fn statistics_columns(
     columns
 }
 
-/// One line per leg, each statistics column with its count, below `debug` none.
-pub(super) fn statistics_lines(
-    level: tracing::Level,
+/// Leg `leg`'s debug line: its relation alias, its virtual table, and each statistics column
+/// with its count.
+pub(super) fn statistics_line(
     join: &DetectedJoin,
-    columns: &[BTreeSet<String>],
-    counts: &[Vec<Option<u64>>],
-) -> Vec<String> {
-    if !crate::scan::diagnostics::telemetry_enabled(level) {
-        return Vec::new();
+    leg: usize,
+    columns: &BTreeSet<String>,
+    counts: &[Option<u64>],
+) -> String {
+    let mut line = format!(
+        "LHJOINSTATS relation={} table={}",
+        join.legs().leg_alias(leg),
+        join.tables[leg].table_name
+    );
+    for (column, count) in columns.iter().zip(counts) {
+        match count {
+            Some(count) => line.push_str(&format!(" {column}={count}")),
+            None => line.push_str(&format!(" {column}=unknown")),
+        }
     }
-    let legs = join.legs();
-    join.tables
-        .iter()
-        .zip(columns.iter().zip(counts))
-        .enumerate()
-        .map(|(leg, (leaf, (columns, counts)))| {
-            let mut line = format!(
-                "LHJOINSTATS relation={} table={}",
-                legs.leg_alias(leg),
-                leaf.table_name
-            );
-            for (column, count) in columns.iter().zip(counts) {
-                match count {
-                    Some(count) => line.push_str(&format!(" {column}={count}")),
-                    None => line.push_str(&format!(" {column}=unknown")),
-                }
-            }
-            line
-        })
-        .collect()
+    line
 }

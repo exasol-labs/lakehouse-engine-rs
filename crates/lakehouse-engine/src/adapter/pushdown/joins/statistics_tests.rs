@@ -106,23 +106,16 @@ fn each_self_join_occurrence_asks_for_its_own_columns() {
     );
 }
 
-/// Scenario: The adapter logs the collected counts at debug level
 #[test]
-fn each_leg_logs_one_line_with_its_alias_table_and_counts_at_debug_level_only() {
+fn a_leg_line_names_its_alias_table_and_each_column_count() {
     let join = left_deep(&[leaf("STATS_FACT", None), leaf("STATS_DIM", None)], &[]);
-    let columns = [names(&["K"]), names(&["K", "NAME"])];
-    let counts = [vec![Some(1000)], vec![Some(10), None]];
 
     assert_eq!(
-        statistics_lines(tracing::Level::DEBUG, &join, &columns, &counts),
-        [
-            "LHJOINSTATS relation=LHS_T0 table=STATS_FACT K=1000",
-            "LHJOINSTATS relation=LHS_T1 table=STATS_DIM K=10 NAME=unknown",
-        ]
+        statistics_line(&join, 0, &names(&["K"]), &[Some(1000)]),
+        "LHJOINSTATS relation=LHS_T0 table=STATS_FACT K=1000"
     );
     assert_eq!(
-        statistics_lines(tracing::Level::TRACE, &join, &columns, &counts).len(),
-        2
+        statistics_line(&join, 1, &names(&["K", "NAME"]), &[Some(10), None]),
+        "LHJOINSTATS relation=LHS_T1 table=STATS_DIM K=10 NAME=unknown"
     );
-    assert!(statistics_lines(tracing::Level::INFO, &join, &columns, &counts).is_empty());
 }
