@@ -489,7 +489,8 @@ fn each_refused_type_pair_is_a_mismatch_naming_both_types() {
     let cases = [
         ("DECIMAL(10,2)", serde_json::json!("int")),
         ("DECIMAL(10,2)", serde_json::json!("long")),
-        ("DECIMAL(10,2)", serde_json::json!("decimal(12, 3)")),
+        ("DECIMAL(10,2)", serde_json::json!("decimal(10, 3)")),
+        ("DECIMAL(10,3)", serde_json::json!("decimal(12, 2)")),
         ("DECIMAL(12,2)", serde_json::json!("decimal(10, 2)")),
         ("DECIMAL(9,0)", serde_json::json!("double")),
         ("DOUBLE", serde_json::json!("float")),

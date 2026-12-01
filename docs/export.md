@@ -88,7 +88,7 @@ Each source column fills the table column of the same name. A source column with
 
 | Exasol type | Iceberg column type |
 |-------------|---------------------|
-| `DECIMAL(p,s)` | `decimal(P,s)` with P ≥ p |
+| `DECIMAL(p,s)` | `decimal(P,S)` with S ≥ s and P − p ≥ S − s |
 | `DECIMAL(p,0)` | `int`, `long` |
 | `DOUBLE` | `double` |
 | `BOOLEAN` | `boolean` |
@@ -96,7 +96,7 @@ Each source column fills the table column of the same name. A source column with
 | `DATE` | `date` |
 | `TIMESTAMP(p)`, p ≤ 6 | `timestamp`, `timestamptz` |
 
-Exasol `INTEGER` (`DECIMAL(18,0)`) and `BIGINT` (`DECIMAL(36,0)`) fill an `int` or a `long` column, and a value outside the column's range fails the export with an error that names the table and the column. A `timestamptz` column takes a `TIMESTAMP` as a date and time in UTC. A virtual schema reads `int` as `DECIMAL(10,0)`, `long` as `DECIMAL(20,0)`, and `timestamptz` as `TIMESTAMP` in UTC, so rows read through a virtual schema fill the table they came from when each of its columns has one of the Iceberg types above. No Exasol type fills a `float`, `time`, `uuid`, `fixed`, `binary`, nanosecond timestamp, `struct`, `list`, or `map` column, so a table with such a column takes no append.
+A `decimal` column takes any `DECIMAL` it holds without loss, so `DECIMAL(10,1)` fills `decimal(20,2)` and `1.5` lands as `1.50`. `DECIMAL(36,0)`, the type of a `SUM`, does not fill `decimal(18,0)`: cast it to a narrower type first. Exasol `INTEGER` (`DECIMAL(18,0)`) and `BIGINT` (`DECIMAL(36,0)`) fill an `int` or a `long` column, and a value outside the column's range fails the export with an error that names the table and the column. A `timestamptz` column takes a `TIMESTAMP` as a date and time in UTC. A virtual schema reads `int` as `DECIMAL(10,0)`, `long` as `DECIMAL(20,0)`, and `timestamptz` as `TIMESTAMP` in UTC, so rows read through a virtual schema fill the table they came from when each of its columns has one of the Iceberg types above. No Exasol type fills a `float`, `time`, `uuid`, `fixed`, `binary`, nanosecond timestamp, `struct`, `list`, or `map` column, so a table with such a column takes no append.
 
 A source that lacks a table column, even an optional one, has a column the table lacks, has a column whose type the table column does not accept, or has a name that matches several columns only by letter case fails the export. One error names the table and lists every mismatch, with the Exasol type of each source column and the Iceberg type of each table column. A NULL for a required table column fails the export with an error that names the table and the column.
 

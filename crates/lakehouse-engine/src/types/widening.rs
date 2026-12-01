@@ -42,7 +42,7 @@ fn widens_to(from: &DataType, to: &DataType) -> bool {
 }
 
 /// `decimal(p, s)` → `decimal(p + k1, s + k2)` requires `k1 >= k2 >= 0`.
-fn widens_decimal((from_p, from_s): (u8, i8), (to_p, to_s): (u8, i8)) -> bool {
+pub(crate) fn widens_decimal((from_p, from_s): (u8, i8), (to_p, to_s): (u8, i8)) -> bool {
     let precision_growth = i32::from(to_p) - i32::from(from_p);
     let scale_growth = i32::from(to_s) - i32::from(from_s);
     scale_growth >= 0 && precision_growth >= scale_growth

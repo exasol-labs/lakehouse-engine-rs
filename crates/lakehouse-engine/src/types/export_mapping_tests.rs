@@ -72,3 +72,24 @@ fn read_mapping_round_trips_are_writable() {
     }
     assert_eq!(exact, 7, "the read side maps seven candidates exactly");
 }
+
+#[test]
+fn decimal_columns_accept_lossless_widening_only() {
+    let cases = [
+        ("DECIMAL(12,2)", DataType::Decimal128(20, 2), true),
+        ("DECIMAL(10,1)", DataType::Decimal128(20, 2), true),
+        ("DECIMAL(18,2)", DataType::Decimal128(18, 2), true),
+        ("DECIMAL(18,1)", DataType::Decimal128(18, 2), false),
+        ("DECIMAL(12,2)", DataType::Decimal128(20, 1), false),
+        ("DECIMAL(36,0)", DataType::Decimal128(18, 0), false),
+        ("DECIMAL(36,0)", DataType::Int64, true),
+        ("DECIMAL(10,1)", DataType::Int64, false),
+    ];
+    for (type_name, column, expected) in cases {
+        assert_eq!(
+            writable(&column, &exasol(type_name)),
+            expected,
+            "{type_name} into {column}"
+        );
+    }
+}
