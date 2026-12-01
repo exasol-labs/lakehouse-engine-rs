@@ -4,6 +4,9 @@
 use delta_kernel::table_features::TableFeature;
 use exasol_udf_sdk::error::UdfError;
 
+// A kernel that reads a newer reader version needs this gate reviewed first.
+const _: () = assert!(delta_kernel::table_features::MAX_VALID_READER_VERSION == 3);
+
 /// The kernel already refuses an out-of-range reader version and a version-3 protocol without
 /// `readerFeatures` at snapshot load, so only the feature list is left to check.
 pub(crate) fn ensure_readable(features: &[TableFeature]) -> Result<(), UdfError> {

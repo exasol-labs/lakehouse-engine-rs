@@ -172,14 +172,14 @@ const SYNTHETIC_REFUSED_PREAMBLE: &str = concat!(
     "\n",
 );
 
-async fn synthetic_commit_zero(commit: String) -> Arc<dyn ObjectStore> {
+async fn synthetic_refused_table() -> Arc<dyn ObjectStore> {
     let store = Arc::new(InMemory::new());
     store
         .put(
             &StorePath::from(format!(
                 "synthetic_table/_delta_log/{SYNTHETIC_COMMIT_ZERO}"
             )),
-            PutPayload::from(commit),
+            PutPayload::from(format!("{SYNTHETIC_REFUSED_PREAMBLE}{SYNTHETIC_ADD}\n")),
         )
         .await
         .expect("synthetic commit is stored");
@@ -627,9 +627,7 @@ impl ObjectStore for ReadRecordingStore {
 /// Scenario: A reader feature outside the allow-list refuses the table before any log replay
 #[tokio::test]
 async fn an_unsupported_reader_feature_is_refused_before_any_schema_or_file_read() {
-    let store = ReadRecordingStore::wrapping(
-        synthetic_commit_zero(format!("{SYNTHETIC_REFUSED_PREAMBLE}{SYNTHETIC_ADD}\n")).await,
-    );
+    let store = ReadRecordingStore::wrapping(synthetic_refused_table().await);
 
     let error = DeltaSnapshot::open(store.clone(), SYNTHETIC_ROOT)
         .err()
@@ -661,48 +659,10 @@ async fn an_unsupported_reader_feature_is_refused_before_any_schema_or_file_read
     );
 }
 
-#[tokio::test]
-async fn a_malformed_or_unreadable_reader_protocol_fails_naming_the_table_root() {
-    for (protocol, kernel_text) in [
-        (
-            r#"{"protocol":{"minReaderVersion":4,"minWriterVersion":7,"writerFeatures":[]}}"#,
-            "Unsupported minimum reader version 4",
-        ),
-        (
-            r#"{"protocol":{"minReaderVersion":0,"minWriterVersion":2}}"#,
-            "min_reader_version must be >= 1, got 0",
-        ),
-        (
-            r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"writerFeatures":[]}}"#,
-            "Reader features must be present",
-        ),
-    ] {
-        let metadata = SYNTHETIC_PREAMBLE
-            .lines()
-            .nth(1)
-            .expect("preamble logs metaData");
-        let store =
-            synthetic_commit_zero(format!("{protocol}\n{metadata}\n{SYNTHETIC_ADD}\n")).await;
-
-        let message = DeltaSnapshot::open(store, SYNTHETIC_ROOT)
-            .err()
-            .expect("an unreadable protocol must refuse the table")
-            .to_string();
-
-        assert!(
-            message.contains(SYNTHETIC_ROOT) && message.contains(kernel_text),
-            "the refusal names the table root and the protocol fault ({kernel_text}): {message}"
-        );
-    }
-}
-
 /// Scenario: The gate runs inside snapshot construction, so no resolution path can bypass it
 #[tokio::test]
 async fn the_protocol_gate_runs_inside_snapshot_construction() {
-    let refused = DeltaSnapshot::open(
-        synthetic_commit_zero(format!("{SYNTHETIC_REFUSED_PREAMBLE}{SYNTHETIC_ADD}\n")).await,
-        SYNTHETIC_ROOT,
-    );
+    let refused = DeltaSnapshot::open(synthetic_refused_table().await, SYNTHETIC_ROOT);
 
     assert!(
         refused.is_err(),

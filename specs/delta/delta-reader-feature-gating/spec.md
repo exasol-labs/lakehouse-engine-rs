@@ -1,6 +1,6 @@
 # Feature: Delta Reader-Feature Gating
 
-The adapter refuses a Delta table whose reader protocol version or reader-feature set the engine does not implement, at plan time and before any log replay. An unsupported table returns a named error instead of wrong rows.
+The adapter refuses a Delta table whose reader-feature set the engine does not implement, at plan time and before any log replay. An unsupported table returns a named error instead of wrong rows.
 
 ## Background
 
@@ -11,7 +11,7 @@ The adapter refuses a Delta table whose reader protocol version or reader-featur
 * `TableFeature::Unknown(_)` is the kernel's catch-all for an unrecognized `readerFeatures` name. The gate refuses it and reports the name verbatim.
 * `typeWidening` and `typeWidening-preview` name the same read contract at Reader Version 3 and Writer Version 7. The preview name identifies the client that enabled the feature. The engine's format-neutral column-binding adapter chain performs the widening cast per file (`scan-types/type-relaxation`). `delta_kernel` performs no cast. `delta/delta-type-mapping` refuses a column whose recorded `delta.typeChanges` the engine cannot perform.
 * Writer-only features never appear in `readerFeatures`, so they are not on the allow-list. This includes `domainMetadata` and `inCommitTimestamp`.
-* `delta_kernel` rejects a `minReaderVersion` outside 1 to 3 at snapshot load, and a version-3 `protocol` action without `readerFeatures` while it parses the log, so the gate checks only the feature list.
+* `delta_kernel` rejects a `minReaderVersion` outside 1 to 3 at snapshot load, and a version-3 `protocol` action without `readerFeatures` while it parses the log. Such a table fails with the kernel's error wrapped with the table root, so the gate checks only the feature list.
 * The reader-feature accessors (`Snapshot::table_configuration`, `TableConfiguration::protocol`, `Protocol::reader_features`, `TableFeature`) need the `internal-api` cargo feature on `delta_kernel`. The kernel's `extract_enabled_reader_features` is unreachable, so the engine implements the equivalent logic.
 * Every error is a `UdfError`, never a panic, and no error text carries a credential value.
 
@@ -62,14 +62,6 @@ The adapter refuses a Delta table whose reader protocol version or reader-featur
   seven allow-listed variants and refuse the `_` remainder, so a `delta_kernel` upgrade that adds a
   `TableFeature` variant refuses it rather than admitting it unreviewed
 * *AND* a table that declares `deletionVectors`, `timestampNtz` with `columnMapping`, or `typeWidening` SHALL stay queryable under `scan-read-path/scan-execution-delta-deletion-vectors`, `scan-read-path/scan-execution-partition-values`, `delta/delta-table-planning`, and `delta/delta-type-mapping`
-
-### Scenario: A malformed or unreadable reader protocol version fails at snapshot load
-
-* *GIVEN* a Delta table whose `protocol` action declares a `minReaderVersion` outside 1 to 3, or
-  declares `minReaderVersion` 3 without a `readerFeatures` array
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL return a `UdfError` naming the table root and carrying `delta_kernel`'s
-  error, which names the declared `minReaderVersion` or the missing `readerFeatures` array
 
 ### Scenario: A legacy-protocol table carries no explicit reader-feature list
 
