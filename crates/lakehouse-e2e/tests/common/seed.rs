@@ -4113,17 +4113,26 @@ async fn seed_binary_values(catalog: &impl Catalog) -> Result<()> {
     Ok(())
 }
 
-/// Identity-partitioned on `b binary` and `f fixed(16)`. Row 1's file holds only `id`, as a
-/// metadata-only import registers it, row 2's file holds the same values, and row 3's file holds
-/// only `id` under null partition values. Seeded here, not by the Spark fixture job: Spark has no
-/// `fixed`, and `add_files` records a binary value as Java's `byte[]` text. No `uuid` column,
-/// because iceberg-rust's manifest writer rejects a `uuid` partition value.
+/// Identity-partitioned on `b binary`, `f fixed(16)`, and `u uuid`. Row 1's file holds only `id`,
+/// as a metadata-only import registers it, row 2's file holds the same values, and row 3's file
+/// holds only `id` under null partition values. Seeded here, not by the Spark fixture job: Spark
+/// has no `fixed` or `uuid`, and `add_files` records a binary value as Java's `byte[]` text.
 pub const E2E_IDENT_PART_BYTES_TABLE: &str = "ident_part_bytes";
 
-/// `SELECT B, F ... ORDER BY ID` of [`E2E_IDENT_PART_BYTES_TABLE`].
-pub const IDENT_PART_BYTES_TEXT: [[Option<&str>; 3]; 2] = [
+/// `SELECT B, F, U ... ORDER BY ID` of [`E2E_IDENT_PART_BYTES_TABLE`].
+pub const IDENT_PART_BYTES_TEXT: [[Option<&str>; 3]; 3] = [
     [BINARY_VALUES_TEXT[0], BINARY_VALUES_TEXT[0], None],
     [FIXED_16_VALUES_TEXT[0], FIXED_16_VALUES_TEXT[0], None],
+    [
+        Some("f79c3e09677c4bbda4793f349cb785e7"),
+        Some("f79c3e09677c4bbda4793f349cb785e7"),
+        None,
+    ],
+];
+
+const IDENT_PART_UUID: &str = "f79c3e09-677c-4bbd-a479-3f349cb785e7";
+const IDENT_PART_UUID_BYTES: [u8; 16] = [
+    0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7,
 ];
 
 pub async fn seed_ident_part_bytes(catalog_url: &str, warehouse: &str) -> Result<()> {
@@ -4142,10 +4151,11 @@ pub async fn seed_ident_part_bytes(catalog_url: &str, warehouse: &str) -> Result
             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
             column(2, "b", PrimitiveType::Binary),
             column(3, "f", PrimitiveType::Fixed(16)),
+            column(4, "u", PrimitiveType::Uuid),
         ])
         .build()
         .context("build ident_part_bytes Iceberg schema")?;
-    let fields = [(2, "b"), (3, "f")]
+    let fields = [(2, "b"), (3, "f"), (4, "u")]
         .into_iter()
         .zip(1000..)
         .map(|((source_id, name), field_id)| {
@@ -4179,6 +4189,7 @@ pub async fn seed_ident_part_bytes(catalog_url: &str, warehouse: &str) -> Result
     let values = Struct::from_iter([
         Some(Literal::binary(vec![0x00, 0xab, 0xff])),
         Some(Literal::fixed(vec![0x55; 16])),
+        Some(Literal::uuid_from_str(IDENT_PART_UUID).context("parse ident_part_bytes uuid")?),
     ]);
     let arrow_schema = Arc::new(
         schema_to_arrow_schema(table.metadata().current_schema())
@@ -4192,6 +4203,10 @@ pub async fn seed_ident_part_bytes(catalog_url: &str, warehouse: &str) -> Result
             Arc::new(
                 FixedSizeBinaryArray::try_from_iter([[0x55; 16]].into_iter()).expect("fixed(16)"),
             ),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter([IDENT_PART_UUID_BYTES].into_iter())
+                    .expect("uuid"),
+            ),
         ],
     )
     .context("build the ident_part_bytes native batch")?;
@@ -4204,7 +4219,7 @@ pub async fn seed_ident_part_bytes(catalog_url: &str, warehouse: &str) -> Result
     )
     .await?;
     let spec_id = table.metadata().default_partition_spec_id();
-    for (id, partition) in [(1, values), (3, Struct::from_iter([None, None]))] {
+    for (id, partition) in [(1, values), (3, Struct::from_iter([None, None, None]))] {
         let bytes =
             encode_parquet_message("message imported { REQUIRED INT64 id = 1; }", |row_group| {
                 write_parquet_column::<_, Int64Type>(row_group, &[id], None)

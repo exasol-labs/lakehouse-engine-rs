@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Spark authors the positional-delete fixtures because iceberg-rust has no
-# position-delete writer and pyiceberg is copy-on-write only
-# (apache/iceberg-rust#340). Once #340 lands, move the two positional-delete
+# Spark authors the positional-delete fixtures because iceberg-rust's
+# transaction API cannot commit delete files and pyiceberg is copy-on-write
+# only. Once iceberg-rust can commit delete files, move the two positional-delete
 # fixtures into tests/common/seed.rs and drop them from here.
 set -euo pipefail
 
