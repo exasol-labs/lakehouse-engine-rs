@@ -2,6 +2,7 @@
 //! which table column types each source type fills.
 
 use crate::types::exasol_type::ExasolType;
+use crate::types::widening::widens_decimal;
 use arrow::datatypes::{DataType, TimeUnit};
 use vs_expression::timestamp::TimestampUnit;
 
@@ -25,16 +26,16 @@ pub(crate) fn exasol_to_arrow(exasol: &ExasolType) -> Option<DataType> {
     })
 }
 
-/// Whether a source column of type `source` fills a table column of Arrow type `column`. Integer
-/// and `timestamptz` columns accept by value, so rows read through a virtual schema fill them
-/// again.
+/// Whether a source column of type `source` fills a table column of Arrow type `column`. A
+/// decimal column accepts a lossless widening, the read side's rule. Integer and `timestamptz`
+/// columns accept by value, so rows read through a virtual schema fill them again.
 pub(crate) fn writable(column: &DataType, source: &ExasolType) -> bool {
     let Some(source) = exasol_to_arrow(source) else {
         return false;
     };
     match (column, source) {
         (DataType::Decimal128(precision, scale), DataType::Decimal128(p, s)) => {
-            s == *scale && p <= *precision
+            widens_decimal((p, s), (*precision, *scale))
         }
         (DataType::Int32 | DataType::Int64, DataType::Decimal128(_, 0)) => true,
         (

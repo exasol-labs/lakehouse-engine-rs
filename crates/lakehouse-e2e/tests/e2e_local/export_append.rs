@@ -42,7 +42,7 @@ const SOURCE_TEXT_ROWS: [[Option<&str>; 9]; 3] = [
     [
         Some("-999999999999999999"),
         Some("-999999999"),
-        Some("-9999999999.99"),
+        Some("-9999999999.9"),
         Some("min"),
         Some("1900-01-01"),
         Some("1969-12-31 23:59:59.999"),
@@ -64,7 +64,7 @@ const SOURCE_TEXT_ROWS: [[Option<&str>; 9]; 3] = [
     [
         Some("999999999999999999"),
         Some("999999999"),
-        Some("9999999999.99"),
+        Some("9999999999.9"),
         Some("max"),
         Some("2024-03-01"),
         Some("2024-03-01 08:00:00.789"),
@@ -82,15 +82,15 @@ fn setup() {
         sys.execute(&format!("CREATE SCHEMA IF NOT EXISTS {SOURCE_SCHEMA}"));
         sys.execute(&format!(
             "CREATE OR REPLACE TABLE {SOURCE_ROWS} (NAME VARCHAR(20), SCORE DOUBLE, \
-             CREATED TIMESTAMP, ID DECIMAL(18,0), QTY DECIMAL(9,0), AMOUNT DECIMAL(12,2), \
+             CREATED TIMESTAMP, ID DECIMAL(18,0), QTY DECIMAL(9,0), AMOUNT DECIMAL(11,1), \
              FLAG BOOLEAN, TS TIMESTAMP, \"DAY\" DATE)"
         ));
         sys.execute(&format!(
             "INSERT INTO {SOURCE_ROWS} VALUES \
              ('max', 2.5, TIMESTAMP '2024-03-01 12:00:00.456', 999999999999999999, 999999999, \
-              9999999999.99, TRUE, TIMESTAMP '2024-03-01 08:00:00.789', DATE '2024-03-01'), \
+              9999999999.9, TRUE, TIMESTAMP '2024-03-01 08:00:00.789', DATE '2024-03-01'), \
              ('min', -2.5, TIMESTAMP '1970-01-01 00:00:00.000', -999999999999999999, \
-              -999999999, -9999999999.99, FALSE, TIMESTAMP '1969-12-31 23:59:59.999', \
+              -999999999, -9999999999.9, FALSE, TIMESTAMP '1969-12-31 23:59:59.999', \
               DATE '1900-01-01'), \
              ('nulls', NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL)"
         ));

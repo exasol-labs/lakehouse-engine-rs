@@ -11,7 +11,7 @@ When the table that `TABLE_NAME` names exists, the export appends the source row
 
   | Exasol type | Iceberg column type |
   |-------------|---------------------|
-  | `DECIMAL(p,s)` | `decimal(P,s)` with P ≥ p |
+  | `DECIMAL(p,s)` | `decimal(P,S)` with S ≥ s and P − p ≥ S − s |
   | `DECIMAL(p,0)` | `int`, `long` |
   | `DOUBLE` | `double` |
   | `BOOLEAN` | `boolean` |
@@ -20,7 +20,7 @@ When the table that `TABLE_NAME` names exists, the export appends the source row
   | `TIMESTAMP(p)`, p ≤ 6 | `timestamp`, `timestamptz` |
 
   Every other pair is a type mismatch. No Exasol type fills a `float`, `timestamp_ns`, `timestamptz_ns`, `time`, `uuid`, `fixed`, `binary`, `struct`, `list`, or `map` column.
-* An `int` or `long` column takes a `DECIMAL(p,0)` of any precision, so Exasol `INTEGER` and `BIGINT` fill both, and a value outside the column's range fails the export. A `timestamptz` column takes a `TIMESTAMP` value as a date and time in UTC, the inverse of how a virtual schema reads a `timestamptz` column.
+* A `decimal` column takes a `DECIMAL` that it holds without loss, the decimal widening of scan-types/type-relaxation § Background (rows 3 and 12), so `DECIMAL(10,1)` fills `decimal(20,2)`, and `DECIMAL(36,0)`, the type of a `SUM`, does not fill `decimal(18,0)`. The export writes each value at the column's scale, so `1.5` lands as `1.50`, and no value can exceed the column's precision. An `int` or `long` column takes a `DECIMAL(p,0)` of any precision, so Exasol `INTEGER` and `BIGINT` fill both, and a value outside the column's range fails the export. A `timestamptz` column takes a `TIMESTAMP` value as a date and time in UTC, the inverse of how a virtual schema reads a `timestamptz` column.
 * A column mismatch is a table column that no export column matches, even an optional one, an export column that matches no table column, a matched pair whose types § Background does not accept, or an ambiguous name. A table column that an ambiguous name matches is listed under that ambiguity only, not as unmatched. One error names the table and lists every mismatch, with the names of its columns and the Exasol type of each export column and the Iceberg type of each table column.
 * The export refuses a table of format version 3 or later, with an error that names the table and its format version. It appends to a partitioned table as export/export-partitioned-iceberg-table states.
 * The export also refuses a table whose current partition spec has a `void` field named like a table column, the shape Apache Spark leaves when it drops an identity partition field of a format version 1 table. The error names the table and the field.
@@ -51,7 +51,7 @@ When the table that `TABLE_NAME` names exists, the export appends the source row
 ### Scenario: A narrower export type widens into the table column
 
 * *GIVEN* a table with columns of the Iceberg types `int`, `long`, and `decimal(20,2)`
-* *WHEN* a user exports `DECIMAL(9,0)`, `DECIMAL(18,0)`, and `DECIMAL(12,2)` columns that hold their types' largest and smallest values into them
+* *WHEN* a user exports `DECIMAL(9,0)`, `DECIMAL(18,0)`, and `DECIMAL(11,1)` columns that hold their types' largest and smallest values into them
 * *THEN* the export SHALL succeed
 * *AND* every value SHALL read back unchanged through a virtual schema
 
