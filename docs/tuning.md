@@ -109,3 +109,11 @@ LHTELEM pid=12345 phase_startup_ms=110.2 phase_import_ms=650.8 phase_emit_ms=2.5
 - `startup` material relative to `body` → optimize the startup phase. Otherwise the startup phase is negligible.
 
 Telemetry is best-effort: a failed write never fails the scan.
+
+### Join column statistics
+
+On a join, the adapter collects the estimated number of distinct values (NDV) of each table's join and filter columns. It reads them from the Iceberg table metadata's statistics, which Spark's `compute_table_stats` writes, from the Unity Catalog table properties `spark.sql.statistics.colStats.<column>.distinctCount`, or, for a Glue Hive Parquet table, from Glue's column statistics. No join planning decision reads them yet. Deploy the `LAKEHOUSE_ADAPTER` script with `%udf_debug_level debug` and set `SCRIPT_OUTPUT_ADDRESS` as above, and the adapter writes one line per joined table, for example during `EXPLAIN VIRTUAL`:
+```
+LHJOINSTATS relation=LHS_T1 table=STATS_DIM K=20 NAME=unknown
+```
+`relation` is the table's relation alias in the pushdown SQL, `table` its virtual table name, and each column carries its count, or `unknown` when its source states none. The redirect can destabilize a join that runs its scans, so read the line during `EXPLAIN VIRTUAL`.

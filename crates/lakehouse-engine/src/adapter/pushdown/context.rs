@@ -22,6 +22,9 @@ pub(crate) struct PushdownContext<'a> {
     pub(crate) binary_as_string: bool,
     pub(crate) version: ExasolVersion,
     pub(crate) clock: StatementClock,
+    /// The `%udf_debug_level` of the adapter script; at `debug` planning writes its debug log
+    /// to the script output.
+    pub(crate) debug_level: tracing::Level,
 }
 
 impl PushdownContext<'_> {

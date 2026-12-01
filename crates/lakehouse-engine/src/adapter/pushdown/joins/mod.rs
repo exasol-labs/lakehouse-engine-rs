@@ -23,6 +23,7 @@ mod plan;
 mod planning;
 mod rendering;
 mod sql_builders;
+mod statistics;
 mod where_placement;
 
 pub(crate) use planning::{DetectedJoin, JoinLeaf, JoinShape, ResolvedJoinSide, detect_join};
@@ -49,6 +50,8 @@ use rendering::{
 };
 use sql_builders::ShardAggregate;
 use sql_builders::qualified_emission;
+use statistics::{statistics_columns, statistics_lines};
+use std::io::Write as _;
 
 /// Fails the request unless every `column` node of `pushdown` binds one table of the query, a
 /// leg of `join` or the request's one table, and that table declares it (#615). `declared` holds
@@ -184,20 +187,33 @@ pub(super) async fn plan_join(
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
         .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();
-    // `try_join_all` preserves leg order, which later steps index by.
-    let sides: Vec<ResolvedJoinSide> =
-        try_join_all(join.tables.iter().zip(&side_filters).zip(&involved).map(
-            |((leaf, side_filter), involved)| {
+    let statistics_columns = statistics_columns(join, filter);
+    // `try_join_all` preserves leg order, which later steps index by, and asks every leg's
+    // statistics without waiting for another leg.
+    let (sides, counts): (Vec<ResolvedJoinSide>, Vec<Vec<Option<u64>>>) = try_join_all(
+        join.tables
+            .iter()
+            .zip(&side_filters)
+            .zip(&involved)
+            .zip(&statistics_columns)
+            .map(|(((leaf, side_filter), involved), columns)| {
                 resolve_one_join_side(
                     &leaf.table_name,
                     &leaf.table_identifier,
                     &resolver,
                     side_filter.as_ref(),
                     involved,
+                    columns,
                 )
-            },
-        ))
-        .await?;
+            }),
+    )
+    .await?
+    .into_iter()
+    .unzip();
+    // Best-effort: an unwritable script output never fails the request.
+    for line in statistics_lines(context.debug_level, join, &statistics_columns, &counts) {
+        let _ = writeln!(std::io::stderr(), "[{}] {line}", tracing::Level::DEBUG);
+    }
 
     // Both before the zero-files return: a refused column must error, never yield an empty
     // result.

@@ -112,7 +112,8 @@ resource "aws_iam_policy" "engine_reader" {
           "glue:GetTable",
           "glue:GetTables",
           "glue:GetPartition",
-          "glue:GetPartitions"
+          "glue:GetPartitions",
+          "glue:GetColumnStatisticsForTable"
         ]
         Resource = "*"
       },

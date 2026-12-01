@@ -483,6 +483,7 @@ USING LHVS.LAKEHOUSE_ADAPTER WITH
 - `glue:GetTables`
 - `glue:GetTable`
 - `glue:GetPartitions`
+- `glue:GetColumnStatisticsForTable`, for a join that reads a Hive Parquet table. Without it such a join fails with an error that names `GetColumnStatisticsForTable`. A query over one table and a join of Iceberg tables need no such action.
 - `s3:ListBucket` on the table buckets
 - `s3:GetObject` on the table objects
 
