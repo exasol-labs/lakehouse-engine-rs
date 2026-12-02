@@ -325,6 +325,19 @@ fn scalar_rewrite(
             }
             format!("strpos({}, {})", args[subject], args[1 - subject])
         }
+        ScanRewrite::Substr => {
+            let (subject, start) = (&args[0], &args[1]);
+            let from_end = format!("character_length({subject}) + {start}");
+            // The scan types integer arithmetic as a decimal, and `substr` takes only an Int64.
+            let position = format!(
+                "CAST(CASE WHEN {start} > 0 THEN {start} WHEN {start} = 0 THEN 1 \
+                 WHEN {from_end} >= 0 THEN {from_end} + 1 END AS BIGINT)"
+            );
+            match args.get(2) {
+                Some(length) => format!("substr({subject}, {position}, {length})"),
+                None => format!("substr({subject}, {position})"),
+            }
+        }
         ScanRewrite::NullGuarded(function) => {
             let guard = args
                 .iter()

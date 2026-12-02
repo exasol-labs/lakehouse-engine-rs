@@ -2089,7 +2089,8 @@ fn string_function_numeric_arguments_convert_to_int64() {
             "DOUBLE start, integer length",
             scalar_fn("SUBSTR", [col("S"), col("F"), col("I")]),
             format!(
-                r#"substr({s}, CAST(round("F") AS BIGINT), {})"#,
+                r#"substr({s}, {}, {})"#,
+                substr_start(s, r#"CAST(round("F") AS BIGINT)"#),
                 length(r#"CAST("I" AS BIGINT)"#)
             ),
         ),
@@ -2112,4 +2113,42 @@ fn string_function_numeric_arguments_convert_to_int64() {
         );
     }
     assert!(render(&scalar_fn("LPAD", [col("S"), col("UNKNOWN")])).is_err());
+}
+
+/// The SUBSTR start position under Exasol's rules, over the rendered subject `s`.
+fn substr_start(s: &str, start: &str) -> String {
+    format!(
+        "CAST(CASE WHEN {start} > 0 THEN {start} WHEN {start} = 0 THEN 1 \
+         WHEN character_length({s}) + {start} >= 0 THEN character_length({s}) + {start} + 1 END \
+         AS BIGINT)"
+    )
+}
+
+#[test]
+fn substr_start_follows_exasol_rules() {
+    let s = r#"nullif("S", '')"#;
+    let cases = [
+        (
+            "zero start with length",
+            scalar_fn("SUBSTR", [col("S"), num_lit(0), num_lit(3)]),
+            format!("substr({s}, {}, 3)", substr_start(s, "0")),
+        ),
+        (
+            "negative start",
+            scalar_fn("SUBSTR", [col("S"), num_lit(-3)]),
+            format!("substr({s}, {})", substr_start(s, "CAST(-3 AS BIGINT)")),
+        ),
+        (
+            "column start",
+            scalar_fn("SUBSTR", [col("S"), col("I")]),
+            format!("substr({s}, {})", substr_start(s, r#"CAST("I" AS BIGINT)"#)),
+        ),
+    ];
+    for (label, expr, sql) in cases {
+        assert_eq!(
+            render(&expr).unwrap(),
+            format!("nullif({sql}, '')"),
+            "{label}"
+        );
+    }
 }

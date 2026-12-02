@@ -172,6 +172,9 @@ pub(crate) enum ScanRewrite {
     /// `INSTR(s, sub)` and `LOCATE(sub, s)`. Declines a start or occurrence argument, which
     /// `strpos` does not take (#228).
     Strpos { subject: usize },
+    /// `substr` with Exasol's start: 0 reads as 1, a negative start counts from the end, and
+    /// one before the first character gives NULL. DataFusion counts any start from position 1.
+    Substr,
     /// The named DataFusion function, guarded so that one NULL argument makes the result NULL.
     NullGuarded(&'static str),
     /// `nullif(<a>, 0)`: DataFusion has no `NULLIFZERO`.
@@ -404,7 +407,7 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("ATAN2", 2..=2, S::Call("atan2")).typed(T::Never, R::NumberOverNumbers),
         F::call("LOWER", 1..=1, S::Call("lower")).typed(T::First, R::Text),
         F::call("UPPER", 1..=1, S::Call("upper")).typed(T::First, R::Text),
-        F::call("SUBSTR", 2..=3, S::Call("substr"))
+        F::call("SUBSTR", 2..=3, S::Rewrite(W::Substr))
             .typed(T::First, R::Text)
             .integer_args(SUBSTR_ARGS),
         F::call("TRIM", 1..=2, S::Call("trim")).typed(T::All, R::Text),

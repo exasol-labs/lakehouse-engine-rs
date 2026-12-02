@@ -58,7 +58,7 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 
 * *GIVEN* a `function_scalar` node named `CONCAT`, `LENGTH`, `LOWER`, `UPPER`, `SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `REPEAT`, `REVERSE`, `LPAD`, `RPAD`, `ASCII`, `CHR`, `INITCAP`, `LEFT`, `RIGHT`, `TRANSLATE`, `INSTR`, `LOCATE`, `OCTET_LENGTH`, `UNICODE`, or `UNICODECHR`
 * *WHEN* the adapter renders the node for the scan
-* *THEN* the scan SQL SHALL call the DataFusion function of the same lower-cased name over the rendered arguments in order, except `LENGTH`→`character_length`, `INSTR`/`LOCATE`→`strpos` (string first, then substring), `UNICODE`→`ascii`, and `UNICODECHR`→`chr`
+* *THEN* the scan SQL SHALL call the DataFusion function of the same lower-cased name over the rendered arguments in order, except `LENGTH`→`character_length`, `INSTR`/`LOCATE`→`strpos` (string first, then substring), `UNICODE`→`ascii`, and `UNICODECHR`→`chr`, and except the `SUBSTR` start, which follows the scenario "A SUBSTR start of zero or below follows Exasol's rules"
 * *AND* a call that returns text SHALL be wrapped as `nullif(<call>, '')`, per `pushdown-types/pushdown-planning-scan-empty-string`
 * *AND* an `INSTR` or `LOCATE` node with more than two arguments SHALL decline, because `strpos` takes no start position or occurrence
 * *AND* `CONCAT` SHALL follow `sql-functions/vs-expression-translator-concat`, and `REPLACE` and a call with a NULL argument SHALL follow `pushdown-types/pushdown-planning-scan-empty-string`
@@ -77,6 +77,15 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 * *WHEN* the scan computes it
 * *THEN* the function SHALL return NULL, as native Exasol does
 * *AND* the translator SHALL render that length as `CASE WHEN v >= 0 THEN v END` over the converted value `v`, because DataFusion's `left` and `right` count a negative length from the end and its `substr` fails on one
+
+### Scenario: A SUBSTR start of zero or below follows Exasol's rules
+
+* *GIVEN* a pushed `SUBSTR(s, start [, length])` whose start, after rounding, is 0 or negative, as a literal or as a column or expression value
+* *WHEN* the scan computes it, in a select list or a filter
+* *THEN* a start of 0 SHALL read as 1, so `SUBSTR('TRUCK', 0, 3)` returns `TRU`
+* *AND* a negative start SHALL count from the end of `s`, so `SUBSTR('TRUCK', -3)` returns `UCK` and `SUBSTR('TRUCK', -3, 2)` returns `UC`
+* *AND* a negative start whose magnitude exceeds the length of `s` SHALL return NULL, so `SUBSTR('TRUCK', -6)` and `SUBSTR('TRUCK', -9, 6)` return NULL
+* *AND* the result SHALL equal native Exasol's, although DataFusion's own `substr` returns `TR` and `TRUCK` for the first two calls
 
 ### Scenario: String scalar functions render verbatim in the Exasol dialect
 

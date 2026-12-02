@@ -223,6 +223,36 @@ fn text_function_null_argument_matches_native() {
     assert_match_native(&cases);
 }
 
+/// `3 - ID` runs from 2 down to -6, so the column start reaches every rule.
+/// Scenario: A SUBSTR start of zero or below follows Exasol's rules
+#[test]
+fn substr_start_matches_native() {
+    let calls = "SUBSTR(S, 0, 3); SUBSTR(S, -3); SUBSTR(S, -3, 2); SUBSTR(S, -5); SUBSTR(S, -9); \
+                 SUBSTR(S, -9, 6); SUBSTR(S, -2.5); SUBSTR(S, 3 - ID); SUBSTR(S, 3 - ID, 2); \
+                 SUBSTR(S, -LENGTH(S) - 1)";
+    let mut cases: Vec<(String, String)> = calls
+        .split("; ")
+        .map(|call| {
+            (
+                format!("SELECT ID, {call} FROM {{T}}"),
+                SCAN_ITEM.to_owned(),
+            )
+        })
+        .collect();
+    let filters = [
+        "SUBSTR(S, 0, 3) = 'TRU'",
+        "SUBSTR(S, -3) = 'UCK'",
+        "SUBSTR(S, -6) IS NULL",
+    ];
+    cases.extend(filters.map(|filter| {
+        (
+            format!("SELECT ID FROM {{T}} WHERE {filter}"),
+            SCAN_FILTER.to_owned(),
+        )
+    }));
+    assert_match_native(&cases);
+}
+
 /// The first data file holds the empty values and no NULL, so a null count prunes it.
 /// Scenario: A null test keeps the files that hold empty values
 #[test]
