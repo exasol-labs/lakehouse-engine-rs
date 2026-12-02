@@ -49,8 +49,8 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
   `_delta_log/`, is the source of truth for a catalog-managed table's latest version
 * *AND* the adapter SHALL take the ratified version and the unpublished commits from one Unity
   Catalog Delta Tables API request (`GET .../delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}`)
-  per table load, and MUST NOT send it for a table that neither its entry's `properties` nor its
-  log name catalog-managed
+  per table load, and MUST NOT send it for a table whose entry's `properties` name neither feature
+  and whose `_delta_log/` plans without it
 * *AND* the adapter SHALL fail the query, naming the file name and the table root, when a commit's
   catalog-named file is not a staged commit file of that commit's own version, because a name with
   a path separator could address an object outside `_delta_log/_staged_commits/`
@@ -76,6 +76,13 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
 * *AND* the adapter SHALL have asked Unity Catalog for the table's commits before failing, so a
   catalog-managed table whose entry omits the feature key still reads at the version Unity
   Catalog ratified when the catalog reports one
+* *AND* a table whose entry omits the feature key SHALL return the same rows as one whose entry
+  names it when its published `_delta_log/` skips a version that exists only as a staged commit
+  file, because the Delta protocol's reader requirements say "Readers must contact the catalog
+  for information about unpublished ratified commits" and "If the catalog said `v` is the latest
+  version, clients must ignore any later versions that may have been published"
+* *AND* a table whose `_delta_log/` cannot be planned and for which Unity Catalog reports no
+  ratified version, or does not answer, SHALL fail with the error of its `_delta_log/`
 
 ### Scenario: A partition column returns each row's logged value, including NULL
 

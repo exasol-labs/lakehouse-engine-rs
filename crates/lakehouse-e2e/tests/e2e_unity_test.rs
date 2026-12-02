@@ -1290,30 +1290,38 @@ fn unity_delta_column_mapped_tables_return_logical_column_values() {
         table_ref("CM_NAME_MODE")
     ));
 
-    assert_eq!(
-        id_mode.len(),
-        3,
-        "expected ID, NAME, VALUE columns: {id_mode:?}"
-    );
-    assert!(
-        !id_mode[0].is_empty(),
-        "cm_id_mode must return at least one row"
-    );
-    assert!(
-        !name_mode[0].is_empty(),
-        "cm_name_mode must return at least one row"
-    );
+    let rows = |columns: &[Vec<Json>]| -> Vec<(i64, Option<String>, f64)> {
+        let values = columns[2].iter().map(parse_numeric);
+        let names = text_column(&columns[1]);
+        int_column(&columns[0])
+            .into_iter()
+            .zip(names)
+            .zip(values)
+            .map(|((id, name), value)| (id, name, value))
+            .collect()
+    };
+    let row = |id: i64, name: &str, value: f64| (id, Some(name.to_string()), value);
 
-    for (label, cols) in [("CM_ID_MODE", &id_mode), ("CM_NAME_MODE", &name_mode)] {
-        for (col_idx, col_name) in ["ID", "NAME", "VALUE"].iter().enumerate() {
-            assert!(
-                cols[col_idx].iter().all(|v| !v.is_null()),
-                "{label}.{col_name} must never be NULL: a logical-name-only \
-                 binding against a col-<uuid> physical name would produce NULL: \
-                 {cols:?}"
-            );
-        }
-    }
+    // Each log updates one row and deletes another, and the files those commits remove stay in
+    // the bucket: (2, Frank, 250) and (3, Grace, 350) here, (2, Bob, 200) and (1, Alice, 100) below.
+    assert_eq!(
+        rows(&id_mode),
+        [
+            row(1, "Emma", 150.0),
+            row(2, "Frank", 275.0),
+            row(4, "Henry", 450.0)
+        ],
+        "cm_id_mode reads its current version through its field ids"
+    );
+    assert_eq!(
+        rows(&name_mode),
+        [
+            row(2, "Bob", 250.0),
+            row(3, "Charlie", 300.0),
+            row(4, "David", 400.0)
+        ],
+        "cm_name_mode reads its current version through its `col-<uuid>` physical names"
+    );
 
     let partitioned = table_ref("CM_NAME_MODE_PARTITIONED");
     let letters = conn.query_columns(&format!("SELECT LETTER FROM {partitioned} ORDER BY ID"));
@@ -1557,6 +1565,63 @@ const CATALOG_MANAGED_TABLE: &str = "orders";
 /// Unity Catalog allocates a managed table's location only under a schema's storage root.
 const CATALOG_MANAGED_STORAGE_ROOT: &str = "s3://warehouse/unity_catalog_managed";
 
+fn catalog_managed_delta_api() -> String {
+    let (catalog, schema) = split_unity_namespace(CATALOG_MANAGED_NAMESPACE);
+    format!(
+        "{}/api/2.1/unity-catalog/delta/v1/catalogs/{catalog}/schemas/{schema}",
+        unity_catalog_url()
+    )
+}
+
+/// The JSON answer of a Unity Catalog request that must succeed.
+fn unity_answer(request: reqwest::blocking::RequestBuilder, what: &str) -> Json {
+    let response = request.send().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    assert!(status.is_success(), "{what} failed: {status}: {body}");
+    serde_json::from_str(&body).unwrap_or(Json::Null)
+}
+
+/// Removes `delta.feature.catalogManaged` from the entry of [`seed_catalog_managed_table`]'s
+/// table, and guards the state the read needs: an entry without the key that Unity Catalog still
+/// ratifies version 1 for.
+fn remove_the_catalog_managed_key_from_the_entry() {
+    let client = reqwest::blocking::Client::new();
+    let entry_url = format!(
+        "{}/api/2.1/unity-catalog/tables/{CATALOG_MANAGED_NAMESPACE}.{CATALOG_MANAGED_TABLE}",
+        unity_catalog_url()
+    );
+    let table_url = format!(
+        "{}/tables/{CATALOG_MANAGED_TABLE}",
+        catalog_managed_delta_api()
+    );
+    let key = "delta.feature.catalogManaged";
+
+    let entry = unity_answer(client.get(&entry_url), "load the entry");
+    assert!(
+        entry["properties"].get(key).is_some(),
+        "Unity Catalog names a catalog-managed table by {key}: {entry}"
+    );
+    unity_answer(
+        client.post(&table_url).json(&json!({
+            "requirements": [{"type": "assert-table-uuid", "uuid": entry["table_id"]}],
+            "updates": [{"action": "remove-properties", "removals": [key]}]
+        })),
+        "remove the feature key from the entry",
+    );
+
+    let entry = unity_answer(client.get(&entry_url), "load the entry");
+    let loaded = unity_answer(client.get(&table_url), "load the catalog-managed table");
+    assert_eq!(
+        (
+            entry["properties"].get(key),
+            &loaded["latest-table-version"]
+        ),
+        (None, &json!(1)),
+        "the fixture needs an entry without {key} and version 1 still ratified: {entry} {loaded}"
+    );
+}
+
 /// A catalog-managed table as a Delta client creates one through Unity Catalog's Delta Tables
 /// API: version 0 published in `_delta_log/`, version 1 ratified by the catalog but only staged
 /// under `_delta_log/_staged_commits/`, and a published version 2 the catalog never ratified.
@@ -1571,15 +1636,7 @@ fn seed_catalog_managed_table() {
         CATALOG_MANAGED_NAMESPACE,
         Some(CATALOG_MANAGED_STORAGE_ROOT),
     );
-    let (catalog, schema) = split_unity_namespace(CATALOG_MANAGED_NAMESPACE);
-    let delta_api = format!("{base}/delta/v1/catalogs/{catalog}/schemas/{schema}");
-    let send = |request: reqwest::blocking::RequestBuilder, what: &str| -> Json {
-        let response = request.send().unwrap_or_else(|e| panic!("{what}: {e}"));
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        assert!(status.is_success(), "{what} failed: {status}: {body}");
-        serde_json::from_str(&body).unwrap_or(Json::Null)
-    };
+    let delta_api = catalog_managed_delta_api();
     let delete = client
         .delete(format!(
             "{base}/tables/{CATALOG_MANAGED_NAMESPACE}.{CATALOG_MANAGED_TABLE}"
@@ -1592,7 +1649,7 @@ fn seed_catalog_managed_table() {
         delete.status()
     );
 
-    let staging = send(
+    let staging = unity_answer(
         client
             .post(format!("{delta_api}/staging-tables"))
             .json(&json!({"name": CATALOG_MANAGED_TABLE})),
@@ -1647,7 +1704,7 @@ fn seed_catalog_managed_table() {
             ],
         ),
     );
-    send(
+    unity_answer(
         client.post(format!("{delta_api}/tables")).json(&json!({
             "name": CATALOG_MANAGED_TABLE, "location": location, "table-type": "MANAGED",
             "columns": columns, "protocol": protocol, "properties": properties,
@@ -1663,7 +1720,7 @@ fn seed_catalog_managed_table() {
         &format!("{location}/_delta_log/_staged_commits/{staged_name}"),
         staged.clone(),
     );
-    send(
+    unity_answer(
         client
             .post(format!("{delta_api}/tables/{CATALOG_MANAGED_TABLE}"))
             .json(&json!({
@@ -1684,7 +1741,7 @@ fn seed_catalog_managed_table() {
         ),
     );
 
-    let loaded = send(
+    let loaded = unity_answer(
         client.get(format!("{delta_api}/tables/{CATALOG_MANAGED_TABLE}")),
         "load the catalog-managed table",
     );
@@ -1702,6 +1759,7 @@ fn seed_catalog_managed_table() {
 }
 
 /// Scenario: A catalog-managed Delta table reads at the version Unity Catalog ratified
+/// Scenario: A catalog-managed Delta table Unity Catalog reports no ratified version for is refused
 #[test]
 fn unity_catalog_managed_delta_table_reads_at_the_ratified_version() {
     setup();
@@ -1729,6 +1787,14 @@ fn unity_catalog_managed_delta_table_reads_at_the_ratified_version() {
     assert_eq!(
         conn.query_scalar_i64(&format!("SELECT SUM(ID) FROM {table} WHERE ID > 1")),
         5
+    );
+
+    remove_the_catalog_managed_key_from_the_entry();
+    assert_eq!(
+        sorted_ids(&mut conn, &format!("SELECT ID FROM {table}")),
+        vec![1, 2, 3],
+        "an entry without the feature key still reads at the ratified version, because the log \
+         sends the adapter to the catalog"
     );
 
     conn.execute(&format!("DROP VIRTUAL SCHEMA {CATALOG_MANAGED_VS} CASCADE"));
@@ -2378,6 +2444,43 @@ fn unity_delta_pruned_queries_return_unchanged_rows() {
          together select, even though only the equality drove file pruning: \
          {actual_mix:?}"
     );
+
+    // The same predicates as an aggregate and on the legs of a join.
+    let partitioned = table_ref("BASIC_PARTITIONED");
+    let stats = table_ref("MULTI_PART_STATS");
+    assert_eq!(
+        conn.query_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM {partitioned} WHERE LETTER = 'a'"
+        )),
+        expected_letter_a.len() as i64,
+        "COUNT(*) over LETTER = 'a' must count the rows the unfiltered scan holds"
+    );
+    assert_eq!(
+        conn.query_scalar_i64(&format!("SELECT SUM(ID) FROM {stats} WHERE ID <= 2")),
+        expected_id_le_2.iter().map(|(id, _)| id).sum::<i64>(),
+        "SUM(ID) over ID <= 2 must sum the rows the unfiltered scan holds"
+    );
+    let expected_join: Vec<i64> = expected_id_le_2
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| expected_letter_a.iter().any(|(_, number)| number == id))
+        .collect();
+    assert_eq!(
+        expected_join.len(),
+        1,
+        "the two predicates together must match a strict subset of each side: {expected_join:?}"
+    );
+    assert_eq!(
+        sorted_ids(
+            &mut conn,
+            &format!(
+                "SELECT s.ID FROM {partitioned} p JOIN {stats} s ON p.\"NUMBER\" = s.ID \
+                 WHERE p.LETTER = 'a' AND s.ID <= 2"
+            )
+        ),
+        expected_join,
+        "the join must return the rows both unfiltered scans pair under the two predicates"
+    );
 }
 
 /// Scenario: Pruning reaches every request shape and changes no result end to end
@@ -2412,6 +2515,34 @@ fn unity_delta_pruned_pushdown_sql_carries_fewer_files_and_drives_the_scan_udf()
         assert!(
             kept.iter().all(|file| unfiltered.contains(file)),
             "the kept files must be a subset of the unfiltered ones: {kept:?} vs {unfiltered:?}"
+        );
+    }
+
+    // The same predicates as an aggregate and on the legs of a join. A join leg keeps only the
+    // files its own predicate matches, and all of its files when only the other leg is filtered.
+    let partitioned = table_ref("BASIC_PARTITIONED");
+    let stats = table_ref("MULTI_PART_STATS");
+    let join =
+        format!("SELECT p.LETTER, s.ID FROM {partitioned} p JOIN {stats} s ON p.\"NUMBER\" = s.ID");
+    for (sql, partitioned_files, stats_files) in [
+        (
+            format!("SELECT COUNT(*) FROM {partitioned} WHERE LETTER = 'a'"),
+            2,
+            0,
+        ),
+        (format!("SELECT SUM(ID) FROM {stats} WHERE ID <= 2"), 0, 2),
+        (format!("{join} WHERE p.LETTER = 'a' AND s.ID <= 2"), 2, 2),
+        (format!("{join} WHERE p.LETTER = 'a'"), 2, 5),
+        (format!("{join} WHERE s.ID <= 2"), 6, 2),
+    ] {
+        let files = pushed_data_files(&mut conn, &sql);
+        // Only basic_partitioned's files sit in a `letter=<value>` directory.
+        let of_partitioned = files.iter().filter(|file| file.contains("letter=")).count();
+        assert_eq!(
+            (of_partitioned, files.len() - of_partitioned),
+            (partitioned_files, stats_files),
+            "{sql} must embed {partitioned_files} files of basic_partitioned and {stats_files} \
+             of multi_part_stats, got {files:?}"
         );
     }
 }

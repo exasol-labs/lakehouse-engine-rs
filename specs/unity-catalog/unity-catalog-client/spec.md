@@ -1,6 +1,6 @@
 # Feature: Unity Catalog Native REST Client
 
-The adapter reads a Unity Catalog through its native REST API. It lists the tables of a catalog and schema, and a pushdown loads one table's metadata. Listing admits one virtual table per entry whose `table_type` is a base-table type and whose `data_source_format` is `DELTA` or `PARQUET`, and skips every other entry with a reason. The adapter serves OSS and Databricks-managed Unity Catalog through the standard API, never the Iceberg-REST compatibility endpoint. It sends a `delta/v1` Delta Tables API request only to load a catalog-managed Delta table's commits (`delta/delta-table-planning`).
+The adapter reads a Unity Catalog through its native REST API. It lists the tables of a catalog and schema, and a pushdown loads one table's metadata. Listing admits one virtual table per entry whose `table_type` is a base-table type and whose `data_source_format` is `DELTA` or `PARQUET`, and skips every other entry with a reason. The adapter serves OSS and Databricks-managed Unity Catalog through the standard API, never the Iceberg-REST compatibility endpoint. It sends a `delta/v1` Delta Tables API request only to load a Delta table's commits, for a table its entry names catalog-managed or whose `_delta_log/` does not plan without them (`delta/delta-table-planning`).
 
 ## Background
 
