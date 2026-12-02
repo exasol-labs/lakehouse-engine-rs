@@ -1286,6 +1286,7 @@ fn logical_field(field_id: i32, name: &str, arrow_type: &str) -> LogicalField {
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     }
 }
 

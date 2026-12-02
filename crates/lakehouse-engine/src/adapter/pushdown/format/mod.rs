@@ -1,6 +1,7 @@
 //! Table formats: each format's loaded table, which every reference to the table prunes with its
 //! own filter and declaration, and the checks the formats share.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -137,13 +138,25 @@ impl ResolvedScan {
         Self {
             files: planned.files,
             effective_storage: planned.effective_storage,
-            logical_schema: declared.logical_schema,
+            logical_schema: with_constants(declared.logical_schema, &planned.constants),
             table_root: planned.table_root,
             name_mapping: planned.name_mapping,
             partition_columns: declared.partition_columns,
             refused_columns: declared.refused_columns,
         }
     }
+}
+
+pub(super) fn with_constants(
+    mut logical_schema: Vec<LogicalField>,
+    constants: &BTreeMap<String, Option<String>>,
+) -> Vec<LogicalField> {
+    for field in &mut logical_schema {
+        if let Some(constant) = constants.get(&field.name) {
+            field.constant = Some(constant.clone());
+        }
+    }
+    logical_schema
 }
 
 /// Boxed, because `async fn` in a trait is not dyn-compatible.
@@ -159,6 +172,8 @@ pub struct PlannedFiles {
     pub table_root: String,
     /// Physical-name-to-field-id entries for data files carrying no embedded id.
     pub name_mapping: Vec<NameMappingEntry>,
+    /// Logical name to the [`LogicalField::constant`] the table's current state imposes.
+    pub constants: BTreeMap<String, Option<String>>,
 }
 
 /// A table's filter-independent state (catalog answer, credential, metadata, log, or listing),

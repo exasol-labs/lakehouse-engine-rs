@@ -909,6 +909,10 @@ fn e2e_unknown_column_reads_null_and_promotes() {
             [None; 6],
         ],
     );
+    assert_eq!(
+        conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {table} WHERE u_int IS NULL")),
+        3
+    );
 }
 
 #[test]

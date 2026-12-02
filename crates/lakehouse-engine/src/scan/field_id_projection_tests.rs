@@ -24,6 +24,7 @@ fn bare_resolution() -> FieldIdResolution {
         name_mapping: Vec::new(),
         declared_physical_names: HashMap::new(),
         defaults: HashMap::new(),
+        constants: Default::default(),
         nested_members: HashMap::new(),
     }
 }
@@ -185,6 +186,7 @@ fn builds_logical_arrow_schema_with_field_ids() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -194,6 +196,7 @@ fn builds_logical_arrow_schema_with_field_ids() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ];
 
@@ -228,6 +231,7 @@ fn identity_bound_logical_field_carries_no_parquet_field_id_metadata() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -237,6 +241,7 @@ fn identity_bound_logical_field_carries_no_parquet_field_id_metadata() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -246,6 +251,7 @@ fn identity_bound_logical_field_carries_no_parquet_field_id_metadata() {
             initial_default: None,
             nested: None,
             physical_name: Some("col-abc".to_string()),
+            constant: None,
         },
     ];
 
@@ -829,6 +835,7 @@ async fn field_id_adapter_reads_renamed_column_rows() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -838,6 +845,7 @@ async fn field_id_adapter_reads_renamed_column_rows() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ];
 
@@ -944,6 +952,7 @@ async fn field_id_adapter_reads_divergent_layouts_across_files() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -953,6 +962,7 @@ async fn field_id_adapter_reads_divergent_layouts_across_files() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ];
 
@@ -1076,6 +1086,7 @@ fn initial_default_round_trips_across_full_type_vocabulary() {
             initial_default: Some((*encoded).to_string()),
             nested: None,
             physical_name: None,
+            constant: None,
         })
         .collect();
 
@@ -1256,6 +1267,7 @@ fn nested_fields_resolve_to_logical_names_across_binding_keys() {
     ]);
     let resolution = FieldIdResolution {
         declared_physical_names: HashMap::from([("col-p".to_string(), "props".to_string())]),
+        constants: Default::default(),
         nested_members: HashMap::from([
             (
                 "addr".to_string(),
@@ -1391,6 +1403,7 @@ fn nested_members_without_field_ids_bind_through_the_mapping_scope() {
                 vec![entry("element", 22, vec![entry("lbl_old", 21, vec![])])],
             ),
         ],
+        constants: Default::default(),
         nested_members: HashMap::from([
             (
                 "addr".to_string(),
@@ -1454,6 +1467,7 @@ fn nested_column_absent_from_a_file_null_fills_as_the_logical_utf8() {
         1,
     )]));
     let resolution = FieldIdResolution {
+        constants: Default::default(),
         nested_members: HashMap::from([(
             "addr".to_string(),
             NestedMembers::Struct {
@@ -1496,6 +1510,7 @@ fn nested_physical_column_bypasses_the_cast_and_yields_utf8() {
         10,
     )]));
     let resolution = FieldIdResolution {
+        constants: Default::default(),
         nested_members: HashMap::from([(
             "addr".to_string(),
             NestedMembers::Struct {
@@ -1628,6 +1643,7 @@ fn a_binding_that_diverts_a_column_always_withholds_row_filter_pushdown() {
     )]));
 
     let declared = FieldIdResolution {
+        constants: Default::default(),
         nested_members: HashMap::from([(
             "addr".to_string(),
             NestedMembers::Struct {
@@ -1763,6 +1779,7 @@ async fn identity_bound_field_reads_a_case_folded_file_column_rows() {
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     }];
     spec.common.projection = vec!["CUSTOMERID".into()];
 
@@ -1838,6 +1855,7 @@ fn each_physical_type_is_admitted_or_refused_under_its_declared_type() {
     let zoned = |unit, zone: &str| Timestamp(unit, Some(zone.into()));
     let dictionary = |value| Dictionary(Box::new(Int32), Box::new(value));
     let nested = || FieldIdResolution {
+        constants: Default::default(),
         nested_members: HashMap::from([(
             "c".to_string(),
             NestedMembers::Struct {

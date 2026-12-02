@@ -42,8 +42,8 @@ ORC or Avro data or delete files, fails with an error naming the mechanism.
 An Iceberg format-version-3 `unknown` column reads as an all-NULL `VARCHAR(2000000)` column. After
 the source promotes it to another type, run `ALTER VIRTUAL SCHEMA ... REFRESH`: the column then
 declares its new type, rows from files written before the promotion read NULL, and later rows read
-their stored values. Until the `REFRESH`, a query that reads a column promoted to a non-text type
-fails with an error naming the column and both types. An `unknown` member of a nested column is
+their stored values. Until the `REFRESH`, a query fails when it reads a file written after the
+promotion of the column to a non-text type, with an error naming the column and both types. An `unknown` member of a nested column is
 refused by name.
 
 The steps here cover only the catalog CONNECTION and the Virtual Schema. They are the

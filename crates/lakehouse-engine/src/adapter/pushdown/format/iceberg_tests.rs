@@ -470,6 +470,7 @@ fn identity_partitioned_logical_fields() -> Vec<LogicalField> {
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     };
     vec![
         field(1, "id", "int64", false),
@@ -948,7 +949,7 @@ fn metadata_with_schema_history(
 
 /// Scenario: A stored field is ignored while its column's current type is unknown
 #[test]
-fn only_columns_unknown_in_the_current_schema_read_a_per_file_null() {
+fn only_columns_unknown_in_the_current_schema_read_a_null_constant() {
     let metadata = metadata_with_schema_history(
         serde_json::json!([
             {"type": "struct", "schema-id": 0, "fields": [
@@ -971,11 +972,12 @@ fn only_columns_unknown_in_the_current_schema_read_a_per_file_null() {
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     };
     let fields = [declared(Some(1)), declared(Some(2)), declared(None)];
 
     assert_eq!(
-        currently_unknown_nulls(&metadata, &fields).collect::<Vec<_>>(),
+        unknown_column_constants(&metadata, &fields).collect::<Vec<_>>(),
         vec![("c2".to_string(), None)]
     );
 }
@@ -1361,6 +1363,7 @@ async fn a_readable_iceberg_promotion_plans_normally_and_carries_the_current_typ
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     };
     assert_eq!(
         resolved.logical_schema,

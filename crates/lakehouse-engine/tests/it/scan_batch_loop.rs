@@ -145,6 +145,7 @@ fn nested_spec_for_file(file_url: String) -> ScanSpec {
                 initial_default: None,
                 nested: None,
                 physical_name: None,
+                constant: None,
             },
             LogicalField {
                 field_id: None,
@@ -154,6 +155,7 @@ fn nested_spec_for_file(file_url: String) -> ScanSpec {
                 initial_default: None,
                 nested: Some(NestedMembers::List { element: None }),
                 physical_name: None,
+                constant: None,
             },
         ],
         storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {

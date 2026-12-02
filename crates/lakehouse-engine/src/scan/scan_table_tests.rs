@@ -11,6 +11,7 @@ fn scan_table_over(files: Vec<FileEntry>) -> ParquetScanTable {
         name_mapping: Vec::new(),
         declared_physical_names: HashMap::new(),
         defaults: HashMap::new(),
+        constants: Default::default(),
         nested_members: HashMap::new(),
     };
     ParquetScanTable {

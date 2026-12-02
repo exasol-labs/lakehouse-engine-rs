@@ -25,6 +25,7 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * The spec's read rule for `unknown`: § Primitive Types requires it to be "Must be optional with `null` defaults; not stored in data files", and § Parquet states "When reading an `unknown` column, any corresponding column must be ignored and replaced with `null` values". Such a column is absent from every data file, which the per-file NULL fill of `scan-read-path/scan-execution-field-id-projection-absent-fields` already answers.
 * An Iceberg table's logical schema comes from its current schema, so a promoted column has its current type. `scan-types/type-relaxation` owns the scan's cast.
 * Every failure returns an error, never a panic, and no error text carries a credential value.
+* The plan sets `"constant":null` on each declared column whose type in the table's current schema is `unknown`, so the scan never reads a stored field under its id. The constant ends at promotion. Pruning skips a constant column: its value is known, and a file storing the field with a null count of 0 would otherwise be skipped by `IS NULL`, as iceberg-java binds `IS NULL` on an `unknown` column to always true.
 * A top-level `unknown` column declares `VARCHAR(2000000)`. Exasol has no all-NULL type, and `REFRESH` re-declares a promoted column at its new type.
 
 ## Scenarios
@@ -86,6 +87,7 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * *WHEN* a query reads the column
 * *THEN* every row SHALL read NULL for the column, because Iceberg "Parquet" requires a reader to ignore a stored field while the current type is `unknown`
 * *AND* the decision SHALL follow the table's current schema, not the type the virtual schema declared
+* *AND* a filter `IS NULL` on the column SHALL NOT prune the file, even when its statistics record no nulls
 
 ### Scenario: A promoted unknown column reads NULL from files written before the promotion
 
@@ -93,11 +95,12 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * *WHEN* `REFRESH` runs on the virtual schema and a query reads the column
 * *THEN* the virtual schema SHALL declare the column at the promoted type's Exasol type, `DECIMAL(10,0)` for `int` and `VARCHAR(2000000)` for `string`
 * *AND* rows from files written before the promotion SHALL read NULL, and rows from files written after it SHALL read their stored values
+* *AND* a filter `IS NULL` on the column SHALL keep exactly the rows from files written before the promotion
 
 ### Scenario: A query reading a promoted unknown column before REFRESH fails cleanly when the stored type is not text
 
 * *GIVEN* a virtual schema that declares a column `VARCHAR(2000000)` from its `unknown` type, and a source promotion of that column to `int` after which a data file stores values for it
-* *WHEN* a query reads the column before `REFRESH`
+* *WHEN* a query reads a file written after the promotion and reads the column, before `REFRESH`
 * *THEN* the query SHALL fail with the type-mismatch error of `scan-types/type-relaxation`, naming the column, the declared type, and the stored type
 * *AND* a query that does not read the column SHALL return its rows
 * *AND* a column promoted to `string` SHALL read NULL from files written before the promotion and its stored values from later files, before `REFRESH`

@@ -17,7 +17,7 @@ use lakehouse_catalog::{
 use vs_expression::Expr;
 
 use super::iceberg_predicate::to_iceberg_predicate;
-use super::{ConnectionStorage, LoadedTable, PlannedFiles, UdfFuture};
+use super::{ConnectionStorage, LoadedTable, PlannedFiles, UdfFuture, with_constants};
 use crate::adapter::column_notes::{
     ColumnDeclaration, DeclaredSchema, column_refusal, unread_type_cause, variant_cause,
 };
@@ -149,7 +149,9 @@ impl LoadedTable for IcebergTable {
         Box::pin(async move {
             let metadata = self.table.metadata();
             refuse_relaxed_nullability(metadata.current_schema(), declared)?;
-            let declared = &declared.logical_schema;
+            let constants: BTreeMap<String, Option<String>> =
+                unknown_column_constants(metadata, &declared.logical_schema).collect();
+            let declared = &with_constants(declared.logical_schema.clone(), &constants);
             let table_name = &self.table_name;
             let secrets = self.effective_storage.secret_values();
             // A scan without a pinned snapshot binds its filter by name against the current
@@ -177,9 +179,6 @@ impl LoadedTable for IcebergTable {
                         .map_err(|mechanism| unsupported_delete_error(mechanism, table_name))?;
                     wire_paths(&mut entry)?;
                     entry.partition_values = identity_partition_values(task, declared, table_name)?;
-                    entry
-                        .partition_values
-                        .extend(currently_unknown_nulls(metadata, declared));
                     Ok(entry)
                 })
                 .collect::<Result<_, UdfError>>()?;
@@ -189,6 +188,7 @@ impl LoadedTable for IcebergTable {
                 effective_storage: self.effective_storage.clone(),
                 table_root: self.table_root.clone(),
                 name_mapping: self.name_mapping.clone(),
+                constants,
             })
         })
     }
@@ -666,8 +666,8 @@ fn identity_partition_values(
 }
 
 /// Iceberg "Parquet": a reader ignores a stored field while its current type is `unknown`, so a
-/// per-file NULL wins over any data file a non-compliant writer gave that field id.
-fn currently_unknown_nulls<'a>(
+/// NULL constant wins over any data file a non-compliant writer gave that field id.
+fn unknown_column_constants<'a>(
     metadata: &'a iceberg::spec::TableMetadata,
     logical_fields: &'a [LogicalField],
 ) -> impl Iterator<Item = (String, Option<String>)> + 'a {
@@ -872,6 +872,7 @@ pub(super) fn declaration(field: &iceberg::spec::NestedField) -> ColumnDeclarati
             initial_default: initial_default.ok().flatten(),
             nested: derive_nested_members(&field.field_type),
             physical_name: None,
+            constant: None,
         },
         partition: None,
         refused,

@@ -295,6 +295,7 @@ fn a_declared_field_binds_to_the_snapshot_field_holding_its_physical_name() {
     .expect("distinct names");
     let declared = |physical_name: &str| LogicalField {
         physical_name: Some(physical_name.to_string()),
+        constant: None,
         ..nullable_field("id", "int64")
     };
 
