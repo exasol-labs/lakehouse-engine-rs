@@ -15,7 +15,7 @@ Translates an Exasol query against the virtual schema into a pushdown plan. The 
 * Which expressions the scan computes is decided by `pushdown-types/pushdown-planning-scan-text-conversion`.
 * Exasol validates the pushed query's result positionally, and the request's `selectList` states the columns it expects in one of three forms. An absent or JSON-null `selectList` is `SELECT *`, one column per declared column. An empty `selectList` needs no column and accepts exactly one, whose value Exasol ignores. Any other `selectList` expects one column per item.
 * A scan below an Exasol wrapper emits only columns that a clause or a join condition of the request names. When the wrapper needs none of them, the scan emits one column the reader does not refuse, never the whole row. Only `SELECT *` emits every declared column.
-* The plan-time file-pruning predicate has a per-format owner. For Iceberg it is `iceberg::expr::Predicate`, owned by `file-planning/pushdown-file-pruning`. For Delta it is the Delta stats predicate, owned by `delta/delta-file-pruning`. Scenario clauses naming `iceberg::expr::Predicate` describe the Iceberg arm.
+* The plan-time file-pruning predicate has a per-format owner. For Iceberg it is `iceberg::expr::Predicate`, owned by `file-pruning/pushdown-file-pruning`. For Delta it is the Delta stats predicate, owned by `delta/delta-file-pruning`. Scenario clauses naming `iceberg::expr::Predicate` describe the Iceberg arm.
 
 ## Scenarios
 
@@ -35,7 +35,7 @@ Translates an Exasol query against the virtual schema into a pushdown plan. The 
 * *THEN* the adapter SHALL translate the predicate into the shard-invariant common spec passed to the UDF, and SHALL translate a filter that does not render whole one top-level `AND` conjunct at a time
 * *AND* a conjunct the adapter cannot render for DataFusion SHALL be self-applied in the qualified wrapper's `WHERE` rather than omitted, while the rendered conjuncts stay in the scan, per `pushdown/pushdown-declined-filter-self-apply`
 * *AND* the scan SHALL compute only the conjuncts that `pushdown-types/pushdown-planning-scan-text-conversion` allows, because DataFusion performs no implicit conversion to text
-* *AND* the adapter SHALL ALSO prune files by the conjuncts it can translate soundly (`file-planning/pruning-predicate-translation`), ignoring any other node rather than skipping a file that could match
+* *AND* the adapter SHALL ALSO prune files by the conjuncts it can translate soundly (`file-pruning/pruning-predicate-translation`), ignoring any other node rather than skipping a file that could match
 * *AND* the scan SHALL always apply its whole scan filter, so pruning only narrows which files are opened and never changes the result set
 
 ### Scenario: A declined WHERE filter routes the single-table request to the qualified wrapper

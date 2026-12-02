@@ -68,6 +68,8 @@ pub mod pruning_fixture;
     feature = "glue-e2e"
 ))]
 pub mod raw_parquet;
+#[cfg(any(feature = "exasol-e2e", feature = "unity-e2e", feature = "glue-e2e"))]
+pub mod script_output;
 #[cfg(any(
     feature = "exasol-e2e",
     feature = "lakekeeper-e2e",
@@ -79,6 +81,8 @@ pub mod seed;
 pub mod stack;
 #[cfg(any(feature = "exasol-e2e", feature = "lakekeeper-e2e"))]
 pub mod table_state;
+#[cfg(feature = "exasol-e2e")]
+pub mod table_statistics_fixtures;
 #[cfg(any(feature = "exasol-e2e", feature = "unity-e2e", feature = "glue-e2e"))]
 pub mod timestamp_precision;
 #[cfg(feature = "exasol-e2e")]

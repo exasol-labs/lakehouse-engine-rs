@@ -798,3 +798,179 @@ fn a_recorded_glue_identifier_splits_at_the_first_dot_and_refuses_an_empty_part(
         );
     }
 }
+
+fn column_statistics(name: &str, kind: &str, data: Value) -> Value {
+    let key = match kind {
+        "LONG" => "LongColumnStatisticsData",
+        "DOUBLE" => "DoubleColumnStatisticsData",
+        "DECIMAL" => "DecimalColumnStatisticsData",
+        "STRING" => "StringColumnStatisticsData",
+        "DATE" => "DateColumnStatisticsData",
+        "BOOLEAN" => "BooleanColumnStatisticsData",
+        "BINARY" => "BinaryColumnStatisticsData",
+        other => panic!("no statistics kind {other}"),
+    };
+    json!({
+        "ColumnName": name,
+        "ColumnType": kind.to_lowercase(),
+        "AnalyzedTime": 1_700_000_000,
+        "StatisticsData": {"Type": kind, key: data},
+    })
+}
+
+fn column_error(name: &str, code: &str) -> Value {
+    json!({"ColumnName": name, "Error": {"ErrorCode": code, "ErrorMessage": "no statistics"}})
+}
+
+/// The statistics Glue holds for the fixture table, answered per asked name; every other name
+/// is a per-column `EntityNotFoundException`.
+fn statistics_reply(asked: &Value) -> Reply {
+    let held = |name: &str| -> Option<Value> {
+        let counted = |ndv: i64| json!({"NumberOfNulls": 0, "NumberOfDistinctValues": ndv});
+        let text = |ndv: i64| {
+            json!({"MaximumLength": 9, "AverageLength": 4.5, "NumberOfNulls": 0,
+                   "NumberOfDistinctValues": ndv})
+        };
+        Some(match name {
+            "id" => column_statistics(name, "LONG", counted(1000)),
+            "price" => column_statistics(name, "DOUBLE", counted(200)),
+            "amount" => column_statistics(name, "DECIMAL", counted(300)),
+            "label" => column_statistics(name, "STRING", text(40)),
+            "day" => column_statistics(name, "DATE", counted(365)),
+            "flag" => column_statistics(
+                name,
+                "BOOLEAN",
+                json!({"NumberOfTrues": 1, "NumberOfFalses": 1, "NumberOfNulls": 0}),
+            ),
+            "blob" => column_statistics(
+                name,
+                "BINARY",
+                json!({"MaximumLength": 9, "AverageLength": 4.5, "NumberOfNulls": 0}),
+            ),
+            // A count above any row count is answered as Glue states it.
+            "dt" => column_statistics(name, "STRING", text(5_000_000_000)),
+            _ => return None,
+        })
+    };
+    let names: Vec<&str> = asked["ColumnNames"]
+        .as_array()
+        .expect("asked column names")
+        .iter()
+        .map(|name| name.as_str().expect("a column name"))
+        .collect();
+    let (statistics, errors): (Vec<_>, Vec<_>) = names
+        .iter()
+        .map(|name| held(name).ok_or_else(|| column_error(name, "EntityNotFoundException")))
+        .partition(Result::is_ok);
+    ok(json!({
+        "ColumnStatisticsList": statistics.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+        "Errors": errors.into_iter().map(Result::unwrap_err).collect::<Vec<_>>(),
+    }))
+}
+
+/// Scenario: Column statistics return the distinct count of each asked column
+/// Scenario: A failed statistics call fails the join request
+#[tokio::test]
+async fn column_statistics_map_each_type_and_error_to_a_count() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let recorded = Arc::clone(&bodies);
+    let (session, _) = fake_glue(move |label, body| match label {
+        "GetColumnStatisticsForTable" => {
+            recorded.lock().unwrap().push(body.clone());
+            statistics_reply(body)
+        }
+        other => unexpected(other),
+    })
+    .await;
+    let named = [
+        "id", "price", "amount", "label", "day", "flag", "blob", "dt", "nostats", "region",
+    ];
+    let filler: Vec<String> = (0..91).map(|n| format!("filler_{n}")).collect();
+    let asked: Vec<&str> = named
+        .iter()
+        .copied()
+        .chain(filler.iter().map(String::as_str))
+        .collect();
+
+    let counts = session
+        .column_distinct_counts(&ident("events"), &asked)
+        .await
+        .expect("missing statistics never fail the call");
+
+    let expected = [
+        Some(1000),
+        Some(200),
+        Some(300),
+        Some(40),
+        Some(365),
+        None,
+        None,
+        Some(5_000_000_000),
+        None,
+        None,
+    ];
+    assert_eq!(&counts[..named.len()], &expected);
+    assert_eq!(counts.len(), asked.len());
+    assert!(counts[named.len()..].iter().all(Option::is_none));
+    let bodies = bodies.lock().unwrap().clone();
+    let sent: Vec<usize> = bodies
+        .iter()
+        .map(|body| body["ColumnNames"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(sent, [100, 1], "one call per 100 names");
+    for body in &bodies {
+        assert_eq!(body["DatabaseName"], DATABASE);
+        assert_eq!(body["TableName"], "events");
+    }
+
+    let (session, _) = fake_glue(|label, body| match label {
+        "GetColumnStatisticsForTable" => {
+            let name = body["ColumnNames"][0].as_str().unwrap().to_string();
+            ok(json!({"Errors": [column_error(&name, "InternalServiceException")]}))
+        }
+        other => unexpected(other),
+    })
+    .await;
+    let message = user_message(
+        session
+            .column_distinct_counts(&ident("events"), &["id"])
+            .await
+            .expect_err("another column error code fails the call"),
+    );
+    for part in [
+        "GetColumnStatisticsForTable",
+        "sales.events",
+        "'id'",
+        "InternalServiceException",
+    ] {
+        assert!(message.contains(part), "{part} missing from: {message}");
+    }
+
+    let (session, requests) = fake_glue(|label, _| match label {
+        "GetColumnStatisticsForTable" => service_error(
+            "AccessDeniedException",
+            "not authorized to perform: glue:GetTable",
+        ),
+        other => unexpected(other),
+    })
+    .await;
+    let message = user_message(
+        session
+            .column_distinct_counts(&ident("events"), &["id"])
+            .await
+            .expect_err("a denied call fails"),
+    );
+    assert!(
+        message.contains("Glue GetColumnStatisticsForTable failed for table 'sales.events'"),
+        "{message}"
+    );
+    assert_no_credential(&message);
+
+    requests.lock().unwrap().clear();
+    let none = session
+        .column_distinct_counts(&ident("events"), &[])
+        .await
+        .expect("no column asks nothing");
+    assert!(none.is_empty());
+    assert!(labels(&requests).is_empty(), "no column sends no call");
+}

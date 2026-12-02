@@ -5,7 +5,8 @@ use arrow::datatypes::DataType as ArrowType;
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
-    CatalogPartition, CatalogTable, GlueCatalogSession, PartitionFormat, StorageBackend,
+    CatalogPartition, CatalogTable, CatalogTableIdent, GlueCatalogSession, PartitionFormat,
+    StorageBackend,
 };
 use object_store::ObjectStore;
 use object_store::path::Path as StorePath;
@@ -13,7 +14,7 @@ use vs_expression::Expr;
 
 use super::parquet_directory_table::file_entry;
 use super::partition_predicate::PartitionPredicate;
-use super::unity_table_storage::UnityTableStorage;
+use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{
     LoadedTable, ParquetDirectoryTable, PlannedFiles, UdfFuture, checked_storage_location,
     hex_binary_partition_values, redacted,
@@ -38,15 +39,18 @@ pub(in crate::adapter::pushdown) struct CatalogParquetTable {
 enum ParquetFileSource {
     /// Unity Catalog: every `.parquet` object below the table directory, valued by its
     /// `key=value` path segments.
-    TableDirectory(ParquetDirectoryTable),
+    TableDirectory(ParquetDirectoryTable, PropertyDistinctCounts),
     /// Glue: each registered partition's location, valued by the partition's Glue values and
     /// read through the CONNECTION's static storage. A partition's files are listed per
-    /// reference, because each reference's filter keeps its own partitions.
+    /// reference, because each reference's filter keeps its own partitions, and so are the
+    /// distinct counts, because each reference asks for its own columns.
     GluePartitions {
         partitions: Vec<CatalogPartition>,
         store: Arc<dyn ObjectStore>,
         table_root: ObjectLocation,
         storage: StorageBackend,
+        session: Box<GlueCatalogSession>,
+        ident: CatalogTableIdent,
     },
 }
 
@@ -54,13 +58,14 @@ impl CatalogParquetTable {
     pub(in crate::adapter::pushdown) async fn from_unity(
         storage: UnityTableStorage<'_>,
     ) -> Result<Self, UdfError> {
+        let distinct_counts = storage.distinct_counts();
         let (table_root, effective_storage, store) = storage.open_store().await?;
         // A Unity storage location is a URL, as the Delta kernel reads it, so its path decodes once.
         let table_root = ObjectLocation::from_url(table_root)?;
         let directory =
             ParquetDirectoryTable::open(&store, &table_root, &effective_storage).await?;
         Ok(Self {
-            files: ParquetFileSource::TableDirectory(directory),
+            files: ParquetFileSource::TableDirectory(directory, distinct_counts),
         })
     }
 
@@ -85,6 +90,8 @@ impl CatalogParquetTable {
                 store,
                 table_root,
                 storage: storage.clone(),
+                session: Box::new(session.clone()),
+                ident: table.ident.clone(),
             })
         };
         let files = loaded.await.map_err(|error| redacted(error, &secrets))?;
@@ -99,12 +106,13 @@ impl ParquetFileSource {
         keep: &PartitionKeepPredicate,
     ) -> Result<PlannedFiles, UdfError> {
         match self {
-            Self::TableDirectory(directory) => directory.plan(partition_columns, keep),
+            Self::TableDirectory(directory, _) => directory.plan(partition_columns, keep),
             Self::GluePartitions {
                 partitions,
                 store,
                 table_root,
                 storage,
+                ..
             } => {
                 let files = plan_glue_partitions(store, table_root, partitions, keep)
                     .await
@@ -228,6 +236,22 @@ impl LoadedTable for CatalogParquetTable {
             let mut planned = self.files.plan(partition_columns, &keep).await?;
             hex_binary_partition_values(&mut planned.files, &declared.logical_schema);
             Ok(planned)
+        })
+    }
+
+    fn distinct_counts<'a>(
+        &'a self,
+        columns: &'a [&'a LogicalField],
+    ) -> UdfFuture<'a, Vec<Option<u64>>> {
+        Box::pin(async move {
+            match &self.files {
+                ParquetFileSource::TableDirectory(_, counts) => Ok(counts.answer(columns)),
+                ParquetFileSource::GluePartitions { session, ident, .. } => {
+                    let names: Vec<&str> =
+                        columns.iter().map(|field| field.name.as_str()).collect();
+                    session.column_distinct_counts(ident, &names).await
+                }
+            }
         })
     }
 }

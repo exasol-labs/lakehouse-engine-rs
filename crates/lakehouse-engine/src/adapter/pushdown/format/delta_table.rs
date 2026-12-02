@@ -7,7 +7,7 @@ use vs_expression::Expr;
 
 use super::delta_predicate::to_delta_predicate;
 use super::delta_replay::DeltaSnapshot;
-use super::unity_table_storage::UnityTableStorage;
+use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{LoadedTable, PlannedFiles, UdfFuture, hex_binary_partition_values, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::scan::spec::{FileEntry, LogicalField};
@@ -25,12 +25,14 @@ pub(in crate::adapter::pushdown) struct DeltaTable {
     snapshot: Arc<DeltaSnapshot>,
     table_root: String,
     effective_storage: StorageBackend,
+    distinct_counts: PropertyDistinctCounts,
 }
 
 impl DeltaTable {
     pub(in crate::adapter::pushdown) async fn open(
         storage: UnityTableStorage<'_>,
     ) -> Result<Self, UdfError> {
+        let distinct_counts = storage.distinct_counts();
         let (table_root, effective_storage, store) = storage.open_store().await?;
         // This layer made the credential decision, so it knows which secrets an object-store
         // error could echo; replay and schema know none.
@@ -45,6 +47,7 @@ impl DeltaTable {
             snapshot: Arc::new(snapshot),
             table_root,
             effective_storage,
+            distinct_counts,
         })
     }
 }
@@ -73,6 +76,14 @@ impl LoadedTable for DeltaTable {
                 name_mapping: Vec::new(),
             })
         })
+    }
+
+    fn distinct_counts<'a>(
+        &'a self,
+        columns: &'a [&'a LogicalField],
+    ) -> UdfFuture<'a, Vec<Option<u64>>> {
+        let counts = self.distinct_counts.answer(columns);
+        Box::pin(async move { Ok(counts) })
     }
 }
 

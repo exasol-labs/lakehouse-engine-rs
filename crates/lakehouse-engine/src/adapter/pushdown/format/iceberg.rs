@@ -192,6 +192,64 @@ impl LoadedTable for IcebergTable {
             })
         })
     }
+
+    /// Answered from the loaded metadata alone; the Puffin file is never read.
+    fn distinct_counts<'a>(
+        &'a self,
+        columns: &'a [&'a LogicalField],
+    ) -> UdfFuture<'a, Vec<Option<u64>>> {
+        let metadata = self.table.metadata();
+        let snapshot = metadata
+            .current_snapshot()
+            .map(|snapshot| (snapshot.snapshot_id(), snapshot.sequence_number()));
+        let field_ids: Vec<Option<i32>> = columns.iter().map(|field| field.field_id).collect();
+        let counts = statistics_distinct_counts(snapshot, metadata.statistics_iter(), &field_ids);
+        Box::pin(async move { Ok(counts) })
+    }
+}
+
+/// The Puffin blob type whose `ndv` property estimates one field's distinct values.
+const THETA_BLOB_TYPE: &str = "apache-datasketches-theta-v1";
+const NDV_PROPERTY: &str = "ndv";
+
+/// Per field id, the `ndv` of the newest single-field theta blob at or before `snapshot`
+/// (`(snapshot id, sequence number)`). On a sequence-number tie, as on a v1 table, the loaded
+/// snapshot's own blob wins, then the highest snapshot id, an arbitrary but deterministic pick,
+/// because snapshot ids carry no order.
+fn statistics_distinct_counts<'s>(
+    snapshot: Option<(i64, i64)>,
+    statistics: impl Iterator<Item = &'s iceberg::spec::StatisticsFile>,
+    field_ids: &[Option<i32>],
+) -> Vec<Option<u64>> {
+    let Some((snapshot_id, sequence_number)) = snapshot else {
+        return vec![None; field_ids.len()];
+    };
+    let mut newest: BTreeMap<i32, ((i64, bool, i64), u64)> = BTreeMap::new();
+    let blobs = statistics.flat_map(|file| &file.blob_metadata);
+    for blob in blobs
+        .filter(|blob| blob.r#type == THETA_BLOB_TYPE && blob.sequence_number <= sequence_number)
+    {
+        let ([field], Some(ndv)) = (
+            blob.fields.as_slice(),
+            blob.properties
+                .get(NDV_PROPERTY)
+                .and_then(|ndv| ndv.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let rank = (
+            blob.sequence_number,
+            blob.snapshot_id == snapshot_id,
+            blob.snapshot_id,
+        );
+        if newest.get(field).is_none_or(|(held, _)| rank > *held) {
+            newest.insert(*field, (rank, ndv));
+        }
+    }
+    field_ids
+        .iter()
+        .map(|id| id.and_then(|id| newest.get(&id)).map(|(_, ndv)| *ndv))
+        .collect()
 }
 
 /// Vending is gated on `creds.use_vended_credentials` alone and never falls back to the static

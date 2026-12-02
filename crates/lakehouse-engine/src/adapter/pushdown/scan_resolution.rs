@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use exasol_udf_sdk::error::UdfError;
 use vs_expression::Expr;
 
@@ -7,6 +9,7 @@ use super::context::PushdownContext;
 use super::support::{ColumnTypes, InvolvedColumns};
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
+use crate::scan::spec::LogicalField;
 
 #[cfg(test)]
 #[path = "scan_resolution_tests.rs"]
@@ -78,6 +81,34 @@ impl<'a> TableScanResolver<'a> {
         let loaded = self.statement.loaded_table(table_identifier).await?;
         let scan = ResolvedScan::resolve(loaded.as_ref(), declared, filter.as_ref()).await?;
         Ok((scan, column_types))
+    }
+
+    /// The distinct count of each of `columns`, upper-cased request names of the table `scan`
+    /// resolved. A name its declaration lacks has none, and no name asks the table nothing.
+    pub(super) async fn distinct_counts(
+        &self,
+        table_identifier: &str,
+        scan: &ResolvedScan,
+        columns: &BTreeSet<String>,
+    ) -> Result<Vec<Option<u64>>, UdfError> {
+        let fields: Vec<Option<&LogicalField>> = columns
+            .iter()
+            .map(|column| {
+                scan.logical_schema
+                    .iter()
+                    .find(|field| field.name.to_uppercase() == *column)
+            })
+            .collect();
+        let asked: Vec<&LogicalField> = fields.iter().flatten().copied().collect();
+        if asked.is_empty() {
+            return Ok(vec![None; columns.len()]);
+        }
+        let loaded = self.statement.loaded_table(table_identifier).await?;
+        let mut answered = loaded.distinct_counts(&asked).await?.into_iter();
+        Ok(fields
+            .iter()
+            .map(|field| field.and_then(|_| answered.next().flatten()))
+            .collect())
     }
 
     fn require_admitted(&self, table_identifier: &str) -> Result<(), UdfError> {
