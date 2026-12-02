@@ -1,10 +1,10 @@
 # Overlay on docker-compose.yml. `make unity-up` starts it and seeds the fixtures.
-# UC OSS 0.5.x has no S3 endpoint override (upstream #43), so the engine's
+# UC OSS (through 0.7.0) has no S3 endpoint override (upstream #43), so the engine's
 # ObjectStore injects the SeaweedFS endpoint for vended credentials itself.
 
 services:
   unitycatalog:
-    image: "${LH_UNITY_IMAGE:-unitycatalog/unitycatalog:v0.5.0}"
+    image: "${LH_UNITY_IMAGE:-unitycatalog/unitycatalog:v0.7.0}"
     depends_on:
       seaweedfs:
         condition: service_healthy

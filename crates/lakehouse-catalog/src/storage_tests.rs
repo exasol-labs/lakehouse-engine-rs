@@ -771,3 +771,65 @@ async fn a_shared_http_client_refuses_plain_http_that_its_connection_does_not_al
     let chain = crate::error_chain(&error);
     assert!(chain.contains("URL scheme is not allowed"), "{chain}");
 }
+
+fn s3_backend_at(endpoint: &str, region: &str) -> StorageBackend {
+    StorageBackend::S3(StorageProps {
+        endpoint: endpoint.into(),
+        region: region.into(),
+        access_key: ACCESS_KEY.into(),
+        secret_key: SECRET_KEY.into(),
+        session_token: None,
+        allow_http: false,
+        path_style: !endpoint.is_empty(),
+    })
+}
+
+#[test]
+fn an_empty_region_never_reaches_the_s3_client() {
+    let StorageBackend::S3(unplaced) = s3_backend_at("", "") else {
+        unreachable!()
+    };
+    let StorageBackend::S3(placed) = s3_backend_at("", "eu-central-1") else {
+        unreachable!()
+    };
+    let region = |props: &StorageProps| {
+        s3_builder(props, "bucket", caching_client_options())
+            .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
+    };
+
+    assert_eq!(region(&unplaced), None);
+    assert_eq!(region(&placed).as_deref(), Some("eu-central-1"));
+}
+
+#[tokio::test]
+async fn a_backend_with_a_region_or_an_endpoint_keeps_its_address() {
+    for backend in [
+        s3_backend_at("", "eu-central-1"),
+        s3_backend_at(ENDPOINT, ""),
+        StorageBackend::Adls {
+            account_name: "myacct".into(),
+            cred: AdlsCred::Sas("sv=1".into()),
+        },
+    ] {
+        let placed = with_bucket_region(backend.clone(), "s3://bucket/db/t")
+            .await
+            .expect("no lookup runs");
+        assert!(placed == backend, "{backend:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_bucket_whose_region_cannot_be_looked_up_fails_naming_it_and_the_connection_field() {
+    // Not a valid host, so the lookup fails before any request leaves the process.
+    let location = "s3://not a bucket/db/t";
+
+    let error = with_bucket_region(s3_backend_at("", ""), location)
+        .await
+        .expect_err("an unaddressable bucket has no region")
+        .to_string();
+
+    assert!(
+        error.contains("'not a bucket'") && error.contains(location) && error.contains("`region`"),
+        "{error}"
+    );
+}

@@ -90,8 +90,8 @@ impl fmt::Debug for VendedCredentialSet {
 /// `anchor` must be the table's OWN location (what `storage_credentials[*].prefix` is
 /// matched against), so a catalog URI is refused rather than falling through to the
 /// flat `config` map. Credentials come from the response alone; a CONNECTION
-/// `endpoint`/`region` wins per field, and an address neither side supplies is left to
-/// AWS's default chain.
+/// `endpoint`/`region` wins per field, and an address neither side supplies stays empty for
+/// [`crate::with_bucket_region`] to place.
 pub fn resolve_vended_storage(
     result: &LoadTableResult,
     anchor: &str,

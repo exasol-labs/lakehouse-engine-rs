@@ -500,15 +500,6 @@ pub(crate) fn assert_mentions(message: &str, fragments: &[&str]) {
     }
 }
 
-pub(crate) fn assert_refuses_variant_col(error: UdfError) {
-    let message = user_message(error);
-    assert!(
-        message.contains("variant_col") && message.contains("type 'variant'"),
-        "the refusal must be the gate's own message, naming the column and its reason: \
-         {message}"
-    );
-}
-
 pub(crate) fn glue_column(name: &str, hive_type: &str) -> CatalogColumn {
     CatalogColumn::new(
         name,
@@ -1214,48 +1205,8 @@ pub(crate) async fn unity_delta_catalog() -> FakeCatalog {
     .await
 }
 
-pub(crate) fn fileless_delta_commit(id: &str, columns: &[(&str, &str)]) -> String {
-    fileless_delta_commit_with_protocol(
-        id,
-        columns,
-        serde_json::json!({"minReaderVersion": 1, "minWriterVersion": 2}),
-    )
-}
-
-pub(crate) fn fileless_delta_commit_with_protocol(
-    id: &str,
-    columns: &[(&str, &str)],
-    protocol: Json,
-) -> String {
-    let fields: Vec<Json> = columns
-        .iter()
-        .map(|(name, delta_type)| {
-            serde_json::json!({
-                "name": name, "type": delta_type, "nullable": true, "metadata": {},
-            })
-        })
-        .collect();
-    let protocol = serde_json::json!({"protocol": protocol});
-    let metadata = serde_json::json!({"metaData": {
-        "id": id,
-        "format": {"provider": "parquet", "options": {}},
-        "schemaString": serde_json::json!({"type": "struct", "fields": fields}).to_string(),
-        "partitionColumns": [],
-        "configuration": {},
-        "createdTime": 1,
-    }});
-    format!("{protocol}\n{metadata}\n")
-}
-
 pub(crate) fn delta_commit_zero_key(name: &str) -> String {
     format!("{name}/_delta_log/00000000000000000000.json")
-}
-
-/// Served over HTTP because `read_delta_log` builds its own store from the
-/// storage backend, so no injected store is reachable. Data-file reads 404;
-/// plan-time resolution performs none.
-pub(crate) async fn delta_object_endpoint(objects: Vec<(String, String)>) -> StorageBackend {
-    object_endpoint("bucket", objects).await
 }
 
 pub(crate) async fn object_endpoint(

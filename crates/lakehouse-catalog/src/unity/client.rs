@@ -18,9 +18,37 @@ use crate::{
 use super::auth::{UnityAuth, resolve_unity_auth};
 use super::vended::TemporaryTableCredentials;
 
-/// Identical on OSS and Databricks-managed Unity Catalog; deliberately not the
-/// Iceberg-REST compatibility endpoint or the `delta/v1` API.
+/// Identical on OSS and Databricks-managed Unity Catalog; not the Iceberg-REST compatibility
+/// endpoint. Only a catalog-managed Delta table's commits come from the `delta/v1` API.
 const UNITY_REST_BASE_PATH: &str = "/api/2.1/unity-catalog";
+
+/// A catalog-managed Delta table's ratified version and its commits not yet published to
+/// `_delta_log/`, which `loadTable` returns atomically.
+#[derive(Debug)]
+pub struct CatalogCommits {
+    pub latest_version: u64,
+    pub commits: Vec<CatalogCommit>,
+}
+
+/// OSS Unity Catalog 0.7.0 and Databricks omit `latest-table-version` for a table whose commits
+/// they do not manage.
+#[derive(Deserialize)]
+struct LoadedTableCommits {
+    #[serde(rename = "latest-table-version")]
+    latest_version: Option<u64>,
+    #[serde(default)]
+    commits: Vec<CatalogCommit>,
+}
+
+/// `file_name` names a file under `_delta_log/_staged_commits/`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CatalogCommit {
+    pub version: u64,
+    pub file_name: String,
+    pub file_size: u64,
+    pub file_modification_timestamp: i64,
+}
 
 pub struct UnityCatalogSession {
     http: CatalogHttp,
@@ -57,6 +85,39 @@ impl UnityCatalogSession {
             .json(&body);
         self.send_json::<TemporaryTableCredentials>(builder, "temporary-credentials")
             .await
+    }
+
+    /// `GET delta/v1/catalogs/{c}/schemas/{s}/tables/{t}`, read only for a catalog-managed table.
+    /// `None` when Unity Catalog reports no ratified version.
+    pub async fn catalog_commits(
+        &self,
+        ident: &CatalogTableIdent,
+    ) -> Result<Option<CatalogCommits>, UdfError> {
+        let full_name = full_name(ident);
+        let (catalog, schema) = unity_namespace(&ident.namespace)?;
+        let url = self.url_with_segments(&[
+            "delta",
+            "v1",
+            "catalogs",
+            catalog,
+            "schemas",
+            schema,
+            "tables",
+            &ident.name,
+        ])?;
+        let builder = self.http.get(url).header("accept", "application/json");
+        let loaded = self
+            .send_json::<LoadedTableCommits>(builder, "load catalog-managed table commits")
+            .await
+            .map_err(|e| {
+                UdfError::User(format!(
+                    "failed to load the catalog commits of Unity Catalog table '{full_name}': {e}"
+                ))
+            })?;
+        Ok(loaded.latest_version.map(|latest_version| CatalogCommits {
+            latest_version,
+            commits: loaded.commits,
+        }))
     }
 
     /// One table as a pushdown plans it, tagged with the format its `GET /tables/{full_name}`
@@ -105,15 +166,19 @@ impl UnityCatalogSession {
     }
 
     async fn fetch_table_info(&self, full_name: &str) -> Result<TableInfo, UdfError> {
-        let mut url = url::Url::parse(&self.base_url)
-            .map_err(|e| UdfError::User(format!("invalid Unity Catalog base URL: {e}")))?;
-        // Percent-encodes reserved/non-ASCII characters into one path segment.
-        url.path_segments_mut()
-            .map_err(|_| UdfError::User("Unity Catalog base URL cannot be a base".into()))?
-            .push("tables")
-            .push(full_name);
+        let url = self.url_with_segments(&["tables", full_name])?;
         let builder = self.http.get(url).header("accept", "application/json");
         self.send_json::<TableInfo>(builder, "load table").await
+    }
+
+    /// Percent-encodes reserved and non-ASCII characters, so each segment stays one path segment.
+    fn url_with_segments(&self, segments: &[&str]) -> Result<url::Url, UdfError> {
+        let mut url = url::Url::parse(&self.base_url)
+            .map_err(|e| UdfError::User(format!("invalid Unity Catalog base URL: {e}")))?;
+        url.path_segments_mut()
+            .map_err(|_| UdfError::User("Unity Catalog base URL cannot be a base".into()))?
+            .extend(segments);
+        Ok(url)
     }
 
     async fn collect_pages<P: PagedResponse>(

@@ -26,6 +26,7 @@ fn translate(node: &Json) -> Option<Predicate> {
     to_delta_predicate(&ast(node), &by_name(&test_schema()))
 }
 
+/// Scenario: A literal is typed from the column's Delta type or its node is dropped
 #[test]
 fn every_comparison_translates_and_flips_to_its_mirror_with_the_column_on_the_right() {
     let column = || Expression::column(["id"]);
@@ -138,6 +139,7 @@ fn resolve_column_matches_case_insensitively() {
     assert_eq!(resolved, ("id", &PrimitiveType::Integer));
 }
 
+/// Scenario: A literal is typed from the column's Delta type or its node is dropped
 #[test]
 fn resolve_column_returns_none_for_unknown_column() {
     let schema = test_schema();
@@ -145,6 +147,7 @@ fn resolve_column_returns_none_for_unknown_column() {
     assert_eq!(resolve_column("MISSING", &by_name(&schema)), None);
 }
 
+/// Scenario: A literal is typed from the column's Delta type or its node is dropped
 #[test]
 fn resolve_column_returns_none_for_non_primitive_column() {
     let schema = schema_with_struct_field();
@@ -152,6 +155,7 @@ fn resolve_column_returns_none_for_non_primitive_column() {
     assert_eq!(resolve_column("NESTED", &by_name(&schema)), None);
 }
 
+/// Scenario: A literal is typed from the column's Delta type or its node is dropped
 #[test]
 fn a_literal_becomes_the_scalar_of_its_columns_kernel_type() {
     let decimal = DecimalType::try_new(10, 2).expect("decimal(10,2)");
@@ -206,6 +210,7 @@ fn a_literal_becomes_the_scalar_of_its_columns_kernel_type() {
     }
 }
 
+/// Scenario: An IN list prunes as an OR-chain of equalities and never as an empty junction
 #[test]
 fn in_list_translates_to_an_or_chain_of_equalities() {
     let node = in_list(col("ID"), [num_lit(1), num_lit(2), num_lit(3)]);
@@ -217,6 +222,14 @@ fn in_list_translates_to_an_or_chain_of_equalities() {
         Predicate::eq(Expression::column(["id"]), Expression::literal(3i32)),
     ]);
     assert_eq!(pred, expected);
+}
+
+/// Scenario: An IN list prunes as an OR-chain of equalities and never as an empty junction
+#[test]
+fn an_in_list_with_an_element_that_does_not_convert_yields_no_predicate() {
+    let node = in_list(col("ID"), [num_lit(1), str_lit("one")]);
+
+    assert_eq!(translate(&node), None);
 }
 
 #[test]

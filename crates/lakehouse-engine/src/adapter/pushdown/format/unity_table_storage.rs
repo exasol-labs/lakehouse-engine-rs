@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
-    resolve_uc_vended_storage,
+    CatalogCommits, CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
+    resolve_uc_vended_storage, with_bucket_region,
 };
 use object_store::ObjectStore;
 
@@ -90,12 +90,25 @@ impl<'a> UnityTableStorage<'a> {
             .session
             .temporary_table_credentials(vending_key, READ_OPERATION)
             .await?;
-        resolve_uc_vended_storage(
+        let backend = resolve_uc_vended_storage(
             &vended,
             table_root,
             allow_http,
             &StaticStoreAddress::from(creds),
-        )
+        )?;
+        with_bucket_region(backend, table_root).await
+    }
+
+    /// Whether the table's Unity Catalog entry names it catalog-managed, so its commits are
+    /// worth loading before its log.
+    pub(super) fn names_catalog_managed(&self) -> bool {
+        is_catalog_managed(&self.table.properties)
+    }
+
+    /// The catalog, not `_delta_log/`, is the source of truth for a catalog-managed table's
+    /// latest version. `None` when Unity Catalog reports no ratified version.
+    pub(super) async fn catalog_commits(&self) -> Result<Option<CatalogCommits>, UdfError> {
+        self.session.catalog_commits(&self.table.ident).await
     }
 
     /// Read from the properties the table load already carries, so it costs no request.
@@ -106,6 +119,16 @@ impl<'a> UnityTableStorage<'a> {
     fn table_name(&self) -> String {
         catalog_identifier_string(&self.table.ident)
     }
+}
+
+/// Unity Catalog names a table's enabled Delta features as `delta.feature.<name>` properties.
+fn is_catalog_managed(properties: &BTreeMap<String, String>) -> bool {
+    [
+        "delta.feature.catalogManaged",
+        "delta.feature.catalogOwned-preview",
+    ]
+    .iter()
+    .any(|key| properties.contains_key(*key))
 }
 
 const COLUMN_STATISTICS_PREFIX: &str = "spark.sql.statistics.colStats.";

@@ -9,6 +9,7 @@ use lakehouse_catalog::{
     AssumedRole, CatalogSession, ConnectionCreds, EpochClock, StaticStoreAddress, StorageBackend,
     StorageCreds, VendedBackendKind, VendedCredentialSet, adls_store_builder,
     classify_vended_scheme, object_file_io, resolve_vended_storage, root_of, scheme_of,
+    with_bucket_region,
 };
 use object_store::ObjectStore;
 use std::sync::Arc;
@@ -49,7 +50,7 @@ impl WriteStorage {
 /// CONNECTION's own credentials, the credentials of its role, or the credentials `answer` vends.
 /// Each is seeded into a source that renews it its own way. A location the storage cannot address
 /// is refused before any storage is configured.
-pub(crate) fn storage_of(
+pub(crate) async fn storage_of(
     session: &Arc<CatalogSession>,
     storage: &WriteStorage,
     allow_http: bool,
@@ -90,6 +91,7 @@ pub(crate) fn storage_of(
             let seed = set.s3(&location)?;
             let credentials = StorageCredentials::vended(vended, seed, clock.clone())?;
             let backend = resolve_vended_storage(answer, &location, allow_http, address)?;
+            let backend = with_bucket_region(backend, &location).await?;
             s3_storage(&backend, credentials)
         }
     }

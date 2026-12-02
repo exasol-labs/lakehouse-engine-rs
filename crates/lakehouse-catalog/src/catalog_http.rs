@@ -41,6 +41,9 @@ const CATALOG_POLICY: RetryPolicy = RetryPolicy {
     backoff_base: Duration::from_millis(250),
 };
 
+/// The product name every catalog request identifies itself with.
+pub(crate) const USER_AGENT: &str = "lakehouse-engine";
+
 /// Whether a catalog request may be sent again after a transient failure. Every request states it,
 /// so a request that changes catalog state is never repeated by accident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +111,9 @@ impl CatalogHttp {
 
     /// Panics where `reqwest::Client::new` panics: when the TLS backend cannot start.
     pub(crate) fn with_policy(policy: RetryPolicy) -> Self {
+        // Databricks' Delta Tables API answers HTTP 400 to a request without a User-Agent.
         let client = crate::dns::http_client_builder()
+            .user_agent(USER_AGENT)
             .connect_timeout(policy.connect_timeout)
             .read_timeout(policy.read_timeout)
             .build()
