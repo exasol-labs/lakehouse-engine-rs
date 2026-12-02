@@ -46,15 +46,33 @@ maps to text-rendered VARCHAR, while `map`, `struct`, and `binary` are each
 refused individually, citing issue #350 (real JSON rendering for those types
 is future work, not #322's original closed scope).
 
-## Why vendored (not authored at bring-up)
+## Why these tables were vendored
 
-delta-rs (the `deltalake` Python package) **cannot write** deletion vectors or
-column mapping, and its reader **cannot even read** them (DV → unsupported reader
-feature; column mapping → reader version 2 unsupported). So — unlike the Iceberg
-positional-delete fixtures, which Apache Spark authors at bring-up — the reliable
-source for these two Delta correctness features is the prebuilt kernel test tables.
-They are tiny (~64 KB total), so vendoring keeps the harness self-contained and
-network-free at seed time (supporting the fail-not-skip contract).
+When the harness was built (spike #325), delta-rs (the `deltalake` Python package)
+could neither write nor read deletion vectors or column mapping, so the prebuilt
+kernel test tables were the quickest reliable source for those two features. They
+are tiny (~64 KB total) and seed without a network call.
+
+Vendoring is not the rule for new fixtures. See the next section.
+
+## Direction: Spark authors new Delta fixtures
+
+New Delta fixtures should be written by Apache Spark at bring-up, the way
+`scripts/spark-fixtures/` writes the Iceberg ones. The vendored tables above stay
+until a Spark-authored fixture replaces them.
+
+- Image: `exadockerci4/spark-lakehouse:spark4.1.4-delta4.4.1-uc0.7.0-r2` (Spark
+  4.1.4, Delta Lake 4.4.1, the Unity Catalog 0.7.0 Spark connector, and hadoop-aws,
+  all baked in).
+- Spark creates the table through Unity Catalog (`io.unitycatalog.spark.UCSingleCatalog`),
+  so the catalog entry carries the properties a real writer sets. This covers
+  catalog-managed tables (`TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')`).
+- OSS Unity Catalog vends no S3 endpoint, so the Spark job sets
+  `spark.hadoop.fs.s3a.endpoint` to SeaweedFS and enables path-style access itself.
+- A hand-written log line remains only for a state no writer produces, as a small
+  edit on top of a Spark-written table. Spark publishes every commit at once, so a
+  commit that exists only under `_delta_log/_staged_commits/` needs its published
+  copy deleted, and a published commit the catalog never ratified is written by hand.
 
 ## Modifications from upstream
 
@@ -62,12 +80,8 @@ network-free at seed time (supporting the fail-not-skip contract).
 - `cdf-column-mapping-name-mode/_change_data/` (CDF change-data files) removed —
   not read by a plain snapshot scan; re-added only if a CDF test needs it.
 
-## Two notes for later issues
+## A note for later issues
 
 - `cdf-table-with-dv` (the single-file tarball) is a poor DV fixture: it reads
   **10** rows (no DV at its latest snapshot). Use `table-with-dv-small` for a
   DV-applied assertion.
-- **Bespoke/custom-schema** DV or column-mapping tables (beyond these two) must be
-  authored with the `exadockerci4/spark-lakehouse:4.1.1-delta-1` image (Spark
-  4.1.1 + Delta Lake 4.2.0, jars baked in) — the same one-shot pattern as
-  `scripts/spark-fixtures/`. See SPIKE_UC_DELTA_HARNESS.md §Q3.
