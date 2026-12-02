@@ -1528,10 +1528,12 @@ fn relaxed_nullability_is_matched_by_declared_field_id() {
     }
 }
 
+/// Scenario: A nested unknown member is refused by name
 #[test]
 fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
     use iceberg::spec::{
-        GeographyType, GeometryType, ListType, NestedField, PrimitiveType, Type, VariantType,
+        GeographyType, GeometryType, ListType, NestedField, PrimitiveType, StructType, Type,
+        VariantType,
     };
 
     let refusal = |field: NestedField| declaration(&field).refused.expect("must be refused");
@@ -1553,9 +1555,21 @@ fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
         )),
         format!("Iceberg column 'c' {}", unread_type_cause("geography"))
     );
+    let top_level_unknown = declaration(&primitive(PrimitiveType::Unknown));
+    assert_eq!(top_level_unknown.refused, None);
+    assert_eq!(top_level_unknown.source_type.arrow_type, "utf8");
+    assert!(top_level_unknown.source_type.nullable);
+
+    let struct_of_unknown = NestedField::optional(
+        1,
+        "s",
+        Type::Struct(StructType::new(vec![
+            NestedField::optional(2, "u", Type::Primitive(PrimitiveType::Unknown)).into(),
+        ])),
+    );
     assert!(
-        refusal(primitive(PrimitiveType::Unknown))
-            .starts_with("Iceberg column 'c' has type 'unknown'")
+        refusal(struct_of_unknown)
+            .starts_with("Iceberg column 's', whose member 's.u' has type 'unknown'")
     );
 
     let list_of_variant = NestedField::optional(

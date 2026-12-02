@@ -743,10 +743,24 @@ fn refused_primitive_cause(primitive: &iceberg::spec::PrimitiveType) -> Option<S
     }
 }
 
-/// The Iceberg arm of [`super::declare_columns`]. Refuses every `geometry`, `geography`,
-/// `variant`, and `unknown` column at any depth.
+/// A top-level `unknown` column is never stored in a data file, so the absent-field fill reads it
+/// as NULL. Only its nested form is refused.
+fn first_refused_column_type(
+    field_type: &iceberg::spec::Type,
+    name: &str,
+) -> Option<(String, String)> {
+    use iceberg::spec::{PrimitiveType, Type};
+
+    match field_type {
+        Type::Primitive(PrimitiveType::Unknown) => None,
+        other => first_refused_member(other, name),
+    }
+}
+
+/// The Iceberg arm of [`super::declare_columns`]. Refuses every `geometry`, `geography`, and
+/// `variant` column at any depth, and an `unknown` member of a nested column.
 pub(super) fn declaration(field: &iceberg::spec::NestedField) -> ColumnDeclaration {
-    let refused = first_refused_member(&field.field_type, &field.name).map(|(path, cause)| {
+    let refused = first_refused_column_type(&field.field_type, &field.name).map(|(path, cause)| {
         let member_path = (path != field.name).then_some(path.as_str());
         column_refusal("Iceberg", &field.name, member_path, &cause)
     });
