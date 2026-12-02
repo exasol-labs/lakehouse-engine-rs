@@ -455,7 +455,7 @@ to `{catalog-uri}/oidc/v1/token` and `scope` to `all-apis` when you omit them.
 
 ## AWS Glue Data Catalog (`CATALOG_KIND = 'GLUE'`)
 
-Set `CATALOG_KIND = 'GLUE'` to read the AWS Glue Data Catalog through its native API. The adapter calls `GetTables`, `GetTable`, and `GetPartitions`. It does not use the Glue Iceberg REST endpoint. One Glue database is one virtual schema. The kind reads Iceberg tables and Hive Parquet tables.
+Set `CATALOG_KIND = 'GLUE'` to read the AWS Glue Data Catalog through its native API. The adapter calls `GetTables`, `GetTable`, `GetPartitions`, and `GetColumnStatisticsForTable`. It does not use the Glue Iceberg REST endpoint. One Glue database is one virtual schema. The kind reads Iceberg tables and Hive Parquet tables.
 
 The [AWS Glue Iceberg REST](#aws-glue-iceberg-rest-sigv4) recipe above is a different route. It reads Iceberg tables only. A CONNECTION that addresses the Glue Iceberg REST endpoint resolves the Iceberg REST kind unless `CATALOG_KIND = 'GLUE'` is set.
 

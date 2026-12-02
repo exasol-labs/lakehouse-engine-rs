@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
@@ -10,7 +11,11 @@ use object_store::ObjectStore;
 use super::{ConnectionStorage, checked_storage_location, redacted};
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::build_table_root_store;
-use crate::scan::spec::DEFAULT_S3_MAX_CONNECTIONS;
+use crate::scan::spec::{DEFAULT_S3_MAX_CONNECTIONS, LogicalField};
+
+#[cfg(test)]
+#[path = "unity_table_storage_tests.rs"]
+mod tests;
 
 /// Planning never writes, so it asks for a read-scoped credential.
 const READ_OPERATION: &str = "READ";
@@ -93,7 +98,43 @@ impl<'a> UnityTableStorage<'a> {
         )
     }
 
+    /// Read from the properties the table load already carries, so it costs no request.
+    pub(super) fn distinct_counts(&self) -> PropertyDistinctCounts {
+        PropertyDistinctCounts::of(&self.table.properties)
+    }
+
     fn table_name(&self) -> String {
         catalog_identifier_string(&self.table.ident)
+    }
+}
+
+const COLUMN_STATISTICS_PREFIX: &str = "spark.sql.statistics.colStats.";
+const DISTINCT_COUNT_SUFFIX: &str = ".distinctCount";
+
+/// The `distinctCount` column statistics Spark records in a Unity table's properties, keyed by
+/// the column's catalog name.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PropertyDistinctCounts(BTreeMap<String, u64>);
+
+impl PropertyDistinctCounts {
+    fn of(properties: &BTreeMap<String, String>) -> Self {
+        Self(
+            properties
+                .iter()
+                .filter_map(|(key, value)| {
+                    let column = key
+                        .strip_prefix(COLUMN_STATISTICS_PREFIX)?
+                        .strip_suffix(DISTINCT_COUNT_SUFFIX)?;
+                    Some((column.to_string(), value.parse().ok()?))
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn answer(&self, columns: &[&LogicalField]) -> Vec<Option<u64>> {
+        columns
+            .iter()
+            .map(|field| self.0.get(&field.name).copied())
+            .collect()
     }
 }
