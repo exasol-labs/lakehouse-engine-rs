@@ -17,28 +17,21 @@ The adapter refuses a Delta table whose reader-feature set the engine does not i
 
 ## Scenarios
 
-### Scenario: A reader feature outside the allow-list refuses the table before any log replay
+### Scenario: A reader feature outside the allow-list fails the query
 
 * *GIVEN* a Delta table whose `protocol` action declares `minReaderVersion` 3 and a `readerFeatures`
-  list holding at least one feature outside this engine's allow-list, one of exactly
-  `variantType`, `variantType-preview`, `variantShredding`, `variantShredding-preview`,
-  `adaptiveMetadata-preview`, `geospatial`, or a name
-  `delta_kernel` does not recognize and surfaces as `TableFeature::Unknown`
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL return a `UdfError` naming the table root and EVERY refused feature by its
+  list holding at least one feature outside this engine's allow-list, such as `variantType`,
+  `variantType-preview`, `variantShredding`, `variantShredding-preview`,
+  `adaptiveMetadata-preview`, `geospatial`, or a name `delta_kernel` does not recognize
+* *WHEN* a query reads the table
+* *THEN* the query SHALL fail with an error naming the table root and EVERY refused feature by its
   Delta protocol name, the `readerFeatures` spelling, so `variantType-preview` is reported as
   `variantType-preview` and an unrecognized name is reported verbatim
-* *AND* the reader SHALL name every refused feature in ONE error rather than the first alone, so a
-  table carrying two unsupported features is diagnosed in one query instead of two
-* *AND* where `delta_kernel` itself rejects a feature at snapshot load, the reader SHALL instead
-  return the kernel's error wrapped with the table root, which names the first feature the kernel
-  rejects, as the Background records
-* *AND* the refusal formatter SHALL carry NO per-feature special case, because a formatter arm for an allow-listed feature is unreachable code that reads as a refusal still in force
-* *AND* the reader MUST NOT replay one Delta log commit, read one checkpoint, list one object-store
-  prefix, or build the table's logical schema after the refusal, because the refusal exists to stop
-  an unsupported table before it costs object-storage access
-* *AND* the reader MUST NOT rely on `delta_kernel` raising the refusal, because
-  `delta_kernel` loads and scans a table carrying any of the four variant features without error
+* *AND* where `delta_kernel` itself rejects a feature at snapshot load, the error SHALL be the
+  kernel's error wrapped with the table root, which names the first feature the kernel rejects, as
+  the Background records
+* *AND* the refusal MUST NOT rely on `delta_kernel`, because `delta_kernel` loads and scans a table
+  carrying any of the four variant features without error
 
 ### Scenario: Every allow-listed reader feature keeps its table queryable
 
@@ -80,24 +73,6 @@ The adapter refuses a Delta table whose reader-feature set the engine does not i
 * *AND* the `cm_id_mode` and `cm_name_mode` fixtures, Reader Version 2 with
   `delta.columnMapping.mode` set, SHALL keep resolving their column-mapping binding keys exactly as
   `delta/delta-table-planning` specifies, so the gate regresses neither column-mapping mode
-
-### Scenario: The gate runs inside snapshot construction, so no resolution path can bypass it
-
-* *GIVEN* the Delta plan-time resolution path, whose steps read the snapshot's schema, its
-  partition-column list, its column-mapping mode, and its active file list
-* *WHEN* a `DeltaSnapshot` is constructed for a table root
-* *THEN* the gate SHALL run inside that construction, so construction either returns a gated snapshot
-  or returns the refusal, no code path SHALL be able to obtain a `DeltaSnapshot` whose protocol was
-  never checked
-* *AND* the gate SHALL therefore run BEFORE the logical schema is built, BEFORE the partition columns
-  are read, BEFORE the column-mapping mode is resolved, and BEFORE the active file list is replayed,
-  so an unsupported table costs exactly the object-store reads that resolving the current version
-  already needed and no more
-* *AND* the check MUST NOT be added at the format reader's own entry point instead, because that
-  leaves the constructor reachable from a second caller, including a test, that would then exercise
-  an ungated snapshot and record the ungated behavior as correct
-* *AND* the refusal SHALL be returned as a `UdfError` value, never raised as a panic, and MUST NOT
-  contain any vended or static credential value
 
 ### Scenario: A refused table fails the query with a SQL error and leaves the session usable
 

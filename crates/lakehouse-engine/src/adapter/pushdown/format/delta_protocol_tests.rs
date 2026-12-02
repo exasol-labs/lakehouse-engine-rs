@@ -3,7 +3,7 @@ use delta_kernel::table_features::TableFeature;
 use super::*;
 use crate::adapter::pushdown::test_support::user_message;
 
-/// Scenario: A reader feature outside the allow-list refuses the table before any log replay
+/// Scenario: A reader feature outside the allow-list fails the query
 #[test]
 fn a_reader_feature_outside_the_allow_list_is_refused_with_no_per_feature_special_case() {
     let features = [TableFeature::VariantType];
@@ -21,7 +21,7 @@ fn a_reader_feature_outside_the_allow_list_is_refused_with_no_per_feature_specia
     );
 }
 
-/// Scenario: A reader feature outside the allow-list refuses the table before any log replay
+/// Scenario: A reader feature outside the allow-list fails the query
 #[test]
 fn refusing_multiple_features_names_all_of_them_sorted_in_one_error() {
     let features = [
@@ -78,7 +78,7 @@ fn all_nine_allow_listed_reader_features_pass_including_both_type_widening_names
     ensure_readable(&features).expect("every allow-listed feature together is readable");
 }
 
-/// Scenario: A reader feature outside the allow-list refuses the table before any log replay
+/// Scenario: A reader feature outside the allow-list fails the query
 #[test]
 fn an_unrecognized_reader_feature_is_refused_by_its_raw_protocol_name() {
     let features = [TableFeature::Unknown("someFutureFeature".to_string())];

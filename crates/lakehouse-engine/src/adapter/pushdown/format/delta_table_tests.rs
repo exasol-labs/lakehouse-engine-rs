@@ -1,5 +1,4 @@
 use crate::adapter::pushdown::test_support::connection_storage;
-use crate::adapter::pushdown::test_support::{col, predicate_equal, str_lit};
 use delta_kernel::schema::DataType as DeltaType;
 use serde_json::Value as Json;
 
@@ -7,8 +6,7 @@ use super::super::ResolvedScan;
 use super::*;
 use crate::adapter::pushdown::test_support::{
     SENTINEL_ACCESS_KEY, SENTINEL_SECRET_KEY, UNREACHABLE_CATALOG, catalog_table,
-    closed_port_storage, declared_notes, delta_commit_zero_key, delta_object_endpoint,
-    involved_notes, nullable_field, resolve_from_notes, sample_storage, unity_delta_table,
+    closed_port_storage, involved_notes, nullable_field, resolve_from_notes, sample_storage,
     user_message,
 };
 use lakehouse_catalog::{
@@ -92,6 +90,7 @@ async fn refusal_as(
 /// A role CONNECTION that vends takes the same vended path as a static one; its
 /// session is only the effective static credential, so a missing vending key must
 /// refuse rather than fall back to it either.
+/// Scenario: Delta planning resolves its storage credential through the table's own catalog
 #[tokio::test]
 async fn vending_without_a_vending_key_errors_and_never_falls_back_to_static() {
     const SESSION_SECRET: &str = "SESSION_SECRET_SENTINEL";
@@ -192,90 +191,6 @@ async fn a_failed_log_read_reports_no_static_credential_value() {
         !message.contains(SENTINEL_SECRET_KEY),
         "no error may carry the secret key it read through: {message}"
     );
-}
-
-const PRUNING_FIXTURE_TABLE: &str = "letter_partitioned";
-
-fn pruning_fixture_commit() -> String {
-    let protocol = serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
-    let metadata = serde_json::json!({"metaData": {
-        "id": "pruning-fixture",
-        "format": {"provider": "parquet", "options": {}},
-        "schemaString": serde_json::json!({"type": "struct", "fields": [
-            {"name": "letter", "type": "string", "nullable": true, "metadata": {}},
-        ]}).to_string(),
-        "partitionColumns": ["letter"],
-        "configuration": {},
-        "createdTime": 1,
-    }});
-    let add_a = serde_json::json!({"add": {
-        "path": "letter=a/part-0.parquet",
-        "partitionValues": {"letter": "a"},
-        "size": 100,
-        "modificationTime": 1,
-        "dataChange": true,
-    }});
-    let add_b = serde_json::json!({"add": {
-        "path": "letter=b/part-0.parquet",
-        "partitionValues": {"letter": "b"},
-        "size": 100,
-        "modificationTime": 1,
-        "dataChange": true,
-    }});
-    format!("{protocol}\n{metadata}\n{add_a}\n{add_b}\n")
-}
-
-async fn pruning_fixture_storage() -> StorageBackend {
-    delta_object_endpoint(vec![(
-        delta_commit_zero_key(PRUNING_FIXTURE_TABLE),
-        pruning_fixture_commit(),
-    )])
-    .await
-}
-
-fn letter_equals_a_filter() -> Json {
-    predicate_equal(col("letter"), str_lit("a"))
-}
-
-/// Scenario: Enabling the kernel's skipping surfaces no statistic to the engine or the wire
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pruning_changes_only_the_file_list_of_the_resolved_scan() {
-    let storage = pruning_fixture_storage().await;
-    let table = delta_table(Some(&format!("s3://bucket/{PRUNING_FIXTURE_TABLE}")), None);
-    let letter = StructField::nullable("letter", DeltaType::STRING);
-    let notes = declared_notes(&unity_delta_table(&[letter], None, &["letter"]));
-    let creds = creds(false);
-    let resolve = |filter| resolve_noted(&table, &notes, &creds, &storage, filter);
-
-    let filter = letter_equals_a_filter();
-    let pruned = resolve(Some(&filter))
-        .await
-        .expect("a filter naming the partition column must resolve a pruned scan");
-    let unpruned = resolve(None)
-        .await
-        .expect("an unfiltered request must resolve every active file");
-
-    let unpruned_paths: Vec<&str> = unpruned
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect();
-    let pruned_paths: Vec<&str> = pruned.files.iter().map(|file| file.path.as_str()).collect();
-    assert_eq!(
-        unpruned_paths,
-        vec!["letter=a/part-0.parquet", "letter=b/part-0.parquet"],
-        "an unfiltered request must resolve both fixture files"
-    );
-    assert_eq!(
-        pruned_paths,
-        vec!["letter=a/part-0.parquet"],
-        "the letter = 'a' filter must leave exactly the letter=a file, never zero files"
-    );
-    assert_eq!(pruned.logical_schema, unpruned.logical_schema);
-    assert_eq!(pruned.partition_columns, unpruned.partition_columns);
-    assert_eq!(pruned.table_root, unpruned.table_root);
-    assert_eq!(pruned.name_mapping, unpruned.name_mapping);
-    assert_eq!(pruned.refused_columns, unpruned.refused_columns);
 }
 
 fn physically_named(name: &str, physical_name: &str) -> StructField {

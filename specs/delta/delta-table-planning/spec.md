@@ -23,29 +23,15 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
 
 ## Scenarios
 
-### Scenario: A Delta table resolves its current version's active data files
+### Scenario: A Delta table returns the rows of its current version
 
-* *GIVEN* a Delta table whose transaction log holds more than one JSON commit, reachable through a
-  credentialed object store at a table-root URL
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL resolve the log's CURRENT version and replay every JSON commit and any
-  checkpoint up to it, and SHALL return exactly the data files active at that version, each entry
-  carrying the `add` action's `path` verbatim and its `size`, so a file added at one version and
-  removed at a later one is absent and a file added at a later version is present
-* *AND* the reader SHALL return one entry per active path even when the same path is removed and
-  re-added within one commit, because a Delta `DELETE` that writes a deletion vector emits a
-  `remove` and an `add` for the identical path and a per-`add` collection would return that file
-  twice
-* *AND* the reader SHALL store each path verbatim, resolving it against no table root, because path
-  reconstruction belongs to file registration (see
-  `datafusion-scan/scan-execution-spec-reconstitution`)
-* *AND* the returned scan SHALL carry the table root taken from the table's own catalog-reported
-  storage location, so the shard-invariant common spec carries it once
-* *AND* the returned scan MUST NOT carry any per-file minimum or maximum statistic, because
-  `delta_kernel` compares those bounds itself during log replay and returns a selection vector rather
-  than values, so plan-time pruning (`delta/delta-file-pruning`) needs no wire shape for them
-* *AND* the reader MUST NOT construct its own object store: it SHALL read the log through the store
-  it is given, so the replay is exercised over a local filesystem store as well as over S3
+* *GIVEN* Delta tables whose logs hold several commits: one that removes data files at a later
+  version, one whose latest commit removes and re-adds a data file with a deletion vector, and one
+  whose current state sits in a multi-part checkpoint
+* *WHEN* a query reads each table through its virtual table
+* *THEN* the query SHALL return exactly the rows of the table's current version, so the rows of a
+  removed file are absent and each row of a re-added file is returned once, with the rows its
+  deletion vector deletes left out
 
 ### Scenario: A catalog-managed Delta table reads at the version Unity Catalog ratified
 
@@ -91,52 +77,23 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
   catalog-managed table whose entry omits the feature key still reads at the version Unity
   Catalog ratified when the catalog reports one
 
-### Scenario: Partition values are carried per data file, including a NULL partition value
+### Scenario: A partition column returns each row's logged value, including NULL
 
 * *GIVEN* a Delta table partitioned by one column, whose active data files include one written to the
   Hive default partition directory because that row's partition value is NULL
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* each returned file entry SHALL carry that file's Delta `partitionValues` in the
-  format-neutral per-file `partition_values` map, one entry per partition column, holding the
-  serialized value or an explicit absent value for NULL, because Delta stores a partition column's
-  value ONLY in the transaction log and never inside the data file, so a scan that reads the Parquet
-  file alone cannot recover it
-* *AND* that map SHALL be the SAME field a Hive-style partition value populates, and MUST NOT be reachable only through a
-  format-named block, because resolving a per-file partition value at plan time is a property of
-  partitioned tables rather than of Delta
-* *AND* the file whose logged partition value is NULL SHALL carry an explicit absent value, and MUST NOT
-  carry the literal partition-directory text `__HIVE_DEFAULT_PARTITION__`, because that text is a
-  directory-naming artifact and not the column's value
-* *AND* the returned scan SHALL carry the table's ordered partition-column names ONCE in the
-  shard-invariant common spec's format-neutral `partition_columns` field, so a scan of a table with
-  zero active files still knows which schema columns have no physical counterpart
-* *AND* the per-file partition values SHALL serialize in a deterministic key order, so a golden
-  encoding of one scan spec is byte-stable across runs
+* *WHEN* a query reads the partition column
+* *THEN* each row SHALL carry the partition value its file's `add` action logs, because Delta stores
+  that value only in the log and never inside the data file
+* *AND* the row whose logged partition value is NULL SHALL read NULL, and MUST NOT read the
+  directory text `__HIVE_DEFAULT_PARTITION__`
 
-### Scenario: A data file's deletion vector reference is carried verbatim exactly once
+### Scenario: A deletion vector outside the protocol's storage kinds fails the query
 
-* *GIVEN* a Delta table whose latest commit removes and re-adds one data file, attaching a deletion
-  vector to the re-added entry
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL return exactly ONE entry for that path, carrying the deletion vector from
-  the re-added `add` action and NOT the earlier delete-free `add`
-* *AND* that entry SHALL carry the Delta `deletionVector` descriptor verbatim, its storage kind, its
-  `pathOrInlineDv`, its `offset`, its `sizeInBytes`, and its `cardinality`, as ONE deletion-vector
-  delete mechanism in the entry's single format-neutral `deletes` list, resolved into no path and
-  applied to no row at plan time, because applying it belongs to scan time (`scan-read-path/scan-execution-delta-deletion-vectors`)
-* *AND* the storage kind SHALL be modelled as a closed set of the Delta protocol's three kinds
-  (UUID-relative, inline, absolute path), so a descriptor naming a kind outside that set fails at
-  plan time rather than reaching the scan as an unread string
-* *AND* the deletion vector SHALL be a DISTINCT variant of the delete mechanism, never an Iceberg
-  positional-delete reference, because the two mechanisms are unrelated: an Iceberg delete reference
-  names a whole delete FILE, while a Delta deletion vector names a byte range inside a shared `.bin`
-  file
-* *AND* a Delta entry's `deletes` list SHALL hold ONLY its deletion vector and MUST NOT hold any
-  Iceberg delete-file reference, so the Iceberg positional-delete reader is never handed a reference
-  it would misread
-* *AND* the plan-time relativization of file paths against the table root SHALL apply to Iceberg
-  delete-file references ONLY, and MUST leave a deletion vector's `pathOrInlineDv` untouched, because
-  that member is a UUID token or an inline payload rather than an object-store path
+* *GIVEN* a Delta log whose `add` action carries a deletion vector with a storage kind other than the
+  Delta protocol's `u` (UUID-relative), `i` (inline), and `p` (absolute path)
+* *WHEN* a query plans the table
+* *THEN* the query SHALL fail with an error that names the data file and the storage kind, rather
+  than reading the file with its deletion vector unapplied
 
 ### Scenario: Each logical field carries the binding key its column-mapping mode selects
 
@@ -174,49 +131,25 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
 
 * *GIVEN* a Delta table registered in a Unity Catalog, and a CONNECTION that either enables
   `use_vended_credentials` or supplies static storage credentials
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* under vending the reader SHALL request per-table, short-lived, scoped credentials from that
-  Unity Catalog against the table's own catalog-assigned vending key, and SHALL terminate the
-  response in a storage backend through the ONE shared vended-storage policy
-  (`unity-catalog/unity-catalog-vended-credentials`), so the `abfs://` plaintext-consent gate and the S3
-  address rule apply identically to the Iceberg and the Delta path
-* *AND* under vending the reader SHALL fail with an error naming the table when its catalog reported
-  no vending key, and MUST NOT fall back to the CONNECTION's static credential, because a silent
-  fallback would read object storage with a credential the operator did not select for this table
-* *AND* with vending disabled the reader SHALL use the CONNECTION's static storage backend unchanged
-* *AND* the reader SHALL return the EFFECTIVE storage backend alongside the file list, and the
-  shard-invariant common spec SHALL carry that backend SEALED (the AES-GCM envelope of `storage-access/scan-spec-credential-reference`) under vending or when the CONNECTION names `aws_assume_role_arn`, and a REFERENCE to the CONNECTION that supplied it otherwise, both of which the scan UDF resolves to a field-for-field equal backend under that same feature
-* *AND* every error the reader surfaces from this point on SHALL be redacted against the effective
-  storage's secret values, and MUST NOT contain any vended or static credential value
+* *WHEN* a query reads the table
+* *THEN* under vending the adapter SHALL read the table's log and data files with the credential Unity
+  Catalog vends for that table, terminated through the shared vended-storage policy
+  (`unity-catalog/unity-catalog-vended-credentials`), and with vending disabled it SHALL read them
+  with the CONNECTION's static storage credential, and both SHALL return the same rows
+* *AND* under vending the query SHALL fail with an error naming the table when its catalog reported
+  no vending key, and MUST NOT fall back to the CONNECTION's static credential, because that would
+  read object storage with a credential the operator did not select for this table
+* *AND* no error on this path SHALL contain a vended or static credential value
 
 ### Scenario: An empty table storage location is rejected before any object-store access
 
 * *GIVEN* a Delta table whose catalog metadata carries an absent or empty storage location
-* *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL return a clean user error naming the table and its empty storage location, from
-  ONE check that runs BEFORE the vended/static storage split, so both values of
-  `use_vended_credentials` report the IDENTICAL error text
-* *AND* the reader MUST NOT substitute the catalog URI, the CONNECTION's endpoint, or any other
-  CONNECTION-derived value for the empty location, because none of them denotes the table's object
-  store, matching the rule `file-planning/pushdown-planning-file-resolution` applies to an
-  empty Iceberg table `location`
-* *AND* the reader MUST NOT request vended credentials, build an object store, or read one log file,
-  so a malformed catalog response costs zero object-storage access
+* *WHEN* a query plans the table
+* *THEN* the query SHALL fail with an error naming the table and its empty storage location, with the
+  same text whether or not the CONNECTION enables `use_vended_credentials`
+* *AND* the error MUST NOT name the catalog URI, the CONNECTION's endpoint, or any other
+  CONNECTION-derived value in place of the location, because none of them denotes the table's object
+  store, matching the rule `file-planning/pushdown-planning-file-resolution` applies to an empty
+  Iceberg table `location`
+* *AND* the adapter MUST NOT request vended credentials or read object storage for that table
 
-### Scenario: The Delta reader is reached from production pushdown under the Unity Catalog kind
-
-* *GIVEN* a virtual schema created with `CATALOG_KIND` set to `UNITY_CATALOG`, and a query against one
-  of its Delta tables
-* *WHEN* the adapter handles the resulting pushdown request
-* *THEN* the adapter SHALL plan a Delta scan for the table whose Unity Catalog table answer reports the Delta format, and SHALL return
-  scan-driving SQL over that table's files
-* *AND* the scan SHALL reconstruct the table's partition columns from each file's partition values, as
-  `scan-read-path/scan-execution-partition-values` specifies
-* *AND* the adapter SHALL PRUNE the file list by the request's filter, on partition values and on per-file statistics alike (`delta/delta-file-pruning`), so a filter narrows the files the scan reads as well as the rows it emits
-* *AND* the adapter SHALL GATE the Delta reader protocol and reader-feature set (`delta/delta-reader-feature-gating`), so a table whose reader features this engine does not implement is not query-reachable
-* *AND* the adapter SHALL refuse a request that reads or emits a column whose Delta type this engine
-  cannot render faithfully, per column rather than per table
-  (`delta/delta-type-mapping`), so a table carrying one struct column stays queryable on its
-  other columns
-* *AND* every error on this path MUST be returned as an error value, never raised
-  as a panic, and MUST NOT contain any vended or static credential value

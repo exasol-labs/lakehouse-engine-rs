@@ -40,20 +40,18 @@ impl DeltaTable {
             let (store, table_root) = (Arc::clone(&store), table_root.clone());
             off_the_runtime(move || Ok(DeltaSnapshot::open(store, &table_root, catalog)))
         };
-        // The entry's feature key only saves a log read: the log decides, and a disagreement
-        // is retried once with the other answer.
+        // The entry's feature key only saves a log read: the log decides, so a catalog-managed
+        // log behind an entry without the key is opened again with the catalog's commits.
         let named = storage.names_catalog_managed();
         let first = if named {
             storage.catalog_commits().await?
         } else {
             None
         };
-        let given = first.is_some();
         let opened = match open(first).await? {
             Err(OpenError::CatalogMismatch(_)) if !named => {
                 open(storage.catalog_commits().await?).await?
             }
-            Err(OpenError::CatalogMismatch(_)) if given => open(None).await?,
             opened => opened,
         };
         let snapshot = opened.map_err(|error| redacted(error.into(), &secrets))?;

@@ -1,7 +1,5 @@
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
-#[cfg(test)]
-use crate::scan::spec::StorageBackend;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
 use serde_json::Value as Json;

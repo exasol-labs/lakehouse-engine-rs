@@ -1064,6 +1064,7 @@ fn vended_and_static_rows_agree(conn: &mut ExaConn, table: &str) -> Vec<Vec<Stri
 }
 
 /// Scenario: Vended and static credentials resolve the same scan
+/// Scenario: Delta planning resolves its storage credential through the table's own catalog
 #[test]
 fn unity_delta_planning_agrees_under_vended_and_static_credentials() {
     setup();
@@ -1171,6 +1172,7 @@ fn json_value_at(text: &str, start: usize) -> (serde_json::Value, usize) {
 }
 
 /// Scenario: A Delta data file carrying no deletion vector scans unchanged
+/// Scenario: A Delta table returns the rows of its current version
 #[test]
 fn unity_delta_delete_free_table_returns_its_rows() {
     setup();
@@ -1228,6 +1230,7 @@ fn unity_role_connection_reads_a_delta_table_through_the_session() {
 }
 
 /// Scenario: Deletion vectors compose with projection, filter, LIMIT, and aggregation
+/// Scenario: A Delta table returns the rows of its current version
 #[test]
 fn unity_delta_deletion_vector_table_returns_only_live_rows() {
     setup();
@@ -1266,6 +1269,7 @@ fn unity_delta_deletion_vector_table_returns_only_live_rows() {
 
 /// Scenario: Each logical field carries the binding key its column-mapping mode selects
 /// Scenario: A legacy-protocol table carries no explicit reader-feature list
+/// Scenario: A Delta table returns the rows of its current version
 #[test]
 fn unity_delta_column_mapped_tables_return_logical_column_values() {
     setup();
@@ -1321,6 +1325,7 @@ fn unity_delta_column_mapped_tables_return_logical_column_values() {
 
 /// Scenario: A partition column absent from the data file is materialized per file
 /// Scenario: A materialized partition column is a first-class scan column
+/// Scenario: A partition column returns each row's logged value, including NULL
 #[test]
 fn unity_delta_partitioned_table_returns_partition_values() {
     setup();
@@ -1501,6 +1506,7 @@ const TYPE_WIDENING_SUPPORTED_COLUMNS: &str = "BYTE_LONG, INT_LONG, FLOAT_DOUBLE
 
 /// Scenario: A refused table fails the query with a SQL error and leaves the session usable
 /// Scenario: A pushdown request under the Unity Catalog kind is planned as a Delta scan
+/// Scenario: A reader feature outside the allow-list fails the query
 #[test]
 fn unity_delta_unsupported_reader_feature_fails_the_query_loud() {
     setup();
@@ -1511,8 +1517,8 @@ fn unity_delta_unsupported_reader_feature_fails_the_query_loud() {
     let sql = format!("SELECT * FROM {} LIMIT 1", table_ref(table));
     let msg = error_text(&conn.try_execute(&sql), &sql);
     assert!(
-        msg.contains(feature),
-        "{table}'s error must name its actual unsupported reader feature: {msg}"
+        msg.contains(feature) && msg.contains("/unshredded-variant"),
+        "{table}'s error must name its unsupported reader feature and its table root: {msg}"
     );
     assert!(
         !msg.contains("#349"),
