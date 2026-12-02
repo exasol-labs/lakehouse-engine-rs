@@ -12,7 +12,7 @@ use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_catalog::{
     CatalogProps, CatalogSession, CatalogTable, SharedHttp, StaticStoreAddress, StorageBackend,
     error_chain, load_table_any_auth, parse_table_ident, read_iceberg_metadata_file,
-    redact_credentials, redact_error_text, resolve_vended_storage,
+    redact_credentials, redact_error_text, resolve_vended_storage, with_bucket_region,
 };
 use vs_expression::Expr;
 
@@ -273,12 +273,13 @@ async fn rest_metadata(
         ))
     })?;
     let effective_storage = if creds.use_vended_credentials {
-        resolve_vended_storage(
+        let backend = resolve_vended_storage(
             &result,
             &table_root,
             allow_http,
             &StaticStoreAddress::from(creds),
-        )?
+        )?;
+        with_bucket_region(backend, &table_root).await?
     } else {
         storage.clone()
     };

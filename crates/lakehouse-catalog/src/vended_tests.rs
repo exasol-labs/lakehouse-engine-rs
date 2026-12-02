@@ -634,7 +634,7 @@ fn empty_connection_address_adopts_the_vended_transport_values_and_a_response_pl
         "a path-style the response omits is absent"
     );
 
-    // The Databricks AWS shape: no region, no endpoint; AWS's default chain places it.
+    // The Databricks AWS shape: no region, no endpoint; planning looks up the bucket's region.
     let result_no_address = make_load_table_result(
         None,
         vec![

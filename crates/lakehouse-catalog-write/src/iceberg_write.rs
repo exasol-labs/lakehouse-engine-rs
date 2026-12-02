@@ -211,7 +211,7 @@ impl TableWriteSession {
     /// The table with every snapshot, opened for writing.
     pub async fn load_table(&self, table: &TableIdent) -> Result<WriteTable, UdfError> {
         let answer = self.session.load_table_with_all_snapshots(table).await?;
-        self.open(table, answer)
+        self.open(table, answer).await
     }
 
     /// Creates the table as format version 2 with `partition_spec`, tagged with the export's ID.
@@ -236,7 +236,9 @@ impl TableWriteSession {
                 )
                 .await
             {
-                Sent::Applied(answer) => return self.open(table, self.read_table(table, &answer)?),
+                Sent::Applied(answer) => {
+                    return self.open(table, self.read_table(table, &answer)?).await;
+                }
                 Sent::Busy(cause) | Sent::Unsent(cause) => cause,
                 Sent::Conflict(cause) | Sent::NoAnswer(cause) => {
                     if let Some(created) = self.created_by_export(table, export_id).await? {
@@ -284,7 +286,7 @@ impl TableWriteSession {
         match self.session.load_table_if_exists(table).await? {
             None => Ok(WriteTable {
                 staged: true,
-                ..self.open(table, staged)?
+                ..self.open(table, staged).await?
             }),
             Some(created) => Err(self.ignored_staging(table, &created, export_id).await),
         }
@@ -516,7 +518,7 @@ impl TableWriteSession {
         {
             return Err(created_by_another_statement(table));
         }
-        self.open(table, existing).map(Some)
+        self.open(table, existing).await.map(Some)
     }
 
     /// What a staged commit whose answer was not success came to. A table without the tag was
@@ -573,7 +575,11 @@ impl TableWriteSession {
     }
 
     /// The table of a load, create, or stage answer, with a FileIO over its location.
-    fn open(&self, table: &TableIdent, answer: LoadTableResult) -> Result<WriteTable, UdfError> {
+    async fn open(
+        &self,
+        table: &TableIdent,
+        answer: LoadTableResult,
+    ) -> Result<WriteTable, UdfError> {
         let (file_io, credentials) = storage_of(
             &self.session,
             &self.storage,
@@ -581,7 +587,8 @@ impl TableWriteSession {
             &self.clock,
             table,
             &answer,
-        )?;
+        )
+        .await?;
         let table = iceberg_table(table, answer, file_io)
             .map_err(|error| UdfError::User(format!("could not open table {}: {error}", table)))?;
         Ok(WriteTable {

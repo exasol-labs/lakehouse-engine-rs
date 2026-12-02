@@ -51,7 +51,7 @@ The catalog URI goes in the `TO` clause of the CONNECTION. Every credential fiel
 |---|---|---|
 | `warehouse` | yes under `ICEBERG_REST`; optional under `GLUE`; not used under `UNITY_CATALOG` | Catalog routing identifier — an AWS account id under Glue, a warehouse **name** under Lakekeeper, or whatever identifier a generic Iceberg REST catalog registered — never read as a storage location, so a URI-shaped value (as the bundled `iceberg-rest`/MinIO stack below uses) is still only an identifier. A native Unity Catalog is addressed by `catalog.schema.table` instead, so this field is not required (or read) under `CATALOG_KIND = 'UNITY_CATALOG'`. Under `CATALOG_KIND = 'GLUE'` it is the optional Glue `CatalogId` (an AWS account id) |
 | `endpoint` | yes, unless `use_sigv4` or vended credentials | S3 endpoint URL |
-| `region` | yes, unless `use_sigv4` and the address is a standard AWS Glue endpoint (`https://glue.<region>.amazonaws.com`), or vended credentials | S3 region — also the SigV4 signing region unless a standard Glue endpoint supplies its own; state it whenever a scan reads with static S3 keys |
+| `region` | yes, unless `use_sigv4` and the address is a standard AWS Glue endpoint (`https://glue.<region>.amazonaws.com`), or vended credentials | S3 region — also the SigV4 signing region unless a standard Glue endpoint supplies its own; state it whenever a scan reads with static S3 keys. Under vended credentials, an omitted region comes from the catalog, else from S3, which the adapter asks for the bucket's region; the cluster must then also reach `<bucket>.s3.amazonaws.com`, or `s3.amazonaws.com` for a bucket name with dots |
 | `access_key` | yes, unless `use_sigv4`, vended credentials, or a public bucket under `DIRECT_STORAGE` | S3 access key |
 | `secret_key` | yes, unless `use_sigv4`, vended credentials, or a public bucket under `DIRECT_STORAGE` | S3 secret key |
 | `session_token` | no | STS session token |
@@ -206,7 +206,7 @@ USING LHVS.LAKEHOUSE_ADAPTER WITH
   NAMESPACE          = 'default';
 ```
 
-`session_token` is optional. For a long-lived key pair, remove it. To let the catalog vend short-lived S3 credentials for data access instead of the static pair, add `"use_vended_credentials": true`. The static `access_key` and `secret_key` are still required to sign the first `load_table` call, and `region` is too unless the CONNECTION's address is a standard AWS Glue endpoint, which supplies its own signing region. If you omit `region` against a standard endpoint under vending, store placement then depends entirely on whatever `client.region` Glue's vended response carries — no test in this repository asserts that Glue actually vends that key, so verify it against a live Glue catalog before relying on it, or state `region` explicitly for a guaranteed store placement. `ALLOW_HTTP` is absent because Glue and AWS S3 use HTTPS.
+`session_token` is optional. For a long-lived key pair, remove it. To let the catalog vend short-lived S3 credentials for data access instead of the static pair, add `"use_vended_credentials": true`. The static `access_key` and `secret_key` are still required to sign the first `load_table` call, and `region` is too unless the CONNECTION's address is a standard AWS Glue endpoint, which supplies its own signing region. If you omit `region` against a standard endpoint under vending, the store is placed in the `client.region` Glue vends, else in the region S3 reports for the bucket. `ALLOW_HTTP` is absent because Glue and AWS S3 use HTTPS.
 
 ## Generic REST with static token or OAuth2
 

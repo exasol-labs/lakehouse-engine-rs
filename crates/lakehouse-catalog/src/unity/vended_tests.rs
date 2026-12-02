@@ -287,8 +287,8 @@ fn abfs_location_requires_allow_http_on_the_unity_path() {
 
 #[test]
 fn s3_vended_response_with_no_store_address_resolves_successfully() {
-    // Databricks AWS responses vend no endpoint or region; the AWS default chain
-    // places the store at read time.
+    // Databricks AWS responses vend no endpoint or region; planning looks up the bucket's
+    // region afterwards.
     let response = aws_response("AK", SECRET_KEY_SENTINEL, None, None);
 
     let backend = resolve_uc_vended_storage(

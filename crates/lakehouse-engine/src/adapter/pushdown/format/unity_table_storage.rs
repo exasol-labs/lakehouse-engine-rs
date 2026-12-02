@@ -4,7 +4,7 @@ use std::sync::Arc;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
     CatalogCommits, CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
-    resolve_uc_vended_storage,
+    resolve_uc_vended_storage, with_bucket_region,
 };
 use object_store::ObjectStore;
 
@@ -90,12 +90,13 @@ impl<'a> UnityTableStorage<'a> {
             .session
             .temporary_table_credentials(vending_key, READ_OPERATION)
             .await?;
-        resolve_uc_vended_storage(
+        let backend = resolve_uc_vended_storage(
             &vended,
             table_root,
             allow_http,
             &StaticStoreAddress::from(creds),
-        )
+        )?;
+        with_bucket_region(backend, table_root).await
     }
 
     /// Whether the table's Unity Catalog entry names it catalog-managed, so its commits are

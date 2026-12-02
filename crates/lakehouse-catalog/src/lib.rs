@@ -55,7 +55,7 @@ pub use session::{
 };
 pub use storage::{
     AdlsCred, StaticStoreAddress, StorageBackend, VendedBackendKind, adls_builder,
-    classify_vended_scheme, s3_builder, scheme_of,
+    classify_vended_scheme, s3_builder, scheme_of, with_bucket_region,
 };
 pub use sts::{AssumedRole, ResolvedIdentity, resolve_aws_identity};
 
