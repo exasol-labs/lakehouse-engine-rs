@@ -1,6 +1,6 @@
 use super::*;
 use crate::adapter::pushdown::test_support::{
-    iceberg_column, named_table, resolved_connection, unity_column,
+    glue_column, iceberg_column, named_table, resolved_connection, unity_column,
 };
 use lakehouse_catalog::{CatalogColumn, ColumnSourceType, TableFormat};
 
@@ -181,4 +181,63 @@ fn a_column_with_a_declaration_gets_its_note_and_one_without_gets_none() {
     let columns = tables[0]["columns"].as_array().unwrap();
     assert_eq!(columns[0]["adapterNotes"], r#"{"sourceType":{}}"#);
     assert!(columns[1].get("adapterNotes").is_none(), "{columns:?}");
+}
+
+/// Scenario: A non-nullable declared column is reported NOT NULL to Exasol
+#[test]
+fn build_listing_virtual_tables_reports_not_null_only_for_non_nullable_unrefused_notes() {
+    use iceberg::spec::{NestedField, PrimitiveType, Type};
+    let long = || Type::Primitive(PrimitiveType::Long);
+    let delta = |name: &str, nullable: bool| {
+        unity_column(
+            name,
+            Some(format!(
+                r#"{{"name":"{name}","type":"long","nullable":{nullable},"metadata":{{}}}}"#
+            )),
+        )
+    };
+    let listing = |format: TableFormat, columns: Vec<CatalogColumn>| CatalogListing {
+        tables: vec![named_table(&["cat", "sch"], "t", format, columns)],
+        skipped: Vec::new(),
+    };
+    let cases = [
+        listing(
+            TableFormat::Iceberg,
+            vec![
+                iceberg_column(&NestedField::required(1, "req", long()).into()),
+                iceberg_column(&NestedField::optional(2, "opt", long()).into()),
+                iceberg_column(
+                    &NestedField::required(3, "refused", Type::Primitive(PrimitiveType::Unknown))
+                        .into(),
+                ),
+            ],
+        ),
+        listing(
+            TableFormat::Delta,
+            vec![delta("req", false), delta("opt", true)],
+        ),
+        listing(TableFormat::Parquet, vec![delta("opt", false)]),
+        listing(TableFormat::Parquet, vec![glue_column("hive", "bigint")]),
+    ];
+    let reported: Vec<Vec<Option<Json>>> = cases
+        .iter()
+        .map(|case| {
+            listed_tables(case).unwrap()[0]["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|column| column.get("isNullable").cloned())
+                .collect()
+        })
+        .collect();
+
+    assert_eq!(
+        reported,
+        vec![
+            vec![Some(Json::Bool(false)), None, None],
+            vec![Some(Json::Bool(false)), None],
+            vec![None],
+            vec![None],
+        ]
+    );
 }

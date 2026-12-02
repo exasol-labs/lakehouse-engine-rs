@@ -25,7 +25,7 @@ mod tuning;
 
 use crate::adapter::capabilities::get_capabilities_response;
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::adapter::column_notes::checked_note;
+use crate::adapter::column_notes::{checked_note, declares_not_null};
 use crate::adapter::connection::ConnectionCreds;
 use crate::adapter::connection::{catalog_block, read_connection, storage_block};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
@@ -477,6 +477,10 @@ fn build_listing_virtual_tables(
                     )),
                 });
                 if let Some(note) = note {
+                    // Omitted rather than `true`, so a nullable column keeps Exasol's default.
+                    if declares_not_null(&note) {
+                        column["isNullable"] = Json::Bool(false);
+                    }
                     column["adapterNotes"] =
                         Json::String(checked_note(&exasol_name, &column_name, note)?);
                 }

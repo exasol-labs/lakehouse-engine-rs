@@ -7,7 +7,7 @@ mod common;
 use common::e2e_harness::{
     SCAN_SCRIPT_NAME, VARCHAR_JSON, VsProps, assert_binary_columns_match_native_copy,
     assert_decimal_orders_numerically, assert_hex_literal_compares_bytes, assert_query_fails,
-    assert_text_columns, assert_type_matrix, column_adapter_notes,
+    assert_text_columns, assert_type_matrix, column_adapter_notes, column_nullability,
     create_proxied_schema_and_scripts, create_schema_and_scripts,
     create_virtual_schema_with_password, declared_types, enumerated_table_names, error_text,
     exa_conn, exa_conn_redacting, explain_virtual_sql, has_broadcast_join_block,
@@ -2563,6 +2563,26 @@ fn unity_delta_non_nullable_declaration_of_a_nullable_column_fails() {
             ],
         );
     }
+}
+
+/// Scenario: A non-nullable declared column is reported NOT NULL to Exasol
+#[test]
+fn unity_delta_non_nullable_column_is_declared_not_null() {
+    setup();
+    let mut conn = exa_conn();
+    let nullability = column_nullability(&mut conn, COPY_VS_NAME, "ID_NOT_NULL");
+    let of = |column: &str| {
+        nullability
+            .iter()
+            .find(|(name, _)| name == column)
+            .map(|(_, nullable)| nullable.as_str())
+    };
+
+    assert_eq!(
+        (of("ID"), of("NAME")),
+        (Some("FALSE"), Some("TRUE")),
+        "{nullability:?}"
+    );
 }
 
 /// Scenario: Every recorded Delta type change is validated, and an unsupported one refuses its column
