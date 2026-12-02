@@ -514,6 +514,18 @@ async fn write_data_files(
     batches: impl IntoIterator<Item = RecordBatch>,
 ) -> Result<Vec<DataFile>> {
     let schema = table.metadata().current_schema().clone();
+    write_data_files_with_schema(table, prefix, partition, properties, schema, batches).await
+}
+
+/// `schema` may be a projection of the current schema, so a file can leave a column out.
+async fn write_data_files_with_schema(
+    table: &Table,
+    prefix: &str,
+    partition: Struct,
+    properties: WriterProperties,
+    schema: iceberg::spec::SchemaRef,
+    batches: impl IntoIterator<Item = RecordBatch>,
+) -> Result<Vec<DataFile>> {
     let file_name_gen = DefaultFileNameGenerator::new(
         prefix.to_string(),
         Some(uuid_suffix()),
@@ -2055,6 +2067,230 @@ async fn seed_v3_added_columns(
             .with_context(|| format!("append {table_name} file B (post-add)"))?;
     }
 
+    Ok(())
+}
+
+pub const UNKNOWN_PROMO_TABLE: &str = "unknown_promo";
+pub const UNKNOWN_PROMO_COL_INT: &str = "u_int";
+pub const UNKNOWN_PROMO_COL_STR: &str = "u_str";
+/// Stays `unknown`, yet the pre-promotion file stores a string under its field id.
+pub const UNKNOWN_PROMO_COL_STORED: &str = "u_stored";
+pub const UNKNOWN_PROMO_PRE_IDS: (i64, i64) = (1, 3);
+pub const UNKNOWN_PROMO_POST_IDS: (i64, i64) = (4, 6);
+
+pub fn unknown_promo_int(id: i64) -> i32 {
+    i32::try_from(id * 10).expect("small id")
+}
+
+pub fn unknown_promo_str(id: i64) -> String {
+    format!("s{id}")
+}
+
+pub fn unknown_promo_name(id: i64) -> String {
+    format!("n{id}")
+}
+
+fn unknown_promo_schema(
+    schema_id: i32,
+    int_type: PrimitiveType,
+    str_type: PrimitiveType,
+) -> Result<IcebergSchema> {
+    IcebergSchema::builder()
+        .with_schema_id(schema_id)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, UNKNOWN_PROMO_COL_INT, Type::Primitive(int_type)).into(),
+            NestedField::optional(3, UNKNOWN_PROMO_COL_STR, Type::Primitive(str_type)).into(),
+            NestedField::optional(4, "name", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(
+                5,
+                UNKNOWN_PROMO_COL_STORED,
+                Type::Primitive(PrimitiveType::Unknown),
+            )
+            .into(),
+        ])
+        .build()
+        .context("build unknown_promo Iceberg schema")
+}
+
+/// A v3 table whose `u_int`, `u_str`, and `u_stored` have type `unknown`, with one file of ids
+/// 1 to 3 that leaves out `u_int` and `u_str` but, like a non-compliant writer, stores `u_stored`.
+pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -> Result<()> {
+    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
+    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
+    let ident = TableIdent::new(ns.clone(), UNKNOWN_PROMO_TABLE.to_string());
+    if !catalog
+        .namespace_exists(&ns)
+        .await
+        .context("check namespace")?
+    {
+        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
+    }
+    if catalog
+        .table_exists(&ident)
+        .await
+        .context("check unknown_promo exists")?
+    {
+        catalog
+            .drop_table(&ident)
+            .await
+            .context("drop unknown_promo")?;
+    }
+
+    let creation = TableCreation::builder()
+        .name(UNKNOWN_PROMO_TABLE.to_string())
+        .schema(unknown_promo_schema(
+            0,
+            PrimitiveType::Unknown,
+            PrimitiveType::Unknown,
+        )?)
+        .partition_spec(unpartitioned())
+        .properties(HashMap::from([(
+            "format-version".to_string(),
+            "3".to_string(),
+        )]))
+        .format_version(FormatVersion::V3)
+        .build();
+    let table = catalog
+        .create_table(&ns, creation)
+        .await
+        .context("create unknown_promo table")?;
+    assert_eq!(table.metadata().format_version(), FormatVersion::V3);
+
+    let file_schema = Arc::new(
+        IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(4, "name", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(
+                    5,
+                    UNKNOWN_PROMO_COL_STORED,
+                    Type::Primitive(PrimitiveType::String),
+                )
+                .into(),
+            ])
+            .build()
+            .context("build unknown_promo file schema")?,
+    );
+    let (a0, a1) = UNKNOWN_PROMO_PRE_IDS;
+    let ids: Vec<i64> = (a0..=a1).collect();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new(UNKNOWN_PROMO_COL_STORED, DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|&id| unknown_promo_name(id)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|&id| unknown_promo_str(id)),
+            )),
+        ],
+    )
+    .context("build unknown_promo pre-promotion batch")?;
+    let data_files = write_data_files_with_schema(
+        &table,
+        UNKNOWN_PROMO_TABLE,
+        Struct::empty(),
+        // iceberg-rust cannot decode a manifest bound for an `unknown` field.
+        WriterProperties::builder()
+            .set_column_statistics_enabled(
+                UNKNOWN_PROMO_COL_STORED.into(),
+                parquet::file::properties::EnabledStatistics::None,
+            )
+            .build(),
+        file_schema,
+        [batch],
+    )
+    .await?;
+    commit_data_files(&catalog, &table, data_files).await?;
+    Ok(())
+}
+
+/// Promotes `u_int` to `int` and `u_str` to `string` through the REST catalog, because
+/// iceberg-rust's schema update cannot change a type, then appends ids 4 to 6 with values.
+pub async fn seed_unknown_promotion_after(catalog_url: &str, warehouse: &str) -> Result<()> {
+    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
+    let ident = TableIdent::new(
+        NamespaceIdent::new(E2E_NAMESPACE.to_string()),
+        UNKNOWN_PROMO_TABLE.to_string(),
+    );
+    let table = catalog
+        .load_table(&ident)
+        .await
+        .context("load unknown_promo")?;
+    let current_schema_id = table.metadata().current_schema_id();
+    rest_replace_current_schema(
+        catalog_url,
+        E2E_NAMESPACE,
+        UNKNOWN_PROMO_TABLE,
+        current_schema_id,
+        unknown_promo_schema(
+            current_schema_id + 1,
+            PrimitiveType::Int,
+            PrimitiveType::String,
+        )?,
+    )
+    .await
+    .context("REST promotion commit for unknown_promo")?;
+
+    let table = catalog
+        .load_table(&ident)
+        .await
+        .context("reload unknown_promo")?;
+    let (b0, b1) = UNKNOWN_PROMO_POST_IDS;
+    let ids: Vec<i64> = (b0..=b1).collect();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(UNKNOWN_PROMO_COL_INT, DataType::Int32, true),
+            Field::new(UNKNOWN_PROMO_COL_STR, DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int32Array::from_iter_values(
+                ids.iter().map(|&id| unknown_promo_int(id)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|&id| unknown_promo_str(id)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|&id| unknown_promo_name(id)),
+            )),
+        ],
+    )
+    .context("build unknown_promo post-promotion batch")?;
+    let current = table.metadata().current_schema();
+    let file_schema = Arc::new(
+        IcebergSchema::builder()
+            .with_schema_id(current.schema_id())
+            .with_fields(
+                current
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .filter(|field| field.name != UNKNOWN_PROMO_COL_STORED)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+            .context("build unknown_promo post-promotion file schema")?,
+    );
+    let data_files = write_data_files_with_schema(
+        &table,
+        UNKNOWN_PROMO_TABLE,
+        Struct::empty(),
+        WriterProperties::default(),
+        file_schema,
+        [batch],
+    )
+    .await?;
+    commit_data_files(&catalog, &table, data_files).await?;
     Ok(())
 }
 

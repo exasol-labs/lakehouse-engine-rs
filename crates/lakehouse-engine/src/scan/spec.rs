@@ -381,6 +381,21 @@ pub struct LogicalField {
     /// encoding gains no key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_name: Option<String>,
+    /// Every row reads this value, encoded like `initial_default`, and the stored field is never
+    /// read: `"constant":null` is always NULL, and no key means no constant.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub constant: Option<Option<String>>,
+}
+
+/// Maps a present key, `null` included, to `Some`; `#[serde(default)]` covers an absent one.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 /// The format-neutral nested counterpart of [`LogicalField`]'s binding-key choice, recursed.

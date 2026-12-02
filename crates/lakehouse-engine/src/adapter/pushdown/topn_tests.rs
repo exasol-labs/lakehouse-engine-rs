@@ -125,6 +125,7 @@ fn lineitem_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -134,6 +135,7 @@ fn lineitem_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ]
 }
@@ -597,6 +599,7 @@ fn json_fallback_typed_sort_key_declines_topn() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -606,6 +609,7 @@ fn json_fallback_typed_sort_key_declines_topn() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ];
     assert!(
@@ -627,6 +631,7 @@ fn json_fallback_typed_sort_key_declines_topn() {
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     }];
     assert!(
         detect_topn(&parsed_pushdown(&request), &projected, &missing_schema).is_none(),
