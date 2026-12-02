@@ -2089,7 +2089,13 @@ fn string_function_numeric_arguments_convert_to_int64() {
             "DOUBLE start, integer length",
             scalar_fn("SUBSTR", [col("S"), col("F"), col("I")]),
             format!(
-                r#"substr({s}, CAST(round("F") AS BIGINT), {})"#,
+                concat!(
+                    r#"substr(nullif("S", ''), CAST(CASE WHEN CAST(round("F") AS BIGINT) > 0 "#,
+                    r#"THEN CAST(round("F") AS BIGINT) WHEN CAST(round("F") AS BIGINT) = 0 THEN 1 "#,
+                    r#"WHEN character_length(nullif("S", '')) + CAST(round("F") AS BIGINT) >= 0 "#,
+                    r#"THEN character_length(nullif("S", '')) + CAST(round("F") AS BIGINT) + 1 "#,
+                    r#"END AS BIGINT), {})"#
+                ),
                 length(r#"CAST("I" AS BIGINT)"#)
             ),
         ),

@@ -1039,7 +1039,11 @@ fn renders_string_scalar_functions() {
     let expr = scalar_fn("SUBSTR", [col("s"), num_lit(1), num_lit(3)]);
     assert_eq!(
         typed_scan(&expr).unwrap(),
-        r#"nullif(substr(nullif("S", ''), 1, 3), '')"#
+        concat!(
+            r#"nullif(substr(nullif("S", ''), CAST(CASE WHEN 1 > 0 THEN 1 WHEN 1 = 0 THEN 1 "#,
+            r#"WHEN character_length(nullif("S", '')) + 1 >= 0 "#,
+            r#"THEN character_length(nullif("S", '')) + 1 + 1 END AS BIGINT), 3), '')"#
+        )
     );
 
     let expr = scalar_fn("INSTR", [str_lit("hello"), str_lit("ll")]);
@@ -1761,7 +1765,11 @@ fn renders_string_family_verbatim_in_exasol_dialect() {
     assert_eq!(render_expression_exasol(&substr), r#"SUBSTR("S", 1, 3)"#);
     assert_eq!(
         typed_scan(&substr).unwrap(),
-        r#"nullif(substr(nullif("S", ''), 1, 3), '')"#
+        concat!(
+            r#"nullif(substr(nullif("S", ''), CAST(CASE WHEN 1 > 0 THEN 1 WHEN 1 = 0 THEN 1 "#,
+            r#"WHEN character_length(nullif("S", '')) + 1 >= 0 "#,
+            r#"THEN character_length(nullif("S", '')) + 1 + 1 END AS BIGINT), 3), '')"#
+        )
     );
 }
 
