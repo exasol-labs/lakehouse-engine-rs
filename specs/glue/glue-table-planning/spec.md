@@ -56,7 +56,7 @@ Resolves a pushdown over a `GLUE` virtual table into the engine's `ResolvedScan`
 
 * *GIVEN* a Glue Parquet table partitioned by `p_int int`, `p_date date`, and `p_str string`, and a query carrying `p_int = 1 AND p_date >= DATE '2024-01-01'`
 * *WHEN* the pushdown resolves the table
-* *THEN* the reader SHALL evaluate the shared partition predicate of `file-planning/partition-predicate-declared-types` on each partition's Glue values
+* *THEN* the reader SHALL evaluate the shared partition predicate of `file-pruning/partition-predicate-declared-types` on each partition's Glue values
 * *AND* the reader SHALL list only the kept partitions' locations
 * *AND* the adapter MUST NOT send the predicate in the `Expression` of `GetPartitions`, because an error in a second predicate translator returns wrong rows once a capability is advertised
 * *AND* the query SHALL return the same rows as the same query without pruning

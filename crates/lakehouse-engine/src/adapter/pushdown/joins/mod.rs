@@ -21,6 +21,7 @@ mod plan;
 mod planning;
 mod rendering;
 mod sql_builders;
+mod statistics;
 mod where_placement;
 
 pub(crate) use planning::{DetectedJoin, JoinLeaf, JoinShape, ResolvedJoinSide, detect_join};
@@ -37,6 +38,7 @@ pub(super) use sql_builders::{build_pair_fan_out_sql, build_qualified_single_tab
 pub(super) use where_placement::WherePlacement;
 
 use broadcast_policy::{JoinGraph, WhereConjunct, group_legs};
+use exasol_udf_sdk::udf_log;
 use plan::broadcast_serves_window;
 #[cfg(test)]
 pub(super) use planning::JoinWindowPlan;
@@ -47,6 +49,7 @@ use rendering::{
 };
 use sql_builders::ShardAggregate;
 use sql_builders::qualified_emission;
+use statistics::{statistics_columns, statistics_line};
 
 /// Fails the request unless every `column` node of `pushdown` binds one table of the query, a
 /// leg of `join` or the request's one table, and that table declares it (#615). `declared` holds
@@ -182,20 +185,39 @@ pub(super) async fn plan_join(
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
         .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();
-    // `try_join_all` preserves leg order, which later steps index by.
-    let sides: Vec<ResolvedJoinSide> =
-        try_join_all(join.tables.iter().zip(&side_filters).zip(&involved).map(
-            |((leaf, side_filter), involved)| {
+    let statistics_columns = statistics_columns(join, filter);
+    // `try_join_all` preserves leg order, which later steps index by, and asks every leg's
+    // statistics without waiting for another leg.
+    let (sides, counts): (Vec<ResolvedJoinSide>, Vec<Vec<Option<u64>>>) = try_join_all(
+        join.tables
+            .iter()
+            .zip(&side_filters)
+            .zip(&involved)
+            .zip(&statistics_columns)
+            .map(|(((leaf, side_filter), involved), columns)| {
                 resolve_one_join_side(
                     &leaf.table_name,
                     &leaf.table_identifier,
                     &resolver,
                     side_filter.as_ref(),
                     involved,
+                    columns,
                 )
-            },
-        ))
-        .await?;
+            }),
+    )
+    .await?
+    .into_iter()
+    .unzip();
+    // `udf_log!` formats a line only at `debug` and ignores a failed write, so the default level
+    // pays one comparison per leg and the log never fails the request.
+    for (leg, (columns, counts)) in statistics_columns.iter().zip(&counts).enumerate() {
+        udf_log!(
+            context,
+            debug,
+            "{}",
+            statistics_line(join, leg, columns, counts)
+        );
+    }
 
     // Both before the zero-files return: a refused column must error, never yield an empty
     // result.

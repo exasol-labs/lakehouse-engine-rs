@@ -22,9 +22,17 @@ pub(crate) struct PushdownContext<'a> {
     pub(crate) binary_as_string: bool,
     pub(crate) version: ExasolVersion,
     pub(crate) clock: StatementClock,
+    /// The `%udf_debug_level` of the adapter script; at `debug` planning writes its debug log
+    /// to the script output.
+    pub(crate) debug_level: tracing::Level,
 }
 
 impl PushdownContext<'_> {
+    /// Lets `udf_log!` log through the context as it logs through a UDF context.
+    pub(crate) fn debug_level(&self) -> tracing::Level {
+        self.debug_level
+    }
+
     /// `files` split into the request's shards, each path relative to `table_root`.
     pub(super) fn shards(&self, files: Vec<FileEntry>, table_root: &str) -> Shards {
         let g = shard_count(
