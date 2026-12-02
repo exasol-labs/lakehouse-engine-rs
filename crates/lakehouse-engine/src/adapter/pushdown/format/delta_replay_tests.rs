@@ -14,6 +14,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use super::super::delta_predicate::to_delta_predicate;
 use super::*;
 use crate::scan::spec::{DeleteMechanism, DeltaDeletionVectorStorage};
+use lakehouse_catalog::CatalogCommit;
 
 fn local_store() -> Arc<dyn ObjectStore> {
     Arc::new(LocalFileSystem::new())
@@ -39,7 +40,7 @@ fn replay_fixture_pruned(table: &str, predicate: Predicate) -> Vec<FileEntry> {
 }
 
 fn open_fixture(table: &str) -> DeltaSnapshot {
-    DeltaSnapshot::open(local_store(), &fixture_root(table)).expect("fixture table opens")
+    DeltaSnapshot::open(local_store(), &fixture_root(table), None).expect("fixture table opens")
 }
 
 impl super::DeltaSnapshot {
@@ -188,7 +189,7 @@ async fn synthetic_refused_table() -> Arc<dyn ObjectStore> {
 
 #[tokio::test]
 async fn partition_columns_are_reported_in_the_order_the_metadata_declares_them() {
-    let snapshot = DeltaSnapshot::open(synthetic_partitioned_table().await, SYNTHETIC_ROOT)
+    let snapshot = DeltaSnapshot::open(synthetic_partitioned_table().await, SYNTHETIC_ROOT, None)
         .expect("synthetic table opens");
 
     assert_eq!(
@@ -201,7 +202,7 @@ async fn partition_columns_are_reported_in_the_order_the_metadata_declares_them(
 
 #[test]
 fn a_table_declaring_no_partition_column_reports_an_empty_partition_list() {
-    let snapshot = DeltaSnapshot::open(local_store(), &fixture_root("table-with-dv-small"))
+    let snapshot = DeltaSnapshot::open(local_store(), &fixture_root("table-with-dv-small"), None)
         .expect("fixture table opens");
 
     assert!(
@@ -217,8 +218,8 @@ fn column_mapping_mode_is_reported_from_the_tables_metadata() {
         ("cdf-column-mapping-id-mode", ColumnMappingMode::Id),
         ("basic_partitioned", ColumnMappingMode::None),
     ] {
-        let snapshot =
-            DeltaSnapshot::open(local_store(), &fixture_root(table)).expect("fixture table opens");
+        let snapshot = DeltaSnapshot::open(local_store(), &fixture_root(table), None)
+            .expect("fixture table opens");
 
         assert_eq!(
             snapshot.column_mapping_mode(),
@@ -230,8 +231,12 @@ fn column_mapping_mode_is_reported_from_the_tables_metadata() {
 
 #[test]
 fn a_legacy_reader_version_table_passes_the_gate_and_keeps_its_column_mapping_mode() {
-    let snapshot = DeltaSnapshot::open(local_store(), &fixture_root("cdf-column-mapping-id-mode"))
-        .expect("minReaderVersion 2 with no readerFeatures list is readable");
+    let snapshot = DeltaSnapshot::open(
+        local_store(),
+        &fixture_root("cdf-column-mapping-id-mode"),
+        None,
+    )
+    .expect("minReaderVersion 2 with no readerFeatures list is readable");
 
     assert_eq!(snapshot.column_mapping_mode(), ColumnMappingMode::Id);
 }
@@ -403,7 +408,7 @@ async fn an_unrecognized_deletion_vector_storage_kind_is_refused() {
     ])
     .await;
 
-    let error = DeltaSnapshot::open(store, SYNTHETIC_ROOT)
+    let error = DeltaSnapshot::open(store, SYNTHETIC_ROOT, None)
         .expect("synthetic table opens")
         .active_files(None)
         .expect_err("an unknown storage kind must not reach the scan as an unread string");
@@ -422,7 +427,7 @@ async fn a_negative_logged_file_size_is_refused() {
     ])
     .await;
 
-    let error = DeltaSnapshot::open(store, SYNTHETIC_ROOT)
+    let error = DeltaSnapshot::open(store, SYNTHETIC_ROOT, None)
         .expect("synthetic table opens")
         .active_files(None)
         .expect_err("a negative size must not wrap into a huge unsigned size");
@@ -489,7 +494,7 @@ async fn a_table_whose_every_file_was_removed_replays_to_no_file() {
     ])
     .await;
 
-    let files = DeltaSnapshot::open(store, SYNTHETIC_ROOT)
+    let files = DeltaSnapshot::open(store, SYNTHETIC_ROOT, None)
         .expect("synthetic table opens")
         .active_files(None)
         .expect("a fully emptied table replays without error");
@@ -502,7 +507,7 @@ async fn a_table_whose_every_file_was_removed_replays_to_no_file() {
 
 #[test]
 fn a_table_root_holding_no_delta_log_is_refused() {
-    let error = DeltaSnapshot::open(local_store(), &fixture_root("PROVENANCE.md"))
+    let error = DeltaSnapshot::open(local_store(), &fixture_root("PROVENANCE.md"), None)
         .err()
         .expect("a path that is no Delta table root must fail, never panic");
 
@@ -629,7 +634,7 @@ impl ObjectStore for ReadRecordingStore {
 async fn an_unsupported_reader_feature_is_refused_before_any_schema_or_file_read() {
     let store = ReadRecordingStore::wrapping(synthetic_refused_table().await);
 
-    let error = DeltaSnapshot::open(store.clone(), SYNTHETIC_ROOT)
+    let error = DeltaSnapshot::open(store.clone(), SYNTHETIC_ROOT, None)
         .err()
         .expect("a reader feature outside the allow-list must refuse the table");
 
@@ -662,7 +667,7 @@ async fn an_unsupported_reader_feature_is_refused_before_any_schema_or_file_read
 /// Scenario: The gate runs inside snapshot construction, so no resolution path can bypass it
 #[tokio::test]
 async fn the_protocol_gate_runs_inside_snapshot_construction() {
-    let refused = DeltaSnapshot::open(synthetic_refused_table().await, SYNTHETIC_ROOT);
+    let refused = DeltaSnapshot::open(synthetic_refused_table().await, SYNTHETIC_ROOT, None);
 
     assert!(
         refused.is_err(),
@@ -670,8 +675,12 @@ async fn the_protocol_gate_runs_inside_snapshot_construction() {
          unchecked"
     );
 
-    let gated = DeltaSnapshot::open(synthetic_table(&[SYNTHETIC_ADD]).await, SYNTHETIC_ROOT)
-        .expect("an allow-listed protocol still yields a snapshot");
+    let gated = DeltaSnapshot::open(
+        synthetic_table(&[SYNTHETIC_ADD]).await,
+        SYNTHETIC_ROOT,
+        None,
+    )
+    .expect("an allow-listed protocol still yields a snapshot");
 
     assert_eq!(
         gated.active_files(None).expect("its log replays").len(),
@@ -691,7 +700,7 @@ fn every_shipped_fixture_whose_reader_features_are_allow_listed_still_resolves()
         "cdf-column-mapping-name-mode",
         "type-widening",
     ] {
-        let snapshot = DeltaSnapshot::open(local_store(), &fixture_root(table))
+        let snapshot = DeltaSnapshot::open(local_store(), &fixture_root(table), None)
             .unwrap_or_else(|error| panic!("{table} has only allow-listed features: {error}"));
 
         snapshot
@@ -721,7 +730,7 @@ fn an_unsupported_recorded_type_change_refuses_only_its_own_column() {
         ("short_decimal", "short", "decimal(6,1)"),
     ];
 
-    let snapshot = DeltaSnapshot::open(local_store(), &fixture_root("type-widening"))
+    let snapshot = DeltaSnapshot::open(local_store(), &fixture_root("type-widening"), None)
         .expect("the type-widening fixture declares only allow-listed reader features");
 
     let (logical_fields, refused_columns) = super::super::delta_schema::classify_spark_schema(
@@ -772,7 +781,7 @@ fn a_vendored_fixture_declaring_a_reader_feature_outside_the_allow_list_is_refus
     let table = "unshredded-variant";
     let unsupported_feature = "variantType-preview";
     let root = fixture_root(table);
-    let error = DeltaSnapshot::open(local_store(), &root)
+    let error = DeltaSnapshot::open(local_store(), &root, None)
         .err()
         .unwrap_or_else(|| panic!("{table} declares a reader feature outside the allow-list"));
 
@@ -897,7 +906,7 @@ fn a_void_column_reads_as_all_null_under_name_column_mapping() {
     let dir = tmp.path();
     let table_root = write_void_column_table(dir);
 
-    let snapshot = DeltaSnapshot::open(local_store(), &table_root)
+    let snapshot = DeltaSnapshot::open(local_store(), &table_root, None)
         .expect("the void table opens past the gate");
     assert_eq!(
         snapshot.column_mapping_mode(),
@@ -1124,16 +1133,20 @@ async fn synthetic_partial_stats_table() -> Arc<dyn ObjectStore> {
 /// Scenario: A predicate the kernel cannot evaluate keeps every file
 #[tokio::test]
 async fn a_predicate_over_a_statless_or_boolean_column_keeps_every_file() {
-    let statless = DeltaSnapshot::open(synthetic_table(&[SYNTHETIC_ADD]).await, SYNTHETIC_ROOT)
-        .expect("synthetic table opens")
-        .active_files(Some(Arc::new(Predicate::gt(
-            Expression::column(["value"]),
-            Expression::literal(0i32),
-        ))))
-        .expect("a predicate over a statless column still replays");
+    let statless = DeltaSnapshot::open(
+        synthetic_table(&[SYNTHETIC_ADD]).await,
+        SYNTHETIC_ROOT,
+        None,
+    )
+    .expect("synthetic table opens")
+    .active_files(Some(Arc::new(Predicate::gt(
+        Expression::column(["value"]),
+        Expression::literal(0i32),
+    ))))
+    .expect("a predicate over a statless column still replays");
     assert_eq!(statless.len(), 1);
 
-    let boolean = DeltaSnapshot::open(synthetic_boolean_table().await, SYNTHETIC_ROOT)
+    let boolean = DeltaSnapshot::open(synthetic_boolean_table().await, SYNTHETIC_ROOT, None)
         .expect("synthetic table opens")
         .active_files(Some(Arc::new(Predicate::eq(
             Expression::column(["flag"]),
@@ -1151,7 +1164,7 @@ async fn a_partly_untranslatable_conjunction_still_prunes_by_its_translatable_ha
         Predicate::gt(Expression::column(["value"]), Expression::literal(100i32)),
     );
 
-    let files = DeltaSnapshot::open(synthetic_partial_stats_table().await, SYNTHETIC_ROOT)
+    let files = DeltaSnapshot::open(synthetic_partial_stats_table().await, SYNTHETIC_ROOT, None)
         .expect("synthetic table opens")
         .active_files(Some(Arc::new(predicate)))
         .expect("a conjunction mixing a usable and an unusable comparison still replays");
@@ -1264,4 +1277,53 @@ fn the_stats_disabling_option_is_what_suppresses_pruning() {
 
     assert_eq!(pruned.len(), 2);
     assert_eq!(unpruned.len(), 5);
+}
+
+fn catalog_commit(version: u64, file_name: &str) -> CatalogCommit {
+    CatalogCommit {
+        version,
+        file_name: file_name.to_string(),
+        file_size: 100 + version,
+        file_modification_timestamp: 1_000 + version as i64,
+    }
+}
+
+const STAGED_1: &str = "00000000000000000001.3a0d65cd-4a56-49a8-937b-95f9e3ee90e5.json";
+const STAGED_2: &str = "00000000000000000002.5b1e76de-4a56-49a8-937b-95f9e3ee90e5.json";
+
+#[test]
+fn catalog_log_tail_orders_the_staged_commits_by_version() {
+    let tail = catalog_log_tail(
+        "s3://bucket/table",
+        vec![catalog_commit(2, STAGED_2), catalog_commit(1, STAGED_1)],
+    )
+    .expect("well-formed staged commits");
+    let root = Url::parse("s3://bucket/table/").unwrap();
+    let expected: Vec<LogPath> = [(1, STAGED_1), (2, STAGED_2)]
+        .into_iter()
+        .map(|(version, name)| {
+            LogPath::staged_commit(root.clone(), name, 1_000 + version as i64, 100 + version)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(tail, expected);
+}
+
+#[test]
+fn catalog_log_tail_refuses_a_file_name_that_is_not_a_staged_commit_of_its_version() {
+    let cases = [
+        ("a path separator", 1, "../00000000000000000001.json"),
+        ("a nested path", 1, "x/00000000000000000001.uuid.json"),
+        ("another version", 2, STAGED_1),
+        ("a query", 1, "00000000000000000001.uuid.json?x=1"),
+    ];
+    for (case, version, name) in cases {
+        let error = catalog_log_tail("s3://bucket/table", vec![catalog_commit(version, name)])
+            .expect_err(case)
+            .to_string();
+        assert!(
+            error.contains(name) && error.contains("s3://bucket/table"),
+            "{case}: {error}"
+        );
+    }
 }

@@ -28,7 +28,9 @@ pub(crate) fn ensure_readable(features: &[TableFeature]) -> Result<(), UdfError>
 fn is_allow_listed(feature: &TableFeature) -> bool {
     matches!(
         feature,
-        TableFeature::ColumnMapping
+        TableFeature::CatalogManaged
+            | TableFeature::CatalogOwnedPreview
+            | TableFeature::ColumnMapping
             | TableFeature::DeletionVectors
             | TableFeature::TimestampWithoutTimezone
             | TableFeature::TypeWidening

@@ -62,8 +62,10 @@ fn an_empty_reader_feature_list_passes_the_gate() {
 }
 
 #[test]
-fn all_seven_allow_listed_reader_features_pass_including_both_type_widening_names() {
+fn all_nine_allow_listed_reader_features_pass_including_both_type_widening_names() {
     let features = [
+        TableFeature::CatalogManaged,
+        TableFeature::CatalogOwnedPreview,
         TableFeature::ColumnMapping,
         TableFeature::DeletionVectors,
         TableFeature::TimestampWithoutTimezone,

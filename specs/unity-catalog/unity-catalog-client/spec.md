@@ -1,6 +1,6 @@
 # Feature: Unity Catalog Native REST Client
 
-The adapter reads a Unity Catalog through its native REST API. It lists the tables of a catalog and schema, and a pushdown loads one table's metadata. Listing admits one virtual table per entry whose `table_type` is a base-table type and whose `data_source_format` is `DELTA` or `PARQUET`, and skips every other entry with a reason. The adapter serves OSS and Databricks-managed Unity Catalog through the standard API, never the Iceberg-REST compatibility endpoint or the `delta/v1` Delta Tables API.
+The adapter reads a Unity Catalog through its native REST API. It lists the tables of a catalog and schema, and a pushdown loads one table's metadata. Listing admits one virtual table per entry whose `table_type` is a base-table type and whose `data_source_format` is `DELTA` or `PARQUET`, and skips every other entry with a reason. The adapter serves OSS and Databricks-managed Unity Catalog through the standard API, never the Iceberg-REST compatibility endpoint. It sends a `delta/v1` Delta Tables API request only to load a catalog-managed Delta table's commits (`delta/delta-table-planning`).
 
 ## Background
 
@@ -11,7 +11,7 @@ The adapter reads a Unity Catalog through its native REST API. It lists the tabl
 * The base-table types are `MANAGED`, `EXTERNAL`, and Databricks' shallow-clone types `MANAGED_SHALLOW_CLONE` and `EXTERNAL_SHALLOW_CLONE` (#332). A listed `VIEW` entry omits `storage_location` and carries a null `data_source_format`, and the listing still succeeds.
 * An entry's `data_source_format` decides its admission, and a pushdown plans a loaded table by the format that its `GET /tables/{full_name}` answer reports (`delta/delta-table-planning`). A skipped entry is recorded in `SKIPPED_TABLES` with its identifier and a skip reason.
 * A credential-vending request names the table by its Unity Catalog `table_id`.
-* The adapter takes a table's `properties` from the same `TableInfo` that supplies its columns and reads only `delta.columnMapping.mode` from them (`unity-catalog/unity-catalog-create-virtual-schema`). An entry without `properties` lists as a table with no properties.
+* The adapter takes a table's `properties` from the same `TableInfo` that supplies its columns and reads only `delta.columnMapping.mode` (`unity-catalog/unity-catalog-create-virtual-schema`) and the catalog-managed feature keys `delta.feature.catalogManaged` and `delta.feature.catalogOwned-preview` (`delta/delta-table-planning`) from them. An entry without `properties` lists as a table with no properties.
 
 ## Scenarios
 

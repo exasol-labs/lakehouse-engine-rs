@@ -61,4 +61,7 @@ pub use sts::{AssumedRole, ResolvedIdentity, resolve_aws_identity};
 
 pub use vended::{VendedAdlsSas, VendedCredentialSet, VendedS3Credentials, resolve_vended_storage};
 
-pub use unity::{TemporaryTableCredentials, UnityCatalogSession, resolve_uc_vended_storage};
+pub use unity::{
+    CatalogCommit, CatalogCommits, TemporaryTableCredentials, UnityCatalogSession,
+    resolve_uc_vended_storage,
+};

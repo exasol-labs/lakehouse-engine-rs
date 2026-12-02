@@ -172,7 +172,7 @@ def error_code(txt):
 
 # Catalog and schema carry no per-fixture payload, so an existing one is a correct
 # end state. Accept the typed already-exists error_code, not a substring of an
-# arbitrary body. Unity Catalog OSS v0.5.0 returns HTTP 400 with error_code
+# arbitrary body. Unity Catalog OSS v0.7.0 returns HTTP 400 with error_code
 # CATALOG_ALREADY_EXISTS / SCHEMA_ALREADY_EXISTS on re-create (verified live against
 # the pinned image — it is 400, not 409, so match the code, not the status).
 def ensure(label, path, body):

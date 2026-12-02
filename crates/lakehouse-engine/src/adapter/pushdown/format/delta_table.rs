@@ -32,12 +32,14 @@ impl DeltaTable {
         storage: UnityTableStorage<'_>,
     ) -> Result<Self, UdfError> {
         let (table_root, effective_storage, store) = storage.open_store().await?;
+        let catalog_commits = storage.catalog_commits().await?;
         // This layer made the credential decision, so it knows which secrets an object-store
         // error could echo; replay and schema know none.
         let secrets = effective_storage.secret_values();
         let table_root = table_root.to_string();
         let (snapshot, table_root) = off_the_runtime(move || {
-            DeltaSnapshot::open(store, &table_root).map(|snapshot| (snapshot, table_root))
+            DeltaSnapshot::open(store, &table_root, catalog_commits)
+                .map(|snapshot| (snapshot, table_root))
         })
         .await
         .map_err(|error| redacted(error, &secrets))?;

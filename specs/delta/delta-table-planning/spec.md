@@ -47,6 +47,28 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
 * *AND* the reader MUST NOT construct its own object store: it SHALL read the log through the store
   it is given, so the replay is exercised over a local filesystem store as well as over S3
 
+### Scenario: A catalog-managed Delta table reads at the version Unity Catalog ratified
+
+* *GIVEN* a Delta table whose protocol declares the reader feature `catalogManaged` or
+  `catalogOwned-preview`, whose Unity Catalog entry's `properties` name that feature as
+  `delta.feature.catalogManaged` or `delta.feature.catalogOwned-preview`, for which Unity Catalog
+  has ratified a version whose commit exists only as a staged commit file under
+  `_delta_log/_staged_commits/`, and whose `_delta_log/` also holds a published commit past that
+  version that the catalog never ratified
+* *WHEN* a query over its virtual table runs
+* *THEN* the adapter SHALL plan the table at the latest version Unity Catalog ratified, reading each
+  commit that Unity Catalog lists as unpublished from the staged commit file the catalog names, so
+  the rows the ratified version adds are returned
+* *AND* the adapter MUST NOT read a commit past the ratified version, because the catalog, not
+  `_delta_log/`, is the source of truth for a catalog-managed table's latest version
+* *AND* the adapter SHALL take the ratified version and the unpublished commits from one Unity
+  Catalog Delta Tables API request (`GET .../delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}`)
+  per table load, and SHALL send it only for a table whose entry's `properties` name a
+  catalog-managed feature
+* *AND* the adapter SHALL fail the query, naming the file name and the table root, when a commit's
+  catalog-named file is not a staged commit file of that commit's own version, because a name with
+  a path separator could address an object outside `_delta_log/_staged_commits/`
+
 ### Scenario: Partition values are carried per data file, including a NULL partition value
 
 * *GIVEN* a Delta table partitioned by one column, whose active data files include one written to the

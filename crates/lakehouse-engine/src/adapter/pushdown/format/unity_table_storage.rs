@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
+    CatalogCommits, CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
     resolve_uc_vended_storage,
 };
 use object_store::ObjectStore;
@@ -11,6 +12,10 @@ use super::{ConnectionStorage, checked_storage_location, redacted};
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::build_table_root_store;
 use crate::scan::spec::DEFAULT_S3_MAX_CONNECTIONS;
+
+#[cfg(test)]
+#[path = "unity_table_storage_tests.rs"]
+mod tests;
 
 /// Planning never writes, so it asks for a read-scoped credential.
 const READ_OPERATION: &str = "READ";
@@ -93,7 +98,29 @@ impl<'a> UnityTableStorage<'a> {
         )
     }
 
+    /// The catalog, not `_delta_log/`, is the source of truth for a catalog-managed table's
+    /// latest version, so only such a table pays for the extra request.
+    pub(super) async fn catalog_commits(&self) -> Result<Option<CatalogCommits>, UdfError> {
+        if !is_catalog_managed(&self.table.properties) {
+            return Ok(None);
+        }
+        self.session
+            .catalog_commits(&self.table.ident)
+            .await
+            .map(Some)
+    }
+
     fn table_name(&self) -> String {
         catalog_identifier_string(&self.table.ident)
     }
+}
+
+/// Unity Catalog names a table's enabled Delta features as `delta.feature.<name>` properties.
+fn is_catalog_managed(properties: &BTreeMap<String, String>) -> bool {
+    [
+        "delta.feature.catalogManaged",
+        "delta.feature.catalogOwned-preview",
+    ]
+    .iter()
+    .any(|key| properties.contains_key(*key))
 }
