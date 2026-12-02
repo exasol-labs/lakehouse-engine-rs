@@ -817,3 +817,19 @@ async fn a_backend_with_a_region_or_an_endpoint_keeps_its_address() {
         assert!(placed == backend, "{backend:?}");
     }
 }
+
+#[tokio::test]
+async fn a_bucket_whose_region_cannot_be_looked_up_fails_naming_it_and_the_connection_field() {
+    // Not a valid host, so the lookup fails before any request leaves the process.
+    let location = "s3://not a bucket/db/t";
+
+    let error = with_bucket_region(s3_backend_at("", ""), location)
+        .await
+        .expect_err("an unaddressable bucket has no region")
+        .to_string();
+
+    assert!(
+        error.contains("'not a bucket'") && error.contains(location) && error.contains("`region`"),
+        "{error}"
+    );
+}

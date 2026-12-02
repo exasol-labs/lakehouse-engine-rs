@@ -74,13 +74,6 @@ impl From<OpenError> for UdfError {
     }
 }
 
-impl std::fmt::Display for OpenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::CatalogMismatch(error) | Self::Failed(error)) = self;
-        error.fmt(f)
-    }
-}
-
 impl DeltaSnapshot {
     /// The protocol gate runs here, so a `DeltaSnapshot`'s existence proves its protocol was
     /// checked. `catalog` pins a catalog-managed table to its ratified version and commits.
