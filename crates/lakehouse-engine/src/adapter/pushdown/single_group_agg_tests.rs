@@ -188,8 +188,7 @@ fn single_group_scalar_over_aggregate_dedups_shared_inner_aggregates() {
         count_plan(),
         "slot 0 is the bare COUNT(*), which the nested occurrence reuses"
     );
-    assert_eq!(plans[1].kind, AggKind::Sum);
-    assert_eq!(plans[1].column.as_deref(), Some("L_QUANTITY"));
+    assert_eq!(plans[1], double_plan(AggKind::Sum, "L_QUANTITY"));
 }
 
 #[test]
@@ -252,8 +251,7 @@ fn detect_count_col_produces_count_col() {
         )
         .build_scanned();
     let plans = detect_aggregates(&req, scan).expect("should detect COUNT(col)");
-    assert_eq!(agg_of(&plans[0]).kind, AggKind::CountCol);
-    assert_eq!(agg_of(&plans[0]).column.as_deref(), Some("AMOUNT"));
+    assert_eq!(*agg_of(&plans[0]), double_plan(AggKind::CountCol, "AMOUNT"));
 }
 
 #[test]
@@ -278,14 +276,12 @@ fn detect_sum_min_max_avg_produce_correct_plans() {
         )
         .build_scanned();
     let plans = detect_aggregates(&req, scan).expect("should detect all four");
-    assert_eq!(agg_of(&plans[0]).kind, AggKind::Sum);
-    assert_eq!(agg_of(&plans[0]).column.as_deref(), Some("AMOUNT"));
+    assert_eq!(*agg_of(&plans[0]), double_plan(AggKind::Sum, "AMOUNT"));
     assert_eq!(agg_of(&plans[1]).kind, AggKind::Min);
     assert_eq!(agg_of(&plans[1]).column.as_deref(), Some("TS"));
     assert_eq!(agg_of(&plans[2]).kind, AggKind::Max);
     assert_eq!(agg_of(&plans[2]).column.as_deref(), Some("TS"));
-    assert_eq!(agg_of(&plans[3]).kind, AggKind::Avg);
-    assert_eq!(agg_of(&plans[3]).column.as_deref(), Some("SCORE"));
+    assert_eq!(*agg_of(&plans[3]), double_plan(AggKind::Avg, "SCORE"));
 }
 
 #[test]
@@ -386,18 +382,18 @@ fn bare_column_aggregates_unchanged_regression() {
         )
         .build_scanned();
     let plans = detect_aggregates(&req, scan).expect("bare-column aggregates must decompose");
-    assert!(
-        plans.iter().all(|p| agg_of(p).arg_expr.is_none()),
-        "bare-column aggregates must never populate arg_expr: {plans:?}"
-    );
-    assert_eq!(agg_of(&plans[0]).kind, AggKind::Count);
-    assert!(agg_of(&plans[0]).column.is_none());
-    assert_eq!(agg_of(&plans[1]).kind, AggKind::CountCol);
-    assert_eq!(agg_of(&plans[1]).column.as_deref(), Some("ID"));
-    assert_eq!(agg_of(&plans[2]).kind, AggKind::Sum);
-    assert_eq!(agg_of(&plans[2]).column.as_deref(), Some("AMOUNT"));
-    assert_eq!(agg_of(&plans[5]).kind, AggKind::Avg);
-    assert_eq!(agg_of(&plans[6]).kind, AggKind::Stddev);
+    // Only a DOUBLE column populates arg_expr, to read its NaNs as NULL.
+    let expected = [
+        count_plan(),
+        double_plan(AggKind::CountCol, "ID"),
+        double_plan(AggKind::Sum, "AMOUNT"),
+        column_plan(AggKind::Min, "TS"),
+        column_plan(AggKind::Max, "TS"),
+        double_plan(AggKind::Avg, "SCORE"),
+        double_plan(AggKind::Stddev, "SCORE"),
+    ];
+    let actual: Vec<AggregatePlan> = plans.iter().map(|plan| agg_of(plan).clone()).collect();
+    assert_eq!(actual, expected);
 
     let col_types = vec![
         ("AMOUNT".to_string(), ExasolType::decimal(20, 0)),
@@ -505,7 +501,10 @@ fn decimal_product_sum_partial_widens_to_decimal_36() {
     );
     assert_eq!(
         plans[0].arg_expr.as_deref(),
-        Some(r#"("L_EXTENDEDPRICE" * "L_DISCOUNT")"#),
+        Some(concat!(
+            r#"vs_checked_finite((CASE WHEN isnan("L_EXTENDEDPRICE") THEN NULL ELSE "L_EXTENDEDPRICE" END"#,
+            r#" * CASE WHEN isnan("L_DISCOUNT") THEN NULL ELSE "L_DISCOUNT" END), 'MULT')"#
+        )),
         "the rendered product must be carried in arg_expr"
     );
 
@@ -723,7 +722,7 @@ fn parse_agg_item_recognises_stat_functions() {
             "{name} must map to {:?}",
             expected_kind
         );
-        assert_eq!(plan.column.as_deref(), Some("AMOUNT"));
+        assert_eq!(plan, double_plan(expected_kind.clone(), "AMOUNT"));
     }
 }
 
@@ -757,9 +756,7 @@ fn stat_aggregate_over_bare_column_still_parses() {
         typed_scan(&AGGREGATED),
     )
     .expect("STDDEV over a bare column must still parse");
-    assert_eq!(plan.kind, AggKind::Stddev);
-    assert_eq!(plan.column.as_deref(), Some("SCORE"));
-    assert_eq!(plan.arg_expr, None);
+    assert_eq!(plan, double_plan(AggKind::Stddev, "SCORE"));
 }
 
 #[test]
@@ -1072,4 +1069,32 @@ fn an_aggregate_over_a_string_column_reads_its_empty_strings_as_null() {
         ),
         (Some("ID"), None)
     );
+}
+
+#[test]
+fn an_aggregate_over_a_double_column_reads_its_nans_as_null() {
+    let (req, scan) = pushdown_request("T", &[("V", ExasolType::DoublePrecision)])
+        .item(
+            agg_item("COUNT", Some("V"), false),
+            ExasolType::decimal(18, 0),
+        )
+        .item(
+            agg_item("SUM", Some("V"), false),
+            ExasolType::DoublePrecision,
+        )
+        .item(
+            agg_item("MAX", Some("V"), false),
+            ExasolType::DoublePrecision,
+        )
+        .build_scanned();
+    let plans = detect_aggregates(&req, scan).expect("the aggregates must decompose");
+    for plan in &plans {
+        assert_eq!(
+            (
+                agg_of(plan).column.as_deref(),
+                agg_of(plan).arg_expr.as_deref()
+            ),
+            (None, Some(r#"CASE WHEN isnan("V") THEN NULL ELSE "V" END"#))
+        );
+    }
 }

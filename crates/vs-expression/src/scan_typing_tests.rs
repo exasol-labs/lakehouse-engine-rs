@@ -1,7 +1,7 @@
 use super::*;
 use crate::ExasolVersion;
 use crate::test_support::*;
-use crate::{CHECKED_INT_DIV_FN, SqlFragment};
+use crate::{CHECKED_FINITE_FN, CHECKED_INT_DIV_FN, SqlFragment};
 use serde_json::Value as Json;
 
 fn columns() -> TypedColumns {
@@ -19,6 +19,7 @@ fn columns() -> TypedColumns {
         ),
         ("B", ExasolType::Boolean),
         ("F", ExasolType::DoublePrecision),
+        ("G", ExasolType::DoublePrecision),
         ("N", ExasolType::decimal(9, 2)),
         ("I", ExasolType::decimal(9, 0)),
         ("I18", ExasolType::decimal(18, 0)),
@@ -529,7 +530,7 @@ fn a_boolean_compares_with_a_number_as_one_or_zero() {
         (
             "column",
             compare("predicate_less", col("F"), col("B")),
-            format!(r#"("F" < {B_AS_NUMBER})"#),
+            format!("({F_AS_NULL} < {B_AS_NUMBER})"),
         ),
         (
             "BETWEEN",
@@ -2090,10 +2091,10 @@ fn string_function_numeric_arguments_convert_to_int64() {
             scalar_fn("SUBSTR", [col("S"), col("F"), col("I")]),
             format!(
                 concat!(
-                    r#"substr(nullif("S", ''), CAST(CASE WHEN CAST(round("F") AS BIGINT) > 0 "#,
-                    r#"THEN CAST(round("F") AS BIGINT) WHEN CAST(round("F") AS BIGINT) = 0 THEN 1 "#,
-                    r#"WHEN character_length(nullif("S", '')) + CAST(round("F") AS BIGINT) >= 0 "#,
-                    r#"THEN character_length(nullif("S", '')) + CAST(round("F") AS BIGINT) + 1 "#,
+                    r#"substr(nullif("S", ''), CAST(CASE WHEN CAST(round(CASE WHEN isnan("F") THEN NULL ELSE "F" END) AS BIGINT) > 0 "#,
+                    r#"THEN CAST(round(CASE WHEN isnan("F") THEN NULL ELSE "F" END) AS BIGINT) WHEN CAST(round(CASE WHEN isnan("F") THEN NULL ELSE "F" END) AS BIGINT) = 0 THEN 1 "#,
+                    r#"WHEN character_length(nullif("S", '')) + CAST(round(CASE WHEN isnan("F") THEN NULL ELSE "F" END) AS BIGINT) >= 0 "#,
+                    r#"THEN character_length(nullif("S", '')) + CAST(round(CASE WHEN isnan("F") THEN NULL ELSE "F" END) AS BIGINT) + 1 "#,
                     r#"END AS BIGINT), {})"#
                 ),
                 length(r#"CAST("I" AS BIGINT)"#)
@@ -2118,4 +2119,140 @@ fn string_function_numeric_arguments_convert_to_int64() {
         );
     }
     assert!(render(&scalar_fn("LPAD", [col("S"), col("UNKNOWN")])).is_err());
+}
+
+/// The scan reads a stored NaN of `F` as NULL.
+const F_AS_NULL: &str = r#"CASE WHEN isnan("F") THEN NULL ELSE "F" END"#;
+
+#[test]
+fn a_double_column_inside_an_expression_reads_nan_as_null() {
+    let cases = [
+        (col("F"), r#""F""#.to_string()),
+        (
+            agg_item("MIN", Some("F"), false),
+            format!("MIN({F_AS_NULL})"),
+        ),
+        (
+            agg_item("COUNT", Some("F"), false),
+            format!("COUNT({F_AS_NULL})"),
+        ),
+        (
+            case_when([predicate_equal(col("F"), num_lit(1))], [num_lit(1)]),
+            format!("(CASE WHEN ({F_AS_NULL} = 1) THEN 1 END)"),
+        ),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(render(&expr).unwrap(), expected, "{expr}");
+    }
+    let operand = ScanTyping::new(&columns(), ExasolVersion::Exasol2025)
+        .render_operand(&ast(&col("F")))
+        .unwrap();
+    assert_eq!(operand.sql, F_AS_NULL);
+}
+
+#[test]
+fn a_numeric_function_that_can_compute_in_floating_point_is_checked_finite() {
+    let cases = [
+        (
+            scalar_fn("LN", [col("F")]),
+            format!("{CHECKED_FINITE_FN}(ln({F_AS_NULL}), 'LN')"),
+        ),
+        (
+            scalar_fn("LN", [col("N")]),
+            format!(r#"{CHECKED_FINITE_FN}(ln("N"), 'LN')"#),
+        ),
+        (
+            scalar_fn("MULT", [col("F"), num_lit(2)]),
+            format!("{CHECKED_FINITE_FN}(({F_AS_NULL} * 2), 'MULT')"),
+        ),
+        (
+            scalar_fn("MOD", [col("F"), col("G")]),
+            format!(
+                r#"{CHECKED_FINITE_FN}(({F_AS_NULL} % CASE WHEN isnan("G") THEN NULL ELSE "G" END), 'MOD')"#
+            ),
+        ),
+        // Exact arithmetic cannot leave the finite range, and FLOAT_DIV checks itself.
+        (
+            scalar_fn("MULT", [col("N"), col("I")]),
+            r#"("N" * "I")"#.to_string(),
+        ),
+        (
+            scalar_fn("FLOAT_DIV", [col("I"), col("I")]),
+            r#"vs_checked_float_div("I", "I")"#.to_string(),
+        ),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(render(&expr).unwrap(), expected, "{expr}");
+    }
+}
+
+#[test]
+fn a_filter_over_a_bare_double_column_keeps_the_bare_column() {
+    let f = || col("F");
+    let one = || num_lit(1);
+    let cases = [
+        (predicate_equal(f(), one()), r#"("F" = 1)"#.to_string()),
+        (
+            compare("predicate_less", f(), one()),
+            r#"("F" < 1)"#.to_string(),
+        ),
+        (
+            compare("predicate_lessequal", f(), one()),
+            r#"("F" <= 1)"#.to_string(),
+        ),
+        (
+            in_list(f(), [one(), num_lit(2)]),
+            r#"("F" IN (1, 2))"#.to_string(),
+        ),
+        (
+            between(f(), num_lit(0), one()),
+            r#"("F" BETWEEN 0 AND 1)"#.to_string(),
+        ),
+        (
+            compare("predicate_greater", f(), one()),
+            r#"(("F" > 1) AND (NOT isnan("F")))"#.to_string(),
+        ),
+        (
+            compare("predicate_greaterequal", f(), one()),
+            r#"(("F" >= 1) AND (NOT isnan("F")))"#.to_string(),
+        ),
+        (
+            compare("predicate_notequal", f(), one()),
+            r#"(("F" <> 1) AND (NOT isnan("F")))"#.to_string(),
+        ),
+        // A literal on the left reads as the mirrored comparison.
+        (
+            compare("predicate_greater", one(), f()),
+            r#"(1 > "F")"#.to_string(),
+        ),
+        (
+            compare("predicate_less", one(), f()),
+            r#"((1 < "F") AND (NOT isnan("F")))"#.to_string(),
+        ),
+        (
+            predicate_equal(f(), col("G")),
+            r#"(("F" = "G") AND (NOT isnan("F")))"#.to_string(),
+        ),
+        (is_null(f()), r#"(("F" IS NULL) OR isnan("F"))"#.to_string()),
+        (
+            is_not_null(f()),
+            r#"(("F" IS NOT NULL) AND (NOT isnan("F")))"#.to_string(),
+        ),
+        (
+            not(compare("predicate_greater", f(), one())),
+            format!("(NOT ({F_AS_NULL} > 1))"),
+        ),
+    ];
+    for (filter, expected) in cases {
+        assert_eq!(render_filter(&filter), expected, "{filter}");
+    }
+    // Outside a filter a FALSE result differs from a NULL one.
+    assert_eq!(
+        render(&compare("predicate_greater", f(), one())).unwrap(),
+        format!("({F_AS_NULL} > 1)")
+    );
+    assert_eq!(
+        render(&is_null(f())).unwrap(),
+        r#"(("F" IS NULL) OR isnan("F"))"#
+    );
 }

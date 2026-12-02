@@ -8,7 +8,7 @@ Renders `FLOAT_DIV` (Exasol's `/`) as true `DOUBLE` division. The DataFusion dia
 * One rendering serves every operand type, because the called function coerces both operands.
 * The DataFusion dialect renders `vs_checked_float_div(<left>, <right>)`. The function coerces both operands to `Float64`, divides, propagates NULL, and raises when its result is not finite. The check sits at the division, so a zero divisor fails the same way in a projection and in a filter predicate.
 * The Exasol dialect renders the bare `(<left> / <right>)`, because Exasol's `/` is `FN_FLOAT_DIV`.
-* Exasol admits no non-finite `DOUBLE`, so a stored `NaN` or `+/-Inf` operand makes the checked division raise. This is a named Exasol target-type trade-off.
+* Exasol admits no non-finite `DOUBLE`, so a stored `+/-Inf` operand makes the checked division raise. This is a named Exasol target-type trade-off. A stored `NaN` operand reads as NULL (`pushdown-types/pushdown-planning-scan-double-nan`).
 * A guard protects a division only when DataFusion orders the guard first. DataFusion's `PushDownFilter` moves every cheap conjunct (columns, literals, casts, comparison and arithmetic operators) ahead of every expensive one and keeps the written order within each class. Any function call is expensive, and the checked division is a function call. The Parquet row filter evaluates the conjuncts in that order and narrows the row selection after each one, because `datafusion.execution.parquet.reorder_filters` stays `false`. An inline `UNION ALL` of literal rows raises in neither order, so it is no oracle for a guarded division.
 
 ## Scenarios
@@ -72,11 +72,11 @@ Renders `FLOAT_DIV` (Exasol's `/`) as true `DOUBLE` division. The DataFusion dia
 * *GIVEN* a pushed-down `FLOAT_DIV` whose numerator AND denominator both evaluate to zero for a scanned row
 * *WHEN* the DataFusion-dialect rendering is evaluated, in projection position or in predicate position
 * *THEN* the checked division SHALL raise, because `0.0 / 0.0` is `NaN` and `NaN` is not finite, and the query SHALL fail with the same division-by-zero message as any other zero divisor, matching native Exasol, which raises `22012` for this shape too
-* *AND* the projected `0/0` SHALL NOT return a silent NULL: the raw-scan path emits Arrow batches through `ctx.emit_batch` with no per-value check, so a `NaN` would reach Exasol as NULL, and the checked division prevents this by raising before the value is emitted
+* *AND* the projected `0/0` SHALL NOT return a silent NULL, which a `NaN` reaching Exasol would become, because the checked division raises before the value is emitted
 * *AND* a pushed `FLOAT_DIV` SHALL NOT produce a `NaN` at all, so it is not a route into the NaN-at-emit gap for any numerator type
-* *AND* the NaN-at-emit gap SHALL remain a tracked known gap that this feature does not close: it covers every other `NaN` that reaches the raw-scan emit boundary, including an out-of-domain math kernel and a `NaN` stored in the source table, and `arrow_value_at` errors on the partial-aggregate path where `emit_batch` does not
-* *AND* this feature MUST NOT close the remaining gap by widening `arrow_value_at`'s check from `is_nan()` to `!is_finite()`, because that boundary cannot distinguish a COMPUTED non-finite value from one legitimately STORED in the source table (Iceberg types the column "64-bit IEEE 754 floating point", Delta "Double precision (64-bit) IEEE 754 floating point number", and Parquet `DOUBLE` admits `±Inf` and `NaN`), so such a check would break reading a table that legitimately contains them
-* *AND* this feature MUST NOT close the gap by rendering `NULLIF(<right>, 0)` either: NULL is exactly the wrong answer already observed, it makes a genuine zero divisor indistinguishable from a NULL divisor, and it would suppress the loud failure the `x/0` case already produces
+* *AND* every other pushed function that can compute a `NaN` or an infinity SHALL fail the query the same way, and a `NaN` stored in the source table SHALL read as NULL, as `pushdown-types/pushdown-planning-scan-double-nan` states
+* *AND* a `NaN` that reaches the emit boundary SHALL read as NULL and SHALL NOT fail the query, because only a `NaN` stored in the source table reaches it (Iceberg types the column "64-bit IEEE 754 floating point", Delta "Double precision (64-bit) IEEE 754 floating point number", and Parquet `DOUBLE` admits `±Inf` and `NaN`)
+* *AND* the rendering MUST NOT avoid the raise with `NULLIF(<right>, 0)` either: NULL is exactly the wrong answer already observed, it makes a genuine zero divisor indistinguishable from a NULL divisor, and it would suppress the loud failure the `x/0` case already produces
 
 ### Scenario: FLOAT_DIV stays outside the verbatim rule in both dialects
 

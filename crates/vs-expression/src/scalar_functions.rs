@@ -287,6 +287,9 @@ pub(crate) struct ScalarFunction {
     /// Text arguments that are parameters, not values: a format model or a unit.
     pub(crate) parameters: &'static [usize],
     pub(crate) result: ResultRule,
+    /// DataFusion returns a NaN or an infinity for an argument outside its domain or for an
+    /// overflow, where Exasol raises, so the scan checks its result (#394).
+    pub(crate) checks_finite: bool,
     /// The fewest and the most arguments an Exasol call of the function carries.
     min_arguments: usize,
     max_arguments: usize,
@@ -307,6 +310,7 @@ impl ScalarFunction {
             integer_args: &[],
             parameters: &[],
             result: ResultRule::Other,
+            checks_finite: false,
             min_arguments: *arguments.start(),
             max_arguments: *arguments.end(),
         }
@@ -342,6 +346,13 @@ impl ScalarFunction {
         Self { parameters, ..self }
     }
 
+    const fn checks_finite(self) -> Self {
+        Self {
+            checks_finite: true,
+            ..self
+        }
+    }
+
     /// The argument counts an Exasol call of the function carries.
     pub(crate) fn arguments(&self) -> Arguments {
         self.min_arguments..=self.max_arguments
@@ -365,7 +376,9 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
     &[
         F::new("ADD", 2..=2, E::Infix("+"), S::Infix("+")).typed(T::Never, R::Arithmetic),
         F::new("SUB", 2..=2, E::Infix("-"), S::Infix("-")).typed(T::Never, R::Arithmetic),
-        F::new("MULT", 2..=2, E::Infix("*"), S::Infix("*")).typed(T::Never, R::Arithmetic),
+        F::new("MULT", 2..=2, E::Infix("*"), S::Infix("*"))
+            .typed(T::Never, R::Arithmetic)
+            .checks_finite(),
         F::new(
             "FLOAT_DIV",
             2..=2,
@@ -376,7 +389,9 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("DIV", 2..=2, S::IntegerDiv).typed(T::Never, R::Integer),
         F::new("NEG", 1..=1, E::Negation, S::Negation).typed(T::Never, R::Arithmetic),
         // MOD: Exasol requires `MOD(a, b)`, DataFusion the `%` operator.
-        F::call("MOD", 2..=2, S::Infix("%")).typed(T::Never, R::Arithmetic),
+        F::call("MOD", 2..=2, S::Infix("%"))
+            .typed(T::Never, R::Arithmetic)
+            .checks_finite(),
         // CONCAT: Exasol's `||` treats NULL as '' and yields NULL only when all-empty, as
         // DataFusion's `concat` does once the typed pass reads its empty result as NULL.
         F::new("CONCAT", 1..=MANY, E::Infix("||"), S::Call("concat")).typed(T::All, R::Text),
@@ -386,24 +401,36 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("CEIL", 1..=1, S::Call("ceil")).typed(T::Never, R::NumberOverNumbers),
         F::call("SQRT", 1..=1, S::Call("sqrt")).typed(T::Never, R::NumberOverNumbers),
         F::call("EXP", 1..=1, S::Call("exp")).typed(T::Never, R::NumberOverNumbers),
-        F::call("LN", 1..=1, S::Call("ln")).typed(T::Never, R::NumberOverNumbers),
+        F::call("LN", 1..=1, S::Call("ln"))
+            .typed(T::Never, R::NumberOverNumbers)
+            .checks_finite(),
         F::call("SIGN", 1..=1, S::Call("signum")).typed(T::Never, R::NumberOverNumbers),
         F::call("DEGREES", 1..=1, S::Call("degrees")).typed(T::Never, R::NumberOverNumbers),
         F::call("RADIANS", 1..=1, S::Call("radians")).typed(T::Never, R::NumberOverNumbers),
         F::call("SIN", 1..=1, S::Call("sin")).typed(T::Never, R::NumberOverNumbers),
         F::call("COS", 1..=1, S::Call("cos")).typed(T::Never, R::NumberOverNumbers),
         F::call("TAN", 1..=1, S::Call("tan")).typed(T::Never, R::NumberOverNumbers),
-        F::call("ASIN", 1..=1, S::Call("asin")).typed(T::Never, R::NumberOverNumbers),
-        F::call("ACOS", 1..=1, S::Call("acos")).typed(T::Never, R::NumberOverNumbers),
+        F::call("ASIN", 1..=1, S::Call("asin"))
+            .typed(T::Never, R::NumberOverNumbers)
+            .checks_finite(),
+        F::call("ACOS", 1..=1, S::Call("acos"))
+            .typed(T::Never, R::NumberOverNumbers)
+            .checks_finite(),
         F::call("ATAN", 1..=1, S::Call("atan")).typed(T::Never, R::NumberOverNumbers),
         F::call("SINH", 1..=1, S::Call("sinh")).typed(T::Never, R::NumberOverNumbers),
         F::call("COSH", 1..=1, S::Call("cosh")).typed(T::Never, R::NumberOverNumbers),
         F::call("TANH", 1..=1, S::Call("tanh")).typed(T::Never, R::NumberOverNumbers),
-        F::call("COT", 1..=1, S::Call("cot")).typed(T::Never, R::NumberOverNumbers),
+        F::call("COT", 1..=1, S::Call("cot"))
+            .typed(T::Never, R::NumberOverNumbers)
+            .checks_finite(),
         F::call("ROUND", 1..=2, S::Call("round")).typed(T::Never, R::NumberOverNumbers),
         F::call("TRUNC", 1..=2, S::Call("trunc")).typed(T::Never, R::NumberOverNumbers),
-        F::call("LOG", 2..=2, S::Call("log")).typed(T::Never, R::NumberOverNumbers),
-        F::call("POWER", 2..=2, S::Call("power")).typed(T::Never, R::NumberOverNumbers),
+        F::call("LOG", 2..=2, S::Call("log"))
+            .typed(T::Never, R::NumberOverNumbers)
+            .checks_finite(),
+        F::call("POWER", 2..=2, S::Call("power"))
+            .typed(T::Never, R::NumberOverNumbers)
+            .checks_finite(),
         F::call("ATAN2", 2..=2, S::Call("atan2")).typed(T::Never, R::NumberOverNumbers),
         F::call("LOWER", 1..=1, S::Call("lower")).typed(T::First, R::Text),
         F::call("UPPER", 1..=1, S::Call("upper")).typed(T::First, R::Text),

@@ -11,16 +11,6 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::value::{Decimal, Value};
 
-/// Native Exasol rejects out-of-domain math inputs (e.g. SQRT of a negative), so a `NaN`
-/// must raise rather than coerce to `Value::Null`.
-fn nan_domain_error() -> UdfError {
-    UdfError::User(
-        "numeric value out of range: NaN result from an out-of-domain math operation \
-         (e.g. SQRT/LN/LOG of a negative number, or ACOS/ASIN outside [-1, 1])"
-            .to_string(),
-    )
-}
-
 /// Exasol's DATE range 0001-01-01 to 9999-12-31 as inclusive Date32 day counts from
 /// 1970-01-01, in Arrow's proleptic Gregorian calendar.
 pub(crate) const EXASOL_DATE_MIN_DAYS: i32 = -719_162;
@@ -108,15 +98,16 @@ pub fn arrow_value_at(col: &dyn Array, row: usize) -> Result<Value, UdfError> {
             let arr = col.as_any().downcast_ref::<Float32Array>().unwrap();
             let v = arr.value(row);
             if v.is_nan() {
-                return Err(nan_domain_error());
+                return Ok(Value::Null);
             }
             Value::Double(v as f64)
         }
         DataType::Float64 => {
             let arr = col.as_any().downcast_ref::<Float64Array>().unwrap();
             let v = arr.value(row);
+            // Exasol's DOUBLE has no NaN and reads a stored one as NULL (#393).
             if v.is_nan() {
-                return Err(nan_domain_error());
+                return Ok(Value::Null);
             }
             Value::Double(v)
         }
