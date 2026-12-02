@@ -946,6 +946,40 @@ fn metadata_with_schema_history(
         .expect("synthetic Iceberg table metadata must deserialize")
 }
 
+/// Scenario: A stored field is ignored while its column's current type is unknown
+#[test]
+fn only_columns_unknown_in_the_current_schema_read_a_per_file_null() {
+    let metadata = metadata_with_schema_history(
+        serde_json::json!([
+            {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "promoted", "required": false, "type": "unknown"},
+                {"id": 2, "name": "still_unknown", "required": false, "type": "unknown"}
+            ]},
+            {"type": "struct", "schema-id": 1, "fields": [
+                {"id": 1, "name": "promoted", "required": false, "type": "int"},
+                {"id": 2, "name": "still_unknown", "required": false, "type": "unknown"}
+            ]}
+        ]),
+        1,
+    );
+    // Declared while both were unknown; the virtual schema was not refreshed.
+    let declared = |field_id| LogicalField {
+        field_id,
+        name: format!("c{}", field_id.unwrap_or(0)),
+        arrow_type: "utf8".to_string(),
+        nullable: true,
+        initial_default: None,
+        nested: None,
+        physical_name: None,
+    };
+    let fields = [declared(Some(1)), declared(Some(2)), declared(None)];
+
+    assert_eq!(
+        currently_unknown_nulls(&metadata, &fields).collect::<Vec<_>>(),
+        vec![("c2".to_string(), None)]
+    );
+}
+
 #[test]
 fn date_to_timestamp_promotion_is_refused_naming_table_column_both_types_and_the_issue() {
     let metadata = metadata_with_schema_history(
