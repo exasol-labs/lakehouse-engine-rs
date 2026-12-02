@@ -2,7 +2,7 @@ mod auth;
 mod client;
 mod vended;
 
-pub use client::UnityCatalogSession;
+pub use client::{CatalogCommit, CatalogCommits, UnityCatalogSession};
 pub use vended::{TemporaryTableCredentials, resolve_uc_vended_storage};
 
 #[cfg(test)]

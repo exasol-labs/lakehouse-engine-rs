@@ -55,10 +55,13 @@ pub use session::{
 };
 pub use storage::{
     AdlsCred, StaticStoreAddress, StorageBackend, VendedBackendKind, adls_builder,
-    classify_vended_scheme, s3_builder, scheme_of,
+    classify_vended_scheme, s3_builder, scheme_of, with_bucket_region,
 };
 pub use sts::{AssumedRole, ResolvedIdentity, resolve_aws_identity};
 
 pub use vended::{VendedAdlsSas, VendedCredentialSet, VendedS3Credentials, resolve_vended_storage};
 
-pub use unity::{TemporaryTableCredentials, UnityCatalogSession, resolve_uc_vended_storage};
+pub use unity::{
+    CatalogCommit, CatalogCommits, TemporaryTableCredentials, UnityCatalogSession,
+    resolve_uc_vended_storage,
+};

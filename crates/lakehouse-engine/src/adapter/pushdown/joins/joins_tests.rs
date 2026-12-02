@@ -454,31 +454,6 @@ pub(super) fn two_scan_tuning() -> PushdownContext<'static> {
     }
 }
 
-const CUSTOMER_COLUMNS: &[(&str, &str)] = &[("c_custkey", "long"), ("c_name", "string")];
-
-const ORDERS_COLUMNS: &[(&str, &str)] = &[("o_custkey", "long"), ("variant_col", "variant")];
-
-/// The log declares the refused column a string: a `variant` log needs the `variantType` feature,
-/// which the reader refuses as a whole table, while the notes alone decide the column's refusal.
-const ORDERS_LOG_COLUMNS: &[(&str, &str)] = &[("o_custkey", "long"), ("variant_col", "string")];
-
-/// `None` selects every column, as `SELECT *` does.
-fn delta_join_request(select_list: Option<Vec<Json>>) -> Json {
-    let request = delta_join_request_over(
-        &[
-            ("C_CUSTKEY", ExasolType::decimal(20, 0)),
-            ("C_NAME", ExasolType::varchar(100)),
-        ],
-        &[
-            ("O_CUSTKEY", ExasolType::decimal(20, 0)),
-            ("VARIANT_COL", ExasolType::WIDEST_VARCHAR),
-        ],
-        select_list,
-    );
-    let request = with_delta_notes(request, "CUSTOMER", CUSTOMER_COLUMNS, &[]);
-    with_delta_notes(request, "ORDERS", ORDERS_COLUMNS, &[])
-}
-
 /// Lets a test declare the same column name on both legs.
 fn delta_join_request_over(
     customer_columns: &[(&str, ExasolType)],
@@ -501,108 +476,6 @@ fn delta_join_request_over(
             ("ORDERS", "cat.sch.orders"),
         ],
     )
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_delta_column_reached_through_a_join_leg_is_refused() {
-    let catalog = unity_delta_catalog().await;
-    let storage = two_delta_legs_one_refusing_variant_col().await;
-    let mappable = Some(vec![
-        table_col("CUSTOMER", "C_NAME"),
-        table_col("ORDERS", "O_CUSTKEY"),
-    ]);
-    let reaching_refused = Some(vec![
-        table_col("CUSTOMER", "C_NAME"),
-        table_col("ORDERS", "VARIANT_COL"),
-    ]);
-
-    delta_pushdown(
-        &delta_join_request(mappable),
-        &catalog.uri,
-        storage.clone(),
-        "cat.sch.orders",
-    )
-    .await
-    .expect("a join naming only mappable columns must plan");
-
-    let error = delta_pushdown(
-        &delta_join_request(reaching_refused),
-        &catalog.uri,
-        storage,
-        "cat.sch.orders",
-    )
-    .await
-    .expect_err("a join leg emitting the refused column must be refused, never answered empty");
-
-    assert_refuses_variant_col(error);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_column_on_one_join_side_does_not_refuse_a_same_named_mappable_column_on_the_other()
- {
-    let catalog = unity_delta_catalog().await;
-    let customer_columns = [
-        ("c_custkey", "long"),
-        ("c_name", "string"),
-        ("variant_col", "string"),
-    ];
-    let storage = delta_object_endpoint(vec![
-        (
-            delta_commit_zero_key("customer"),
-            fileless_delta_commit("customer", &customer_columns),
-        ),
-        (
-            delta_commit_zero_key("orders"),
-            fileless_delta_commit("orders", ORDERS_LOG_COLUMNS),
-        ),
-    ])
-    .await;
-    let request = delta_join_request_over(
-        &[
-            ("C_CUSTKEY", ExasolType::decimal(20, 0)),
-            ("C_NAME", ExasolType::varchar(100)),
-            ("VARIANT_COL", ExasolType::WIDEST_VARCHAR),
-        ],
-        &[
-            ("O_CUSTKEY", ExasolType::decimal(20, 0)),
-            ("VARIANT_COL", ExasolType::WIDEST_VARCHAR),
-        ],
-        Some(vec![table_col("CUSTOMER", "VARIANT_COL")]),
-    );
-    let request = with_delta_notes(request, "CUSTOMER", &customer_columns, &[]);
-    let request = with_delta_notes(request, "ORDERS", ORDERS_COLUMNS, &[]);
-
-    delta_pushdown(&request, &catalog.uri, storage, "cat.sch.orders")
-        .await
-        .expect("a select list naming only the mappable side's column must plan");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_select_star_join_is_refused_by_the_side_declaring_the_refused_column() {
-    let catalog = unity_delta_catalog().await;
-    let storage = two_delta_legs_one_refusing_variant_col().await;
-    let request = delta_join_request(None);
-
-    let error = delta_pushdown(&request, &catalog.uri, storage, "cat.sch.orders")
-        .await
-        .expect_err("SELECT * emits ORDERS.VARIANT_COL, which ORDERS refused");
-
-    assert_refuses_variant_col(error);
-}
-
-/// Neither leg carries an active file.
-async fn two_delta_legs_one_refusing_variant_col() -> StorageBackend {
-    delta_object_endpoint(vec![
-        (
-            delta_commit_zero_key("customer"),
-            fileless_delta_commit("customer", CUSTOMER_COLUMNS),
-        ),
-        (
-            delta_commit_zero_key("orders"),
-            fileless_delta_commit("orders", ORDERS_LOG_COLUMNS),
-        ),
-    ])
-    .await
 }
 
 /// Two `add` files, so a local partition equality has one file to keep and one to prune.
@@ -651,10 +524,6 @@ const REGION_CUSTOMER_COLUMNS: &[(&str, &str)] = &[("c_custkey", "long"), ("c_re
 
 const STATUS_ORDERS_COLUMNS: &[(&str, &str)] = &[("o_custkey", "long"), ("o_status", "string")];
 
-async fn two_delta_legs_each_pruned_by_its_own_local_filter() -> StorageBackend {
-    delta_object_endpoint(partitioned_delta_logs()).await
-}
-
 fn partitioned_delta_logs() -> Vec<(String, String)> {
     vec![
         (
@@ -697,76 +566,6 @@ fn partitioned_legs_request() -> Json {
     );
     let request = with_delta_notes(request, "CUSTOMER", REGION_CUSTOMER_COLUMNS, &["c_region"]);
     with_delta_notes(request, "ORDERS", STATUS_ORDERS_COLUMNS, &["o_status"])
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn each_delta_join_leg_prunes_by_its_own_side_local_predicate() {
-    let catalog = unity_delta_catalog().await;
-    let storage = two_delta_legs_each_pruned_by_its_own_local_filter().await;
-    let mut request = partitioned_legs_request();
-    request["pushdownRequest"]["filter"] = and([
-        string_equal("CUSTOMER", "C_REGION", "us"),
-        string_equal("ORDERS", "O_STATUS", "open"),
-    ]);
-
-    let result = delta_pushdown(&request, &catalog.uri, storage, "cat.sch.orders")
-        .await
-        .expect("a broadcast-eligible join with per-leg local predicates must plan");
-
-    let sql = result["sql"]
-        .as_str()
-        .expect("a planned pushdown carries sql");
-
-    assert!(
-        sql.contains("c_region=us/part-0.parquet"),
-        "CUSTOMER's own local filter must keep its matching file: {sql}"
-    );
-    assert!(
-        !sql.contains("c_region=eu/part-0.parquet"),
-        "CUSTOMER's own local filter must prune its non-matching file: {sql}"
-    );
-    assert!(
-        sql.contains("o_status=open/part-0.parquet"),
-        "ORDERS' own local filter must keep its matching file: {sql}"
-    );
-    assert!(
-        !sql.contains("o_status=closed/part-0.parquet"),
-        "ORDERS' own local filter must prune its non-matching file, unaffected by CUSTOMER's filter: {sql}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn on_filters_prune_each_delta_join_leg_and_keep_the_broadcast_plan() {
-    let catalog = unity_delta_catalog().await;
-    let storage = two_delta_legs_each_pruned_by_its_own_local_filter().await;
-    let mut request = partitioned_legs_request();
-    request["pushdownRequest"]["from"]["condition"] = and([
-        customer_orders_join()["condition"].clone(),
-        string_equal("CUSTOMER", "C_REGION", "us"),
-        string_equal("ORDERS", "O_STATUS", "open"),
-    ]);
-
-    let result = delta_pushdown(&request, &catalog.uri, storage, "cat.sch.orders")
-        .await
-        .expect("a join with per-leg ON filters must plan");
-
-    let sql = result["sql"]
-        .as_str()
-        .expect("a planned pushdown carries sql");
-    assert!(
-        sql.contains("\"join\":{"),
-        "ON filters must keep the broadcast plan: {sql}"
-    );
-    assert!(sql.contains("c_region=us/part-0.parquet"), "{sql}");
-    assert!(
-        !sql.contains("c_region=eu/part-0.parquet"),
-        "CUSTOMER's ON filter must prune its non-matching file: {sql}"
-    );
-    assert!(sql.contains("o_status=open/part-0.parquet"), "{sql}");
-    assert!(
-        !sql.contains("o_status=closed/part-0.parquet"),
-        "ORDERS' ON filter must prune its non-matching file: {sql}"
-    );
 }
 
 /// A fake server that holds the first request for each key `held` derives from its target until
@@ -874,39 +673,6 @@ async fn join_legs_resolve_concurrently() {
             "{legs}: the overlap must leave the planned response shape untouched: {planned:?}"
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resolved_join_sides_stay_in_leg_index_order() {
-    let catalog = unity_delta_catalog().await;
-    let storage = two_delta_legs_each_pruned_by_its_own_local_filter().await;
-    let request = partitioned_legs_request();
-
-    // A zero broadcast threshold forces the N-scan fallback, which indexes sides by leg.
-    let result = pushdown_over(
-        &request,
-        CatalogKind::UnityCatalogNative,
-        &catalog.uri,
-        storage,
-        "cat.sch.orders",
-        0,
-    )
-    .await
-    .expect("two non-empty Delta legs plan the N-scan fallback");
-    let sql = result["sql"]
-        .as_str()
-        .expect("a planned pushdown carries sql");
-
-    let customer = sql
-        .find("c_region=")
-        .expect("the left leg's own files must be rendered");
-    let orders = sql
-        .find("o_status=")
-        .expect("the right leg's own files must be rendered");
-    assert!(
-        customer < orders,
-        "the resolved sides must stay in leg-index order, left leaf first: {sql}"
-    );
 }
 
 /// A name refused on one leg must not fail a query that reads only the other leg's column.

@@ -19,18 +19,19 @@
 //! - A logged NULL partition value stays absent; the directory literal is a naming
 //!   artifact, never the value.
 
-use lakehouse_catalog::error_chain;
+use lakehouse_catalog::{CatalogCommit, CatalogCommits, error_chain};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use url::Url;
 
 use arrow::array::{Array, AsArray, MapArray, RecordBatch, StructArray};
 use arrow::datatypes::{DataType, Int32Type, Int64Type};
-use delta_kernel::PredicateRef;
 use delta_kernel::Snapshot;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::SchemaRef;
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::table_features::ColumnMappingMode;
+use delta_kernel::{LogPath, PredicateRef};
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use exasol_udf_sdk::error::UdfError;
@@ -50,20 +51,64 @@ pub(super) struct DeltaSnapshot {
     snapshot: SnapshotRef,
 }
 
+/// Why a Delta snapshot did not open.
+#[derive(Debug)]
+pub(super) enum OpenError {
+    /// The log and the catalog commits given, or their absence, disagree on whether the table
+    /// is catalog-managed.
+    CatalogMismatch(UdfError),
+    Failed(UdfError),
+}
+
+impl From<UdfError> for OpenError {
+    fn from(error: UdfError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<OpenError> for UdfError {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::CatalogMismatch(error) | OpenError::Failed(error) => error,
+        }
+    }
+}
+
 impl DeltaSnapshot {
-    /// The protocol gate runs here, before anything reads the snapshot, so a `DeltaSnapshot`'s
-    /// existence proves its protocol was checked.
-    pub(super) fn open(store: Arc<dyn ObjectStore>, table_root: &str) -> Result<Self, UdfError> {
+    /// The protocol gate runs here, so a `DeltaSnapshot`'s existence proves its protocol was
+    /// checked. `catalog` pins a catalog-managed table to its ratified version and commits.
+    pub(super) fn open(
+        store: Arc<dyn ObjectStore>,
+        table_root: &str,
+        catalog: Option<CatalogCommits>,
+    ) -> Result<Self, OpenError> {
+        let failed = |cause: &(dyn std::error::Error + 'static)| {
+            UdfError::User(format!(
+                "failed to resolve the current Delta version for table root '{table_root}': {}",
+                error_chain(cause)
+            ))
+        };
         let engine = DefaultEngine::builder(store).build();
-        let snapshot = Snapshot::builder_for(table_root)
-            .build(&engine)
-            .map_err(|cause| {
-                UdfError::User(format!(
-                    "failed to resolve the current Delta version for table root \
-                     '{table_root}': {}",
-                    error_chain(&cause)
-                ))
-            })?;
+        let mut builder = Snapshot::builder_for(table_root);
+        let without_catalog = catalog.is_none();
+        if let Some(catalog) = catalog {
+            builder = builder
+                .with_log_tail(catalog_log_tail(table_root, catalog.commits)?)
+                .with_max_catalog_version(catalog.latest_version);
+        }
+        let snapshot = builder.build(&engine).map_err(|cause| match cause {
+            // Without catalog commits, the kernel's only such error is a catalog-managed log.
+            delta_kernel::KernelError::MaxCatalogVersion(_) if without_catalog => {
+                OpenError::CatalogMismatch(UdfError::User(format!(
+                    "the Delta log of table root '{table_root}' declares the table \
+                     catalog-managed, but Unity Catalog reports no ratified version for it"
+                )))
+            }
+            delta_kernel::KernelError::MaxCatalogVersion(_) => {
+                OpenError::CatalogMismatch(failed(&cause))
+            }
+            cause => OpenError::Failed(failed(&cause)),
+        })?;
         let protocol = snapshot.table_configuration().protocol();
         ensure_readable(protocol.reader_features().unwrap_or_default()).map_err(|refusal| {
             UdfError::User(format!(
@@ -139,6 +184,48 @@ impl DeltaSnapshot {
             error_chain(cause)
         ))
     }
+}
+
+/// The catalog's unpublished commits, oldest first. A file name that is not one staged-commit
+/// file of its own version is refused, so it cannot address a path outside `_staged_commits/`.
+fn catalog_log_tail(
+    table_root: &str,
+    mut commits: Vec<CatalogCommit>,
+) -> Result<Vec<LogPath>, UdfError> {
+    let root = format!("{}/", table_root.trim_end_matches('/'));
+    let root = Url::parse(&root).map_err(|cause| {
+        UdfError::User(format!(
+            "failed to parse Delta table root '{table_root}' as a URL: {cause}"
+        ))
+    })?;
+    commits.sort_by_key(|commit| commit.version);
+    commits
+        .iter()
+        .map(|commit| {
+            let name = &commit.file_name;
+            let refused = || {
+                UdfError::User(format!(
+                    "Unity Catalog named '{name}' as commit {} of Delta table root \
+                     '{table_root}', which is not a staged commit file of that version",
+                    commit.version
+                ))
+            };
+            let own_version = name.starts_with(&format!("{:020}.", commit.version));
+            let one_segment = name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !(own_version && one_segment) {
+                return Err(refused());
+            }
+            LogPath::staged_commit(
+                root.clone(),
+                name,
+                commit.file_modification_timestamp,
+                commit.file_size,
+            )
+            .map_err(|_| refused())
+        })
+        .collect()
 }
 
 fn append_active_files(

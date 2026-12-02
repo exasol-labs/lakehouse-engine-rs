@@ -91,7 +91,7 @@ use joins::{
 #[cfg(test)]
 use crate::scan::spec::{AggKind, AggregatePlan, FileEntry, LogicalField, StorageBackend};
 #[cfg(test)]
-use support::{DISTRIBUTE_FILES_UDF_NAME, SCAN_UDF_NAME, scan_storage_for};
+use support::{SCAN_UDF_NAME, scan_storage_for};
 #[cfg(test)]
 use test_support::scan_filter_sql;
 

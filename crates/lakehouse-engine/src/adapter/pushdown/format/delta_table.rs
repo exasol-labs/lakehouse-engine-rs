@@ -6,12 +6,12 @@ use exasol_udf_sdk::error::UdfError;
 use vs_expression::Expr;
 
 use super::delta_predicate::to_delta_predicate;
-use super::delta_replay::DeltaSnapshot;
+use super::delta_replay::{DeltaSnapshot, OpenError};
 use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{LoadedTable, PlannedFiles, UdfFuture, hex_binary_partition_values, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::scan::spec::{FileEntry, LogicalField};
-use lakehouse_catalog::StorageBackend;
+use lakehouse_catalog::{CatalogCommits, StorageBackend};
 
 #[cfg(test)]
 #[path = "delta_table_tests.rs"]
@@ -38,11 +38,30 @@ impl DeltaTable {
         // error could echo; replay and schema know none.
         let secrets = effective_storage.secret_values();
         let table_root = table_root.to_string();
-        let (snapshot, table_root) = off_the_runtime(move || {
-            DeltaSnapshot::open(store, &table_root).map(|snapshot| (snapshot, table_root))
-        })
-        .await
-        .map_err(|error| redacted(error, &secrets))?;
+        let open = |catalog: Option<CatalogCommits>| {
+            let (store, table_root) = (Arc::clone(&store), table_root.clone());
+            off_the_runtime(move || Ok(DeltaSnapshot::open(store, &table_root, catalog)))
+        };
+        // The entry's feature key only saves a log read. A catalog-managed log need not open on
+        // its own, so without the key any failed open asks the catalog before it is final.
+        let named = storage.names_catalog_managed();
+        let first = if named {
+            storage.catalog_commits().await?
+        } else {
+            None
+        };
+        let opened = match open(first).await? {
+            Err(error) if !named => match storage.catalog_commits().await {
+                Ok(Some(commits)) => open(Some(commits)).await?,
+                // A catalog that cannot answer must not hide why a plain table's log failed.
+                Err(catalog) if matches!(error, OpenError::CatalogMismatch(_)) => {
+                    return Err(catalog);
+                }
+                _ => Err(error),
+            },
+            opened => opened,
+        };
+        let snapshot = opened.map_err(|error| redacted(error.into(), &secrets))?;
         Ok(Self {
             snapshot: Arc::new(snapshot),
             table_root,

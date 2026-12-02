@@ -7,7 +7,7 @@ use crate::object_storage::object_file_io;
 use crate::{ConnectionCreds, StorageProps};
 use exasol_udf_sdk::error::UdfError;
 use iceberg::io::FileIO;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, resolve_bucket_region};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::{ClientOptions, CredentialProvider, ObjectStore};
 use serde::{Deserialize, Serialize};
@@ -168,9 +168,14 @@ fn s3_address(storage: &StorageProps, bucket: &str, options: ClientOptions) -> A
     // `with_allow_http`; reversed, `allow_http` is silently dropped (breaking SeaweedFS).
     let builder = s3_store_builder()
         .with_bucket_name(bucket)
-        .with_region(&storage.region)
         .with_client_options(options)
         .with_allow_http(storage.allow_http);
+    // object_store builds the host `s3..amazonaws.com` from an empty region instead of its default.
+    let builder = if storage.region.is_empty() {
+        builder
+    } else {
+        builder.with_region(&storage.region)
+    };
     // Real AWS S3 must NOT get an endpoint: object_store derives the virtual-hosted URL
     // from the region, and a regional endpoint without the bucket yields 403.
     if storage.path_style {
@@ -180,6 +185,29 @@ fn s3_address(storage: &StorageProps, bucket: &str, options: ClientOptions) -> A
     } else {
         builder
     }
+}
+
+/// object_store reads no region from the environment and turns an empty one into the host
+/// `s3..amazonaws.com`, so an AWS location neither the catalog nor the CONNECTION placed asks S3.
+pub async fn with_bucket_region(
+    backend: StorageBackend,
+    location: &str,
+) -> Result<StorageBackend, UdfError> {
+    let mut props = match backend {
+        StorageBackend::S3(props) if props.region.is_empty() && props.endpoint.is_empty() => props,
+        other => return Ok(other),
+    };
+    let bucket = location_host(location);
+    props.region = resolve_bucket_region(bucket, &caching_client_options())
+        .await
+        .map_err(|error| {
+            UdfError::User(format!(
+                "could not look up the AWS region of bucket '{bucket}' for table location \
+                 {location}, and neither the catalog nor the CONNECTION states one: {error}. \
+                 Set `region` in the CONNECTION to the bucket's region"
+            ))
+        })?;
+    Ok(StorageBackend::S3(props))
 }
 
 /// The ADLS Gen2 client builder of the container `url` names, signing with `cred`. `options`
@@ -290,8 +318,8 @@ pub(crate) struct VendedS3 {
 }
 
 /// The plaintext gate reads the RESOLVED endpoint, since either source can name one.
-/// An empty endpoint and region is valid: Databricks vends neither, and AWS's default
-/// chain places the store. `path_style` falls back to "an endpoint resolved" because
+/// An empty endpoint and region is valid: Databricks vends neither, and [`with_bucket_region`]
+/// places the store. `path_style` falls back to "an endpoint resolved" because
 /// `register_side_store` drops the endpoint when `path_style` is false.
 pub(crate) fn s3_backend(
     vended: VendedS3,

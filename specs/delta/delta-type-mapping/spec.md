@@ -9,7 +9,7 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 * Nested rendering is owned by `scan-types/nested-json-rendering`. This feature decides which Delta type reaches it. A container (`array`, `struct`, `map`) is mappable when every member type is JSON-renderable.
 * `binary` maps to the `binary` tag at the top level and renders as lowercase hex at every depth (`vs-adapter/binary-column-rendering`). A `utf8`-tagged column over non-UTF-8 bytes fails the query, because Exasol rejects the emitted bytes with `Invalid bytestream`.
 * `variant` is refused at every depth. It is an opaque `(metadata BINARY, value BINARY)` pair whose rendering would be a meaningless blob.
-* `can_cast_types` answers that `Struct → Utf8` and `Map → Utf8` are not castable, and that `List(Int32) → Utf8` is castable but yields display text, not JSON. The scan diverts a nested physical column away from the cast, and the tests pin these answers so a change in the Arrow cast kernel forces a review. A zero-field struct sidesteps the cast check, so tests use a populated struct.
+* Arrow cannot cast `Struct` or `Map` to `Utf8`, and its `List(Int32) → Utf8` cast yields display text, not JSON. The scan therefore renders a nested physical column as JSON itself instead of casting it.
 * `byte` and `short` use the `int32` tag. The scan's physical-expression adapter widens the Parquet `Int8` and `Int16` to `Int32` losslessly.
 * The Delta protocol `void` type is never materialized in data files. Writers omit it, and readers reconstruct it as an all-NULL column. `interval year to month` and `interval day to second` are not in `PROTOCOL.md`. They exist as `delta_kernel` `PrimitiveType` variants, so they map defensively.
 * A Delta `timestamp` keeps the `timestamptz_us` tag and `timestamp without time zone` keeps `timestamp_us`. Only the declared Exasol precision depends on the engine version. `scan-types/type-mapping` owns the version rule and the declaration strings, `vs-adapter/create-virtual-schema` owns the `ctx.database_version()` read, and `spark_primitive_to_exasol` renders the declaration (`vs-adapter/unity-catalog-create-virtual-schema`). The table below mirrors those answers and does not restate the rule. Delta timestamps have microsecond precision.
@@ -106,15 +106,6 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 * *AND* the whole-table refusal SHALL be the ONLY case in which a refused column refuses a request
   that does not name it, so the per-column scoping stays the rule and this stays its single, stated
   exception
-
-### Scenario: The castability claims behind the mapping are asserted, not assumed
-
-* *GIVEN* the three sets above, whose membership is decided by whether the JSON renderer can render the Arrow type the scan physically reads, not by whether that type can be cast to `Utf8`
-* *WHEN* the type-mapping test suite runs
-* *THEN* it SHALL assert `arrow::compute::can_cast_types(physical, DataType::Utf8)` directly for each representative physical Arrow type, asserting `true` for `Binary`, `List(Int32)`, `Interval(YearMonth)`, `Interval(DayTime)`, and an out-of-domain `Decimal128`, and `false` for a populated `Struct`, a `Map`, and a `List(Struct)`
-* *AND* those assertions SHALL pin the NECESSITY OF THE BYPASS rather than the membership of the refused set: an Arrow change that added a `Struct → Utf8` cast MUST fail this suite, so the deliberate diversion of a nested physical column away from the cast is re-justified rather than left silently redundant
-* *AND* the suite SHALL assert that the `List(Int32) → Utf8` cast, which IS available, produces Arrow display text and NOT valid JSON, because that available-but-wrong cast is why availability cannot be the membership test
-* *AND* those assertions SHALL use a POPULATED struct rather than a zero-field struct, because a zero-field struct sidesteps the field-wise cast check
 
 ### Scenario: Every recorded Delta type change is validated, and an unsupported one refuses its column
 

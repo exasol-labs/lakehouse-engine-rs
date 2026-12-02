@@ -431,14 +431,29 @@ async fn a_failed_get_table_names_the_table() {
             .await
             .expect_err("a 500 must surface an error");
 
-        for err in [load_err, load_listed_err] {
+        let commits_err = session
+            .catalog_commits(&ident)
+            .await
+            .expect_err("a 500 must surface an error");
+
+        for (err, attempted) in [
+            (
+                load_err,
+                "failed to load Unity Catalog table 'cat.sch.orders'",
+            ),
+            (
+                load_listed_err,
+                "failed to load Unity Catalog table 'cat.sch.orders'",
+            ),
+            (
+                commits_err,
+                "failed to load the catalog commits of Unity Catalog table 'cat.sch.orders'",
+            ),
+        ] {
             let UdfError::User(msg) = err else {
                 panic!("expected a UdfError::User variant");
             };
-            assert!(
-                msg.contains("failed to load Unity Catalog table 'cat.sch.orders'"),
-                "error names the table: {msg}"
-            );
+            assert!(msg.contains(attempted), "error names the table: {msg}");
             assert!(msg.contains("500"), "error carries the status: {msg}");
             for secret in &secrets {
                 assert!(
@@ -456,13 +471,20 @@ async fn every_unity_request_kind_succeeds_after_one_503() {
     let list_attempts = Arc::new(AtomicUsize::new(0));
     let get_attempts = Arc::new(AtomicUsize::new(0));
     let creds_attempts = Arc::new(AtomicUsize::new(0));
-    let (list_counter, get_counter, creds_counter) = (
+    let commits_attempts = Arc::new(AtomicUsize::new(0));
+    let (list_counter, get_counter, creds_counter, commits_counter) = (
         list_attempts.clone(),
         get_attempts.clone(),
         creds_attempts.clone(),
+        commits_attempts.clone(),
     );
     let server = spawn(move |req| {
-        if req.target.starts_with("/api/2.1/unity-catalog/tables/") {
+        if req.target.starts_with("/api/2.1/unity-catalog/delta/v1/") {
+            match commits_counter.fetch_add(1, Ordering::SeqCst) {
+                0 => (503, String::new()),
+                _ => (200, r#"{"latest-table-version":1,"commits":[]}"#.to_string()),
+            }
+        } else if req.target.starts_with("/api/2.1/unity-catalog/tables/") {
             match get_counter.fetch_add(1, Ordering::SeqCst) {
                 0 => (503, String::new()),
                 _ => (200, single_table_body()),
@@ -498,6 +520,10 @@ async fn every_unity_request_kind_succeeds_after_one_503() {
         .temporary_table_credentials("table-uuid-1", "READ")
         .await
         .expect("temporary-credentials succeeds once the retry succeeds");
+    session
+        .catalog_commits(&orders_ident())
+        .await
+        .expect("catalog commits load once the retry succeeds");
 
     assert_eq!(
         list_attempts.load(Ordering::SeqCst),
@@ -513,6 +539,11 @@ async fn every_unity_request_kind_succeeds_after_one_503() {
         creds_attempts.load(Ordering::SeqCst),
         2,
         "temporary-credentials retried once"
+    );
+    assert_eq!(
+        commits_attempts.load(Ordering::SeqCst),
+        2,
+        "catalog commits retried once"
     );
 }
 

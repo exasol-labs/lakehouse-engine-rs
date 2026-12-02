@@ -580,7 +580,7 @@ async fn a_stalled_attempt_is_retried() {
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }
 
-/// Scenario: An answer body is read while it keeps arriving
+/// Scenario: An answer body is read for as long as it keeps arriving
 #[tokio::test]
 async fn a_body_that_keeps_arriving_is_read_past_the_retry_window() {
     const PARTS: u32 = 10;
@@ -615,7 +615,7 @@ async fn a_body_that_keeps_arriving_is_read_past_the_retry_window() {
     assert_eq!(answer.body, b"x".repeat(PARTS as usize));
 }
 
-/// Scenario: An answer body is read while it keeps arriving
+/// Scenario: An answer body is read for as long as it keeps arriving
 #[tokio::test]
 async fn a_body_that_stalls_fails_at_the_read_timeout_without_a_retry() {
     let base_uri = spawn_header_stalling_server().await;
@@ -1186,4 +1186,21 @@ async fn a_refused_connection_sent_nothing() {
         .unwrap_err();
 
     assert!(error.is_unsent(), "{}", error.render(identity));
+}
+
+/// Scenario: Every catalog request names the engine in its User-Agent
+#[tokio::test]
+async fn every_catalog_request_names_the_engine_in_its_user_agent() {
+    let (base_uri, requests) = spawn_server("application/json", |_| (200, "{}".into())).await;
+    let http = CatalogHttp::with_policy(SHORT_POLICY);
+
+    http.send(get(&http, &base_uri), RepeatSafety::Safe, None)
+        .await
+        .unwrap();
+
+    let request = requests.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        request.contains("\r\nuser-agent: lakehouse-engine\r\n"),
+        "{request}"
+    );
 }
