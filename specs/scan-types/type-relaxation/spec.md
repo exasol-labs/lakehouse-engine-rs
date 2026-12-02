@@ -31,7 +31,7 @@ Reads a data file whose physical column type is narrower than the table's curren
   | 12 | `decimal(p,s)` → `decimal(p+k1,s+k2)`, `k1 ≥ k2 > 0` | yes | no | `Decimal128(p,s)` → `Decimal128(p+k1,s+k2)` |
   | 13 | `date` → `timestamp without time zone` | yes | no | `Date32` → `Timestamp(us, None)` |
 
-* Iceberg's `date` → `timestamp` and `date` → `timestamp_ns` (both v3+) are refused at plan time by `file-planning/iceberg-type-promotion`. Iceberg's `unknown` → any type is unreachable because the `iceberg` dependency has no `PrimitiveType::Unknown`. Delta's `date` → `timestampNtz` (row 13) is supported.
+* Iceberg's `date` → `timestamp` and `date` → `timestamp_ns` (both v3+) are refused at plan time by `file-planning/iceberg-type-promotion`. Iceberg's `unknown` → any type needs no cast: a file written before the promotion stores no value for the column, so it reads NULL (`file-planning/iceberg-type-promotion`). Delta's `date` → `timestampNtz` (row 13) is supported.
 * `long` → `double` is in neither format's rules and is not supported. The Delta protocol lists "`Byte`, `Short` or `Int` -> `Double`" and omits `Long`, which is lossy above 2^53. Iceberg's promotion table has no such row.
 * The Iceberg promotions in the supported set (rows 1, 2, and 3) are the `int` → `long`, `float` → `double`, and `decimal(P,S)` → `decimal(P',S)` rows of § Schema Evolution, whose decimal Requirements cell reads "Widen precision only". Row 12's scale growth is Delta-only. Relaxation changes what a present column is cast to, never how an absent one is resolved (`scan-read-path/scan-execution-field-id-projection`).
 
