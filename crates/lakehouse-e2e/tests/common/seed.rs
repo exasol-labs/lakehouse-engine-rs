@@ -2073,6 +2073,8 @@ async fn seed_v3_added_columns(
 pub const UNKNOWN_PROMO_TABLE: &str = "unknown_promo";
 pub const UNKNOWN_PROMO_COL_INT: &str = "u_int";
 pub const UNKNOWN_PROMO_COL_STR: &str = "u_str";
+/// Stays `unknown`, yet the pre-promotion file stores a string under its field id.
+pub const UNKNOWN_PROMO_COL_STORED: &str = "u_stored";
 pub const UNKNOWN_PROMO_PRE_IDS: (i64, i64) = (1, 3);
 pub const UNKNOWN_PROMO_POST_IDS: (i64, i64) = (4, 6);
 
@@ -2100,13 +2102,19 @@ fn unknown_promo_schema(
             NestedField::optional(2, UNKNOWN_PROMO_COL_INT, Type::Primitive(int_type)).into(),
             NestedField::optional(3, UNKNOWN_PROMO_COL_STR, Type::Primitive(str_type)).into(),
             NestedField::optional(4, "name", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(
+                5,
+                UNKNOWN_PROMO_COL_STORED,
+                Type::Primitive(PrimitiveType::Unknown),
+            )
+            .into(),
         ])
         .build()
         .context("build unknown_promo Iceberg schema")
 }
 
-/// A v3 table whose `u_int` and `u_str` have type `unknown`, with one file of ids 1 to 3 that
-/// leaves both columns out, as the Iceberg spec requires of an `unknown` column.
+/// A v3 table whose `u_int`, `u_str`, and `u_stored` have type `unknown`, with one file of ids
+/// 1 to 3 that leaves out `u_int` and `u_str` but, like a non-compliant writer, stores `u_stored`.
 pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
     let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
@@ -2155,6 +2163,12 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
             .with_fields(vec![
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
                 NestedField::optional(4, "name", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(
+                    5,
+                    UNKNOWN_PROMO_COL_STORED,
+                    Type::Primitive(PrimitiveType::String),
+                )
+                .into(),
             ])
             .build()
             .context("build unknown_promo file schema")?,
@@ -2165,11 +2179,15 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
         Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8, true),
+            Field::new(UNKNOWN_PROMO_COL_STORED, DataType::Utf8, true),
         ])),
         vec![
             Arc::new(Int64Array::from(ids.clone())),
             Arc::new(StringArray::from_iter_values(
                 ids.iter().map(|&id| unknown_promo_name(id)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|&id| unknown_promo_str(id)),
             )),
         ],
     )
@@ -2178,7 +2196,13 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
         &table,
         UNKNOWN_PROMO_TABLE,
         Struct::empty(),
-        WriterProperties::default(),
+        // iceberg-rust cannot decode a manifest bound for an `unknown` field.
+        WriterProperties::builder()
+            .set_column_statistics_enabled(
+                UNKNOWN_PROMO_COL_STORED.into(),
+                parquet::file::properties::EnabledStatistics::None,
+            )
+            .build(),
         file_schema,
         [batch],
     )
@@ -2241,7 +2265,33 @@ pub async fn seed_unknown_promotion_after(catalog_url: &str, warehouse: &str) ->
         ],
     )
     .context("build unknown_promo post-promotion batch")?;
-    write_one_file_append(&catalog, &table, UNKNOWN_PROMO_TABLE, [batch]).await
+    let current = table.metadata().current_schema();
+    let file_schema = Arc::new(
+        IcebergSchema::builder()
+            .with_schema_id(current.schema_id())
+            .with_fields(
+                current
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .filter(|field| field.name != UNKNOWN_PROMO_COL_STORED)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+            .context("build unknown_promo post-promotion file schema")?,
+    );
+    let data_files = write_data_files_with_schema(
+        &table,
+        UNKNOWN_PROMO_TABLE,
+        Struct::empty(),
+        WriterProperties::default(),
+        file_schema,
+        [batch],
+    )
+    .await?;
+    commit_data_files(&catalog, &table, data_files).await?;
+    Ok(())
 }
 
 fn initdef_pre_add_schema() -> Result<IcebergSchema> {

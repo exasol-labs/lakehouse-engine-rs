@@ -177,6 +177,9 @@ impl LoadedTable for IcebergTable {
                         .map_err(|mechanism| unsupported_delete_error(mechanism, table_name))?;
                     wire_paths(&mut entry)?;
                     entry.partition_values = identity_partition_values(task, declared, table_name)?;
+                    entry
+                        .partition_values
+                        .extend(currently_unknown_nulls(metadata, declared));
                     Ok(entry)
                 })
                 .collect::<Result<_, UdfError>>()?;
@@ -602,6 +605,27 @@ fn identity_partition_values(
             Some(rendered.map(|rendered| (logical.name.clone(), rendered)))
         })
         .collect()
+}
+
+/// Iceberg "Parquet": a reader ignores a stored field while its current type is `unknown`, so a
+/// per-file NULL wins over any data file a non-compliant writer gave that field id.
+fn currently_unknown_nulls<'a>(
+    metadata: &'a iceberg::spec::TableMetadata,
+    logical_fields: &'a [LogicalField],
+) -> impl Iterator<Item = (String, Option<String>)> + 'a {
+    let current = metadata.current_schema();
+    logical_fields
+        .iter()
+        .filter(move |logical| {
+            logical
+                .field_id
+                .and_then(|id| current.field_by_id(id))
+                .is_some_and(|field| {
+                    *field.field_type
+                        == iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Unknown)
+                })
+        })
+        .map(|logical| (logical.name.clone(), None))
 }
 
 /// A string cannot hold arbitrary bytes, so a binary value travels as the lowercase hex that

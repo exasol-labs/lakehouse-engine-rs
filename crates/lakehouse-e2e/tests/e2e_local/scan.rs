@@ -33,8 +33,8 @@ use crate::common::timestamp_precision::{
 };
 use crate::fixtures::{
     LAKEHOUSE_VS, TYPED_COLUMNS, emits_clause, events_table, explain_virtual_pushdown_sql,
-    lakehouse_vs, pushed_scan_spec, refresh, spec_u64, typed_table, vs_dim_table, vs_fact_table,
-    vs_lineitem_table,
+    lakehouse_vs, pushed_scan_spec, refresh, spec_u64, stack, typed_table, vs_dim_table,
+    vs_fact_table, vs_lineitem_table,
 };
 
 /// Its pushed `df_threads_per_udf` reads back the core count the adapter VM detected.
@@ -795,10 +795,11 @@ fn e2e_unreadable_initial_default_refuses_only_its_column() {
 /// Scenario: A top-level unknown column reads as an all-NULL VARCHAR column
 /// Scenario: A query reading a promoted unknown column before REFRESH fails cleanly when the stored type is not text
 /// Scenario: A promoted unknown column reads NULL from files written before the promotion
+/// Scenario: A stored field is ignored while its column's current type is unknown
 #[test]
 fn e2e_unknown_column_reads_null_and_promotes() {
     const VS: &str = "UNKNOWN_PROMO_VS";
-    lakehouse_vs();
+    stack();
     runtime().block_on(async {
         seed_unknown_promotion_before(&iceberg_catalog_url(), "s3://warehouse/")
             .await
@@ -811,8 +812,8 @@ fn e2e_unknown_column_reads_null_and_promotes() {
     );
     let table = format!("{VS}.{}", UNKNOWN_PROMO_TABLE.to_uppercase());
     let declared = |conn: &mut ExaConn| declared_types(conn, VS, UNKNOWN_PROMO_TABLE);
-    let typed = |types: [&str; 4]| -> Vec<(String, String)> {
-        ["ID", "U_INT", "U_STR", "NAME"]
+    let typed = |types: [&str; 5]| -> Vec<(String, String)> {
+        ["ID", "U_INT", "U_STR", "NAME", "U_STORED"]
             .into_iter()
             .zip(types)
             .map(|(n, t)| (n.to_string(), t.to_string()))
@@ -825,17 +826,19 @@ fn e2e_unknown_column_reads_null_and_promotes() {
             "DECIMAL(20,0)",
             "VARCHAR(2000000)",
             "VARCHAR(2000000)",
+            "VARCHAR(2000000)",
             "VARCHAR(2000000)"
         ])
     );
     assert_text_columns(
         &mut conn,
-        &format!("SELECT id, u_int, u_str, name FROM {table} ORDER BY id"),
+        &format!("SELECT id, u_int, u_str, name, u_stored FROM {table} ORDER BY id"),
         &[
             [Some("1"), Some("2"), Some("3")],
             [None, None, None],
             [None, None, None],
             [Some("n1"), Some("n2"), Some("n3")],
+            [None, None, None],
         ],
     );
     assert_eq!(
@@ -861,12 +864,6 @@ fn e2e_unknown_column_reads_null_and_promotes() {
             "pre-REFRESH u_int must be refused naming {fragment}: {error}"
         );
     }
-    assert_eq!(
-        conn.query_scalar_i64(&format!(
-            "SELECT COUNT(*) FROM (SELECT id, name FROM {table})"
-        )),
-        6
-    );
     let post_values = [
         [
             Some("1"),
@@ -877,10 +874,18 @@ fn e2e_unknown_column_reads_null_and_promotes() {
             Some("6"),
         ],
         [None, None, None, Some("s4"), Some("s5"), Some("s6")],
+        [
+            Some("n1"),
+            Some("n2"),
+            Some("n3"),
+            Some("n4"),
+            Some("n5"),
+            Some("n6"),
+        ],
     ];
     assert_text_columns(
         &mut conn,
-        &format!("SELECT id, u_str FROM {table} ORDER BY id"),
+        &format!("SELECT id, u_str, name FROM {table} ORDER BY id"),
         &post_values,
     );
 
@@ -891,15 +896,17 @@ fn e2e_unknown_column_reads_null_and_promotes() {
             "DECIMAL(20,0)",
             "DECIMAL(10,0)",
             "VARCHAR(2000000)",
+            "VARCHAR(2000000)",
             "VARCHAR(2000000)"
         ])
     );
     assert_text_columns(
         &mut conn,
-        &format!("SELECT u_int, u_str FROM {table} ORDER BY id"),
+        &format!("SELECT u_int, u_str, u_stored FROM {table} ORDER BY id"),
         &[
             [None, None, None, Some("40"), Some("50"), Some("60")],
             [None, None, None, Some("s4"), Some("s5"), Some("s6")],
+            [None; 6],
         ],
     );
 }

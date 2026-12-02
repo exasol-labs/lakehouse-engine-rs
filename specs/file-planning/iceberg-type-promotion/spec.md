@@ -80,6 +80,13 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * *AND* every row SHALL read NULL for the column, and the table's other columns SHALL read their stored values
 * *AND* a filter `IS NULL` on the column SHALL keep every row, and `IS NOT NULL` SHALL keep none
 
+### Scenario: A stored field is ignored while its column's current type is unknown
+
+* *GIVEN* an Iceberg table whose top-level column has type `unknown` in the current schema, and a data file that stores a field with that column's field ID
+* *WHEN* a query reads the column
+* *THEN* every row SHALL read NULL for the column, because Iceberg "Parquet" requires a reader to ignore a stored field while the current type is `unknown`
+* *AND* the decision SHALL follow the table's current schema, not the type the virtual schema declared
+
 ### Scenario: A promoted unknown column reads NULL from files written before the promotion
 
 * *GIVEN* a format-version 3 Iceberg table whose top-level `unknown` column was promoted to `int` or to `string`, with data files written before and after the promotion
