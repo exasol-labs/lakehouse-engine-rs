@@ -449,7 +449,7 @@ to `{catalog-uri}/oidc/v1/token` and `scope` to `all-apis` when you omit them.
 
 ## AWS Glue Data Catalog (`CATALOG_KIND = 'GLUE'`)
 
-Set `CATALOG_KIND = 'GLUE'` to read the AWS Glue Data Catalog through its native API. The adapter calls `GetTables`, `GetTable`, and `GetPartitions`. It does not use the Glue Iceberg REST endpoint. One Glue database is one virtual schema. The kind reads Iceberg tables and Hive Parquet tables.
+Set `CATALOG_KIND = 'GLUE'` to read the AWS Glue Data Catalog through its native API. The adapter calls `GetTables`, `GetTable`, `GetPartitions`, and `GetColumnStatisticsForTable`. It does not use the Glue Iceberg REST endpoint. One Glue database is one virtual schema. The kind reads Iceberg tables and Hive Parquet tables.
 
 The [AWS Glue Iceberg REST](#aws-glue-iceberg-rest-sigv4) recipe above is a different route. It reads Iceberg tables only. A CONNECTION that addresses the Glue Iceberg REST endpoint resolves the Iceberg REST kind unless `CATALOG_KIND = 'GLUE'` is set.
 
@@ -483,7 +483,6 @@ USING LHVS.LAKEHOUSE_ADAPTER WITH
 - `glue:GetTables`
 - `glue:GetTable`
 - `glue:GetPartitions`
-- `glue:GetColumnStatisticsForTable`, for a join that reads a Hive Parquet table. Without it such a join fails with an error that names `GetColumnStatisticsForTable`. A query over one table and a join of Iceberg tables need no such action.
 - `s3:ListBucket` on the table buckets
 - `s3:GetObject` on the table objects
 

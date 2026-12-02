@@ -949,7 +949,7 @@ async fn column_statistics_map_each_type_and_error_to_a_count() {
     let (session, requests) = fake_glue(|label, _| match label {
         "GetColumnStatisticsForTable" => service_error(
             "AccessDeniedException",
-            "not authorized to perform: glue:GetColumnStatisticsForTable",
+            "not authorized to perform: glue:GetTable",
         ),
         other => unexpected(other),
     })

@@ -1,6 +1,6 @@
 //! Reads the adapter's debug log: a listener the Exasol container reaches through
 //! `SCRIPT_OUTPUT_ADDRESS`, and an adapter schema whose script sets `%udf_debug_level debug`.
-//! Read during `EXPLAIN VIRTUAL` only: the redirect destabilizes joins that run scans.
+//! Accepts one connection per UDF instance, because every script VM opens its own.
 
 use std::io::Read;
 use std::net::TcpListener;

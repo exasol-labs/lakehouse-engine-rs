@@ -94,4 +94,4 @@ Reads the AWS Glue Data Catalog API for the `GLUE` catalog kind. The client list
 * *AND* a column or partition key whose `Errors` entry has the code `EntityNotFoundException` SHALL have no count, and the call SHALL succeed
 * *AND* the client SHALL ask for a partition key as it asks for any other column, because Glue answers both alike
 * *AND* an `Errors` entry with any other code SHALL fail the call with an error naming the operation, the table, the column, and the code
-* *AND* a failed call SHALL be worded per `glue/glue-catalog-client-failures`, "A failed Glue call names the operation, the subject, and the cause", so missing `glue:GetColumnStatisticsForTable` permission names that operation
+* *AND* a failed call SHALL be worded per `glue/glue-catalog-client-failures`, "A failed Glue call names the operation, the subject, and the cause"

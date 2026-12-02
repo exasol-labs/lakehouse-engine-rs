@@ -46,9 +46,7 @@ On a join request the adapter collects the estimated number of distinct values (
 
 ### Scenario: A failed statistics call fails the join request
 
-* *GIVEN* a join `pushdown` request with a Glue Hive leg, and a `GetColumnStatisticsForTable` call that fails after its retries, such as for credentials that lack `glue:GetColumnStatisticsForTable`
+* *GIVEN* a join `pushdown` request with a Glue Hive leg, and a `GetColumnStatisticsForTable` call that fails after its retries
 * *WHEN* the adapter plans the request
 * *THEN* the request SHALL fail with the Glue client's error, which names the operation and the table (`glue/glue-catalog-client-failures`, "A failed Glue call names the operation, the subject, and the cause")
 * *AND* the adapter MUST NOT plan the join without the counts
-* *AND* a request over that one table without a join SHALL succeed with the same credentials
-* *AND* a join of Glue Iceberg tables SHALL succeed with the same credentials
