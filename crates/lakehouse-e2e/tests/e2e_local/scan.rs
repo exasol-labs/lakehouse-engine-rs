@@ -3511,6 +3511,7 @@ fn e2e_float_div_by_zero_projected_fails_with_division_by_zero() {
     );
 }
 
+/// Scenario: Zero divided by zero fails the query instead of reaching the NaN-at-emit gap
 #[test]
 fn e2e_zero_div_zero_projected_fails_with_division_by_zero() {
     lakehouse_vs();

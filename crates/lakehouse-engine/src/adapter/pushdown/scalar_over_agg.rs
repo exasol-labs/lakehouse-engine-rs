@@ -155,14 +155,17 @@ pub(super) fn arg_column_or_expr(
     scan.expression(arg).map(|arg| (None, Some(arg.sql)))
 }
 
-/// [`arg_column_or_expr`] for an aggregate the scan computes. A string column is an expression
-/// there, because the aggregate reads its empty strings as NULL.
+/// [`arg_column_or_expr`] for an aggregate the scan computes. A string or DOUBLE column is an
+/// expression there, because the aggregate reads its empty strings or NaNs as NULL.
 fn aggregate_argument(
     args: &[Expr],
     scan: ScanTranslator<'_>,
 ) -> Option<(Option<String>, Option<String>)> {
     let arg = args.first()?;
-    if scan.exact_type(arg).is_some_and(|ty| ty.is_character()) {
+    if scan
+        .exact_type(arg)
+        .is_some_and(|ty| ty.is_character() || ty == ExasolType::DoublePrecision)
+    {
         return scan.operand(arg).map(|arg| (None, Some(arg.sql)));
     }
     arg_column_or_expr(args, scan)
@@ -201,7 +204,7 @@ pub(super) fn parse_agg_item(item: &Expr, scan: ScanTranslator<'_>) -> Option<Ag
         A::Count | A::Sum | A::Min | A::Max | A::Avg => aggregate_argument(args, scan)?,
         A::Stddev | A::StddevSamp | A::StddevPop | A::Variance | A::VarSamp | A::VarPop => {
             args.first()?.as_column()?;
-            arg_column_or_expr(args, scan)?
+            aggregate_argument(args, scan)?
         }
     };
     Some(AggregatePlan {

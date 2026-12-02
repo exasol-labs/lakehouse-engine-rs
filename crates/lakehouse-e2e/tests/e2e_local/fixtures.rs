@@ -8,11 +8,12 @@ use crate::common::e2e_harness::{
 use crate::common::exasol_ws::ExaConn;
 use crate::common::raw_parquet::write_parquet_fixture;
 use crate::common::seed::{
-    E2E_CHAR_PAD_TABLE, E2E_DIM_TABLE, E2E_FACT_TABLE, E2E_JSON_TABLE, E2E_LINEITEM_TABLE,
-    E2E_NAMESPACE, E2E_SUPPLIER_TABLE, E2E_TABLE, E2E_TABLE_2, E2E_TYPED_TABLE, EMPTY_STRING_FILES,
-    EMPTY_STRING_NAMESPACE, build_seed_catalog, seed_all_types, seed_complex_types_probe,
-    seed_distinct_probe, seed_empty_strings, seed_events, seed_high_card_probe,
-    seed_ident_part_bytes, seed_json_docs, seed_typed_distinct_probe,
+    DOUBLE_NAN_FILES, DOUBLE_NAN_NAMESPACE, E2E_CHAR_PAD_TABLE, E2E_DIM_TABLE, E2E_FACT_TABLE,
+    E2E_JSON_TABLE, E2E_LINEITEM_TABLE, E2E_NAMESPACE, E2E_SUPPLIER_TABLE, E2E_TABLE, E2E_TABLE_2,
+    E2E_TYPED_TABLE, EMPTY_STRING_FILES, EMPTY_STRING_NAMESPACE, build_seed_catalog,
+    seed_all_types, seed_complex_types_probe, seed_distinct_probe, seed_double_nans,
+    seed_empty_strings, seed_events, seed_high_card_probe, seed_ident_part_bytes, seed_json_docs,
+    seed_typed_distinct_probe,
 };
 use crate::common::stack::{
     ASSUME_ROLE_ARN, ASSUME_ROLE_BASE_ACCESS_KEY, ASSUME_ROLE_BASE_SECRET_KEY,
@@ -96,6 +97,29 @@ pub fn lakehouse_vs() {
 pub const EMPTY_STRING_VS: &str = "EMPTY_STRING_VS";
 /// [`EMPTY_STRING_VS`] under `BINARY_AS_STRING`.
 pub const EMPTY_STRING_TEXT_VS: &str = "EMPTY_STRING_TEXT_VS";
+
+pub const DOUBLE_NAN_VS: &str = "DOUBLE_NAN_VS";
+
+/// The stored-NaN table in its own namespace, one data file per entry of [`DOUBLE_NAN_FILES`].
+pub fn double_nan_vs() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        stack();
+        let seeded = runtime()
+            .block_on(seed_double_nans(&iceberg_catalog_url(), WAREHOUSE))
+            .unwrap_or_else(|e| panic!("seed readings: {e:?}"));
+        assert_eq!(
+            seeded.data_file_paths.len(),
+            DOUBLE_NAN_FILES.len(),
+            "readings must hold one data file per seeded batch: {:?}",
+            seeded.data_file_paths
+        );
+        create_virtual_schema(
+            &mut exa_conn(),
+            &VsProps::new(DOUBLE_NAN_VS, DOUBLE_NAN_NAMESPACE),
+        );
+    });
+}
 
 /// The empty-string table in its own namespace, one data file per entry of
 /// [`EMPTY_STRING_FILES`]: a null test passes on a one-file table whatever the file pruning does.

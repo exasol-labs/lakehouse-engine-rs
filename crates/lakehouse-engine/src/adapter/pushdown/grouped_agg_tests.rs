@@ -647,7 +647,7 @@ fn detect_group_by_aggregates_preserves_select_list_order() {
     let (req, scan) = grouped_request(&AGGREGATED, vec![mod_item("ID", 4)])
         .item(
             agg_item("SUM", Some("SCORE"), false),
-            ExasolType::WIDEST_VARCHAR,
+            ExasolType::DoublePrecision,
         )
         .item(mod_item("ID", 4), ExasolType::WIDEST_VARCHAR)
         .build_scanned();
@@ -683,7 +683,7 @@ fn detect_group_by_aggregates_interleaved_multi_key_preserves_order() {
     .column(col("REGION"))
     .item(
         agg_item("SUM", Some("SCORE"), false),
-        ExasolType::WIDEST_VARCHAR,
+        ExasolType::DoublePrecision,
     )
     .column(col("YEAR"))
     .declare(&AGGREGATED)
@@ -750,7 +750,7 @@ fn detect_group_by_aggregates_aggregate_first_with_having_preserves_order() {
         )
         .item(
             agg_item("SUM", Some("SCORE"), false),
-            ExasolType::WIDEST_VARCHAR,
+            ExasolType::DoublePrecision,
         )
         .item(mod_item("ID", 4), ExasolType::WIDEST_VARCHAR)
         .build_scanned();
@@ -1577,7 +1577,7 @@ fn render_having_over_merge_rewrites_aggregate_to_partial() {
         agg_item("SUM", Some("SCORE"), false),
         num_lit(250),
     );
-    let plans = vec![column_plan(AggKind::Sum, "SCORE")];
+    let plans = vec![double_plan(AggKind::Sum, "SCORE")];
     let rendered =
         having_over_plans(&having, &plans).expect("HAVING over a known aggregate must render");
     assert_eq!(

@@ -1174,6 +1174,83 @@ fn make_empty_string_batch(rows: &[EmptyStringRow]) -> RecordBatch {
     .expect("empty_strings RecordBatch construction is infallible")
 }
 
+pub const DOUBLE_NAN_NAMESPACE: &str = "e2e_double_nan";
+pub const DOUBLE_NAN_TABLE: &str = "readings";
+
+/// `(id, val, k)`, both doubles.
+type DoubleNanRow = (i64, Option<f64>, Option<f64>);
+
+/// `(id, val, k)` per data file of [`DOUBLE_NAN_TABLE`]. The first file holds NaNs and no NULL,
+/// so a null count alone would prune it from `val IS NULL`. Row 1 holds NaN in both columns.
+pub const DOUBLE_NAN_FILES: [&[DoubleNanRow]; 3] = [
+    &[
+        (1, Some(f64::NAN), Some(f64::NAN)),
+        (2, Some(f64::NAN), Some(2.0)),
+    ],
+    &[
+        (3, Some(0.0), Some(1.0)),
+        (4, Some(150.5), Some(2.0)),
+        (5, None, Some(1.0)),
+        (6, Some(250.0), Some(250.0)),
+    ],
+    &[
+        (7, Some(-5.0), Some(1.0)),
+        (8, Some(1.0), None),
+        (9, Some(f64::NAN), Some(1.0)),
+        (10, Some(120.0), Some(2.0)),
+    ],
+];
+
+fn make_double_nan_batch(rows: &[DoubleNanRow]) -> RecordBatch {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Float64, true),
+        Field::new("k", DataType::Float64, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(Float64Array::from_iter(rows.iter().map(|row| row.1))),
+            Arc::new(Float64Array::from_iter(rows.iter().map(|row| row.2))),
+        ],
+    )
+    .expect("readings RecordBatch construction is infallible")
+}
+
+/// Doubles that are NaN, NULL, or neither, one data file per entry of [`DOUBLE_NAN_FILES`] (#393).
+pub async fn seed_double_nans(catalog_url: &str, warehouse: &str) -> Result<SeedHandle> {
+    let catalog =
+        build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-double-nans").await?;
+    let schema = IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "val", Type::Primitive(PrimitiveType::Double)).into(),
+            NestedField::optional(3, "k", Type::Primitive(PrimitiveType::Double)).into(),
+        ])
+        .build()
+        .context("build readings Iceberg schema")?;
+    let files = DOUBLE_NAN_FILES.iter().map(|rows| {
+        (
+            DOUBLE_NAN_TABLE.to_string(),
+            Struct::empty(),
+            vec![make_double_nan_batch(rows)],
+        )
+    });
+    seed_table(
+        &catalog,
+        DOUBLE_NAN_NAMESPACE,
+        DOUBLE_NAN_TABLE,
+        schema,
+        unpartitioned(),
+        HashMap::new(),
+        files,
+    )
+    .await
+    .context("seed readings table")
+}
+
 /// Strings and variable-length binary values that are empty, NULL, or neither, one data file per
 /// entry of [`EMPTY_STRING_FILES`] (#203).
 pub async fn seed_empty_strings(catalog_url: &str, warehouse: &str) -> Result<SeedHandle> {

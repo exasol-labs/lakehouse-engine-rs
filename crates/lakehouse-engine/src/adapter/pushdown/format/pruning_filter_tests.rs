@@ -57,7 +57,8 @@ impl StatisticsTarget for Rendered {
 }
 
 /// `node` lowered over an `int` column `id`, a `long` column `amount`, a string column `name`, a
-/// variable-length binary column `blob`, and a fixed-length binary column `hash`.
+/// variable-length binary column `blob`, a fixed-length binary column `hash`, a `double` column
+/// `rate`, and a `float` column `ratio`.
 fn translate(node: &Json) -> Option<String> {
     let resolve = |column: &str| {
         let data_type = match column.to_uppercase().as_str() {
@@ -66,6 +67,8 @@ fn translate(node: &Json) -> Option<String> {
             "NAME" => DataType::Utf8,
             "BLOB" => DataType::Binary,
             "HASH" => DataType::FixedSizeBinary(4),
+            "RATE" => DataType::Float64,
+            "RATIO" => DataType::Float32,
             _ => return None,
         };
         Some((column.to_lowercase(), Some(data_type)))
@@ -205,5 +208,20 @@ fn a_null_test_over_a_column_that_can_hold_an_empty_value_also_tests_for_it() {
     ];
     for (node, expected) in cases {
         assert_eq!(translate(&node).as_deref(), Some(expected), "{node}");
+    }
+}
+
+/// Exasol reads a stored NaN as NULL, and a file's null count leaves it out.
+#[test]
+fn a_null_test_over_a_floating_point_column_never_prunes_a_file_of_nans() {
+    let cases = [
+        (is_null(col("RATE")), None),
+        (is_null(col("RATIO")), None),
+        (not(is_not_null(col("RATE"))), None),
+        (is_not_null(col("RATE")), Some("(rate IS NOT NULL)")),
+        (not(is_null(col("RATE"))), None),
+    ];
+    for (node, expected) in cases {
+        assert_eq!(translate(&node).as_deref(), expected, "{node}");
     }
 }

@@ -35,6 +35,22 @@ The difference also reaches results built on the converted text:
 `negative numbers not allowed in function REPEAT`. A count between -0.5 and 0 rounds to 0 and
 returns NULL in both.
 
+## Guards under OR
+
+A condition guards a call that fails on some rows, such as a division or `LN`, only when it sits
+at the top level of the `WHERE` clause, joined by `AND`. Under `OR`, the scan evaluates the call for
+every row, so a query that native Exasol answers can fail with `division by zero` or
+`numeric value out of range`.
+
+| Filter, over values that include 0 and -5 | Virtual schema | Native Exasol |
+|---|---|---|
+| `WHERE val <> 0 AND 1 / val > 0.5` | rows | rows |
+| `WHERE val = 0 OR 1 / val > 0.5` | error | rows |
+| `WHERE val <= 100 OR LN(val - 100) > 1` | error | rows |
+
+**Workaround:** guard the call with `CASE`, which the scan evaluates only for the rows it selects:
+`WHERE val <= 100 OR CASE WHEN val > 100 THEN LN(val - 100) END > 1`.
+
 ## Dates outside Exasol's DATE range
 
 Iceberg, Delta, and Parquet can store dates outside Exasol's DATE range (0001-01-01 to

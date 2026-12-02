@@ -9,7 +9,7 @@ The scan UDF renders pushed select-list expressions in its DataFusion SELECT lis
 * A rendered expression may call a function the scan session registers instead of a DataFusion built-in. `crates/vs-expression` emits `vs_checked_float_div` for every DataFusion-dialect `FLOAT_DIV` node.
 * `build_session_context` is the one place production builds a scan session. Every scan runs in that session, whatever its source and shape, so a function registered there reaches every pushed expression: projection item, `WHERE` filter, `ORDER BY` key, `GROUP BY` key, broadcast-join fact-leg filter, and aggregate argument.
 * Exasol has no non-finite `DOUBLE`, so a non-finite value computed inside the scan is never a correct answer.
-* The checked division is a different check from the `is_nan()` guard in `arrow_value_at`. That guard sees a value read from a column and cannot tell a computed non-finite from a stored one.
+* A NaN that reaches the emit boundary was stored in the source table, so it reads as NULL there (`pushdown-types/pushdown-planning-scan-double-nan`).
 
 ## Scenarios
 
@@ -57,7 +57,7 @@ The scan UDF renders pushed select-list expressions in its DataFusion SELECT lis
 * *AND* a row whose divisor is NON-ZERO and whose result is not finite SHALL also raise, with a message naming a numeric value out of range rather than a division by zero, so the two causes stay distinguishable in a support case: an overflow to `±Inf` from a finite numerator over a tiny divisor, or a non-finite operand read from the source table and divided by a non-zero value
 * *AND* a row whose divisor IS zero SHALL name a division by zero whatever its numerator is, including a non-finite value read from the source table, because the classification tests the result's finiteness first and reads the divisor second. That ordering is the deliberate one: it is also what makes a `-0.0` divisor a division by zero
 * *AND* the function MUST NOT return NULL for any of these cases, MUST NOT return a non-finite value, and MUST NOT silently substitute a finite one
-* *AND* a legitimately stored `±Inf` or `NaN` operand raising here SHALL be recorded as a deliberate trade-off, not a defect: Exasol admits no non-finite `DOUBLE`, the same value already fails at the emit boundary in projection position, and reading the column without a division is untouched by this function
+* *AND* a legitimately stored `±Inf` operand raising here SHALL be recorded as a deliberate trade-off, not a defect: Exasol admits no non-finite `DOUBLE`, the same value already fails at the emit boundary in projection position, and reading the column without a division is untouched by this function. A stored `NaN` operand reads as NULL before the division (`pushdown-types/pushdown-planning-scan-double-nan`)
 * *AND* the error SHALL reach the user WITHOUT the storage-read framing `classify_scan_error` applies to a scan failure, because `scan failed: assigned data could not be read` misnames a user arithmetic error
 * *AND* the classifier SHALL recognise the error BY TYPE and MUST NOT recognise it by matching text in a message string
 * *AND* the error SHALL be carried on the DataFusion error chain, where `classify_scan_error` recognises it by walking `Error::source` and downcasting through every wrapping layer (`External`, `Context`, `ArrowError::ExternalError`, `Arc`)

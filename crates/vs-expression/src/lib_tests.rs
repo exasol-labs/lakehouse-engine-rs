@@ -899,6 +899,16 @@ fn tstz_literal_keeps_its_fractional_digits_in_exasol_dialect() {
     }
 }
 
+/// The DataFusion `call` of the Exasol function `name`, checked when DataFusion can return a
+/// non-finite value for it.
+fn scan_math(name: &str, call: String) -> String {
+    let checked = ["LN", "ASIN", "ACOS", "COT", "LOG", "POWER"];
+    match checked.contains(&name) {
+        true => format!("{CHECKED_FINITE_FN}({call}, '{name}')"),
+        false => call,
+    }
+}
+
 #[test]
 fn renders_math_scalar_functions() {
     let cases_1arg = [
@@ -925,11 +935,18 @@ fn renders_math_scalar_functions() {
     for (exasol, df) in cases_1arg {
         let expr = scalar_fn(exasol, [col("x")]);
         let sql = render_expression(&expr).unwrap();
-        assert_eq!(sql, format!(r#"{df}("X")"#), "failed for {exasol}");
+        assert_eq!(
+            sql,
+            scan_math(exasol, format!(r#"{df}("X")"#)),
+            "failed for {exasol}"
+        );
     }
 
     let expr = scalar_fn("POWER", [col("x"), num_lit(2)]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"power("X", 2)"#);
+    assert_eq!(
+        render_expression(&expr).unwrap(),
+        scan_math("POWER", r#"power("X", 2)"#.into())
+    );
 
     let expr = scalar_fn("ATAN2", [col("y"), col("x")]);
     assert_eq!(render_expression(&expr).unwrap(), r#"atan2("Y", "X")"#);
@@ -1663,7 +1680,7 @@ fn renders_math_family_verbatim_in_exasol_dialect() {
         );
         assert_eq!(
             render_expression(&expr).unwrap(),
-            format!(r#"{df_name}("X")"#),
+            scan_math(exasol_name, format!(r#"{df_name}("X")"#)),
             "the DataFusion dialect must stay unchanged for {exasol_name}"
         );
     }
@@ -1684,7 +1701,7 @@ fn renders_math_family_verbatim_in_exasol_dialect() {
         );
         assert_eq!(
             render_expression(&expr).unwrap(),
-            format!(r#"{df_name}("V", 2)"#),
+            scan_math(exasol_name, format!(r#"{df_name}("V", 2)"#)),
             "the DataFusion dialect must stay unchanged for {exasol_name}"
         );
     }
