@@ -12,6 +12,7 @@ use crate::common::seed::{
     order_totalprice_unscaled, seed_clustered_join,
 };
 use crate::common::stack::iceberg_catalog_url;
+use crate::common::timestamp_precision::live_engine_version;
 use crate::fixtures::{
     JOIN_ORACLE, assert_two_scan_join_wrapper, copy_join_tables_natively, events,
     events_labels_join, stack, vs_table,
@@ -2688,4 +2689,35 @@ fn e2e_broadcast_join_with_a_declined_select_item_keeps_the_broadcast() {
             );
         }
     }
+}
+
+/// Scenario: A non-nullable declared column is reported NOT NULL to Exasol
+#[test]
+fn required_string_column_with_empty_values_is_declared_nullable() {
+    setup_e2e();
+    let mut conn = exa_conn();
+    let table = vs_table(VS_NAME, E2E_BLANK_LABEL_TABLE);
+    // Exasol 8 leaves COLUMN_IS_NULLABLE NULL for every virtual column, whatever the adapter declares.
+    let (key, label) = if live_engine_version(&mut conn).starts_with("8.") {
+        ("null", "null")
+    } else {
+        ("FALSE", "TRUE")
+    };
+
+    assert_eq!(
+        column_nullability(&mut conn, VS_NAME, E2E_BLANK_LABEL_TABLE),
+        [
+            ("B_CUSTKEY".to_string(), key.to_string()),
+            ("B_LABEL".to_string(), label.to_string()),
+        ]
+    );
+    assert_eq!(
+        int_column(
+            &conn.query_columns(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE B_LABEL IS NULL"
+            ))[0]
+        ),
+        [2],
+        "the required source column's empty strings read as NULL in Exasol"
+    );
 }

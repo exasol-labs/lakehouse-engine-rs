@@ -9,6 +9,7 @@ use crate::common::stack::{
     CatalogConnectionPassword, build_create_connection_sql, iceberg_catalog_url,
     iceberg_catalog_url_internal, local_stack_connection_password, proxy_url_internal,
 };
+use crate::common::timestamp_precision::live_engine_version;
 use crate::fixtures::{
     append_file, drop_table_if_exists, ensure_id_val_table, id_val_schema, load, seed_catalog,
     stack, vs_table,
@@ -1122,9 +1123,15 @@ fn non_nullable_columns_are_declared_not_null() {
     stack();
     let vs_name = "REFRESH_NOT_NULL_VS";
     let mut conn = not_null_tables(vs_name);
+    // Exasol 8 leaves COLUMN_IS_NULLABLE NULL for every virtual column, whatever the adapter declares.
+    let (id, score) = if live_engine_version(&mut conn).starts_with("8.") {
+        ("null", "null")
+    } else {
+        ("FALSE", "TRUE")
+    };
     let expected = [
-        ("ID".to_string(), "FALSE".to_string()),
-        ("SCORE".to_string(), "TRUE".to_string()),
+        ("ID".to_string(), id.to_string()),
+        ("SCORE".to_string(), score.to_string()),
     ];
     for statement in [
         None,

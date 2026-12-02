@@ -207,7 +207,21 @@ fn build_listing_virtual_tables_reports_not_null_only_for_non_nullable_unrefused
                 iceberg_column(&NestedField::required(1, "req", long()).into()),
                 iceberg_column(&NestedField::optional(2, "opt", long()).into()),
                 iceberg_column(
-                    &NestedField::required(3, "refused", Type::Primitive(PrimitiveType::Unknown))
+                    &NestedField::required(
+                        3,
+                        "refused",
+                        Type::Primitive(PrimitiveType::Geometry(
+                            iceberg::spec::GeometryType::new(None).unwrap(),
+                        )),
+                    )
+                    .into(),
+                ),
+                iceberg_column(
+                    &NestedField::required(4, "text", Type::Primitive(PrimitiveType::String))
+                        .into(),
+                ),
+                iceberg_column(
+                    &NestedField::required(5, "ratio", Type::Primitive(PrimitiveType::Double))
                         .into(),
                 ),
             ],
@@ -234,7 +248,7 @@ fn build_listing_virtual_tables_reports_not_null_only_for_non_nullable_unrefused
     assert_eq!(
         reported,
         vec![
-            vec![Some(Json::Bool(false)), None, None],
+            vec![Some(Json::Bool(false)), None, None, None, None],
             vec![Some(Json::Bool(false)), None],
             vec![None],
             vec![None],

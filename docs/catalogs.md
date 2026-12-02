@@ -174,7 +174,8 @@ those notes against the table's current snapshot.
   `REFRESH`. The error names the column and `ALTER VIRTUAL SCHEMA ... REFRESH`. A required
   declaration would otherwise let the scan drop rows whose value is NULL.
 - A required column is declared `NOT NULL` in Exasol, so `SYS.EXA_ALL_COLUMNS` shows
-  `COLUMN_IS_NULLABLE = FALSE`. A refused column stays nullable. A source change to optional takes
+  `COLUMN_IS_NULLABLE = FALSE` (NULL on Exasol 8.x). A refused column, and a `VARCHAR` or `DOUBLE`
+  one, stays nullable, because Exasol reads an empty string and `NaN` as `NULL`. A source change to optional takes
   effect at `REFRESH`.
 - A column added at the source stays undeclared until `REFRESH`.
 - A filter prunes files through each column's declared field id, bound against the schema of the
@@ -389,8 +390,8 @@ Databricks keeps its entries so. An OSS Unity Catalog registrant must send them.
   column declared non-nullable that the log allows NULL in fails the query too. Correct the catalog
   entry, then run `ALTER VIRTUAL SCHEMA ... REFRESH`.
 - A column whose `type_json` sets `nullable` to `false` is declared `NOT NULL` in Exasol, so
-  `SYS.EXA_ALL_COLUMNS` shows `COLUMN_IS_NULLABLE = FALSE`. A refused column and every Parquet column
-  stay nullable.
+  `SYS.EXA_ALL_COLUMNS` shows `COLUMN_IS_NULLABLE = FALSE` (NULL on Exasol 8.x). A refused column,
+  a `VARCHAR` or `DOUBLE` column, and every Parquet column stay nullable.
 - A table with a reader feature the engine does not support is still listed. Every query on it
   fails, naming the feature.
 - A catalog column change takes effect at the next `REFRESH`. Until then, under `name` or `id`

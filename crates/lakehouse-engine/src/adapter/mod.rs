@@ -46,7 +46,7 @@ use crate::adapter::tables::{
 use crate::adapter::tuning::{Tuning, metadata_read_concurrency, resolve_nr_of_cores};
 use crate::scan::sealed::SealedStorageKey;
 use crate::scan::spec::StorageBackend;
-use crate::types::exasol_type::exasol_type_to_json;
+use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 use crate::types::mapping::{EngineTimestampSupport, column_source_type_to_exasol};
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
@@ -469,16 +469,17 @@ fn build_listing_virtual_tables(
             .zip(declare_columns(table))
             .map(|(col, note)| {
                 let column_name = col.name.to_uppercase();
+                let exasol_type = column_source_type_to_exasol(&col.source_type, engine_timestamps);
+                // Exasol stores '' as NULL and `emit_batch` emits NaN as NULL (#246).
+                let emits_null_from_values =
+                    exasol_type.is_character() || exasol_type == ExasolType::DoublePrecision;
                 let mut column = json!({
                     "name": column_name,
-                    "dataType": exasol_type_to_json(&column_source_type_to_exasol(
-                        &col.source_type,
-                        engine_timestamps,
-                    )),
+                    "dataType": exasol_type_to_json(&exasol_type),
                 });
                 if let Some(note) = note {
                     // Omitted rather than `true`, so a nullable column keeps Exasol's default.
-                    if declares_not_null(&note) {
+                    if declares_not_null(&note) && !emits_null_from_values {
                         column["isNullable"] = Json::Bool(false);
                     }
                     column["adapterNotes"] =
