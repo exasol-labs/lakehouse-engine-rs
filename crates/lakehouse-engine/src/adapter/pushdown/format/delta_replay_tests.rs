@@ -1327,3 +1327,58 @@ fn catalog_log_tail_refuses_a_file_name_that_is_not_a_staged_commit_of_its_versi
         );
     }
 }
+
+/// A catalog-managed log as OSS Unity Catalog 0.7.0 asks a client to write version 0.
+const SYNTHETIC_CATALOG_MANAGED_COMMIT: &str = concat!(
+    r#"{"commitInfo":{"inCommitTimestamp":1}}"#,
+    "\n",
+    r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["catalogManaged"],"writerFeatures":["catalogManaged","inCommitTimestamp"]}}"#,
+    "\n",
+    r#"{"metaData":{"id":"synthetic-catalog-managed","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"value\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{"delta.enableInCommitTimestamps":"true"},"createdTime":1}}"#,
+    "\n",
+);
+
+#[tokio::test]
+async fn a_disagreement_on_catalog_management_is_told_apart_from_other_failures() {
+    let store = Arc::new(InMemory::new());
+    store
+        .put(
+            &StorePath::from(format!(
+                "synthetic_table/_delta_log/{SYNTHETIC_COMMIT_ZERO}"
+            )),
+            PutPayload::from(SYNTHETIC_CATALOG_MANAGED_COMMIT),
+        )
+        .await
+        .expect("synthetic commit is stored");
+    let ratified = || CatalogCommits {
+        latest_version: 0,
+        commits: Vec::new(),
+    };
+
+    let unratified = DeltaSnapshot::open(store.clone(), SYNTHETIC_ROOT, None);
+    let ratified_plain = DeltaSnapshot::open(
+        synthetic_table(&[SYNTHETIC_ADD]).await,
+        SYNTHETIC_ROOT,
+        Some(ratified()),
+    );
+
+    match unratified {
+        Err(OpenError::CatalogMismatch(error)) => assert_eq!(
+            error.to_string(),
+            format!(
+                "the Delta log of table root '{SYNTHETIC_ROOT}' declares the table \
+                 catalog-managed, but Unity Catalog reports no ratified version for it"
+            )
+        ),
+        other => panic!(
+            "a catalog-managed log opened without commits: {:?}",
+            other.err()
+        ),
+    }
+    assert!(
+        matches!(ratified_plain, Err(OpenError::CatalogMismatch(_))),
+        "a plain log opened with a ratified version: {:?}",
+        ratified_plain.as_ref().err()
+    );
+    assert!(DeltaSnapshot::open(store, SYNTHETIC_ROOT, Some(ratified())).is_ok());
+}

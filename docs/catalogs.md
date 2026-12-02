@@ -387,14 +387,8 @@ Databricks keeps its entries so. An OSS Unity Catalog registrant must send them.
   entry, then run `ALTER VIRTUAL SCHEMA ... REFRESH`.
 - A table with a reader feature the engine does not support is still listed. Every query on it
   fails, naming the feature.
-- A catalog-managed table (reader feature `catalogManaged` or `catalogOwned-preview`) reads at the
-  latest version Unity Catalog ratified, including commits not yet published to `_delta_log/`. Its
-  entry's `properties` must name the feature as `delta.feature.catalogManaged` or
-  `delta.feature.catalogOwned-preview`. OSS Unity Catalog 0.7.0 adds that key itself when a client
-  creates the table through its Delta Tables API. Each query on such a table sends one more request,
-  to the Delta Tables API (`/api/2.1/unity-catalog/delta/v1/...`). A query fails when the entry
-  lacks that key for a catalog-managed table, or names it for a table whose log declares neither
-  feature. This is tested against OSS Unity Catalog 0.7.0 only, not against Databricks.
+- A catalog-managed table (Delta feature `catalogManaged`) reads at the latest version Unity
+  Catalog has committed.
 - A catalog column change takes effect at the next `REFRESH`. Until then, under `name` or `id`
   mode, a column renamed at the source keeps reading under its declared name, and a column dropped
   at the source reads the values older data files store.

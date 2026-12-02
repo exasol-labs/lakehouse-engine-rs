@@ -353,6 +353,11 @@ fn split_unity_namespace(namespace: &str) -> (&str, &str) {
 /// A column's Spark type is the `type` of the `StructField` JSON the reader reads. Creates the
 /// schema if absent and replaces any earlier registration, so no fixture meets a stale one.
 fn register_unity_table(table: &UnityTable) {
+    register_unity_table_with_properties(table, &table.configuration());
+}
+
+/// [`register_unity_table`] with the entry's `properties` given, which Unity Catalog keeps as is.
+fn register_unity_table_with_properties(table: &UnityTable, properties: &Json) {
     let UnityTable {
         namespace,
         name,
@@ -403,7 +408,7 @@ fn register_unity_table(table: &UnityTable) {
             "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
             "table_type": "EXTERNAL", "data_source_format": format,
             "storage_location": location, "columns": columns,
-            "properties": table.configuration()
+            "properties": properties
         }))
         .send()
         .unwrap_or_else(|e| panic!("POST {name}: {e}"));
@@ -1543,7 +1548,8 @@ const CATALOG_MANAGED_STORAGE_ROOT: &str = "s3://warehouse/unity_catalog_managed
 /// A catalog-managed table as a Delta client creates one through Unity Catalog's Delta Tables
 /// API: version 0 published in `_delta_log/`, version 1 ratified by the catalog but only staged
 /// under `_delta_log/_staged_commits/`, and a published version 2 the catalog never ratified.
-/// Each version adds one data file, holding the ids 1 and 2, 3, and 99 in turn.
+/// Each version adds one data file, holding the ids 1 and 2, 3, and 99 in turn. OSS Unity Catalog
+/// 0.7.0 refuses an 11th unpublished commit with HTTP 429, so the table is recreated per run.
 fn seed_catalog_managed_table() {
     let base = format!("{}/api/2.1/unity-catalog", unity_catalog_url());
     let client = reqwest::blocking::Client::new();
@@ -1711,6 +1717,118 @@ fn unity_catalog_managed_delta_table_reads_at_the_ratified_version() {
     assert_eq!(
         conn.query_scalar_i64(&format!("SELECT SUM(ID) FROM {table} WHERE ID > 1")),
         5
+    );
+
+    conn.execute(&format!("DROP VIRTUAL SCHEMA {CATALOG_MANAGED_VS} CASCADE"));
+}
+
+const FLAGGED_PLAIN_TABLE: &str = "flagged_plain";
+const UNFLAGGED_CATALOG_MANAGED_TABLE: &str = "unflagged_catalog_managed";
+
+/// Two external entries whose `catalogManaged` property contradicts their log: a plain table
+/// named catalog-managed, and a catalog-managed log named plain. Unity Catalog manages the
+/// commits of neither, so it reports no ratified version for either.
+fn seed_mislabelled_catalog_managed_entries() {
+    let columns = [("id", json!("long"), "LONG")];
+    let flagged = UnityTable {
+        namespace: CATALOG_MANAGED_NAMESPACE,
+        name: FLAGGED_PLAIN_TABLE,
+        format: "DELTA",
+        location: "s3://warehouse/unity_flagged_plain",
+        columns: &columns,
+        partitions: &[],
+        name_mapped: false,
+    };
+    let ids = |ids: Vec<i64>| {
+        encode_parquet(
+            &RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(ids)) as _)])
+                .expect("mislabelled entry batch"),
+        )
+    };
+    write_delta_table(
+        &flagged,
+        &[DeltaDataFile {
+            path: "part-0.parquet".into(),
+            partition_values: json!({}),
+            parquet: ids(vec![1, 2]),
+            stats: json!({"numRecords": 2}),
+        }],
+    );
+    register_unity_table_with_properties(
+        &flagged,
+        &json!({"delta.feature.catalogManaged": "supported"}),
+    );
+
+    let unflagged = UnityTable {
+        name: UNFLAGGED_CATALOG_MANAGED_TABLE,
+        location: "s3://warehouse/unity_unflagged_catalog_managed",
+        ..flagged
+    };
+    delete_fixture_prefix(unflagged.location);
+    let parquet = ids(vec![1, 2]);
+    put_fixture_object(
+        &format!("{}/part-0.parquet", unflagged.location),
+        parquet.clone(),
+    );
+    // delta_kernel refuses a catalog-managed log that does not enable In-Commit Timestamps.
+    let log = [
+        json!({"commitInfo": {"inCommitTimestamp": 1}}),
+        json!({"protocol": {
+            "minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["catalogManaged"],
+            "writerFeatures": ["catalogManaged", "inCommitTimestamp"]
+        }}),
+        json!({"metaData": {
+            "id": UNFLAGGED_CATALOG_MANAGED_TABLE, "format": {"provider": "parquet", "options": {}},
+            "schemaString": json!({"type": "struct", "fields": [spark_field("id", &json!("long"))]})
+                .to_string(),
+            "partitionColumns": [], "configuration": {"delta.enableInCommitTimestamps": "true"},
+            "createdTime": 1
+        }}),
+        json!({"add": {
+            "path": "part-0.parquet", "partitionValues": {}, "size": parquet.len(),
+            "modificationTime": 0, "dataChange": true
+        }}),
+    ];
+    let log: Vec<String> = log.iter().map(Json::to_string).collect();
+    put_fixture_object(
+        &delta_first_commit_uri(unflagged.location),
+        log.join("\n").into(),
+    );
+    register_unity_table_with_properties(&unflagged, &json!({}));
+}
+
+/// Scenario: A Delta table read follows its log when its Unity Catalog entry names it catalog-managed wrongly
+/// Scenario: A catalog-managed Delta table Unity Catalog reports no ratified version for is refused
+#[test]
+fn unity_delta_table_with_a_mislabelled_entry_follows_its_log() {
+    setup();
+    seed_catalog_managed_table();
+    seed_mislabelled_catalog_managed_entries();
+    let mut conn = exa_conn();
+    create_virtual_schema_with_password(
+        &mut conn,
+        &VsProps::new(CATALOG_MANAGED_VS, CATALOG_MANAGED_NAMESPACE)
+            .with_catalog_kind("UNITY_CATALOG")
+            .with_catalog_conn_name(CATALOG_MANAGED_CONN),
+        UNITY_CATALOG_URI_INTERNAL,
+        &local_stack_connection_password(),
+    );
+    let table = |name: &str| format!("{CATALOG_MANAGED_VS}.{}", name.to_uppercase());
+
+    assert_eq!(
+        sorted_ids(
+            &mut conn,
+            &format!("SELECT ID FROM {}", table(FLAGGED_PLAIN_TABLE))
+        ),
+        vec![1, 2]
+    );
+    assert_query_fails(
+        &mut conn,
+        &format!("SELECT ID FROM {}", table(UNFLAGGED_CATALOG_MANAGED_TABLE)),
+        &[
+            "declares the table catalog-managed",
+            "Unity Catalog reports no ratified version",
+        ],
     );
 
     conn.execute(&format!("DROP VIRTUAL SCHEMA {CATALOG_MANAGED_VS} CASCADE"));

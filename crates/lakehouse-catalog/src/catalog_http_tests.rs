@@ -1187,3 +1187,20 @@ async fn a_refused_connection_sent_nothing() {
 
     assert!(error.is_unsent(), "{}", error.render(identity));
 }
+
+/// Scenario: Every catalog request names the engine in its User-Agent
+#[tokio::test]
+async fn every_catalog_request_names_the_engine_in_its_user_agent() {
+    let (base_uri, requests) = spawn_server("application/json", |_| (200, "{}".into())).await;
+    let http = CatalogHttp::with_policy(SHORT_POLICY);
+
+    http.send(get(&http, &base_uri), RepeatSafety::Safe, None)
+        .await
+        .unwrap();
+
+    let request = requests.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        request.contains("\r\nuser-agent: lakehouse-engine\r\n"),
+        "{request}"
+    );
+}

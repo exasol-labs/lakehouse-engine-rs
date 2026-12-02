@@ -23,13 +23,21 @@ use super::vended::TemporaryTableCredentials;
 const UNITY_REST_BASE_PATH: &str = "/api/2.1/unity-catalog";
 
 /// A catalog-managed Delta table's ratified version and its commits not yet published to
-/// `_delta_log/`, which `loadTable` returns atomically, newest first.
-#[derive(Debug, Deserialize)]
+/// `_delta_log/`, which `loadTable` returns atomically.
+#[derive(Debug)]
 pub struct CatalogCommits {
-    #[serde(rename = "latest-table-version")]
     pub latest_version: u64,
-    #[serde(default)]
     pub commits: Vec<CatalogCommit>,
+}
+
+/// OSS Unity Catalog 0.7.0 and Databricks omit `latest-table-version` for a table whose commits
+/// they do not manage.
+#[derive(Deserialize)]
+struct LoadedTableCommits {
+    #[serde(rename = "latest-table-version")]
+    latest_version: Option<u64>,
+    #[serde(default)]
+    commits: Vec<CatalogCommit>,
 }
 
 /// `file_name` names a file under `_delta_log/_staged_commits/`.
@@ -80,10 +88,11 @@ impl UnityCatalogSession {
     }
 
     /// `GET delta/v1/catalogs/{c}/schemas/{s}/tables/{t}`, read only for a catalog-managed table.
+    /// `None` when Unity Catalog reports no ratified version.
     pub async fn catalog_commits(
         &self,
         ident: &CatalogTableIdent,
-    ) -> Result<CatalogCommits, UdfError> {
+    ) -> Result<Option<CatalogCommits>, UdfError> {
         let full_name = full_name(ident);
         let (catalog, schema) = unity_namespace(&ident.namespace)?;
         let url = self.url_with_segments(&[
@@ -97,13 +106,18 @@ impl UnityCatalogSession {
             &ident.name,
         ])?;
         let builder = self.http.get(url).header("accept", "application/json");
-        self.send_json::<CatalogCommits>(builder, "load catalog-managed table commits")
+        let loaded = self
+            .send_json::<LoadedTableCommits>(builder, "load catalog-managed table commits")
             .await
             .map_err(|e| {
                 UdfError::User(format!(
                     "failed to load the catalog commits of Unity Catalog table '{full_name}': {e}"
                 ))
-            })
+            })?;
+        Ok(loaded.latest_version.map(|latest_version| CatalogCommits {
+            latest_version,
+            commits: loaded.commits,
+        }))
     }
 
     /// One table as a pushdown plans it, tagged with the format its `GET /tables/{full_name}`

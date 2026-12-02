@@ -51,6 +51,36 @@ pub(super) struct DeltaSnapshot {
     snapshot: SnapshotRef,
 }
 
+/// Why a Delta snapshot did not open.
+#[derive(Debug)]
+pub(super) enum OpenError {
+    /// The log and the catalog commits given, or their absence, disagree on whether the table
+    /// is catalog-managed.
+    CatalogMismatch(UdfError),
+    Failed(UdfError),
+}
+
+impl From<UdfError> for OpenError {
+    fn from(error: UdfError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<OpenError> for UdfError {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::CatalogMismatch(error) | OpenError::Failed(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::CatalogMismatch(error) | Self::Failed(error)) = self;
+        error.fmt(f)
+    }
+}
+
 impl DeltaSnapshot {
     /// The protocol gate runs here, so a `DeltaSnapshot`'s existence proves its protocol was
     /// checked. `catalog` pins a catalog-managed table to its ratified version and commits.
@@ -58,7 +88,7 @@ impl DeltaSnapshot {
         store: Arc<dyn ObjectStore>,
         table_root: &str,
         catalog: Option<CatalogCommits>,
-    ) -> Result<Self, UdfError> {
+    ) -> Result<Self, OpenError> {
         let failed = |cause: &(dyn std::error::Error + 'static)| {
             UdfError::User(format!(
                 "failed to resolve the current Delta version for table root '{table_root}': {}",
@@ -67,12 +97,25 @@ impl DeltaSnapshot {
         };
         let engine = DefaultEngine::builder(store).build();
         let mut builder = Snapshot::builder_for(table_root);
+        let without_catalog = catalog.is_none();
         if let Some(catalog) = catalog {
             builder = builder
                 .with_log_tail(catalog_log_tail(table_root, catalog.commits)?)
                 .with_max_catalog_version(catalog.latest_version);
         }
-        let snapshot = builder.build(&engine).map_err(|cause| failed(&cause))?;
+        let snapshot = builder.build(&engine).map_err(|cause| match cause {
+            // Without catalog commits, the kernel's only such error is a catalog-managed log.
+            delta_kernel::KernelError::MaxCatalogVersion(_) if without_catalog => {
+                OpenError::CatalogMismatch(UdfError::User(format!(
+                    "the Delta log of table root '{table_root}' declares the table \
+                     catalog-managed, but Unity Catalog reports no ratified version for it"
+                )))
+            }
+            delta_kernel::KernelError::MaxCatalogVersion(_) => {
+                OpenError::CatalogMismatch(failed(&cause))
+            }
+            cause => OpenError::Failed(failed(&cause)),
+        })?;
         let protocol = snapshot.table_configuration().protocol();
         ensure_readable(protocol.reader_features().unwrap_or_default()).map_err(|refusal| {
             UdfError::User(format!(

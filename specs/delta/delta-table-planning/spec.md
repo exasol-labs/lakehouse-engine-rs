@@ -63,11 +63,33 @@ The adapter resolves a Delta Lake table into the engine's `ScanSpec` at plan tim
   `_delta_log/`, is the source of truth for a catalog-managed table's latest version
 * *AND* the adapter SHALL take the ratified version and the unpublished commits from one Unity
   Catalog Delta Tables API request (`GET .../delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}`)
-  per table load, and SHALL send it only for a table whose entry's `properties` name a
-  catalog-managed feature
+  per table load, and MUST NOT send it for a table that neither its entry's `properties` nor its
+  log name catalog-managed
 * *AND* the adapter SHALL fail the query, naming the file name and the table root, when a commit's
   catalog-named file is not a staged commit file of that commit's own version, because a name with
   a path separator could address an object outside `_delta_log/_staged_commits/`
+
+### Scenario: A Delta table read follows its log when its Unity Catalog entry names it catalog-managed wrongly
+
+* *GIVEN* a Delta table whose protocol declares neither `catalogManaged` nor `catalogOwned-preview`,
+  whose Unity Catalog entry's `properties` name `delta.feature.catalogManaged`, and for which Unity
+  Catalog reports no ratified version
+* *WHEN* a query over its virtual table runs
+* *THEN* the adapter SHALL plan the table at the latest version its `_delta_log/` holds, as for a
+  table that is not catalog-managed, because the log, not the entry, decides whether a table is
+  catalog-managed
+
+### Scenario: A catalog-managed Delta table Unity Catalog reports no ratified version for is refused
+
+* *GIVEN* a Delta table whose protocol declares `catalogManaged`, whose Unity Catalog entry's
+  `properties` name neither catalog-managed feature, and for which Unity Catalog reports no
+  ratified version
+* *WHEN* a query over its virtual table runs
+* *THEN* the query SHALL fail with an error that names the table root and states that its log
+  declares the table catalog-managed while Unity Catalog reports no ratified version for it
+* *AND* the adapter SHALL have asked Unity Catalog for the table's commits before failing, so a
+  catalog-managed table whose entry omits the feature key still reads at the version Unity
+  Catalog ratified when the catalog reports one
 
 ### Scenario: Partition values are carried per data file, including a NULL partition value
 

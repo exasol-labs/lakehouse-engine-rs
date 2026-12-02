@@ -98,16 +98,16 @@ impl<'a> UnityTableStorage<'a> {
         )
     }
 
+    /// Whether the table's Unity Catalog entry names it catalog-managed, so its commits are
+    /// worth loading before its log.
+    pub(super) fn names_catalog_managed(&self) -> bool {
+        is_catalog_managed(&self.table.properties)
+    }
+
     /// The catalog, not `_delta_log/`, is the source of truth for a catalog-managed table's
-    /// latest version, so only such a table pays for the extra request.
+    /// latest version. `None` when Unity Catalog reports no ratified version.
     pub(super) async fn catalog_commits(&self) -> Result<Option<CatalogCommits>, UdfError> {
-        if !is_catalog_managed(&self.table.properties) {
-            return Ok(None);
-        }
-        self.session
-            .catalog_commits(&self.table.ident)
-            .await
-            .map(Some)
+        self.session.catalog_commits(&self.table.ident).await
     }
 
     fn table_name(&self) -> String {

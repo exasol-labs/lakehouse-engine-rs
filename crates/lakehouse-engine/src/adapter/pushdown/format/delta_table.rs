@@ -6,12 +6,12 @@ use exasol_udf_sdk::error::UdfError;
 use vs_expression::Expr;
 
 use super::delta_predicate::to_delta_predicate;
-use super::delta_replay::DeltaSnapshot;
+use super::delta_replay::{DeltaSnapshot, OpenError};
 use super::unity_table_storage::UnityTableStorage;
 use super::{LoadedTable, PlannedFiles, UdfFuture, hex_binary_partition_values, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::scan::spec::{FileEntry, LogicalField};
-use lakehouse_catalog::StorageBackend;
+use lakehouse_catalog::{CatalogCommits, StorageBackend};
 
 #[cfg(test)]
 #[path = "delta_table_tests.rs"]
@@ -32,17 +32,31 @@ impl DeltaTable {
         storage: UnityTableStorage<'_>,
     ) -> Result<Self, UdfError> {
         let (table_root, effective_storage, store) = storage.open_store().await?;
-        let catalog_commits = storage.catalog_commits().await?;
         // This layer made the credential decision, so it knows which secrets an object-store
         // error could echo; replay and schema know none.
         let secrets = effective_storage.secret_values();
         let table_root = table_root.to_string();
-        let (snapshot, table_root) = off_the_runtime(move || {
-            DeltaSnapshot::open(store, &table_root, catalog_commits)
-                .map(|snapshot| (snapshot, table_root))
-        })
-        .await
-        .map_err(|error| redacted(error, &secrets))?;
+        let open = |catalog: Option<CatalogCommits>| {
+            let (store, table_root) = (Arc::clone(&store), table_root.clone());
+            off_the_runtime(move || Ok(DeltaSnapshot::open(store, &table_root, catalog)))
+        };
+        // The entry's feature key only saves a log read: the log decides, and a disagreement
+        // is retried once with the other answer.
+        let named = storage.names_catalog_managed();
+        let first = if named {
+            storage.catalog_commits().await?
+        } else {
+            None
+        };
+        let given = first.is_some();
+        let opened = match open(first).await? {
+            Err(OpenError::CatalogMismatch(_)) if !named => {
+                open(storage.catalog_commits().await?).await?
+            }
+            Err(OpenError::CatalogMismatch(_)) if given => open(None).await?,
+            opened => opened,
+        };
+        let snapshot = opened.map_err(|error| redacted(error.into(), &secrets))?;
         Ok(Self {
             snapshot: Arc::new(snapshot),
             table_root,
