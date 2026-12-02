@@ -171,6 +171,15 @@ pub trait LoadedTable: Send + Sync {
         declared: &'a DeclaredSchema,
         filter: Option<&'a Expr>,
     ) -> UdfFuture<'a, PlannedFiles>;
+
+    /// The estimated distinct-value count of each of `columns`, in their order, as the table's
+    /// source states it. `None` for a column without a usable statistic, never an error.
+    fn distinct_counts<'a>(
+        &'a self,
+        columns: &'a [&'a LogicalField],
+    ) -> UdfFuture<'a, Vec<Option<u64>>> {
+        Box::pin(async move { Ok(vec![None; columns.len()]) })
+    }
 }
 
 /// Under vending, `allow_http` is still the operator's consent gate for plaintext transport.

@@ -17,7 +17,7 @@ files, Iceberg deletion vectors, and Delta deletion vectors.
   * Iceberg deletion vectors: `scan-read-path/scan-execution-iceberg-deletion-vectors` (#12).
   * Delta deletion vectors: `scan-read-path/scan-execution-delta-deletion-vectors` (#320).
 * The Iceberg equality-delete variant is refused. The plan-time adapter gate refuses it first
-  (`file-planning/pushdown-file-pruning`), and the read-time backstop below is cheap defense in depth
+  (`file-pruning/pushdown-file-pruning`), and the read-time backstop below is cheap defense in depth
   behind that gate.
 * Planning groups the shard's delete payloads and issues no request. A positional-delete file, a
   Delta sidecar, and a merged Puffin request are one payload each.

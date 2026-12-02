@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 
 use aws_sdk_glue::error::{ProvideErrorMetadata, SdkError};
-use aws_sdk_glue::types::{Column, Table, TableAttributes};
+use aws_sdk_glue::types::{Column, ColumnStatisticsData, Table, TableAttributes};
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::io::FileIO;
@@ -21,10 +21,11 @@ use crate::{
 
 use super::partitions::neutral_partition;
 use super::routing::{Route, route};
-use super::sdk::{catalog_id, error_text, glue_client, next_page_token};
+use super::sdk::{NOT_FOUND_CODE, catalog_id, error_text, glue_client, next_page_token};
 use super::trim_location;
 
-/// Glue Data Catalog metadata as neutral tables and partitions.
+/// Glue Data Catalog metadata as neutral tables and partitions. A clone shares the clients.
+#[derive(Clone)]
 pub struct GlueCatalogSession {
     client: aws_sdk_glue::Client,
     storage: StorageBackend,
@@ -116,6 +117,53 @@ impl GlueCatalogSession {
                 return Ok(partitions);
             }
         }
+    }
+
+    /// The distinct count of each of `columns`, in their order, from Glue's column statistics.
+    /// A column without statistics, or whose statistics hold no distinct count (boolean,
+    /// binary), has none. Glue answers a partition key like any other column.
+    pub async fn column_distinct_counts(
+        &self,
+        ident: &CatalogTableIdent,
+        columns: &[&str],
+    ) -> Result<Vec<Option<u64>>, UdfError> {
+        let database = glue_database(&ident.namespace)?;
+        let subject = table_subject(ident);
+        let mut counts = BTreeMap::new();
+        for chunk in columns.chunks(MAX_STATISTICS_COLUMNS) {
+            let answer = self
+                .client
+                .get_column_statistics_for_table()
+                .set_catalog_id(self.catalog_id.clone())
+                .database_name(database)
+                .table_name(&ident.name)
+                .set_column_names(Some(chunk.iter().map(ToString::to_string).collect()))
+                .send()
+                .await
+                .map_err(|error| {
+                    self.glue_error("GetColumnStatisticsForTable", &subject, &error)
+                })?;
+            if let Some(failed) = answer.errors().iter().find(|failed| {
+                failed.error().and_then(|detail| detail.error_code()) != Some(NOT_FOUND_CODE)
+            }) {
+                let detail = failed.error();
+                return Err(UdfError::User(self.redact(&format!(
+                    "Glue GetColumnStatisticsForTable failed for {subject}, column '{}': {}: {}",
+                    failed.column_name().unwrap_or_default(),
+                    detail.and_then(|d| d.error_code()).unwrap_or("(no code)"),
+                    detail.and_then(|d| d.error_message()).unwrap_or("(no message)"),
+                ))));
+            }
+            for statistics in answer.column_statistics_list() {
+                if let Some(count) = statistics.statistics_data().and_then(distinct_count) {
+                    counts.insert(statistics.column_name().to_string(), count);
+                }
+            }
+        }
+        Ok(columns
+            .iter()
+            .map(|column| counts.get(*column).copied())
+            .collect())
     }
 
     /// The table as a pushdown plans it, from `GetTable` alone: an Iceberg table carries its
@@ -318,6 +366,33 @@ fn glue_database(namespace: &[String]) -> Result<&str, UdfError> {
             namespace.join(".")
         ))),
     }
+}
+
+/// AWS Glue API, `GetColumnStatisticsForTable` `ColumnNames`: at most 100 names per call.
+const MAX_STATISTICS_COLUMNS: usize = 100;
+
+/// Boolean and binary statistics hold no distinct count.
+fn distinct_count(data: &ColumnStatisticsData) -> Option<u64> {
+    let count = data
+        .long_column_statistics_data()
+        .map(|d| d.number_of_distinct_values())
+        .or_else(|| {
+            data.double_column_statistics_data()
+                .map(|d| d.number_of_distinct_values())
+        })
+        .or_else(|| {
+            data.decimal_column_statistics_data()
+                .map(|d| d.number_of_distinct_values())
+        })
+        .or_else(|| {
+            data.string_column_statistics_data()
+                .map(|d| d.number_of_distinct_values())
+        })
+        .or_else(|| {
+            data.date_column_statistics_data()
+                .map(|d| d.number_of_distinct_values())
+        })?;
+    u64::try_from(count).ok()
 }
 
 fn table_subject(ident: &CatalogTableIdent) -> String {

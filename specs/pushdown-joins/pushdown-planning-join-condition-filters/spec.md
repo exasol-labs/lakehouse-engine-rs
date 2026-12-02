@@ -26,7 +26,7 @@ Splits each inner join's condition into its join equalities and its filters befo
 
 * *GIVEN* a `pushdown` request over an inner-join tree of three or more legs, where two different join conditions each hold a join equality and a conjunct that reads one leg only, such as `… JOIN c ON o.k = c.k AND c.name = 'x' JOIN l ON l.o = o.k AND l.flag = 'R' …`
 * *WHEN* the adapter plans the request
-* *THEN* each such conjunct SHALL appear in the scan filter of its own leg's fan-out subquery, and SHALL prune that leg's files as a WHERE conjunct does (`file-planning/pushdown-file-pruning`)
+* *THEN* each such conjunct SHALL appear in the scan filter of its own leg's fan-out subquery, and SHALL prune that leg's files as a WHERE conjunct does (`file-pruning/pushdown-file-pruning`)
 * *AND* the returned rows SHALL equal native Exasol evaluation of the same query
 
 ### Scenario: A join equality that reads several legs on one side stays in the condition
@@ -51,7 +51,7 @@ Splits each inner join's condition into its join equalities and its filters befo
 * *GIVEN* a join `pushdown` request with a `left_outer` join whose right side is one leg and whose condition holds a conjunct that reads only that leg, such as `a LEFT JOIN b ON a.k = b.k AND b.x > 5`
 * *WHEN* the adapter plans the request
 * *THEN* the join's condition SHALL stay whole on its join
-* *AND* each such conjunct SHALL also prune the null-supplying leg's files as a WHERE conjunct prunes (`file-planning/pushdown-file-pruning`), because a row of that leg that fails the conjunct matches no row, and the leg's bytes after that pruning SHALL be the bytes judged against `JOIN_BROADCAST_MAX_BYTES`
+* *AND* each such conjunct SHALL also prune the null-supplying leg's files as a WHERE conjunct prunes (`file-pruning/pushdown-file-pruning`), because a row of that leg that fails the conjunct matches no row, and the leg's bytes after that pruning SHALL be the bytes judged against `JOIN_BROADCAST_MAX_BYTES`
 * *AND* when the leg keeps its own fan-out, each such conjunct that the scan renders SHALL be that fan-out's scan filter, and one that the scan declines SHALL be applied by the join's `ON` alone
 * *AND* a conjunct that reads the preserved side, or both sides, MUST NOT prune or filter any leg
 * *AND* the conjuncts of a right or full outer join, and those of a left outer join whose right side is itself a join, MUST NOT prune or filter any leg

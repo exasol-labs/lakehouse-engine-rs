@@ -238,7 +238,7 @@ pub fn wait_for_iceberg_catalog() {
 }
 
 /// Defaults match `docker-compose.yml`; overridable so a parallel stack can use its own network.
-fn env_or(env_var: &str, default: &str) -> String {
+pub fn env_or(env_var: &str, default: &str) -> String {
     std::env::var(env_var)
         .ok()
         .map(|s| s.trim().to_string())

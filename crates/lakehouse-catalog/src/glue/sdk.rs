@@ -13,7 +13,7 @@ const MAX_ATTEMPTS: u32 = 5;
 /// Bounds each call, retries included, because it runs inside a pushdown.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const CREDENTIALS_PROVIDER: &str = "exasol-connection";
-const NOT_FOUND_CODE: &str = "EntityNotFoundException";
+pub(super) const NOT_FOUND_CODE: &str = "EntityNotFoundException";
 
 pub(super) fn glue_client(
     address: &str,

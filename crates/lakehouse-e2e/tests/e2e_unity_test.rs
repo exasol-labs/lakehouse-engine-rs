@@ -30,6 +30,7 @@ use common::raw_parquet::{
     delete_fixture_prefix, encode_parquet, get_fixture_object, put_fixture_object,
     write_parquet_fixture,
 };
+use common::script_output::{ScriptOutput, create_debug_adapter_schema};
 use common::seed::{
     ALL_TYPES_IDS_TEXT, BINARY_MAP_VALUES_TEXT, BINARY_VALUES_TEXT, BOOLEAN_VALUES_TEXT,
     DATE_VALUES_TEXT, DECIMAL_10_2_VALUES_TEXT, DECIMAL_18_0_VALUES_TEXT, DECIMAL_36_6_VALUES_TEXT,
@@ -353,6 +354,11 @@ fn split_unity_namespace(namespace: &str) -> (&str, &str) {
 /// A column's Spark type is the `type` of the `StructField` JSON the reader reads. Creates the
 /// schema if absent and replaces any earlier registration, so no fixture meets a stale one.
 fn register_unity_table(table: &UnityTable) {
+    register_unity_table_with_properties(table, &[]);
+}
+
+/// [`register_unity_table`] with `extra` added to the table's `properties`.
+fn register_unity_table_with_properties(table: &UnityTable, extra: &[(&str, &str)]) {
     let UnityTable {
         namespace,
         name,
@@ -382,6 +388,11 @@ fn register_unity_table(table: &UnityTable) {
         })
         .collect();
 
+    let mut properties = table.configuration();
+    for (key, value) in extra {
+        properties[*key] = json!(value);
+    }
+
     let base = format!("{}/api/2.1/unity-catalog", unity_catalog_url());
     let client = reqwest::blocking::Client::new();
     let (catalog_name, schema_name) = split_unity_namespace(namespace);
@@ -403,7 +414,7 @@ fn register_unity_table(table: &UnityTable) {
             "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
             "table_type": "EXTERNAL", "data_source_format": format,
             "storage_location": location, "columns": columns,
-            "properties": table.configuration()
+            "properties": properties
         }))
         .send()
         .unwrap_or_else(|e| panic!("POST {name}: {e}"));
@@ -2902,4 +2913,93 @@ fn unity_delta_references_load_the_table_once_and_prune_their_own_files() {
         assert_eq!(table_gets, 1, "{shape}: one Unity table GET");
         assert_eq!(log_lists, 1, "{shape}: one _delta_log LIST");
     }
+}
+
+/// Scenario: A Unity Catalog table answers from its table properties
+#[test]
+fn unity_join_logs_ndv_from_table_properties() {
+    const NAMESPACE: &str = "unity.join_stats";
+    const ADAPTER_SCHEMA: &str = "UNITY_STATS_ADAPTER";
+    const VS: &str = "UNITY_STATS_VS";
+    const MARKER: &str = "LHJOINSTATS";
+    setup();
+    let columns = [("id", json!("long"), "LONG"), ("k", json!("long"), "LONG")];
+    let batch = RecordBatch::try_from_iter(vec![
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as _),
+        ("k", Arc::new(Int64Array::from(vec![1, 1, 2])) as _),
+    ])
+    .expect("join_stats batch");
+    let delta = UnityTable {
+        namespace: NAMESPACE,
+        name: "stats_delta",
+        format: "DELTA",
+        location: "s3://warehouse/unity_join_stats/stats_delta",
+        columns: &columns,
+        partitions: &[],
+        name_mapped: false,
+    };
+    write_delta_table(
+        &delta,
+        &[DeltaDataFile {
+            path: "part-00000.parquet".to_string(),
+            partition_values: json!({}),
+            parquet: encode_parquet(&batch),
+            stats: json!({"numRecords": 3}),
+        }],
+    );
+    // Counts as Spark states them: no check against the rows, and an unusable value is no count.
+    register_unity_table_with_properties(
+        &delta,
+        &[
+            ("spark.sql.statistics.colStats.k.distinctCount", "7"),
+            ("spark.sql.statistics.colStats.id.distinctCount", "many"),
+        ],
+    );
+    let parquet_location = "s3://warehouse/unity_join_stats/stats_parquet";
+    write_parquet_fixture(&format!("{parquet_location}/p1.parquet"), batch);
+    register_unity_table_with_properties(
+        &UnityTable {
+            name: "stats_parquet",
+            format: "PARQUET",
+            location: parquet_location,
+            ..delta
+        },
+        &[("spark.sql.statistics.colStats.k.distinctCount", "3")],
+    );
+
+    let mut conn = exa_conn();
+    create_debug_adapter_schema(&mut conn, ADAPTER_SCHEMA);
+    create_virtual_schema_with_password(
+        &mut conn,
+        &VsProps::new(VS, NAMESPACE)
+            .with_adapter_schema(ADAPTER_SCHEMA)
+            .with_catalog_kind("UNITY_CATALOG")
+            .with_catalog_conn_name("UNITY_STATS_CREDS"),
+        UNITY_CATALOG_URI_INTERNAL,
+        &local_stack_connection_password(),
+    );
+
+    let output = ScriptOutput::listen();
+    let mut session = exa_conn();
+    output.attach(&mut session);
+    explain_virtual_sql(
+        &mut session,
+        &format!(
+            "SELECT d.ID FROM {VS}.STATS_DELTA d JOIN {VS}.STATS_PARQUET p ON d.K = p.K \
+             WHERE d.ID > 0"
+        ),
+    );
+    let lines: Vec<String> = output
+        .wait_for_lines(MARKER, 2)
+        .iter()
+        .map(|line| line[line.find(MARKER).expect("a marked line")..].to_string())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            format!("{MARKER} relation=LHS_T0 table=STATS_DELTA ID=unknown K=7"),
+            format!("{MARKER} relation=LHS_T1 table=STATS_PARQUET K=3"),
+        ]
+    );
+    conn.execute(&format!("DROP VIRTUAL SCHEMA {VS} CASCADE"));
 }

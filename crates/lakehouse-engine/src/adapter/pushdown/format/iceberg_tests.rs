@@ -1570,3 +1570,100 @@ fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
             .starts_with("Iceberg column 'l', whose member 'l.element' has type 'variant'")
     );
 }
+
+fn theta_blob(
+    snapshot_id: i64,
+    sequence_number: i64,
+    fields: &[i32],
+    ndv: Option<&str>,
+) -> iceberg::spec::BlobMetadata {
+    iceberg::spec::BlobMetadata {
+        r#type: THETA_BLOB_TYPE.to_string(),
+        snapshot_id,
+        sequence_number,
+        fields: fields.to_vec(),
+        properties: ndv
+            .map(|ndv| [(NDV_PROPERTY.to_string(), ndv.to_string())].into())
+            .unwrap_or_default(),
+    }
+}
+
+fn statistics_file(
+    snapshot_id: i64,
+    blobs: Vec<iceberg::spec::BlobMetadata>,
+) -> iceberg::spec::StatisticsFile {
+    iceberg::spec::StatisticsFile {
+        snapshot_id,
+        statistics_path: format!("s3://bucket/t/metadata/{snapshot_id}.stats"),
+        file_size_in_bytes: 1,
+        file_footer_size_in_bytes: 1,
+        key_metadata: None,
+        blob_metadata: blobs,
+    }
+}
+
+/// Scenario: An Iceberg column takes its newest statistic at or before the loaded snapshot
+#[test]
+fn distinct_counts_take_the_newest_blob_at_or_before_the_snapshot() {
+    // Snapshot 1 is absent from any snapshot list: statistics are read without one.
+    let statistics = [
+        statistics_file(
+            1,
+            vec![
+                theta_blob(1, 1, &[1], Some("10")),
+                theta_blob(1, 1, &[2], Some("20")),
+                theta_blob(1, 1, &[3], Some("30000")),
+            ],
+        ),
+        statistics_file(2, vec![theta_blob(2, 2, &[1], Some("11"))]),
+        statistics_file(5, vec![theta_blob(5, 5, &[2], Some("99"))]),
+    ];
+    let asked = [Some(1), Some(2), Some(3), Some(4), None];
+    assert_eq!(
+        statistics_distinct_counts(Some((3, 3)), statistics.iter(), &asked),
+        vec![Some(11), Some(20), Some(30000), None, None],
+        "the newest blob at or before sequence 3 wins; a blob above it gives no count"
+    );
+    assert_eq!(
+        statistics_distinct_counts(None, statistics.iter(), &asked),
+        vec![None; 5],
+        "a table without a current snapshot answers no count"
+    );
+    // A v1 table: every sequence number is 0, so the loaded snapshot's own entry wins a tie.
+    let v1 = [
+        statistics_file(7, vec![theta_blob(7, 0, &[1], Some("70"))]),
+        statistics_file(8, vec![theta_blob(8, 0, &[1], Some("80"))]),
+        statistics_file(9, vec![theta_blob(9, 0, &[1], Some("90"))]),
+    ];
+    assert_eq!(
+        statistics_distinct_counts(Some((8, 0)), v1.iter(), &[Some(1)]),
+        vec![Some(80)]
+    );
+}
+
+/// Scenario: An Iceberg statistics blob that states no usable count is ignored
+#[test]
+fn distinct_counts_ignore_blobs_without_a_usable_ndv() {
+    let mut other_type = theta_blob(1, 1, &[1], Some("5"));
+    other_type.r#type = "deletion-vector-v1".to_string();
+    let statistics = [
+        statistics_file(
+            1,
+            vec![
+                other_type,
+                theta_blob(1, 1, &[2, 3], Some("5")),
+                theta_blob(1, 1, &[4], None),
+                theta_blob(1, 1, &[5], Some("-1")),
+                theta_blob(1, 1, &[6], Some("many")),
+                theta_blob(1, 1, &[7], Some("7")),
+            ],
+        ),
+        // A newer unusable blob leaves the older count standing.
+        statistics_file(2, vec![theta_blob(2, 2, &[7], Some("1.5"))]),
+    ];
+    let asked: Vec<Option<i32>> = (1..=7).map(Some).collect();
+    assert_eq!(
+        statistics_distinct_counts(Some((2, 2)), statistics.iter(), &asked),
+        vec![None, None, None, None, None, None, Some(7)]
+    );
+}

@@ -1,5 +1,6 @@
 use crate::adapter::table_identity::read_identifier;
 use exasol_udf_sdk::error::UdfError;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use vs_expression::Expr;
 
@@ -147,21 +148,27 @@ impl ResolvedJoinSide {
 
 /// All sides share one per-request `resolver`, so a join costs no more catalog auth
 /// round-trips than a single scan. `filter` is the leg-local sub-predicate
-/// ([`super::rendering::fan_out_filter`]), which a NULL-padded leg never gets.
+/// ([`super::rendering::fan_out_filter`]), which a NULL-padded leg never gets. Returns the side
+/// with the distinct count of each of `statistics_columns`.
 pub(super) async fn resolve_one_join_side(
     table_name: &str,
     table_identifier: &str,
     resolver: &TableScanResolver<'_>,
     filter: Option<&Expr>,
     involved: &InvolvedColumns<'_>,
-) -> Result<ResolvedJoinSide, UdfError> {
+    statistics_columns: &BTreeSet<String>,
+) -> Result<(ResolvedJoinSide, Vec<Option<u64>>), UdfError> {
     let (resolved, column_types) = resolver.resolve(table_identifier, filter, involved).await?;
-    Ok(ResolvedJoinSide::new(
+    let counts = resolver
+        .distinct_counts(table_identifier, &resolved, statistics_columns)
+        .await?;
+    let side = ResolvedJoinSide::new(
         table_name.to_string(),
         table_identifier.to_string(),
         resolved,
         column_types,
-    ))
+    );
+    Ok((side, counts))
 }
 
 /// One leg's column types and notes from the same pass.

@@ -1,10 +1,10 @@
 # Feature: Glue Catalog Client
 
-Reads the AWS Glue Data Catalog API for the `GLUE` catalog kind. The client lists the tables of one Glue database, routes each table to the Iceberg reader, the Parquet reader, or a visible skip, and returns the registered partitions of a table. It implements the shared `CatalogClient` trait, so the shared createVirtualSchema listing pipeline lists its tables.
+Reads the AWS Glue Data Catalog API for the `GLUE` catalog kind. The client lists the tables of one Glue database, routes each table to the Iceberg reader, the Parquet reader, or a visible skip, and returns the registered partitions and the column distinct counts of a table. It implements the shared `CatalogClient` trait, so the shared createVirtualSchema listing pipeline lists its tables.
 
 ## Background
 
-* The client calls `GetTables`, `GetTable`, and `GetPartitions` through `aws-sdk-glue`, which retries throttling and transient errors, parses the service error code, and corrects its signing time from the service time before it retries.
+* The client calls `GetTables`, `GetTable`, `GetPartitions`, and `GetColumnStatisticsForTable` through `aws-sdk-glue`, which retries throttling and transient errors, parses the service error code, and corrects its signing time from the service time before it retries.
 * The identifier-only listing calls `GetTables` with `AttributesToGet` `NAME`. Glue then returns only each table's name and pages with `NextToken` like an unfiltered call.
 * AWS Glue API, `CatalogId`: "If none is provided, the AWS account ID is used by default." Glue rejects an empty value with `400 InvalidInputException "CatalogId ID cannot be empty."`.
 * Glue returns service errors as HTTP 400 with a JSON body whose `__type` names the error, including a missing table or database (`EntityNotFoundException`).
@@ -75,30 +75,6 @@ Reads the AWS Glue Data Catalog API for the `GLUE` catalog kind. The client list
 * *THEN* the listing SHALL fail with an error stating that a Glue NAMESPACE names exactly one database
 * *AND* the client MUST NOT call Glue
 
-### Scenario: A failed Glue call names the operation, the subject, and the cause
-
-* *GIVEN* Glue calls that fail with `400 EntityNotFoundException`, `AccessDeniedException` with HTTP 400 and with HTTP 404, `400 InvalidInputException`, an HTTP 503 without an error code, an elapsed operation timeout, or a request failure, with a service message that echoes the CONNECTION's credentials
-* *WHEN* the client classifies each failure and words its error
-* *THEN* the client SHALL classify a service error by its service error code, and MUST NOT classify it by the HTTP status
-* *AND* the error SHALL name the Glue operation and the database or table it addressed
-* *AND* `EntityNotFoundException` SHALL state that the database or table does not exist, another service error SHALL name its code and message, an error without a code SHALL name its HTTP status, and a timeout SHALL name the 30 second deadline
-* *AND* no error SHALL contain a credential value
-
-### Scenario: Every Glue call retries within a bounded time
-
-* *GIVEN* the client's Glue configuration
-* *WHEN* the client calls Glue
-* *THEN* the client SHALL use the SDK's standard retry mode, which backs off exponentially with jitter, with up to 5 attempts per call
-* *AND* each call SHALL carry a 30 second operation timeout, retries included, because it runs inside a pushdown
-
-### Scenario: A clock-skew signing failure names the clock
-
-* *GIVEN* a signing-time rejection that persists after the SDK's corrected retries: `RequestTimeTooSkewed`, `RequestExpired`, or an `InvalidSignatureException` whose message starts with `Signature expired` or `Signature not yet current`
-* *WHEN* the client classifies the rejection and words its error
-* *THEN* the error SHALL state that the Exasol node's clock differs from AWS time
-* *AND* that error MUST NOT read as a credential error
-* *AND* an `InvalidSignatureException` for a mismatched signature MUST NOT be classified as a clock error
-
 ### Scenario: A scoped refresh lists Glue table names and loads only the requested tables
 
 * *GIVEN* a Glue database and a partial refresh per `vs-adapter/refresh-and-set-properties`
@@ -106,3 +82,16 @@ Reads the AWS Glue Data Catalog API for the `GLUE` catalog kind. The client list
 * *THEN* the identifier-only listing SHALL call `GetTables` with `AttributesToGet` `NAME`, follow continuation tokens per the scenario "Every listing follows its continuation tokens and stops on an empty page", and return one neutral identifier per table, views and skipped tables included
 * *AND* the load SHALL call `GetTable` once per given identifier and route or skip each table per the scenario "The client routes a table by its declared table type before its storage descriptor"
 * *AND* an admitted table SHALL equal the neutral table the full listing returns, with an Iceberg table's columns read per the scenario "An Iceberg table takes its columns from its current metadata file"
+
+### Scenario: Column statistics return the distinct count of each asked column
+
+* *GIVEN* a Hive Parquet table whose Glue column statistics cover a `bigint`, a `double`, a `decimal`, a `string`, a `date`, a `boolean`, and a `binary` column, a partition key with statistics, and one more column and one more partition key without statistics
+* *AND* Glue accepts at most 100 column names per `GetColumnStatisticsForTable` call, and reports a column without statistics as an `Errors` entry with the code `EntityNotFoundException` while the call succeeds
+* *WHEN* the pushdown asks the client for the distinct counts of named columns of the table
+* *THEN* the client SHALL call `GetColumnStatisticsForTable` with the table's database, its name, and the asked column names, with one call per 100 names
+* *AND* each column with long, double, decimal, string, or date statistics SHALL take their `NumberOfDistinctValues` as its count
+* *AND* a column with boolean or binary statistics, which hold no distinct count, SHALL have no count
+* *AND* a column or partition key whose `Errors` entry has the code `EntityNotFoundException` SHALL have no count, and the call SHALL succeed
+* *AND* the client SHALL ask for a partition key as it asks for any other column, because Glue answers both alike
+* *AND* an `Errors` entry with any other code SHALL fail the call with an error naming the operation, the table, the column, and the code
+* *AND* a failed call SHALL be worded per `glue/glue-catalog-client-failures`, "A failed Glue call names the operation, the subject, and the cause"

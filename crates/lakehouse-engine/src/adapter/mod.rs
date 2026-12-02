@@ -98,6 +98,7 @@ fn dispatch(ctx: &mut dyn UdfContext, request: &Json) -> Result<Json, UdfError> 
             let cluster_nodes = cluster_nodes_from_context(ctx);
             let version = ExasolVersion::of(&ctx.database_version());
             let binary_as_string = props.checked.binary_as_string;
+            let debug_level = ctx.debug_level();
             let clock = StatementClock::new(
                 statement_instant(),
                 std::env::var("TZ").ok(),
@@ -113,6 +114,7 @@ fn dispatch(ctx: &mut dyn UdfContext, request: &Json) -> Result<Json, UdfError> 
                     binary_as_string,
                     version,
                     clock,
+                    debug_level,
                 };
                 handle_pushdown_request(request, statement, &check, &context).await
             })
