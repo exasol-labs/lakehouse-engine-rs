@@ -24,6 +24,7 @@ use common::glue::{
     page_padding_views, partitioned_rows, register_broken_iceberg_table, register_fixture_set,
     register_probe_table,
 };
+use common::script_output::{ScriptOutput, create_debug_adapter_schema};
 use common::seed::{
     ALL_TYPES_IDS_TEXT, BINARY_VALUES_TEXT, BOOLEAN_VALUES_TEXT, DATE_VALUES_TEXT,
     DECIMAL_10_2_VALUES_TEXT, DECIMAL_18_0_VALUES_TEXT, DECIMAL_36_6_VALUES_TEXT,
@@ -219,7 +220,7 @@ type FixtureCheck = fn(&GlueRun, &mut ExaConn);
 #[test]
 fn glue_checks_pass_against_one_provisioned_fixture() {
     let run = provision();
-    let checks: [(&str, FixtureCheck); 14] = [
+    let checks: [(&str, FixtureCheck); 15] = [
         (
             "listing",
             check_listing_includes_routed_tables_and_records_every_skip,
@@ -266,6 +267,10 @@ fn glue_checks_pass_against_one_provisioned_fixture() {
         (
             "hidden broken table",
             check_a_hidden_broken_table_does_not_fail_the_listing,
+        ),
+        (
+            "join statistics",
+            glue_hive_join_logs_ndv_from_glue_statistics,
         ),
     ];
     let failed: Vec<&str> = checks
@@ -1086,5 +1091,100 @@ fn glue_credentials_never_appear_in_output() {
         !error.contains(SENTINEL_SECRET),
         "an adapter failure must not contain the secret access key: {}",
         sentinel_env.redact(&error)
+    );
+}
+
+/// Glue statistics for `partitioned`'s data column `id` and partition key `p_int`; `p_str` has
+/// none. The counts need not match the rows: Glue states them, and the adapter reports them.
+const ID_NDV: i64 = 42;
+const P_INT_NDV: i64 = 3;
+
+/// A self-join of the Hive table that skips the ORC partition (`p_int` 9), joined on `id` and
+/// filtered on `p_int` and `p_str`.
+fn hive_self_join(vs: &str) -> String {
+    let table = format!("{vs}.{}", PARTITIONED.to_uppercase());
+    format!(
+        "SELECT a.ID FROM {table} a JOIN {table} b ON a.ID = b.ID \
+         WHERE a.P_INT < 9 AND b.P_INT < 9 AND a.P_STR <> 'none'"
+    )
+}
+
+/// Scenario: A Glue Hive table asks Glue for the asked columns
+/// Scenario: Column statistics return the distinct count of each asked column
+fn glue_hive_join_logs_ndv_from_glue_statistics(run: &GlueRun, conn: &mut ExaConn) {
+    const ADAPTER_SCHEMA: &str = "GLUE_STATS_ADAPTER";
+    const STATS_VS: &str = "GLUE_STATS_VS";
+    const STATS_CONN: &str = "GLUE_STATS_CREDS";
+    const MARKER: &str = "LHJOINSTATS";
+    let env = run.env();
+    let long = |name: &str, ndv: i64| {
+        aws_sdk_glue::types::ColumnStatistics::builder()
+            .column_name(name)
+            .column_type("bigint")
+            .analyzed_time(aws_sdk_glue::primitives::DateTime::from_secs(1_700_000_000))
+            .statistics_data(
+                aws_sdk_glue::types::ColumnStatisticsData::builder()
+                    .r#type(aws_sdk_glue::types::ColumnStatisticsType::Long)
+                    .long_column_statistics_data(
+                        aws_sdk_glue::types::LongColumnStatisticsData::builder()
+                            .number_of_nulls(0)
+                            .number_of_distinct_values(ndv)
+                            .build(),
+                    )
+                    .build()
+                    .expect("statistics data"),
+            )
+            .build()
+            .expect("column statistics")
+    };
+    let written = runtime()
+        .block_on(
+            env.glue_client()
+                .update_column_statistics_for_table()
+                .database_name(run.database())
+                .table_name(PARTITIONED)
+                .column_statistics_list(long("id", ID_NDV))
+                .column_statistics_list(long("p_int", P_INT_NDV))
+                .send(),
+        )
+        .unwrap_or_else(|error| panic!("{}", env.redact(&format!("write statistics: {error:?}"))));
+    assert!(written.errors().is_empty(), "{:?}", written.errors());
+
+    create_debug_adapter_schema(conn, ADAPTER_SCHEMA);
+    // Only the joined table: an earlier check registers a table whose load fails.
+    let response = try_create_virtual_schema_with_password(
+        &mut exa_conn_redacting(),
+        &glue_vs_props(STATS_VS, STATS_CONN, &run.database())
+            .with_adapter_schema(ADAPTER_SCHEMA)
+            .with_property("TABLE_INCLUDE", &PARTITIONED.to_uppercase()),
+        &env.glue_endpoint(),
+        &glue_connection_password(env),
+    );
+    assert_eq!(
+        response["status"].as_str(),
+        Some("ok"),
+        "CREATE VIRTUAL SCHEMA {STATS_VS} failed: {}",
+        env.redact(&response["exception"].to_string())
+    );
+
+    let output = ScriptOutput::listen();
+    let mut session = exa_conn();
+    output.attach(&mut session);
+    explain_virtual_sql(&mut session, &hive_self_join(STATS_VS));
+    let lines: Vec<String> = output
+        .wait_for_lines(MARKER, 2)
+        .iter()
+        .map(|line| line[line.find(MARKER).expect("a marked line")..].to_string())
+        .collect();
+    let _ = conn.try_execute(&format!("DROP VIRTUAL SCHEMA IF EXISTS {STATS_VS} CASCADE"));
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "{MARKER} relation=LHS_T0 table=PARTITIONED ID={ID_NDV} P_INT={P_INT_NDV} \
+                 P_STR=unknown"
+            ),
+            format!("{MARKER} relation=LHS_T1 table=PARTITIONED ID={ID_NDV} P_INT={P_INT_NDV}"),
+        ]
     );
 }

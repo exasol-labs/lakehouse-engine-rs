@@ -242,7 +242,7 @@ pub(crate) fn non_null_partition_value(logged: Option<&str>) -> Option<&str> {
 }
 
 /// The planning-time partition predicate converts with this too, so it and the scan agree on
-/// every value (`file-planning/partition-predicate-declared-types`). Every source carries a binary
+/// every value (`file-pruning/partition-predicate-declared-types`). Every source carries a binary
 /// value as lowercase hex, because a partition value is a string and the bytes need not be text.
 pub(crate) fn partition_scalar(
     value: &str,
