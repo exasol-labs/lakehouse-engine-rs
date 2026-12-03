@@ -50,6 +50,12 @@ pub fn checked_note(table: &str, column: &str, note: String) -> Result<String, U
     Ok(note)
 }
 
+/// An unreadable note reports nullable, and so does a refused column, which reads no value.
+pub fn declares_not_null(note: &str) -> bool {
+    serde_json::from_str::<ColumnDeclaration>(note)
+        .is_ok_and(|declaration| !declaration.source_type.nullable && declaration.refused.is_none())
+}
+
 /// What a pushdown plans from, in the column order of the involved table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredSchema {
