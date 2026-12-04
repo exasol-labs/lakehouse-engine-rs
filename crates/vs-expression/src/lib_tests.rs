@@ -1387,27 +1387,6 @@ fn renders_days_between_as_date_difference() {
 }
 
 #[test]
-fn renders_time_between_as_epoch_difference() {
-    let hours = scalar_fn("HOURS_BETWEEN", [col("a"), col("b")]);
-    assert_eq!(
-        render_expression(&hours).unwrap(),
-        r#"((date_part('epoch', "A") - date_part('epoch', "B")) / 3600)"#
-    );
-
-    let minutes = scalar_fn("MINUTES_BETWEEN", [col("a"), col("b")]);
-    assert_eq!(
-        render_expression(&minutes).unwrap(),
-        r#"((date_part('epoch', "A") - date_part('epoch', "B")) / 60)"#
-    );
-
-    let seconds = scalar_fn("SECONDS_BETWEEN", [col("a"), col("b")]);
-    assert_eq!(
-        render_expression(&seconds).unwrap(),
-        r#"(date_part('epoch', "A") - date_part('epoch', "B"))"#
-    );
-}
-
-#[test]
 fn between_fns_reject_wrong_arity() {
     for name in [
         "DAYS_BETWEEN",
@@ -1951,25 +1930,15 @@ fn renders_days_between_verbatim_in_exasol_dialect() {
     );
 }
 
+/// Scenario: Date-difference functions render verbatim in the Exasol dialect
 #[test]
 fn renders_between_family_verbatim_in_exasol_dialect() {
-    let df_epoch = r#"(date_part('epoch', "A") - date_part('epoch', "B"))"#;
-    let cases = [
-        ("HOURS_BETWEEN", format!("({df_epoch} / 3600)")),
-        ("MINUTES_BETWEEN", format!("({df_epoch} / 60)")),
-        ("SECONDS_BETWEEN", df_epoch.to_string()),
-    ];
-    for (name, df_expected) in cases {
+    for name in ["HOURS_BETWEEN", "MINUTES_BETWEEN", "SECONDS_BETWEEN"] {
         let expr = scalar_fn(name, [col("a"), col("b")]);
         assert_eq!(
             render_expression_exasol(&expr),
             format!(r#"{name}("A", "B")"#),
             "the Exasol dialect must render {name} verbatim"
-        );
-        assert_eq!(
-            render_expression(&expr).unwrap(),
-            df_expected,
-            "the DataFusion dialect must stay unchanged for {name}"
         );
     }
 }
@@ -2061,7 +2030,7 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
         "MINUTES_BETWEEN",
         "SECONDS_BETWEEN",
     ] {
-        fixtures.push(verbatim(name, vec![col("a"), col("b")]));
+        fixtures.push(verbatim(name, vec![col("ts"), col("d")]));
     }
     for name in ["DIV", "MOD"] {
         fixtures.push(verbatim(name, vec![col("a"), col("b")]));
@@ -2423,7 +2392,9 @@ fn date_addition_renders_scan_function_calls() {
                 .render_expression(&ast(&timestamp_column))
                 .unwrap()
                 .sql,
-            format!("{scan_name}(CAST(\"TS\" AS TIMESTAMP(6)), 2)"),
+            format!(
+                "{scan_name}(CASE WHEN CAST(\"TS\" AS TIMESTAMP(6)) > \"TS\" THEN CAST(\"TS\" AS TIMESTAMP(6)) - INTERVAL '1 microsecond' ELSE CAST(\"TS\" AS TIMESTAMP(6)) END, 2)"
+            ),
             "{exasol_name} over a TIMESTAMP column"
         );
         let date_literal = scalar_fn(exasol_name, [date_lit("2024-02-28"), num_lit(1)]);
@@ -2445,7 +2416,7 @@ fn date_addition_renders_scan_function_calls() {
                 .unwrap()
                 .sql,
             format!(
-                "{scan_name}(CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)), 30)"
+                "{scan_name}(CASE WHEN CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)) > arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') THEN CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)) - INTERVAL '1 microsecond' ELSE CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)) END, 30)"
             ),
             "{exasol_name} over a TIMESTAMP literal"
         );
@@ -2482,7 +2453,7 @@ fn date_addition_renders_scan_function_calls() {
             .render_expression(&ast(&over_a_timestamp_result))
             .unwrap()
             .sql,
-        "vs_add_days(CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)), 2)"
+        "vs_add_days(CASE WHEN CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)) > vs_add_hours(CAST(\"D\" AS DATE), 1) THEN CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)) - INTERVAL '1 microsecond' ELSE CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)) END, 2)"
     );
 }
 

@@ -619,6 +619,105 @@ fn second_and_extract_second_match_a_native_copy() {
     );
 }
 
+/// The scan's integer count of one time-difference argument, which no other scan form renders.
+const TIME_DIFFERENCE_COUNT: &str = "AS BIGINT) AS DECIMAL(19,0))";
+
+/// Scenario: HOURS_BETWEEN and MINUTES_BETWEEN divide the exact difference by the scale, then by the unit
+/// Scenario: SECONDS_BETWEEN returns an exact decimal at the larger declared precision
+/// Scenario: A time difference counts each argument in its own unit
+/// Scenario: A time difference takes its scale from the declared precisions
+#[test]
+fn time_between_matches_a_native_copy() {
+    setup();
+    let mut conn = exa_conn();
+    let nanosecond = engine_honors_declared_precision(&mut conn);
+    let end_of_validity = "TIMESTAMP '9999-12-31 00:00:00.5'";
+    // Typed TIMESTAMP(9), but its value holds 1 digit, which a nanosecond count cannot reach.
+    let padded_end_of_validity = "TIMESTAMP '9999-12-31 00:00:00.500000000'";
+    // Before 1970 with sub-millisecond digits, where Exasol floors a millisecond cast and Arrow
+    // truncates toward zero. Exasol 8 narrows `TS` to milliseconds implicitly.
+    let before_epoch = "ADD_DAYS(TS, -19725)";
+
+    // A span of 24 years tells a count in the finer unit from a count in nanoseconds.
+    let mut calls: Vec<String> = ["HOURS", "MINUTES"]
+        .map(|unit| format!("{unit}_BETWEEN(TS, TIMESTAMP '2000-01-01 00:00:00.5')"))
+        .into();
+    for (first, second) in [
+        ("TS_NS", "TS"),
+        ("TS", "TIMESTAMP '2023-12-31 22:59:59.123'"),
+        // Exasol 8 parses no TIMESTAMP precision, and both versions read the bare one as 3 digits.
+        ("CAST(TS AS TIMESTAMP)", "TIMESTAMP '2023-12-31 22:59:59.5'"),
+        ("TS", "TSTZ"),
+        ("CAST(TS AS DATE)", "TS"),
+    ] {
+        for unit in ["HOURS", "MINUTES", "SECONDS"] {
+            calls.push(format!("{unit}_BETWEEN({first}, {second})"));
+        }
+    }
+    // Exasol 2025 types it TIMESTAMP(9) though its values hold 0 digits, so the scale is 9. Its
+    // text depends on ID, so Exasol cannot fold it into a literal.
+    let without_fraction =
+        "TO_TIMESTAMP('2000-01-' || LPAD(ID, 2, '0') || ' 00:00:00', 'YYYY-MM-DD HH24:MI:SS')";
+    let mut pairs = vec![
+        (end_of_validity, "TS"),
+        (end_of_validity, "TS_NS"),
+        (padded_end_of_validity, "TS"),
+        (padded_end_of_validity, "TS_NS"),
+        ("TS", without_fraction),
+        (before_epoch, "TIMESTAMP '1969-12-30 00:00:00'"),
+        (
+            "CAST(ADD_DAYS(TS, -19725) AS TIMESTAMP)",
+            "TIMESTAMP '1969-12-30 00:00:00'",
+        ),
+    ];
+    // Exasol 8 types every TIMESTAMP with 3 digits, so only a later version holds s = 1 or 7.
+    if nanosecond {
+        pairs.extend([
+            (
+                "CAST(TS AS TIMESTAMP(0))",
+                "TIMESTAMP '2000-01-01 00:00:00.5'",
+            ),
+            ("TS", "TIMESTAMP '2023-12-31 23:59:59.1234567'"),
+        ]);
+    }
+    for (first, second) in pairs {
+        for unit in ["HOURS", "SECONDS"] {
+            calls.push(format!("{unit}_BETWEEN({first}, {second})"));
+        }
+    }
+    if nanosecond {
+        // More than 292 years apart, so their nanosecond counts differ by more than an Int64.
+        calls.push("SECONDS_BETWEEN(TS_NS, TIMESTAMP '1700-01-01 00:00:00.000000001')".into());
+        calls.push("HOURS_BETWEEN(TS_NS, TIMESTAMP '2023-12-31 23:59:59.999999999')".into());
+    }
+    let mut queries: Vec<String> = calls
+        .iter()
+        .map(|call| format!("SELECT ID, {call} FROM {{T}} ORDER BY ID"))
+        .collect();
+    // A difference some rows hold. Exasol 8 holds both columns at millisecond precision.
+    let held = if nanosecond { "-0.000000999" } else { "-0.123" };
+    queries.extend([
+        format!("SELECT ID FROM {{T}} WHERE SECONDS_BETWEEN(TS_NS, TS) = {held} ORDER BY ID"),
+        "SELECT ID FROM {T} WHERE HOURS_BETWEEN(TS_NS, TIMESTAMP '2023-12-31 23:00:00') > 1 ORDER BY ID"
+            .to_string(),
+    ]);
+    let cases: Vec<NativeCase> = queries
+        .into_iter()
+        .map(|query| (query, PathCheck::Has(TIME_DIFFERENCE_COUNT), Expect::Rows))
+        .collect();
+    let probe = qualified_probe();
+    create_native_copy(&mut conn, &probe, "TS, TSTZ, TS_NS");
+    let failures = native_copy_mismatches(&probe, &cases);
+
+    assert!(
+        failures.is_empty(),
+        "{} of {} time-difference cases differ from native Exasol:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
 /// Scenario: Every pruning path keeps every file with a matching row for every column type
 #[test]
 fn iceberg_timestamp_literal_prunes_at_its_columns_unit() {
