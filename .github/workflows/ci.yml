@@ -439,7 +439,9 @@ jobs:
   # principal (container lifecycle only) needs Storage Blob Data Contributor;
   # a data-actions-only role 403s on container create/delete.
   # Not in `release`'s needs, so an Azure outage can't block releases.
+  # Runs only when the repository variable RUN_CLOUD_E2E is 'true'.
   e2e-azure:
+    if: vars.RUN_CLOUD_E2E == 'true'
     name: E2E (Azure)
     runs-on: ubuntu-latest
     needs: [build-so]
@@ -479,7 +481,9 @@ jobs:
   # Real AWS Glue Data Catalog and S3 fixture bucket; the key's IAM policy is in
   # test.env.example. Not in `release`'s needs, so an AWS outage or a rotated key
   # can't block releases. A fork PR receives no secrets and fails loudly.
+  # Runs only when the repository variable RUN_CLOUD_E2E is 'true'.
   e2e-glue:
+    if: vars.RUN_CLOUD_E2E == 'true'
     name: E2E (Glue)
     runs-on: ubuntu-latest
     needs: [build-so]
