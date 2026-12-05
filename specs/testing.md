@@ -67,7 +67,7 @@ Test code gets the same design care as production code. A test reads as the one 
 - Every suite except `cloud-e2e` fails, and never skips, when its stack, a credential variable, or its cloud account is unavailable.
 - A missing or empty credential variable fails the suite with a message that names the variable and never its value. The Glue suite checks its variables before it creates any cloud resource.
 - The Lakekeeper suite fails when the stack reports an authorization backend other than OpenFGA.
-- A fork pull request receives no repository secrets, so the Azure and Glue jobs fail naming the missing variable.
+- A fork pull request receives no repository secrets, so when they run, the Azure and Glue jobs fail naming the missing variable.
 - `cloud-e2e` is the one opt-in suite. It skips, naming the absent variable, when its AWS or assume-role variables are unset or `GLUE_CATALOG_URI` is not a standard `https://glue.<AWS_REGION>.amazonaws.com/` endpoint, and then it makes no network call.
 - No test asserts a latency threshold. The cloud performance smoke test records its query duration for manual inspection.
 
@@ -183,7 +183,7 @@ Test code gets the same design care as production code. A test reads as the one 
 - Every E2E CI job needs only `build-so`, so a draft pull request skips it. Every one runs the same steps through the Make targets: the shared setup starts its stack, which pulls the images of the services it starts, then installs Rust, restores the build cache, and downloads the `.so` with `REBUILD_SO=0` while Exasol boots. The job compiles the suite through its Make test target with `E2E_CARGO_FLAGS=--no-run`, waits for the stack, and runs the suite.
 - The `e2e` job runs the local suite once per supported Exasol major version, each leg selecting its image through `EXASOL_IMAGE`. The leg on the newest docker-db version carries the required check name `E2E`, and `release` needs every leg. The catalog suites run on one Exasol version, because catalog integrations do not vary with the engine version.
 - A further `e2e` leg, `E2E (Nano, arm64)`, runs the local suite on Exasol Nano on an arm64 runner with the aarch64 `.so`.
-- `E2E (Azure)` and `E2E (Glue)` are neither required nor in `release`'s needs, so a cloud outage or a rotated key blocks no merge and no release.
+- `E2E (Azure)` and `E2E (Glue)` are neither required nor in `release`'s needs, so a cloud outage or a rotated key blocks no merge and no release. Both jobs run only when the repository variable `RUN_CLOUD_E2E` is `true`, and are skipped otherwise.
 - The `arm64` job runs `cargo test --workspace`. Only the Nano leg runs an E2E suite on arm64 in CI.
 
 ### Exasol image flavors
