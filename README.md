@@ -67,6 +67,7 @@ Start at the [documentation index](docs/index.md), or go straight to a guide:
 | [Tuning](docs/tuning.md) | Configuration parameters reference and runtime telemetry. |
 | [Debugging pushdown](docs/debugging-pushdown.md) | How to see exactly what the adapter pushes down for a query, with `EXPLAIN VIRTUAL`. |
 | [Semantic differences](docs/semantic-differences.md) | Known cases where a pushed-down query returns a different result than native Exasol. |
+| [Developer guide](docs/developer_guide.md) | For work on the engine itself: the local Docker stack, the end-to-end tests, and two stacks side by side. |
 
 ## License
 

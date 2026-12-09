@@ -39,6 +39,7 @@ GROUP BY l_returnflag;
 | [Writing efficient queries](query-guide.md) | How to write filters, joins, and aggregations so they push down: the forms to prefer and the forms to avoid. |
 | [Debugging pushdown](debugging-pushdown.md) | Use `EXPLAIN VIRTUAL` to inspect what the adapter pushes down for a query. |
 | [Semantic differences](semantic-differences.md) | Known cases where a pushed-down query returns a different result than native Exasol. |
+| [Developer guide](developer_guide.md) | For work on the engine itself: the local Docker stack, the end-to-end tests, and two stacks side by side. |
 
 ## Start here
 
