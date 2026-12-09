@@ -112,11 +112,15 @@ pub(super) fn projection_items(projection: &[ProjectedColumn]) -> Vec<Projection
 
 /// Matches the scan side's aliasing, never an `Expr`'s rendered SQL, so repeated literals and
 /// repeated columns cannot collide.
-pub(super) fn emits_ident(items: &[ProjectionItem], index: usize) -> String {
-    quote_ident(
-        &ProjectionItem::positional_alias(items, index)
-            .unwrap_or_else(|| items[index].emit_name().into_owned()),
-    )
+pub(super) fn emits_idents(items: &[ProjectionItem]) -> Vec<String> {
+    (0..items.len())
+        .map(|i| {
+            quote_ident(
+                &ProjectionItem::positional_alias(items, i)
+                    .unwrap_or_else(|| items[i].emit_name().into_owned()),
+            )
+        })
+        .collect()
 }
 
 /// A matched top-N carries the same `order_by` in the per-shard blob (a DataFusion
@@ -236,10 +240,10 @@ impl FanOut {
     /// A row scan that emits `projection`, which replaces `common`'s own.
     fn rows(common: CommonScanSpec, projection: &[ProjectedColumn]) -> Self {
         let items = projection_items(projection);
-        let emits = projection
+        let emits = emits_idents(&items)
             .iter()
-            .enumerate()
-            .map(|(i, column)| format!("{} {}", emits_ident(&items, i), column.exa_type))
+            .zip(projection)
+            .map(|(name, column)| format!("{name} {}", column.exa_type))
             .collect::<Vec<_>>()
             .join(", ");
         let common = CommonScanSpec {

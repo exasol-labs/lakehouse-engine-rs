@@ -7,7 +7,7 @@ use super::joins::EmptyRelation;
 use super::request::PushdownRequest;
 use super::request_shape::{RequestShape, classify_request_shape};
 use super::support::{
-    ProjectedColumn, RowProjection, ScanTranslator, emits_ident, projection_items,
+    ProjectedColumn, RowProjection, ScanTranslator, emits_idents, projection_items,
     pushdown_response,
 };
 
@@ -48,17 +48,10 @@ fn empty_select_list_typed_sql(select_types: &[ExasolType]) -> String {
 
 /// The relation of no rows that carries `projection`'s column names and types.
 pub(super) fn empty_pushdown_sql(projection: &[ProjectedColumn]) -> String {
-    let names = projection_items(projection);
-    let items: Vec<String> = projection
+    let items: Vec<String> = emits_idents(&projection_items(projection))
         .iter()
-        .enumerate()
-        .map(|(i, column)| {
-            format!(
-                "CAST(NULL AS {}) AS {}",
-                column.exa_type,
-                emits_ident(&names, i)
-            )
-        })
+        .zip(projection)
+        .map(|(name, column)| format!("CAST(NULL AS {}) AS {name}", column.exa_type))
         .collect();
     format!("SELECT {} FROM DUAL WHERE 1=0", items.join(", "))
 }
