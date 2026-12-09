@@ -14,8 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CATALOG="rest_catalog"
 REST_PORT="${LH_REST_PORT:-18181}"
 TPCH_TABLES="region nation supplier customer part partsupp orders lineitem"
-# Fixed by docker-compose.yml's network `name:`, independent of COMPOSE_PROJECT_NAME.
-COMPOSE_NETWORK="lakehouse-engine"
+COMPOSE_NETWORK="${LH_NETWORK:-lakehouse-engine}"
 
 already_populated() {
   local out n

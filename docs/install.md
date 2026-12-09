@@ -60,7 +60,7 @@ SaaS web console.
 ### Exasol AsApp, Docker, or on-premise (BucketFS)
 
 Give neither `--account-id` nor `--database-id` to select the BucketFS target. This target
-covers the [bundled Docker stack](#local-dev-stack) too.
+covers the [local Docker stack](developer_guide.md#local-stack) too.
 
 With a profile that already has `bfs_host` and `bfs_write_password` set:
 
@@ -276,58 +276,6 @@ A `%env TZ=<zone>;` line in the `LAKEHOUSE_ADAPTER` source replaces the `DBTIMEZ
 sets there. It changes the zone in which `SYSDATE` and `SYSTIMESTAMP` fold, and without `SESSION_TIME_ZONE`
 also `CURRENT_DATE`, `CURRENT_TIMESTAMP`, and `LOCALTIMESTAMP` ([Capabilities](capabilities.md)).
 A query that needs that zone fails when `TZ` names no zone.
-
-## Local dev stack
-
-For an evaluation or a throwaway environment, use `docker-compose.yml`. It starts Exasol, SeaweedFS,
-and an Iceberg REST catalog:
-
-```sh
-docker compose up -d
-```
-
-These are the default host ports. Environment variables override them.
-
-- Exasol SQL `28563`
-- BucketFS `22581`
-- SeaweedFS `19000`
-- Iceberg REST `18181`
-
-You can reach this local Exasol from your machine. Install to it with the
-[BucketFS one-line command](#exasol-asapp-docker-or-on-premise-bucketfs).
-
-## End-to-end tests
-
-`make test-e2e` builds the `.so`. It then runs the test suite against the bundled stack. Use it to
-check your build and environment before you point the engine at real data. The suite seeds Iceberg
-tables in-process and runs serially. `make e2e-up` starts the stack and waits until it is healthy,
-and `make e2e-down` removes it with its volumes. If no Exasol is reachable, the suite **fails,
-never skips**:
-
-```sh
-make e2e-up
-make test-e2e
-make e2e-down
-```
-
-Port overrides (host side). The defaults match `docker-compose.yml`:
-
-| Env var | Default | Service |
-|---|---|---|
-| `LH_EXASOL_PORT` | `28563` | Exasol SQL |
-| `LH_BUCKETFS_PORT` | `22581` | BucketFS |
-| `LH_SEAWEEDFS_PORT` | `19000` | SeaweedFS S3 |
-| `LH_REST_PORT` | `18181` | Iceberg REST |
-
-A second stack beside a running one also needs its own Compose project, Docker network, and
-`/16` subnet, because Docker refuses two networks with overlapping subnets. Export the same
-values for `make <stack>-up` and `make test-e2e*`:
-
-| Env var | Default | Sets |
-|---|---|---|
-| `COMPOSE_PROJECT_NAME` | the checkout's directory name | Compose project, and so container and volume names |
-| `LH_NETWORK` | `lakehouse-engine` | Docker network name |
-| `LH_SUBNET_PREFIX` | `10.84` | First two octets of the network's `/16` and of every fixed service IP |
 
 ---
 

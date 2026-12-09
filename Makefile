@@ -69,18 +69,42 @@ cross-udf-build: $(VS_SO)
 test:
 	cargo test
 
-# Port defaults match docker-compose.yml; bench/run.sh overrides EXASOL_HOST to
-# target a remote cluster.
-EXASOL_HOST      ?= localhost
-LH_EXASOL_PORT   ?= 28563
-LH_BUCKETFS_PORT ?= 22581
-LH_SEAWEEDFS_PORT    ?= 19000
-LH_REST_PORT     ?= 18181
+# Gitignored per-checkout overrides, e.g. `LH_STACK_SLOT := 1` in a second worktree.
+-include local.mk
+
+# Slot N runs a second local stack beside slot 0: every host port shifts by 100×N, and the
+# Compose project, network and /16 get their own names. Slot 0 keeps docker-compose.yml's defaults.
+LH_STACK_SLOT ?= 0
+ifeq ($(filter 0 1 2 3 4 5 6 7 8 9,$(LH_STACK_SLOT)),)
+$(error LH_STACK_SLOT must be a digit 0-9; got '$(LH_STACK_SLOT)')
+endif
+lh_port = $(shell echo $$(($(1) + 100 * $(LH_STACK_SLOT))))
+
+# bench/run.sh overrides EXASOL_HOST to target a remote cluster.
+EXASOL_HOST        ?= localhost
+LH_EXASOL_PORT     ?= $(call lh_port,28563)
+LH_BUCKETFS_PORT   ?= $(call lh_port,22581)
+LH_SEAWEEDFS_PORT  ?= $(call lh_port,19000)
+LH_REST_PORT       ?= $(call lh_port,18181)
+LH_KEYCLOAK_PORT   ?= $(call lh_port,28080)
+LH_LAKEKEEPER_PORT ?= $(call lh_port,28181)
+LH_UNITY_PORT      ?= $(call lh_port,18080)
+LH_SUBNET_PREFIX   ?= 10.$(shell echo $$((84 + $(LH_STACK_SLOT))))
+ifneq ($(LH_STACK_SLOT),0)
+LH_NETWORK           ?= lakehouse-engine-$(LH_STACK_SLOT)
+COMPOSE_PROJECT_NAME ?= lakehouse-engine-$(LH_STACK_SLOT)
+export LH_NETWORK
+export COMPOSE_PROJECT_NAME
+endif
 
 export LH_EXASOL_PORT
 export LH_BUCKETFS_PORT
 export LH_SEAWEEDFS_PORT
 export LH_REST_PORT
+export LH_KEYCLOAK_PORT
+export LH_LAKEKEEPER_PORT
+export LH_UNITY_PORT
+export LH_SUBNET_PREFIX
 
 # No test-e2e* target starts its stack, so CI can compile the suite between
 # `<stack>-start` and `<stack>-wait` while Exasol boots.
@@ -129,7 +153,8 @@ else
 $(error ARCH must be 'x86_64' or 'aarch64'; got '$(ARCH)')
 endif
 SLC_RELEASE_URL ?= https://github.com/exasol-labs/language-container-rs/releases/download/v$(SLC_VERSION)/lc-rust-$(SLC_VERSION)$(SLC_ARCH_SUFFIX).tar.gz
-EXASOL_CONTAINER ?= lakehouse-engine-rs-exasol-1
+# The Compose project, and so the container name, varies by checkout; the SQL port does not.
+EXASOL_CONTAINER ?= $(shell docker ps --filter label=com.docker.compose.service=exasol --filter publish=$(LH_EXASOL_PORT) --format '{{.Names}}' | head -1)
 # Nano has no BucketFS HTTP endpoint: it serves each bucket from a directory, and `docker cp`
 # creates no missing parent, so uploads stage their whole directory tree.
 NANO_BUCKETFS_ROOT := /exa/bucketfs/bfsdefault
