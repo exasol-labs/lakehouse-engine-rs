@@ -65,10 +65,10 @@ pub(super) fn append_where(sql: &mut String, filter: Option<&str>) {
     }
 }
 
-/// A rendered expression is spliced verbatim and gets a unique positional alias: a bare column
-/// and a CAST of it derive equal names, which DataFusion rejects as duplicates (#136, #178).
-/// Exasol already de-duplicates bare column references. A relation-qualified column is named
-/// `<alias>_<column>`, so two same-named columns of a join stay distinct. Emission is positional.
+/// An expression or a repeated item gets a unique positional alias: a bare column and a CAST of
+/// it derive equal names, which DataFusion rejects as duplicates (#136, #178). A
+/// relation-qualified column is named `<alias>_<column>`, so two same-named columns of a join
+/// stay distinct. Emission is positional.
 pub(super) fn render_projection<'a>(
     items: &[ProjectionItem],
     column_type: impl Fn(&ColumnRef) -> Option<&'a DataType>,
@@ -76,16 +76,20 @@ pub(super) fn render_projection<'a>(
     items
         .iter()
         .enumerate()
-        .map(|(i, item)| match item {
-            ProjectionItem::Expr { expr } => {
-                format!("{expr} AS {}", quote_ident(&format!("_LH_PROJ_{i}")))
-            }
-            ProjectionItem::Column(column) => {
-                let rendered = render_column(column, column_type(column));
-                match column.relation {
-                    Some(_) => format!("{rendered} AS {}", quote_ident(&column.output_name())),
-                    None => rendered,
+        .map(|(i, item)| {
+            let rendered = match item {
+                ProjectionItem::Expr { expr } => expr.clone(),
+                ProjectionItem::Column(column) => render_column(column, column_type(column)),
+            };
+            let alias = ProjectionItem::positional_alias(items, i).or_else(|| match item {
+                ProjectionItem::Column(column) if column.relation.is_some() => {
+                    Some(column.output_name())
                 }
+                _ => None,
+            });
+            match alias {
+                Some(alias) => format!("{rendered} AS {}", quote_ident(&alias)),
+                None => rendered,
             }
         })
         .collect::<Vec<_>>()

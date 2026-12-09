@@ -7,7 +7,8 @@ use super::joins::EmptyRelation;
 use super::request::PushdownRequest;
 use super::request_shape::{RequestShape, classify_request_shape};
 use super::support::{
-    ProjectedColumn, RowProjection, ScanTranslator, emits_ident, pushdown_response,
+    ProjectedColumn, RowProjection, ScanTranslator, emits_ident, projection_items,
+    pushdown_response,
 };
 
 /// Routes through the same [`classify_request_shape`] as the non-empty dispatcher, so empty and
@@ -47,6 +48,7 @@ fn empty_select_list_typed_sql(select_types: &[ExasolType]) -> String {
 
 /// The relation of no rows that carries `projection`'s column names and types.
 pub(super) fn empty_pushdown_sql(projection: &[ProjectedColumn]) -> String {
+    let names = projection_items(projection);
     let items: Vec<String> = projection
         .iter()
         .enumerate()
@@ -54,7 +56,7 @@ pub(super) fn empty_pushdown_sql(projection: &[ProjectedColumn]) -> String {
             format!(
                 "CAST(NULL AS {}) AS {}",
                 column.exa_type,
-                emits_ident(&column.item, i)
+                emits_ident(&names, i)
             )
         })
         .collect();

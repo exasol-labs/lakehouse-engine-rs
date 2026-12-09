@@ -3,7 +3,7 @@ use vs_expression::render_expression_exasol;
 
 use super::request::{AggregationType, PushdownRequest, SortElement};
 use super::support::{
-    Emitted, ProjectedColumn, collect_all_column_names, column_ref, emits_ident,
+    Emitted, ProjectedColumn, collect_all_column_names, column_ref, emits_ident, projection_items,
     render_limit_offset,
 };
 use exasol_udf_sdk::error::UdfError;
@@ -106,6 +106,7 @@ pub(super) fn sort_by_select_items(
     if items.len() != projection.len() {
         return;
     }
+    let projected = projection_items(projection);
     for (key, element) in keys.iter_mut().zip(elements) {
         let ParsedSortKey::Expression {
             ascending,
@@ -119,7 +120,7 @@ pub(super) fn sort_by_select_items(
             continue;
         };
         *key = ParsedSortKey::Expression {
-            rendered: emits_ident(&projection[index].item, index),
+            rendered: emits_ident(&projected, index),
             columns: Vec::new(),
             ascending,
             nulls_last,
@@ -228,7 +229,7 @@ pub(super) fn wrap_declined_order_by(
             .iter()
             .take(visible_count)
             .enumerate()
-            .map(|(i, item)| emits_ident(item, i))
+            .map(|(i, _)| emits_ident(proj_cols, i))
             .collect::<Vec<_>>()
             .join(", ")
     };

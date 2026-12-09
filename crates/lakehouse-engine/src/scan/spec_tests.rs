@@ -2158,3 +2158,22 @@ fn join_relation_aliases_are_required_keys() {
         "a join payload omitting the relation aliases must not deserialize"
     );
 }
+
+#[test]
+fn repeated_column_takes_positional_alias() {
+    let items: Vec<ProjectionItem> = vec![
+        ProjectionItem::Expr { expr: "1".into() },
+        "A".into(),
+        "A".into(),
+    ];
+
+    assert_eq!(
+        ProjectionItem::positional_alias(&items, 0).as_deref(),
+        Some("_LH_PROJ_0")
+    );
+    assert_eq!(ProjectionItem::positional_alias(&items, 1), None);
+    assert_eq!(
+        ProjectionItem::positional_alias(&items, 2).as_deref(),
+        Some("_LH_PROJ_2")
+    );
+}

@@ -1545,9 +1545,9 @@ fn selectlist_duplicate_literals_keep_distinct_positions() {
         "position 2 must be a rendered Expr: {proj_cols:?}"
     );
 
-    let ident_0 = emits_ident(&proj_cols[0], 0);
-    let ident_1 = emits_ident(&proj_cols[1], 1);
-    let ident_2 = emits_ident(&proj_cols[2], 2);
+    let ident_0 = emits_ident(&proj_cols, 0);
+    let ident_1 = emits_ident(&proj_cols, 1);
+    let ident_2 = emits_ident(&proj_cols, 2);
     assert_eq!(ident_0, quote_ident("_LH_PROJ_0"));
     assert_eq!(ident_1, quote_ident("NAME"));
     assert_eq!(ident_2, quote_ident("_LH_PROJ_2"));

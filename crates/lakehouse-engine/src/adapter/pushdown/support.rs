@@ -110,13 +110,13 @@ pub(super) fn projection_items(projection: &[ProjectedColumn]) -> Vec<Projection
         .collect()
 }
 
-/// An `Expr` gets a positional synthetic name matching the scan side's aliasing,
-/// never its rendered SQL, so repeated literals cannot collide.
-pub(super) fn emits_ident(item: &ProjectionItem, index: usize) -> String {
-    match item {
-        ProjectionItem::Column(column) => quote_ident(&column.output_name()),
-        ProjectionItem::Expr { .. } => quote_ident(&format!("_LH_PROJ_{index}")),
-    }
+/// Matches the scan side's aliasing, never an `Expr`'s rendered SQL, so repeated literals and
+/// repeated columns cannot collide.
+pub(super) fn emits_ident(items: &[ProjectionItem], index: usize) -> String {
+    quote_ident(
+        &ProjectionItem::positional_alias(items, index)
+            .unwrap_or_else(|| items[index].emit_name().into_owned()),
+    )
 }
 
 /// A matched top-N carries the same `order_by` in the per-shard blob (a DataFusion
@@ -235,14 +235,15 @@ pub struct FanOut {
 impl FanOut {
     /// A row scan that emits `projection`, which replaces `common`'s own.
     fn rows(common: CommonScanSpec, projection: &[ProjectedColumn]) -> Self {
+        let items = projection_items(projection);
         let emits = projection
             .iter()
             .enumerate()
-            .map(|(i, column)| format!("{} {}", emits_ident(&column.item, i), column.exa_type))
+            .map(|(i, column)| format!("{} {}", emits_ident(&items, i), column.exa_type))
             .collect::<Vec<_>>()
             .join(", ");
         let common = CommonScanSpec {
-            projection: projection_items(projection),
+            projection: items,
             ..common
         };
         Self::new(common, emits)

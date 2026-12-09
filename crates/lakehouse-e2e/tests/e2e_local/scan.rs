@@ -3442,6 +3442,29 @@ fn e2e_float_div_int_over_int_matches_native_oracle() {
     );
 }
 
+/// Scenario: A column repeated beside a select-list expression takes a positional alias
+#[test]
+fn e2e_repeated_column_beside_projected_expression() {
+    lakehouse_vs();
+    let mut conn = exa_conn();
+
+    let sql = format!(
+        "SELECT CAST(L_ORDERKEY AS VARCHAR(500)) AS c, L_LINENUMBER AS a, L_LINENUMBER AS b \
+         FROM {} WHERE L_ORDERKEY = 7 AND L_LINENUMBER = 2",
+        vs_lineitem_table()
+    );
+    let pushed = explain_virtual_pushdown_sql(&mut conn, &sql);
+    assert!(
+        pushed.contains(r#""_LH_PROJ_2""#),
+        "expected the repeated L_LINENUMBER to take a positional EMITS alias, got:\n{pushed}"
+    );
+    let cols = conn.query_columns(&sql);
+    assert_eq!(cols.len(), 3, "expected three output columns, got {cols:?}");
+    assert_eq!(cols[0], vec!["7".to_string()]);
+    assert_eq!(parse_numeric(&cols[1][0]), 2.0);
+    assert_eq!(parse_numeric(&cols[2][0]), 2.0);
+}
+
 #[test]
 fn e2e_float_div_pushes_checked_division_call_projection() {
     lakehouse_vs();
