@@ -1545,18 +1545,15 @@ fn selectlist_duplicate_literals_keep_distinct_positions() {
         "position 2 must be a rendered Expr: {proj_cols:?}"
     );
 
-    let ident_0 = emits_ident(&proj_cols[0], 0);
-    let ident_1 = emits_ident(&proj_cols[1], 1);
-    let ident_2 = emits_ident(&proj_cols[2], 2);
-    assert_eq!(ident_0, quote_ident("_LH_PROJ_0"));
-    assert_eq!(ident_1, quote_ident("NAME"));
-    assert_eq!(ident_2, quote_ident("_LH_PROJ_2"));
-    assert_ne!(
-        ident_0, ident_2,
+    assert_eq!(
+        emits_idents(&proj_cols),
+        [
+            quote_ident("_LH_PROJ_0"),
+            quote_ident("NAME"),
+            quote_ident("_LH_PROJ_2"),
+        ],
         "the two literal positions must not collide"
     );
-    assert_ne!(ident_0, ident_1);
-    assert_ne!(ident_1, ident_2);
 }
 
 #[test]

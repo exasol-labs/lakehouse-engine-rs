@@ -3442,6 +3442,70 @@ fn e2e_float_div_int_over_int_matches_native_oracle() {
     );
 }
 
+/// Scenario: A column repeated beside a select-list expression takes a positional alias
+#[test]
+fn e2e_repeated_column_beside_projected_expression() {
+    lakehouse_vs();
+    let mut conn = exa_conn();
+    let lineitem = vs_lineitem_table();
+    create_full_native_copy(&mut conn, &lineitem);
+
+    const SELECT: &str =
+        "SELECT CAST(L_ORDERKEY AS VARCHAR(50)) AS c, L_LINENUMBER AS a, L_LINENUMBER AS b";
+    let repeat = format!(r#""{SCAN_ITEM}2""#);
+    let declared = format!("{repeat} DECIMAL(20,0)");
+    let visible = format!(r#"SELECT "{SCAN_ITEM}0", "L_LINENUMBER", {repeat} FROM ("#);
+    let expr_key = format!(r#"ORDER BY "{SCAN_ITEM}0" DESC"#);
+    let empty = format!("AS {repeat} FROM DUAL WHERE 1=0");
+    let cases = [
+        // Row scan.
+        (
+            format!("{SELECT} FROM {{T}} WHERE L_ORDERKEY = 7"),
+            declared.as_str(),
+        ),
+        // Matched top-N: the scan sorts each shard.
+        (
+            format!(
+                "{SELECT}, L_ORDERKEY AS k FROM {{T}} \
+                 ORDER BY L_LINENUMBER DESC, L_ORDERKEY LIMIT 3"
+            ),
+            r#""order_by":[{"column":"L_LINENUMBER""#,
+        ),
+        // Declined top-N on an unselected key: the wrapper re-selects the visible columns.
+        (
+            format!("{SELECT} FROM {{T}} ORDER BY L_LINENUMBER DESC, L_ORDERKEY LIMIT 3"),
+            visible.as_str(),
+        ),
+        // Declined top-N on the select-list expression, which the wrapper sorts by its alias.
+        (
+            format!("{SELECT} FROM {{T}} ORDER BY 1 DESC, L_LINENUMBER LIMIT 3 OFFSET 1"),
+            expr_key.as_str(),
+        ),
+        // Every file pruned: the empty relation stands in for the fan-out.
+        (
+            format!("{SELECT} FROM {{T}} WHERE L_ORDERKEY = 999"),
+            empty.as_str(),
+        ),
+    ];
+    let failures = case_failures(&cases, exa_conn, |conn, (query, marker)| {
+        native_copy_mismatch(
+            conn,
+            &lineitem,
+            NATIVE_COPY,
+            query,
+            PathCheck::Has(marker),
+            Expect::Rows,
+        )
+    });
+    assert!(
+        failures.is_empty(),
+        "{} of {} repeated-column cases failed:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn e2e_float_div_pushes_checked_division_call_projection() {
     lakehouse_vs();

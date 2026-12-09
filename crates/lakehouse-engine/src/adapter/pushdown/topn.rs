@@ -3,7 +3,7 @@ use vs_expression::render_expression_exasol;
 
 use super::request::{AggregationType, PushdownRequest, SortElement};
 use super::support::{
-    Emitted, ProjectedColumn, collect_all_column_names, column_ref, emits_ident,
+    Emitted, ProjectedColumn, collect_all_column_names, column_ref, emits_idents, projection_items,
     render_limit_offset,
 };
 use exasol_udf_sdk::error::UdfError;
@@ -106,6 +106,7 @@ pub(super) fn sort_by_select_items(
     if items.len() != projection.len() {
         return;
     }
+    let names = emits_idents(&projection_items(projection));
     for (key, element) in keys.iter_mut().zip(elements) {
         let ParsedSortKey::Expression {
             ascending,
@@ -119,7 +120,7 @@ pub(super) fn sort_by_select_items(
             continue;
         };
         *key = ParsedSortKey::Expression {
-            rendered: emits_ident(&projection[index].item, index),
+            rendered: names[index].clone(),
             columns: Vec::new(),
             ascending,
             nulls_last,
@@ -224,13 +225,7 @@ pub(super) fn wrap_declined_order_by(
     let visible_list = if visible_count == 0 {
         "*".to_string()
     } else {
-        proj_cols
-            .iter()
-            .take(visible_count)
-            .enumerate()
-            .map(|(i, item)| emits_ident(item, i))
-            .collect::<Vec<_>>()
-            .join(", ")
+        emits_idents(proj_cols)[..visible_count].join(", ")
     };
     format!(
         "SELECT {visible_list} FROM ({sql}) ORDER BY {order_by}{}",

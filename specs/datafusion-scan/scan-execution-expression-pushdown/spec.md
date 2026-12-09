@@ -23,6 +23,13 @@ The scan UDF renders pushed select-list expressions in its DataFusion SELECT lis
 * *AND* the EMITS declaration in the scan-driving SQL MUST match the rendered select-list in order and result type, with types derived from the `selectListDataTypes` array in the pushdown request
 * *AND* no Arrow type SHALL cross the `.so` boundary
 
+### Scenario: A column repeated beside a select-list expression takes a positional alias
+
+* *GIVEN* a select list that holds a rendered expression and the same bare column more than once, which Exasol sends unmerged when an expression shares the list
+* *WHEN* the adapter declares the EMITS columns and the scan UDF renders its DataFusion SELECT list
+* *THEN* every repeat of the column after its first SHALL take the positional alias `_LH_PROJ_{index}` in both, so neither Exasol nor DataFusion sees a duplicate name
+* *AND* the query SHALL return the column's value in every position it is selected
+
 ### Scenario: Scan emits sufficient statistics for a decomposable statistical aggregate
 
 * *GIVEN* a scan spec requesting a partial `STDDEV`/`STDDEV_POP`/`STDDEV_SAMP`/`VARIANCE`/`VAR_POP`/`VAR_SAMP` over a column

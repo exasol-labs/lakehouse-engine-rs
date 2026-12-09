@@ -249,6 +249,14 @@ impl ProjectionItem {
             ProjectionItem::Expr { expr } => Cow::Borrowed(expr),
         }
     }
+
+    /// `_LH_PROJ_{index}` for an expression or a repeat of an earlier item, `None` for a column
+    /// named by itself. Exasol sends a repeated column twice once an expression shares the list.
+    pub fn positional_alias(items: &[ProjectionItem], index: usize) -> Option<String> {
+        let positional = matches!(items[index], ProjectionItem::Expr { .. })
+            || items[..index].contains(&items[index]);
+        positional.then(|| format!("_LH_PROJ_{index}"))
+    }
 }
 
 impl From<&str> for ProjectionItem {
