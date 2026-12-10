@@ -9,6 +9,7 @@ use crate::common::stack::{
     CatalogConnectionPassword, build_create_connection_sql, iceberg_catalog_url,
     iceberg_catalog_url_internal, local_stack_connection_password, proxy_url_internal,
 };
+use crate::common::timestamp_precision::live_engine_version;
 use crate::fixtures::{
     append_file, drop_table_if_exists, ensure_id_val_table, id_val_schema, load, seed_catalog,
     stack, vs_table,
@@ -43,6 +44,7 @@ const NS_DROP: &str = "e2e_refresh_drop";
 const NS_OPTIONAL: &str = "e2e_refresh_optional";
 const NS_SWAP: &str = "e2e_refresh_swap";
 const NS_DROPPED_TABLE: &str = "e2e_refresh_dropped_table";
+const NS_NOT_NULL: &str = "e2e_refresh_not_null";
 
 fn refresh_props<'a>(vs_name: &'a str, namespace: &'a str) -> VsProps<'a> {
     VsProps::new(vs_name, namespace).with_catalog_conn_name(CATALOG_CONN_NAME)
@@ -1085,4 +1087,102 @@ fn filter_on_rename_swapped_iceberg_columns_prunes_by_declared_field_id() {
         1,
         "pruning reads field id 1's bounds and keeps only the file holding A = 7: {planned}"
     );
+}
+
+/// `nn_t` with required `id` and optional `score`, and `keys_t` whose keys 4 and 5 match no `id`.
+fn not_null_tables(vs_name: &str) -> ExaConn {
+    let rt = runtime();
+    let catalog = seed_catalog(rt, "refresh-not-null");
+    let fields = [long_field(1, "id", true), long_field(2, "score", false)];
+    rt.block_on(fresh_table(
+        &catalog,
+        NS_NOT_NULL,
+        "nn_t",
+        &fields,
+        vec![long_batch(
+            &fields,
+            &[&[Some(1), Some(2), Some(3)], &[Some(10), None, Some(30)]],
+        )],
+    ));
+    let keys = [long_field(1, "k", false)];
+    rt.block_on(fresh_table(
+        &catalog,
+        NS_NOT_NULL,
+        "keys_t",
+        &keys,
+        vec![long_batch(&keys, &[&[Some(1), Some(3), Some(4), Some(5)]])],
+    ));
+    let mut conn = exa_conn();
+    create_virtual_schema(&mut conn, vs_name, NS_NOT_NULL);
+    conn
+}
+
+/// Scenario: A non-nullable declared column is reported NOT NULL to Exasol
+#[test]
+fn non_nullable_columns_are_declared_not_null() {
+    stack();
+    let vs_name = "REFRESH_NOT_NULL_VS";
+    let mut conn = not_null_tables(vs_name);
+    // Exasol 8 leaves COLUMN_IS_NULLABLE NULL for every virtual column, whatever the adapter declares.
+    let (id, score) = if live_engine_version(&mut conn).starts_with("8.") {
+        ("null", "null")
+    } else {
+        ("FALSE", "TRUE")
+    };
+    let expected = [
+        ("ID".to_string(), id.to_string()),
+        ("SCORE".to_string(), score.to_string()),
+    ];
+    for statement in [
+        None,
+        Some(format!("ALTER VIRTUAL SCHEMA {vs_name} REFRESH")),
+        Some(format!(
+            "ALTER VIRTUAL SCHEMA {vs_name} SET TABLE_INCLUDE = 'nn_t'"
+        )),
+    ] {
+        if let Some(statement) = &statement {
+            conn.execute(statement);
+        }
+        assert_eq!(
+            column_nullability(&mut conn, vs_name, "nn_t"),
+            expected,
+            "after {statement:?}"
+        );
+    }
+}
+
+const NOT_NULL_NATIVE: &str = "REFRESH_NOT_NULL_NATIVE";
+
+/// Scenario: A query over a NOT NULL virtual column returns the rows native Exasol returns
+#[test]
+fn not_null_column_queries_match_native_exasol() {
+    stack();
+    let vs_name = "REFRESH_NOT_NULL_PARITY_VS";
+    let mut conn = not_null_tables(vs_name);
+    conn.execute(&format!("CREATE SCHEMA IF NOT EXISTS {NOT_NULL_NATIVE}"));
+    conn.execute(&format!(
+        "CREATE OR REPLACE TABLE {NOT_NULL_NATIVE}.NN_T (ID DECIMAL(20,0) NOT NULL, SCORE DECIMAL(20,0))"
+    ));
+    conn.execute(&format!(
+        "INSERT INTO {NOT_NULL_NATIVE}.NN_T SELECT * FROM {vs_name}.NN_T"
+    ));
+    conn.execute(&format!(
+        "CREATE OR REPLACE TABLE {NOT_NULL_NATIVE}.KEYS_T AS SELECT * FROM {vs_name}.KEYS_T"
+    ));
+    let queries = [
+        "SELECT ID FROM {T}.NN_T WHERE ID IS NULL",
+        "SELECT ID FROM {T}.NN_T WHERE ID IS NOT NULL",
+        "SELECT COUNT(ID) FROM {T}.NN_T",
+        "SELECT COUNT(r.ID) FROM {T}.KEYS_T l LEFT JOIN {T}.NN_T r ON l.K = r.ID",
+        "SELECT l.K FROM {T}.KEYS_T l LEFT JOIN {T}.NN_T r ON l.K = r.ID WHERE r.ID IS NULL",
+    ];
+    let failures = case_failures(&queries, exa_conn, |conn, query| {
+        // Exasol rewrites no pushdown from the declaration, so the predicate reaches the scan.
+        let path = match query.contains("IS NOT NULL") {
+            true => PathCheck::Has(r#"(\"ID\" IS NOT NULL)"#),
+            false => PathCheck::Unchecked,
+        };
+        native_copy_mismatch(conn, vs_name, NOT_NULL_NATIVE, query, path, Expect::Rows)
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
 }
