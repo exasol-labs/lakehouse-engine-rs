@@ -32,7 +32,7 @@ use scalar_functions::ExasolForm;
 pub use scalar_functions::{AggregateFunction, Clock, ExtractField, scalar_function_names};
 pub use scan_sql::{
     ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN, CHECKED_FLOAT_DIV_FN,
-    CHECKED_INT_DIV_FN, TO_TIMESTAMP_FN,
+    CHECKED_INT_DIV_FN, FLOOR_TIMESTAMP_FN, TO_TIMESTAMP_FN,
 };
 pub use scan_typing::{ColumnTypeLookup, ScanTyping, is_session_free_integer_text};
 use scan_typing::{Inferred, empty_as_null};

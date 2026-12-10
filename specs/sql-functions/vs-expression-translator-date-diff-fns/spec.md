@@ -69,6 +69,8 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *AND* the rescale SHALL multiply a count whose unit is coarser than 10^-s, and divide a count whose unit is finer without a remainder, because the argument's values hold no more than s digits
 * *AND* an argument with at most 6 fractional digits that lies outside 1677-09-21 to 2262-04-11, such as a 9999-12-31 end-of-validity marker, SHALL count in its own unit, so the query returns native Exasol's value whatever the other argument's precision and MUST NOT fail with an overflow
 * *AND* two nanosecond arguments more than 292 years apart SHALL yield native Exasol's value and MUST NOT yield a wrapped `Int64` difference
+* *AND* the cast that narrows an argument to its unit SHALL floor a value before 1970 as Exasol does, through `vs_floor_timestamp`, which returns the count in the coarser unit directly so a value near the smallest nanosecond count narrows without overflow, and SHALL render the argument once, so nested timestamp arithmetic grows the scan SQL linearly and not exponentially
+* *AND* an argument with more than 6 fractional digits that lies outside 1677-09-21 to 2262-04-11, such as `TIMESTAMP '9999-12-31 00:00:00.500000001'`, SHALL fail the query, a difference `docs/semantic-differences.md` documents
 
 ### Scenario: A time difference takes its scale from the declared precisions
 

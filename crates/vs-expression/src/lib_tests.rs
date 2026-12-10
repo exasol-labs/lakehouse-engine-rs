@@ -2392,9 +2392,7 @@ fn date_addition_renders_scan_function_calls() {
                 .render_expression(&ast(&timestamp_column))
                 .unwrap()
                 .sql,
-            format!(
-                "{scan_name}(CASE WHEN CAST(\"TS\" AS TIMESTAMP(6)) > \"TS\" THEN CAST(\"TS\" AS TIMESTAMP(6)) - INTERVAL '1 microsecond' ELSE CAST(\"TS\" AS TIMESTAMP(6)) END, 2)"
-            ),
+            format!("{scan_name}(CAST(vs_floor_timestamp(\"TS\", 6) AS TIMESTAMP(6)), 2)"),
             "{exasol_name} over a TIMESTAMP column"
         );
         let date_literal = scalar_fn(exasol_name, [date_lit("2024-02-28"), num_lit(1)]);
@@ -2416,7 +2414,7 @@ fn date_addition_renders_scan_function_calls() {
                 .unwrap()
                 .sql,
             format!(
-                "{scan_name}(CASE WHEN CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)) > arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') THEN CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)) - INTERVAL '1 microsecond' ELSE CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)) END, 30)"
+                "{scan_name}(CAST(vs_floor_timestamp(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)'), 6) AS TIMESTAMP(6)), 30)"
             ),
             "{exasol_name} over a TIMESTAMP literal"
         );
@@ -2453,7 +2451,7 @@ fn date_addition_renders_scan_function_calls() {
             .render_expression(&ast(&over_a_timestamp_result))
             .unwrap()
             .sql,
-        "vs_add_days(CASE WHEN CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)) > vs_add_hours(CAST(\"D\" AS DATE), 1) THEN CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)) - INTERVAL '1 microsecond' ELSE CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)) END, 2)"
+        "vs_add_days(CAST(vs_floor_timestamp(vs_add_hours(CAST(\"D\" AS DATE), 1), 6) AS TIMESTAMP(6)), 2)"
     );
 }
 

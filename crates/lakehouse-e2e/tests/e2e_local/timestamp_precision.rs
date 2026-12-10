@@ -701,10 +701,21 @@ fn time_between_matches_a_native_copy() {
         "SELECT ID FROM {T} WHERE HOURS_BETWEEN(TS_NS, TIMESTAMP '2023-12-31 23:00:00') > 1 ORDER BY ID"
             .to_string(),
     ]);
-    let cases: Vec<NativeCase> = queries
+    let mut cases: Vec<NativeCase> = queries
         .into_iter()
         .map(|query| (query, PathCheck::Has(TIME_DIFFERENCE_COUNT), Expect::Rows))
         .collect();
+    if nanosecond {
+        // Its microsecond floor lies below the smallest nanosecond count, so the narrowing cast
+        // floors straight into microseconds. The CASE over ID keeps Exasol from folding it.
+        let near_the_nanosecond_minimum =
+            "CASE WHEN ID > 0 THEN TIMESTAMP '1677-09-21 00:12:43.145224999' END";
+        cases.push((
+            format!("SELECT ID, CAST({near_the_nanosecond_minimum} AS TIMESTAMP(6)) FROM {{T}} ORDER BY ID"),
+            PathCheck::Has("vs_floor_timestamp"),
+            Expect::Rows,
+        ));
+    }
     let probe = qualified_probe();
     create_native_copy(&mut conn, &probe, "TS, TSTZ, TS_NS");
     let failures = native_copy_mismatches(&probe, &cases);
