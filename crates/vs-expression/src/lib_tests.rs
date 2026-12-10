@@ -382,15 +382,18 @@ fn renders_like_escape_in_the_datafusion_dialect_as_a_backslash_pattern() {
 
 #[test]
 fn a_like_escape_the_datafusion_dialect_cannot_rewrite_declines() {
-    for (pattern, escape) in [("A!", "!"), ("A%", "!!")] {
-        assert!(
-            render_expression(&like_escape(col("name"), pattern, escape)).is_err(),
-            "{pattern} ESCAPE {escape}"
-        );
-    }
     let mut column_pattern = like_escape(col("name"), "A%", "!");
     column_pattern["pattern"] = col("other");
-    assert!(render_expression(&column_pattern).is_err());
+    let cases = [
+        like_escape(col("name"), "A!", "!"),
+        like_escape(col("name"), "A%", "!!"),
+        column_pattern,
+    ];
+    let text = ExasolType::WIDEST_VARCHAR;
+    for like in cases {
+        let err = scan_over(&[("name", text), ("other", text)], &like).unwrap_err();
+        assert!(err.to_string().contains("LIKE ESCAPE"), "{like}: {err}");
+    }
 }
 
 #[test]

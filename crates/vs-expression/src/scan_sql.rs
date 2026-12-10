@@ -228,12 +228,8 @@ pub(crate) fn time_difference(unit_seconds: u32, scale: u8, arguments: [(&str, u
         );
     }
     // Native Exasol rounds after each division, so one division by 10^s × unit misses its last bit.
-    let double = format!("CAST({difference} AS DOUBLE)");
-    let seconds = match scale {
-        0 => double,
-        scale => format!("({double} / {})", 10u64.pow(scale.into())),
-    };
-    format!("({seconds} / {unit_seconds})")
+    let scale = 10u64.pow(scale.into());
+    format!("((CAST({difference} AS DOUBLE) / {scale}) / {unit_seconds})")
 }
 
 /// The DECIMAL count of `timestamp`, at the unit of `unit` digits, in units of 10^-`scale` seconds.
