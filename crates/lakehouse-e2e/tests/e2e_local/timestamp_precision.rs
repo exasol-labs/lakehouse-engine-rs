@@ -712,6 +712,42 @@ fn time_between_matches_a_native_copy() {
     );
 }
 
+/// Scenario: A TIMESTAMP computes at the unit of the digits its values hold
+#[test]
+fn a_timestamp_literal_with_trailing_zeros_computes_at_its_significant_digits() {
+    setup();
+    let mut conn = exa_conn();
+    // Exasol 8 types every TIMESTAMP literal as TIMESTAMP(3), so only a later version sends 9 digits.
+    if !engine_honors_declared_precision(&mut conn) {
+        return;
+    }
+    // Typed TIMESTAMP(9), but its value holds 0 digits, so it computes in microseconds, which
+    // reach 9999 where nanoseconds stop at 2262.
+    let literal = "TIMESTAMP '9999-12-30 00:00:00.000000000'";
+    // The scan SQL travels inside an Exasol string literal, which doubles each quote.
+    let in_microseconds =
+        "arrow_cast(''9999-12-30 00:00:00.000000000'', ''Timestamp(Microsecond, None)'')";
+    let cases: Vec<NativeCase> = [
+        format!("SELECT ID, CASE WHEN ID > 0 THEN {literal} ELSE TS END FROM {{T}} ORDER BY ID"),
+        format!("SELECT ID, GREATEST({literal}, TS) FROM {{T}} ORDER BY ID"),
+        format!("SELECT ID, ADD_DAYS({literal}, -ID) FROM {{T}} ORDER BY ID"),
+    ]
+    .into_iter()
+    .map(|query| (query, PathCheck::Has(in_microseconds), Expect::Rows))
+    .collect();
+    let probe = qualified_probe();
+    create_native_copy(&mut conn, &probe, "TS, TSTZ, TS_NS");
+    let failures = native_copy_mismatches(&probe, &cases);
+
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases over a literal with trailing zeros differ from native Exasol:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
 /// Scenario: Every pruning path keeps every file with a matching row for every column type
 #[test]
 fn iceberg_timestamp_literal_prunes_at_its_columns_unit() {
