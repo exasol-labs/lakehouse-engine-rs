@@ -601,6 +601,7 @@ fn logical_schema_round_trips_and_defaults_to_empty() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -610,6 +611,7 @@ fn logical_schema_round_trips_and_defaults_to_empty() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(3),
@@ -619,6 +621,7 @@ fn logical_schema_round_trips_and_defaults_to_empty() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(4),
@@ -628,6 +631,7 @@ fn logical_schema_round_trips_and_defaults_to_empty() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(5),
@@ -637,6 +641,7 @@ fn logical_schema_round_trips_and_defaults_to_empty() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ];
     let json = spec.to_json();
@@ -1166,6 +1171,7 @@ fn join_block_round_trips_through_split_and_merge() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         }],
         ..join_spec(ScanStorage::Inline(dim_storage.clone()))
     });
@@ -1506,6 +1512,7 @@ fn a_logical_field_carries_at_most_one_binding_key_and_emits_no_key_for_the_othe
         initial_default: None,
         nested: None,
         physical_name,
+        constant: None,
     };
 
     assert_eq!(
@@ -1959,6 +1966,7 @@ fn a_logical_field_authored_before_the_nested_descriptor_deserializes_unchanged(
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         "an absent nested key must read as no descriptor, not as an error"
     );
@@ -1974,6 +1982,7 @@ fn a_primitive_logical_field_serializes_no_nested_key() {
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     };
 
     assert_eq!(
@@ -2067,6 +2076,7 @@ fn a_nested_descriptor_round_trips_every_container_kind_at_depth() {
             initial_default: None,
             nested: Some(members),
             physical_name: None,
+            constant: None,
         };
         let json = serde_json::to_string(&field).unwrap();
         assert!(
@@ -2176,4 +2186,32 @@ fn repeated_column_takes_positional_alias() {
         ProjectionItem::positional_alias(&items, 2).as_deref(),
         Some("_LH_PROJ_2")
     );
+}
+
+#[test]
+fn a_logical_field_constant_round_trips_null_a_value_and_absence() {
+    let field_of = |constant| LogicalField {
+        field_id: Some(4),
+        name: "u_stored".to_string(),
+        arrow_type: "utf8".to_string(),
+        nullable: true,
+        initial_default: None,
+        nested: None,
+        physical_name: None,
+        constant,
+    };
+    let base = r#"{"field_id":4,"name":"u_stored","arrow_type":"utf8","nullable":true"#;
+
+    for (constant, json) in [
+        (Some(None), format!(r#"{base},"constant":null}}"#)),
+        (
+            Some(Some("42".to_string())),
+            format!(r#"{base},"constant":"42"}}"#),
+        ),
+        (None, format!("{base}}}")),
+    ] {
+        let field = field_of(constant);
+        assert_eq!(serde_json::to_string(&field).unwrap(), json);
+        assert_eq!(serde_json::from_str::<LogicalField>(&json).unwrap(), field);
+    }
 }

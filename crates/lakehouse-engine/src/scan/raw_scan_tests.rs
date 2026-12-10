@@ -32,6 +32,7 @@ fn a_nested_carrying_table_reads_without_row_filter_pushdown() {
         name_mapping: Vec::new(),
         declared_physical_names: std::collections::HashMap::new(),
         defaults: std::collections::HashMap::new(),
+        constants: Default::default(),
         nested_members: nested
             .iter()
             .map(|(name, members)| (name.to_string(), members.clone()))
@@ -81,6 +82,7 @@ fn the_session_withholds_pushdown_only_for_a_scan_that_renders_nested_json() {
         initial_default: None,
         nested,
         physical_name: None,
+        constant: None,
     };
     let pushdown_enabled = |spec: &ScanSpec| {
         session_config_for_spec(spec)
@@ -239,6 +241,7 @@ async fn a_logical_schema_of_identity_fields_still_installs_the_binding_adapter(
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     };
     let mut spec = minimal_spec();
     let file_size = local_file_size(&file_url);
@@ -434,6 +437,7 @@ async fn build_scan_sql_aliases_over_logical_schema() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -443,6 +447,7 @@ async fn build_scan_sql_aliases_over_logical_schema() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
     ];
     let logical_schema = build_logical_arrow_schema(&logical);
@@ -579,6 +584,7 @@ async fn a_list_column_tagged_utf8_is_json_rendered_by_the_field_id_expression_a
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -588,6 +594,7 @@ async fn a_list_column_tagged_utf8_is_json_rendered_by_the_field_id_expression_a
             initial_default: None,
             nested: Some(crate::scan::spec::NestedMembers::List { element: None }),
             physical_name: None,
+            constant: None,
         },
     ];
     spec.common.projection = vec!["ID".into(), "ARR_COL".into()];
@@ -720,6 +727,7 @@ async fn struct_and_map_columns_render_as_json_through_the_parquet_opener() {
         initial_default: None,
         nested,
         physical_name: None,
+        constant: None,
     };
 
     let mut spec = minimal_spec();
@@ -734,6 +742,7 @@ async fn struct_and_map_columns_render_as_json_through_the_parquet_opener() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         logical_field(
             2,
@@ -988,6 +997,7 @@ async fn inferred_schema_path_renders_nested_columns_through_the_same_encoder() 
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -997,6 +1007,7 @@ async fn inferred_schema_path_renders_nested_columns_through_the_same_encoder() 
             initial_default: None,
             nested: Some(NestedMembers::List { element: None }),
             physical_name: None,
+            constant: None,
         },
     ];
     logical_spec.common.projection = vec!["ID".into(), "TAGS".into()];
@@ -1080,6 +1091,7 @@ async fn raw_scan_error_is_redacted_against_the_resolved_credential() {
             initial_default: None,
             nested: None,
             physical_name: None,
+            constant: None,
         }],
         storage: ScanStorage::Connection {
             name: TEST_CONNECTION.into(),

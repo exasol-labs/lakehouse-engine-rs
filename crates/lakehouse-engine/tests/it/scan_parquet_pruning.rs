@@ -214,6 +214,7 @@ fn nested_spec(file_url: String, filter: &str) -> ScanSpec {
         initial_default: None,
         nested,
         physical_name: None,
+        constant: None,
     };
     CommonScanSpec {
         projection: vec![
@@ -489,6 +490,7 @@ fn id_scan_spec(file_url: &str, filter: &str, fields: &[(&str, &str)]) -> ScanSp
         initial_default: None,
         nested: None,
         physical_name: None,
+        constant: None,
     };
     CommonScanSpec {
         projection: vec![ProjectionItem::Column("ID".into())],

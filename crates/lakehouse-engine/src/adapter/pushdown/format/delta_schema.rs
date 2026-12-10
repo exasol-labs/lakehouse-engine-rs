@@ -55,6 +55,7 @@ pub(super) fn classify_spark_schema(
                 initial_default: None,
                 nested: descriptor.nested,
                 physical_name: descriptor.physical_name,
+                constant: None,
             }),
         }
     }

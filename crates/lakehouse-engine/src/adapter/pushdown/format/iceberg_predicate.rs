@@ -159,7 +159,12 @@ pub(super) fn to_iceberg_predicate(
     let resolve = |column: &str| {
         let column = column.to_uppercase();
         let is_column = |field: &&LogicalField| field.name.to_uppercase() == column;
-        let field_id = declared.iter().find(is_column)?.field_id?;
+        // A constant's value is known, so a file's stats must not prune it.
+        let field_id = declared
+            .iter()
+            .find(is_column)
+            .filter(|field| field.constant.is_none())?
+            .field_id?;
         let name = scanned.name_by_field_id(field_id)?;
         let primitive = scanned
             .field_by_id(field_id)?

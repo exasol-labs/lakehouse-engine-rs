@@ -213,6 +213,7 @@ fn logical_field(field: &Field) -> LogicalField {
         initial_default: None,
         nested: nested_members(field.data_type()),
         physical_name: None,
+        constant: None,
     }
 }
 

@@ -59,6 +59,7 @@ impl ParquetDirectoryTable {
             effective_storage: self.storage.clone(),
             table_root: self.table_root.to_wire(),
             name_mapping: Vec::new(),
+            constants: Default::default(),
         })
     }
 }

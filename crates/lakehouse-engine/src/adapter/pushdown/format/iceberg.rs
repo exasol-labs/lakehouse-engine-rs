@@ -17,7 +17,7 @@ use lakehouse_catalog::{
 use vs_expression::Expr;
 
 use super::iceberg_predicate::to_iceberg_predicate;
-use super::{ConnectionStorage, LoadedTable, PlannedFiles, UdfFuture};
+use super::{ConnectionStorage, LoadedTable, PlannedFiles, UdfFuture, with_constants};
 use crate::adapter::column_notes::{
     ColumnDeclaration, DeclaredSchema, column_refusal, unread_type_cause, variant_cause,
 };
@@ -149,7 +149,9 @@ impl LoadedTable for IcebergTable {
         Box::pin(async move {
             let metadata = self.table.metadata();
             refuse_relaxed_nullability(metadata.current_schema(), declared)?;
-            let declared = &declared.logical_schema;
+            let constants: BTreeMap<String, Option<String>> =
+                unknown_column_constants(metadata, &declared.logical_schema).collect();
+            let declared = &with_constants(declared.logical_schema.clone(), &constants);
             let table_name = &self.table_name;
             let secrets = self.effective_storage.secret_values();
             // A scan without a pinned snapshot binds its filter by name against the current
@@ -186,6 +188,7 @@ impl LoadedTable for IcebergTable {
                 effective_storage: self.effective_storage.clone(),
                 table_root: self.table_root.clone(),
                 name_mapping: self.name_mapping.clone(),
+                constants,
             })
         })
     }
@@ -663,6 +666,27 @@ fn identity_partition_values(
         .collect()
 }
 
+/// Iceberg "Parquet": a reader ignores a stored field while its current type is `unknown`, so a
+/// NULL constant wins over any data file a non-compliant writer gave that field id.
+fn unknown_column_constants<'a>(
+    metadata: &'a iceberg::spec::TableMetadata,
+    logical_fields: &'a [LogicalField],
+) -> impl Iterator<Item = (String, Option<String>)> + 'a {
+    let current = metadata.current_schema();
+    logical_fields
+        .iter()
+        .filter(move |logical| {
+            logical
+                .field_id
+                .and_then(|id| current.field_by_id(id))
+                .is_some_and(|field| {
+                    *field.field_type
+                        == iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Unknown)
+                })
+        })
+        .map(|logical| (logical.name.clone(), None))
+}
+
 /// A string cannot hold arbitrary bytes, so a binary value travels as the lowercase hex that
 /// `scan::hex_scalar` decodes.
 fn binary_hex(
@@ -802,10 +826,24 @@ fn refused_primitive_cause(primitive: &iceberg::spec::PrimitiveType) -> Option<S
     }
 }
 
-/// The Iceberg arm of [`super::declare_columns`]. Refuses every `geometry`, `geography`,
-/// `variant`, and `unknown` column at any depth.
+/// A top-level `unknown` column is never stored in a data file, so the absent-field fill reads it
+/// as NULL. Only its nested form is refused.
+fn first_refused_column_type(
+    field_type: &iceberg::spec::Type,
+    name: &str,
+) -> Option<(String, String)> {
+    use iceberg::spec::{PrimitiveType, Type};
+
+    match field_type {
+        Type::Primitive(PrimitiveType::Unknown) => None,
+        other => first_refused_member(other, name),
+    }
+}
+
+/// The Iceberg arm of [`super::declare_columns`]. Refuses every `geometry`, `geography`, and
+/// `variant` column at any depth, and an `unknown` member of a nested column.
 pub(super) fn declaration(field: &iceberg::spec::NestedField) -> ColumnDeclaration {
-    let refused = first_refused_member(&field.field_type, &field.name).map(|(path, cause)| {
+    let refused = first_refused_column_type(&field.field_type, &field.name).map(|(path, cause)| {
         let member_path = (path != field.name).then_some(path.as_str());
         column_refusal("Iceberg", &field.name, member_path, &cause)
     });
@@ -835,6 +873,7 @@ pub(super) fn declaration(field: &iceberg::spec::NestedField) -> ColumnDeclarati
             initial_default: initial_default.ok().flatten(),
             nested: derive_nested_members(&field.field_type),
             physical_name: None,
+            constant: None,
         },
         partition: None,
         refused,

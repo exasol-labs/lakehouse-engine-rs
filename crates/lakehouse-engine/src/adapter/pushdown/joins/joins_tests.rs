@@ -418,6 +418,7 @@ pub(super) fn resolved_side(table_name: &str, files: Vec<(&str, u64)>) -> Resolv
                 initial_default: None,
                 nested: None,
                 physical_name: None,
+                constant: None,
             }],
             table_root: format!("s3://warehouse/lh/{lower}"),
             name_mapping: Vec::new(),
