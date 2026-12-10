@@ -17,18 +17,17 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 * *AND* a data file whose row-group statistics for `val` span every number the file stores and leave out its NaNs
 * *AND* a WHERE filter that compares the bare column `val` with numeric literals or with `k`, reached from the filter's root through `AND` and `OR` only
 * *WHEN* the adapter renders the filter for the scan
-* *THEN* `val < 50`, `val <= 50`, `val = 0`, `val > 100`, `val >= 100`, `val <> 0`, `val = k`, `val IN (0, 1)`, and `val BETWEEN 0 AND 200` SHALL render over the bare column joined by `AND` with `NOT isnan("VAL")`, because the scan skips the row check of a row group whose statistics prove that every row matches
-* *AND* the comparison over the bare column SHALL still prune data files and row groups by their statistics
+* *THEN* each comparison, `IN`, and `BETWEEN` SHALL keep the bare column, so it still prunes data files and row groups by their statistics, and SHALL add that `val` is not NaN, because the scan skips the row check of a row group whose statistics prove that every row matches
 * *AND* a filter whose range holds every number of that data file, such as `val BETWEEN -10 AND 300` or `val < 200`, SHALL NOT return a row that stores NaN
-* *AND* `val IS NULL` SHALL render as `("VAL" IS NULL) OR isnan("VAL")`, and `val IS NOT NULL` as `("VAL" IS NOT NULL) AND (NOT isnan("VAL"))`, in a filter and in the select list
-* *AND* a comparison under `NOT`, or in the select list, SHALL read `val` as `CASE WHEN isnan("VAL") THEN NULL ELSE "VAL" END`
+* *AND* `val IS NULL` SHALL also hold for NaN, and `val IS NOT NULL` SHALL not, in a filter and in the select list
+* *AND* a comparison under `NOT`, or in the select list, SHALL read a NaN in `val` as NULL
 * *AND* every such query SHALL return the rows it returns over a native copy of the table
 
 ### Scenario: A stored NaN reads as NULL in every computed expression and aggregate
 
 * *GIVEN* the table of the preceding scenario
 * *WHEN* a query computes with `val` in the scan
-* *THEN* the pushed scan SQL SHALL read `val` as `CASE WHEN isnan("VAL") THEN NULL ELSE "VAL" END` inside a function argument, an operator, an aggregate argument, and a `CASE`
+* *THEN* the scan SHALL read a NaN in `val` as NULL inside a function argument, an operator, an aggregate argument, and a `CASE`
 * *AND* `COUNT(val)` and `COUNT(DISTINCT val)` SHALL NOT count a row that stores NaN, and `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, and `VARIANCE` SHALL skip it
 * *AND* `ORDER BY val DESC NULLS LAST LIMIT n` and `ORDER BY val ASC NULLS FIRST LIMIT n` SHALL order a row that stores NaN as NULL
 * *AND* `GROUP BY val` SHALL return one NULL group that holds the rows storing NaN and the rows storing NULL

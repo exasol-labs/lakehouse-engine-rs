@@ -39,11 +39,6 @@ impl StatisticsTarget for Rendered {
         format!("{column} IS {not}NULL")
     }
 
-    fn nan_test(&self, column: &String, is_nan: bool) -> Option<String> {
-        let not = if is_nan { "" } else { "NOT " };
-        Some(format!("{column} IS {not}NaN"))
-    }
-
     fn starts_with(&self, column: &String, prefix: String) -> String {
         format!("{column} STARTS WITH {prefix}")
     }
@@ -218,24 +213,15 @@ fn a_null_test_over_a_column_that_can_hold_an_empty_value_also_tests_for_it() {
 
 /// Exasol reads a stored NaN as NULL, and a file's null count leaves it out.
 #[test]
-fn a_null_test_over_a_floating_point_column_also_tests_for_nan() {
+fn a_null_test_over_a_floating_point_column_never_prunes_a_file_of_nans() {
     let cases = [
-        (is_null(col("RATE")), "(rate IS NULL OR rate IS NaN)"),
-        (is_null(col("RATIO")), "(ratio IS NULL OR ratio IS NaN)"),
-        (
-            is_not_null(col("RATE")),
-            "(rate IS NOT NULL AND rate IS NOT NaN)",
-        ),
-        (
-            not(is_not_null(col("RATE"))),
-            "NOT (rate IS NOT NULL AND rate IS NOT NaN)",
-        ),
-        (
-            not(is_null(col("RATE"))),
-            "NOT (rate IS NULL OR rate IS NaN)",
-        ),
+        (is_null(col("RATE")), None),
+        (is_null(col("RATIO")), None),
+        (not(is_not_null(col("RATE"))), None),
+        (is_not_null(col("RATE")), Some("(rate IS NOT NULL)")),
+        (not(is_null(col("RATE"))), None),
     ];
     for (node, expected) in cases {
-        assert_eq!(translate(&node).as_deref(), Some(expected), "{node}");
+        assert_eq!(translate(&node).as_deref(), expected, "{node}");
     }
 }

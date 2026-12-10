@@ -56,7 +56,7 @@ use iceberg_storage_opendal::{
 };
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::data_type::{
-    ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
+    ByteArray, ByteArrayType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
 };
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedRowGroupWriter;
@@ -1201,10 +1201,6 @@ pub const DOUBLE_NAN_FILES: [&[DoubleNanRow]; 3] = [
     ],
 ];
 
-/// The rows of a fourth data file of [`DOUBLE_NAN_TABLE`] whose metadata records no NaN count, as
-/// a writer that records none leaves it.
-pub const DOUBLE_NAN_UNCOUNTED_FILE: &[DoubleNanRow] = &[(11, Some(f64::NAN), Some(1.0))];
-
 fn make_double_nan_batch(rows: &[DoubleNanRow]) -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -1222,8 +1218,7 @@ fn make_double_nan_batch(rows: &[DoubleNanRow]) -> RecordBatch {
     .expect("readings RecordBatch construction is infallible")
 }
 
-/// Doubles that are NaN, NULL, or neither, one data file per entry of [`DOUBLE_NAN_FILES`] and
-/// then [`DOUBLE_NAN_UNCOUNTED_FILE`] (#393).
+/// Doubles that are NaN, NULL, or neither, one data file per entry of [`DOUBLE_NAN_FILES`] (#393).
 pub async fn seed_double_nans(catalog_url: &str, warehouse: &str) -> Result<SeedHandle> {
     let catalog =
         build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-double-nans").await?;
@@ -1243,7 +1238,7 @@ pub async fn seed_double_nans(catalog_url: &str, warehouse: &str) -> Result<Seed
             vec![make_double_nan_batch(rows)],
         )
     });
-    let mut seeded = seed_table(
+    seed_table(
         &catalog,
         DOUBLE_NAN_NAMESPACE,
         DOUBLE_NAN_TABLE,
@@ -1253,79 +1248,7 @@ pub async fn seed_double_nans(catalog_url: &str, warehouse: &str) -> Result<Seed
         files,
     )
     .await
-    .context("seed readings table")?;
-    // A table seeded before the uncounted file existed holds only the batch files.
-    if seeded.data_file_paths.len() == DOUBLE_NAN_FILES.len() {
-        let ident = TableIdent::new(
-            NamespaceIdent::new(DOUBLE_NAN_NAMESPACE.to_string()),
-            DOUBLE_NAN_TABLE.to_string(),
-        );
-        let table = catalog.load_table(&ident).await.context("load readings")?;
-        let path = append_uncounted_double_nan_file(&catalog, &table).await?;
-        seeded.data_file_paths.push(path);
-    }
-    Ok(seeded)
-}
-
-/// iceberg-rust records a NaN count for every file it writes, so this file is written with
-/// `parquet` directly and committed with null and value counts but no NaN count.
-async fn append_uncounted_double_nan_file(catalog: &impl Catalog, table: &Table) -> Result<String> {
-    let rows = DOUBLE_NAN_UNCOUNTED_FILE;
-    let bytes = encode_parquet_message(
-        "message readings {
-            REQUIRED INT64 id = 1;
-            OPTIONAL DOUBLE val = 2;
-            OPTIONAL DOUBLE k = 3;
-        }",
-        |row_group| {
-            let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
-            write_parquet_column::<_, Int64Type>(row_group, &ids, None);
-            for column in [|row: &DoubleNanRow| row.1, |row: &DoubleNanRow| row.2] {
-                let values: Vec<f64> = rows.iter().filter_map(column).collect();
-                let levels: Vec<i16> = rows
-                    .iter()
-                    .map(|row| i16::from(column(row).is_some()))
-                    .collect();
-                write_parquet_column::<_, DoubleType>(row_group, &values, Some(&levels));
-            }
-        },
-    );
-    let path = format!(
-        "{}/data/{DOUBLE_NAN_TABLE}-uncounted-{}.parquet",
-        table.metadata().location(),
-        uuid_suffix()
-    );
-    let file_size = bytes.len() as u64;
-    table
-        .file_io()
-        .new_output(&path)
-        .context("open the uncounted readings data file")?
-        .write(bytes)
-        .await
-        .context("write the uncounted readings data file")?;
-    let records = rows.len() as u64;
-    let nulls = |column: fn(&DoubleNanRow) -> Option<f64>| {
-        rows.iter().filter(|row| column(row).is_none()).count() as u64
-    };
-    let data_file = DataFileBuilder::default()
-        .content(DataContentType::Data)
-        .file_path(path.clone())
-        .file_format(DataFileFormat::Parquet)
-        .record_count(records)
-        .file_size_in_bytes(file_size)
-        .partition_spec_id(table.metadata().default_partition_spec_id())
-        .value_counts(HashMap::from([(1, records), (2, records), (3, records)]))
-        .null_value_counts(HashMap::from([
-            (1, 0),
-            (2, nulls(|row| row.1)),
-            (3, nulls(|row| row.2)),
-        ]))
-        .build()
-        .context("describe the uncounted readings data file")?;
-    commit_data_files(catalog, table, vec![data_file])
-        .await
-        .context("commit the uncounted readings data file")?;
-    Ok(path)
+    .context("seed readings table")
 }
 
 /// Strings and variable-length binary values that are empty, NULL, or neither, one data file per

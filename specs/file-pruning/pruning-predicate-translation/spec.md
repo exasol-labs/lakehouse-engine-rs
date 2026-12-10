@@ -66,16 +66,5 @@ The Iceberg, Delta, and Hive partition pruning paths translate the same filter s
 * *AND* `col IS NOT NULL` SHALL translate as the column is not NULL and differs from `''`, so `NOT (col IS NOT NULL)` keeps that file too
 * *AND* `SELECT COUNT(*) FROM t WHERE col IS NULL` SHALL count the rows that store `''`
 * *AND* over the variable-length binary column, read as hex text or under `BINARY_AS_STRING`, `col IS NULL` and `NOT (col IS NOT NULL)` SHALL keep the file that holds the empty value, and `SELECT COUNT(*) FROM t WHERE col IS NULL` SHALL count its rows
-* *AND* a null test on a column of any other type than string, variable-length binary, `float`, or `double` SHALL translate as the column is NULL, or for `IS NOT NULL` as the column is not NULL
-
-### Scenario: A null test on a float or double column also tests for NaN
-
-* *GIVEN* a `float` or `double` column, whose NaN Exasol reads as NULL, in an Iceberg table whose data files record NaN counts, in a Delta table partitioned by it, and as a Hive partition column
-* *AND* in each table one file holds NaN and no NULL in the column, one holds NULL and no NaN, and one holds neither
-* *WHEN* a pruning path translates `col IS NULL` or `col IS NOT NULL`
-* *THEN* `col IS NULL` SHALL translate as the column is NULL or NaN, and `col IS NOT NULL` as the column is neither NULL nor NaN
-* *AND* Iceberg SHALL skip a file for `col IS NULL` only when its null count and its NaN count are both 0, and SHALL keep a file that records no NaN count for the column
-* *AND* Iceberg SHALL skip a file for `col IS NOT NULL` when its null count or its NaN count equals its value count
-* *AND* the Hive partition predicate SHALL evaluate the NaN test exactly against each file's partition value, and a Delta table SHALL evaluate it the same way against each file's partition values
-* *AND* a Delta table SHALL keep every file for a NaN test on a column that is not a partition column, because Delta's per-file statistics carry no NaN count
-* *AND* `SELECT COUNT(*) FROM t WHERE col IS NULL` SHALL count the rows that store NULL and the rows that store NaN
+* *AND* over a `float` or `double` column, whose NaN Exasol reads as NULL and a file's null count leaves out, `col IS NULL` and `NOT (col IS NOT NULL)` SHALL keep every file, as `pushdown-types/pushdown-planning-scan-double-nan` states
+* *AND* a null test on a column of any other type SHALL translate as the column is NULL, or for `IS NOT NULL` as the column is not NULL

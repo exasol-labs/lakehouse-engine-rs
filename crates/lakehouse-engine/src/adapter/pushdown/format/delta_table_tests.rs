@@ -1,5 +1,4 @@
 use crate::adapter::pushdown::test_support::connection_storage;
-use crate::adapter::tests::parquet_fixture::in_memory_store;
 use delta_kernel::schema::DataType as DeltaType;
 use serde_json::Value as Json;
 
@@ -222,88 +221,5 @@ fn a_declared_field_binds_to_the_snapshot_field_holding_its_physical_name() {
     assert!(
         snapshot_field(&rename_swapped, &declared("col-dropped")).is_none(),
         "a key the snapshot lacks binds no field"
-    );
-}
-
-/// Commit 0 of a name-mapped Delta table at `memory:///t/` whose double column `p`, stored as
-/// `col-p`, partitions three `add` files at NaN, NULL, and 1.0.
-fn nan_partitioned_snapshot() -> DeltaSnapshot {
-    let field = |name: &str, id: i64, delta_type: &str| {
-        serde_json::json!({"name": name, "type": delta_type, "nullable": true, "metadata": {
-            "delta.columnMapping.id": id,
-            "delta.columnMapping.physicalName": format!("col-{name}"),
-        }})
-    };
-    let schema = serde_json::json!({"type": "struct", "fields": [
-        field("id", 1, "long"),
-        field("p", 2, "double"),
-    ]});
-    let add = |value: Option<&str>| {
-        serde_json::json!({"add": {
-            "path": format!("part-{}.parquet", value.unwrap_or("null")),
-            "partitionValues": {"col-p": value},
-            "size": 100,
-            "modificationTime": 1,
-            "dataChange": true,
-        }})
-    };
-    let commit = [
-        serde_json::json!({"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}}),
-        serde_json::json!({"metaData": {
-            "id": "t",
-            "format": {"provider": "parquet", "options": {}},
-            "schemaString": schema.to_string(),
-            "partitionColumns": ["p"],
-            "configuration": {
-                "delta.columnMapping.mode": "name",
-                "delta.columnMapping.maxColumnId": "2",
-            },
-            "createdTime": 1,
-        }}),
-        add(Some("NaN")),
-        add(None),
-        add(Some("1.0")),
-    ]
-    .map(|action| action.to_string())
-    .join("\n");
-    let store = futures::executor::block_on(in_memory_store(&[(
-        "t/_delta_log/00000000000000000000.json",
-        commit.as_bytes(),
-    )]));
-    DeltaSnapshot::open(store, "memory:///t/", None).unwrap_or_else(|_| panic!("the commit opens"))
-}
-
-/// Scenario: A null test on a float or double column also tests for NaN
-#[test]
-fn a_null_test_on_a_double_partition_column_prunes_by_partition_value() {
-    use crate::adapter::pushdown::test_support::{ast, col, is_not_null, is_null};
-
-    let mapped = |name: &str, arrow_type: &str| LogicalField {
-        physical_name: Some(format!("col-{name}")),
-        ..nullable_field(name, arrow_type)
-    };
-    let declared = DeclaredSchema {
-        table: "T".into(),
-        logical_schema: vec![mapped("id", "int64"), mapped("p", "float64")],
-        partition_columns: vec!["p".into()],
-        refused_columns: Vec::new(),
-    };
-    let snapshot = nan_partitioned_snapshot();
-    let planned = |filter: &Json| -> Vec<String> {
-        declared_files(&snapshot, &declared, Some(&ast(filter)))
-            .expect("the files plan")
-            .into_iter()
-            .map(|file| file.path)
-            .collect()
-    };
-    assert_eq!(
-        planned(&is_null(col("P"))),
-        ["part-NaN.parquet", "part-null.parquet"]
-    );
-    assert_eq!(planned(&is_not_null(col("P"))), ["part-1.0.parquet"]);
-    assert_eq!(
-        planned(&is_null(col("ID"))).len(),
-        3,
-        "a column that partitions nothing keeps every file"
     );
 }

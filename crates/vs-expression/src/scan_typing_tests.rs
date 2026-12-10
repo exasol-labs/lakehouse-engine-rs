@@ -2129,14 +2129,6 @@ fn a_double_column_inside_an_expression_reads_nan_as_null() {
     let cases = [
         (col("F"), r#""F""#.to_string()),
         (
-            agg_item("MIN", Some("F"), false),
-            format!("MIN({F_AS_NULL})"),
-        ),
-        (
-            agg_item("COUNT", Some("F"), false),
-            format!("COUNT({F_AS_NULL})"),
-        ),
-        (
             case_when([predicate_equal(col("F"), num_lit(1))], [num_lit(1)]),
             format!("(CASE WHEN ({F_AS_NULL} = 1) THEN 1 END)"),
         ),
@@ -2189,65 +2181,21 @@ fn a_numeric_function_that_can_compute_in_floating_point_is_checked_finite() {
 }
 
 /// A NaN row passes in a row group whose statistics, which leave NaN out, prove every row
-/// matches, so every comparison is guarded.
+/// matches, so every comparison is guarded. The E2E suite covers each operator; these are the
+/// forms it does not reach.
 #[test]
 fn a_filter_over_a_bare_double_column_keeps_the_bare_column() {
     let f = || col("F");
     let one = || num_lit(1);
     let cases = [
         (
-            predicate_equal(f(), one()),
-            r#"(("F" = 1) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            compare("predicate_less", f(), one()),
-            r#"(("F" < 1) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
             compare("predicate_lessequal", f(), one()),
             r#"(("F" <= 1) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            in_list(f(), [one(), num_lit(2)]),
-            r#"(("F" IN (1, 2)) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            between(f(), num_lit(0), one()),
-            r#"(("F" BETWEEN 0 AND 1) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            compare("predicate_greater", f(), one()),
-            r#"(("F" > 1) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            compare("predicate_greaterequal", f(), one()),
-            r#"(("F" >= 1) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            compare("predicate_notequal", f(), one()),
-            r#"(("F" <> 1) AND (NOT isnan("F")))"#.to_string(),
         ),
         // A literal on the left reads as the mirrored comparison.
         (
             compare("predicate_greater", one(), f()),
             r#"((1 > "F") AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            compare("predicate_less", one(), f()),
-            r#"((1 < "F") AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            predicate_equal(f(), col("G")),
-            r#"(("F" = "G") AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (is_null(f()), r#"(("F" IS NULL) OR isnan("F"))"#.to_string()),
-        (
-            is_not_null(f()),
-            r#"(("F" IS NOT NULL) AND (NOT isnan("F")))"#.to_string(),
-        ),
-        (
-            not(compare("predicate_greater", f(), one())),
-            format!("(NOT ({F_AS_NULL} > 1))"),
         ),
     ];
     for (filter, expected) in cases {

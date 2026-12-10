@@ -59,11 +59,6 @@ impl StatisticsTarget for DeltaTarget {
         }
     }
 
-    /// Delta's per-file statistics carry no NaN count, and the kernel has no NaN predicate.
-    fn nan_test(&self, _: &String, _: bool) -> Option<Predicate> {
-        None
-    }
-
     /// The kernel has no prefix predicate, so a prefix becomes the range from it to its successor.
     /// A prefix of only the last code point has none, and every string above it starts with it.
     fn starts_with(&self, name: &String, prefix: String) -> Predicate {

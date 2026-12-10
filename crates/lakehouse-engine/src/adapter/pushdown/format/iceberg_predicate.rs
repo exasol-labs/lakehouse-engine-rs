@@ -59,15 +59,6 @@ impl StatisticsTarget for IcebergTarget {
         }
     }
 
-    fn nan_test(&self, (reference, _): &Self::Column, is_nan: bool) -> Option<Predicate> {
-        let reference = reference.clone();
-        Some(if is_nan {
-            reference.is_nan()
-        } else {
-            reference.is_not_nan()
-        })
-    }
-
     fn starts_with(&self, (reference, _): &Self::Column, prefix: String) -> Predicate {
         reference.clone().starts_with(Datum::string(prefix))
     }

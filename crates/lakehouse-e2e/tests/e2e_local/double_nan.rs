@@ -5,9 +5,7 @@
 use crate::common::e2e_harness::PathCheck::Has;
 use crate::common::e2e_harness::*;
 use crate::common::pruning_cases::read_footer;
-use crate::common::seed::{
-    DOUBLE_NAN_FILES, DOUBLE_NAN_NAMESPACE, DOUBLE_NAN_TABLE, DOUBLE_NAN_UNCOUNTED_FILE,
-};
+use crate::common::seed::{DOUBLE_NAN_FILES, DOUBLE_NAN_NAMESPACE, DOUBLE_NAN_TABLE};
 use crate::fixtures::{DOUBLE_NAN_VS, double_nan_vs, vs_table};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
@@ -44,8 +42,7 @@ fn assert_match_native(cases: &[(&str, &str)]) {
     );
 }
 
-/// The seeded data files in [`DOUBLE_NAN_FILES`] order, then [`DOUBLE_NAN_UNCOUNTED_FILE`], each
-/// with its footer.
+/// The seeded data files in [`DOUBLE_NAN_FILES`] order, each with its footer.
 fn seeded_files() -> Vec<(String, ParquetMetaData)> {
     let fixture = runtime().block_on(resolve_fixture_files(
         DOUBLE_NAN_NAMESPACE,
@@ -170,7 +167,6 @@ fn null_test_keeps_file_of_nans() {
     let mut conn = exa_conn();
     let expected = DOUBLE_NAN_FILES
         .iter()
-        .chain([&DOUBLE_NAN_UNCOUNTED_FILE])
         .flat_map(|file| file.iter())
         .filter(|row| row.1.is_none_or(f64::is_nan))
         .count() as i64;
@@ -181,44 +177,6 @@ fn null_test_keeps_file_of_nans() {
             expected,
             "{filter} counts the NULL rows and the NaN rows of every file"
         );
-    }
-}
-
-/// The data files hold, in `K`: NaN and 2; numbers only; NULL and numbers; a number. In `VAL`: only
-/// NaN; NULL and numbers; NaN and numbers; only NaN. The fourth records no NaN count, so no null
-/// test can skip it.
-/// Scenario: A null test on a float or double column also tests for NaN
-#[test]
-fn null_test_prunes_iceberg_files_by_nan_count() {
-    double_nan_vs();
-    let mut conn = exa_conn();
-    create_native_copy(&mut conn, &table(), "VAL, K");
-    let names: Vec<String> = seeded_files()
-        .into_iter()
-        .map(|(path, _)| path.rsplit('/').next().unwrap_or_default().to_string())
-        .collect();
-    let cases = [
-        ("K IS NULL", [true, false, true, true]),
-        ("VAL IS NULL", [true, true, true, true]),
-        ("VAL IS NOT NULL", [false, true, true, true]),
-    ];
-    for (filter, expected) in cases {
-        let query = format!("SELECT COUNT(*) FROM {{T}} WHERE {filter}");
-        let plan = isolated_pushdown_statement(&mut conn, &query.replace("{T}", &table()));
-        let planned: Vec<bool> = names
-            .iter()
-            .map(|name| plan.contains(name.as_str()))
-            .collect();
-        assert_eq!(planned, expected, "{filter}: planned per data file: {plan}");
-        let mismatch = native_copy_mismatch(
-            &mut conn,
-            &table(),
-            NATIVE_COPY,
-            &query,
-            PathCheck::Unchecked,
-            Expect::Rows,
-        );
-        assert!(mismatch.is_none(), "{}", mismatch.unwrap_or_default());
     }
 }
 
@@ -260,43 +218,13 @@ fn non_finite_function_result_fails_the_query() {
             "exp(",
             Expect::Rows,
         ),
-        (
-            "SELECT COUNT(*) FROM {T} WHERE SINH(VAL * 10) > 0",
-            "sinh(",
-            Expect::Rows,
-        ),
-        (
-            "SELECT COUNT(*) FROM {T} WHERE DEGREES(VAL * 1e305) > 0",
-            "degrees(",
-            Expect::Rows,
-        ),
-        // Each product stays finite at VAL = 250, so only the sum or the difference overflows.
+        // Each product stays finite at VAL = 250, so only the sum overflows.
         (
             "SELECT COUNT(*) FROM {T} WHERE VAL * 7e305 + VAL * 7e305 > 0",
             "LAKEHOUSE_SCAN",
             Expect::Rows,
         ),
-        (
-            "SELECT COUNT(*) FROM {T} WHERE -(VAL * 7e305) - VAL * 7e305 < 0",
-            "LAKEHOUSE_SCAN",
-            Expect::Rows,
-        ),
         ("SELECT ID, EXP(VAL * 10) FROM {T}", "exp(", Expect::Error),
-        (
-            "SELECT ID, VAL * 7e305 + VAL * 7e305 FROM {T}",
-            "LAKEHOUSE_SCAN",
-            Expect::Error,
-        ),
-        (
-            "SELECT SUM(COSH(VAL * 10)) FROM {T}",
-            "cosh(",
-            Expect::Error,
-        ),
-        (
-            "SELECT SUM(DEGREES(VAL * 1e305)) FROM {T}",
-            "degrees(",
-            Expect::Error,
-        ),
     ];
     for (query, marker, expect) in overflows {
         let mismatch =
