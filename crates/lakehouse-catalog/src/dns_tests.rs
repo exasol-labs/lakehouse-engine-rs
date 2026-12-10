@@ -83,6 +83,7 @@ async fn a_failed_lookup_is_not_cached_and_names_the_host() {
     }
 }
 
+/// Scenario: Storage client options end a request only on a stall
 #[test]
 fn storage_requests_end_only_on_a_stall_and_retry_for_ten_minutes() {
     use object_store::ClientConfigKey;

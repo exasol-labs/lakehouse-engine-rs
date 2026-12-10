@@ -89,15 +89,6 @@ services:
       lakehouse:
         ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.12
 
-  seaweedfs-throttled:
-    image: nginx:1.29-alpine
-    volumes:
-      - ./scripts/storage-throttle/nginx.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      - seaweedfs
-    networks:
-      - lakehouse
-
   exasol:
     image: "${EXASOL_IMAGE:-docker.io/exasol/docker-db:2025.1.16}"
     privileged: true

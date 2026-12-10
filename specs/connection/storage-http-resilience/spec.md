@@ -11,8 +11,10 @@ No object-store request of `LAKEHOUSE_ADAPTER`, `LAKEHOUSE_SCAN`, and `LAKEHOUSE
 
 ## Scenarios
 
-### Scenario: A storage download that keeps receiving data completes however long it takes
+### Scenario: Storage client options end a request only on a stall
 
-* *GIVEN* a table file on a storage link so slow that the scan's download of the file takes more than 3 minutes, while each next part of the answer arrives within 10 seconds
-* *WHEN* a `SELECT` reads the file
-* *THEN* the `SELECT` SHALL succeed and return the file's values
+* *GIVEN* the client options that every object-store client of the engine is built from
+* *WHEN* the read and the export-write options are built
+* *THEN* neither SHALL set a limit on the whole request
+* *AND* the read options SHALL set a read timeout of 10 seconds and the export-write options one of 2 minutes
+* *AND* the retry settings SHALL allow 10 retries within 10 minutes of the first attempt
