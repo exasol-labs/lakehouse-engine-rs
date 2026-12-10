@@ -909,6 +909,7 @@ fn scan_math(name: &str, call: String) -> String {
     }
 }
 
+/// Scenario: Math scalar functions translate to DataFusion math calls
 #[test]
 fn renders_math_scalar_functions() {
     let cases_1arg = [

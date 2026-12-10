@@ -16,6 +16,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* a pushed `ADD`, `SUB`, `MULT`, or `NEG` node over operands the adapter renders, such as `L_EXTENDEDPRICE * L_DISCOUNT`
 * *WHEN* the adapter renders it for the scan or for an Exasol wrapper
 * *THEN* it SHALL render `(<left> + <right>)`, `(<left> - <right>)`, `(<left> * <right>)`, or `(-<operand>)`, with the same text for the scan and for the wrapper
+* *AND* the scan SHALL render a `MULT` over a DOUBLE operand wrapped as `vs_checked_finite((<left> * <right>), 'MULT')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* unary negation SHALL compose inside an aggregate argument, such as `SUM(-<operand>)`
 
 ### Scenario: Unsupported node type returns an error

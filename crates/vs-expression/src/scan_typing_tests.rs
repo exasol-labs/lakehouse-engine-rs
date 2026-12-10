@@ -2150,6 +2150,8 @@ fn a_double_column_inside_an_expression_reads_nan_as_null() {
     assert_eq!(operand.sql, F_AS_NULL);
 }
 
+/// Scenario: MOD translates to the modulo operator
+/// Scenario: Arithmetic operators translate to binary SQL expressions
 #[test]
 fn a_numeric_function_that_can_compute_in_floating_point_is_checked_finite() {
     let cases = [

@@ -33,7 +33,8 @@ mod binary_text;
 mod sql_support;
 pub use sql_support::build_alias_items;
 
-mod checked_numeric;
+mod checked_div;
+mod checked_finite;
 mod datetime_add;
 mod to_timestamp;
 pub use datetime_add::CountArithmetic;
@@ -150,7 +151,8 @@ pub fn scan_session_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> 
     raw_scan::register_nested_json_render_udf(&ctx);
     binary_hex::register_binary_hex_udf(&ctx);
     binary_text::register_binary_text_udf(&ctx);
-    checked_numeric::register_checked_numeric_udfs(&ctx, raised.clone());
+    checked_div::register_checked_float_div_udf(&ctx, raised.clone());
+    checked_finite::register_checked_finite_udf(&ctx, raised.clone());
     datetime_add::register_datetime_add_udfs(&ctx, count_arithmetic, raised.clone());
     to_timestamp::register_to_timestamp_udf(&ctx, raised);
     json_value::register_json_value_udfs(&ctx);

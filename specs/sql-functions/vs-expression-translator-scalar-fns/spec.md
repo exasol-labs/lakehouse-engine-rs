@@ -28,6 +28,7 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 * *WHEN* `render_expression` processes the node
 * *THEN* the translator SHALL render the node as the corresponding DataFusion SQL function applied to its rendered arguments in order, using these name mappings: `SIGN`→`signum`, and all other listed names lower-cased to their identically-named DataFusion function
 * *AND* each argument SHALL be rendered recursively by the translator
+* *AND* a call of `LN`, `LOG`, `POWER`, `ASIN`, `ACOS`, or `COT` SHALL render wrapped as `vs_checked_finite(<call>, '<NAME>')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* a node whose argument count does not match the function arity SHALL return an error
 
 ### Scenario: Math scalar functions render verbatim in the Exasol dialect
@@ -51,6 +52,7 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 * *WHEN* `render_expression` processes the node
 * *THEN* the translator SHALL return `(<left> % <right>)`, because DataFusion exposes modulo as the `%` operator rather than a `mod()` function
 * *AND* both operands SHALL be rendered recursively
+* *AND* a `MOD` over a DOUBLE operand SHALL render wrapped as `vs_checked_finite((<left> % <right>), 'MOD')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* `render_expression_exasol` SHALL return `MOD(<left>, <right>)` instead, because Exasol's parser rejects `%`
 * *AND* a node whose argument count is not exactly two SHALL return an error in the DataFusion dialect
 
