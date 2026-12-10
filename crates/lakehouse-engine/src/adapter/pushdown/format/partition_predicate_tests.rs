@@ -669,3 +669,88 @@ fn a_binary_literal_compares_a_logged_value_by_its_utf8_bytes() {
         "only the retyped literal names bytes"
     );
 }
+
+/// Files whose float partition is NaN, NULL, 1.0, and a value that does not convert.
+fn nan_files(key: &str) -> [FileValues; 4] {
+    [
+        file_with(key, Some("NaN")),
+        file_with(key, None),
+        file_with(key, Some("1.0")),
+        file_with(key, Some("one")),
+    ]
+}
+
+/// Scenario: A null test on a float or double column also tests for NaN
+#[test]
+fn nan_test_reads_partition_value() {
+    let declared = [
+        ("pf".to_string(), DataType::Float32),
+        ("pd".to_string(), DataType::Float64),
+    ];
+    for key in ["pf", "pd"] {
+        let column = || sales_col(&key.to_uppercase());
+        let cases = [
+            ("IS NULL", is_null(column()), [true, true, false, true]),
+            (
+                "IS NOT NULL",
+                is_not_null(column()),
+                [false, false, true, true],
+            ),
+            (
+                "NOT IS NOT NULL",
+                not(is_not_null(column())),
+                [true, true, false, true],
+            ),
+            (
+                "NOT IS NULL",
+                not(is_null(column())),
+                [false, false, true, true],
+            ),
+        ];
+        for (label, filter, expected) in cases {
+            assert_eq!(
+                kept_under(&filter, &declared, &nan_files(key)),
+                expected,
+                "{key} {label}: kept per file [NaN, NULL, 1.0, one]"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_null_test_predicate_decides_only_null_and_nan_tests() {
+    let declared = [("pd".to_string(), DataType::Float64)];
+    let column = || sales_col("PD");
+    let cases = [
+        (
+            "= 1",
+            predicate_equal(column(), num_lit("1")),
+            [true, true, true, true],
+        ),
+        ("IS NULL", is_null(column()), [true, true, false, true]),
+        (
+            "= 2 AND IS NOT NULL",
+            and([
+                predicate_equal(column(), num_lit("2")),
+                is_not_null(column()),
+            ]),
+            [false, false, true, true],
+        ),
+        (
+            "= 1 OR IS NULL",
+            or([predicate_equal(column(), num_lit("1")), is_null(column())]),
+            [true, true, true, true],
+        ),
+    ];
+    for (label, filter, expected) in cases {
+        let predicate = PartitionPredicate::null_tests_from_filter(Some(&filter.tree()), &declared);
+        let kept: Vec<bool> = nan_files("pd")
+            .iter()
+            .map(|values| predicate.keeps(values))
+            .collect();
+        assert_eq!(
+            kept, expected,
+            "{label}: kept per file [NaN, NULL, 1.0, one]"
+        );
+    }
+}

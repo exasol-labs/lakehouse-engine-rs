@@ -1,7 +1,6 @@
 use std::iter;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType as ArrowType;
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
@@ -13,7 +12,7 @@ use object_store::path::Path as StorePath;
 use vs_expression::Expr;
 
 use super::parquet_directory_table::file_entry;
-use super::partition_predicate::PartitionPredicate;
+use super::partition_predicate::{PartitionPredicate, partition_column_types};
 use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{
     LoadedTable, ParquetDirectoryTable, PlannedFiles, UdfFuture, checked_storage_location,
@@ -23,7 +22,6 @@ use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::parquet_directory::{FilePattern, PartitionKeepPredicate, list_location_files};
 use crate::scan::spec::{DEFAULT_S3_MAX_CONNECTIONS, FileEntry, LogicalField};
 use crate::scan::{ObjectLocation, build_table_root_store};
-use crate::types::mapping::arrow_type_from_tag;
 
 #[cfg(test)]
 #[path = "catalog_parquet_table_tests.rs"]
@@ -254,16 +252,4 @@ impl LoadedTable for CatalogParquetTable {
             }
         })
     }
-}
-
-/// Typed from the logical schema's tags, exactly as the scan types each partition column.
-fn partition_column_types(
-    logical_schema: &[LogicalField],
-    partition_columns: &[String],
-) -> Vec<(String, ArrowType)> {
-    logical_schema
-        .iter()
-        .filter(|field| partition_columns.contains(&field.name))
-        .map(|field| (field.name.clone(), arrow_type_from_tag(&field.arrow_type)))
-        .collect()
 }

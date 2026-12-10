@@ -7,6 +7,7 @@ use vs_expression::Expr;
 
 use super::delta_predicate::to_delta_predicate;
 use super::delta_replay::{DeltaSnapshot, OpenError};
+use super::partition_predicate::{PartitionPredicate, partition_column_types};
 use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{LoadedTable, PlannedFiles, UdfFuture, hex_binary_partition_values, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
@@ -158,6 +159,12 @@ fn declared_files(
             file
         })
         .collect();
+    // The kernel has no NaN predicate, so a null test on a float partition column is decided here
+    // from each file's exact partition value.
+    let partition_types =
+        partition_column_types(&declared.logical_schema, &declared.partition_columns);
+    let null_tests = PartitionPredicate::null_tests_from_filter(filter, &partition_types);
+    files.retain(|file| null_tests.keeps(&file.partition_values));
     hex_binary_partition_values(&mut files, &declared.logical_schema);
     Ok(files)
 }

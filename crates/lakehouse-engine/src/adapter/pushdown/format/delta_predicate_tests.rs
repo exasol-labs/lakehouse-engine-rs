@@ -338,3 +338,21 @@ fn a_prefix_successor_skips_surrogates_and_carries_past_the_last_code_point() {
     assert_eq!(successor("a\u{10FFFF}"), Some("b".into()));
     assert_eq!(successor("\u{10FFFF}"), None);
 }
+
+/// Delta's per-file statistics carry no NaN count, so a NaN test constrains nothing.
+#[test]
+fn a_null_test_over_a_floating_point_column_prunes_no_file_of_nans() {
+    let schema = StructType::try_new([StructField::nullable(
+        "v",
+        DataType::Primitive(PrimitiveType::Double),
+    )])
+    .expect("schema with one double field must build");
+    let translate = |node: &Json| to_delta_predicate(&ast(node), &by_name(&schema));
+    let v = || Expression::column(["v"]);
+    assert_eq!(translate(&is_null(col("V"))), None);
+    assert_eq!(translate(&not(is_not_null(col("V")))), None);
+    assert_eq!(
+        translate(&is_not_null(col("V"))),
+        Some(Predicate::is_not_null(v()))
+    );
+}

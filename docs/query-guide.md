@@ -101,7 +101,9 @@ The engine can skip files only for filters of the form `column <operator> value`
 are `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, `IS [NOT] NULL`, and `LIKE` with a fixed
 start such as `'AB%'`, combined with `AND`, `OR`, and `NOT`. With a function around the column,
 such as `YEAR(d) = 2024` or `UPPER(code) = 'AB'`, the engine still filters the rows, but it has to
-read every file. Write a range instead. See [File pruning](capabilities.md#file-pruning).
+read every file. Write a range instead. On a `DOUBLE` column, `IS NULL` on a Delta table
+skips files only when the column is a partition column. See
+[File pruning](capabilities.md#file-pruning).
 
 ### Write values in the column's type
 

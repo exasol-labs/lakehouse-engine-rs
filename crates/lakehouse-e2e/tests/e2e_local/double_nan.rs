@@ -4,8 +4,13 @@
 
 use crate::common::e2e_harness::PathCheck::Has;
 use crate::common::e2e_harness::*;
-use crate::common::seed::{DOUBLE_NAN_FILES, DOUBLE_NAN_TABLE};
+use crate::common::pruning_cases::read_footer;
+use crate::common::seed::{
+    DOUBLE_NAN_FILES, DOUBLE_NAN_NAMESPACE, DOUBLE_NAN_TABLE, DOUBLE_NAN_UNCOUNTED_FILE,
+};
 use crate::fixtures::{DOUBLE_NAN_VS, double_nan_vs, vs_table};
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics;
 
 /// The scan reads `VAL` with its NaNs as NULL, as the scan spec embeds it.
 const VAL_AS_NULL: &str = r#"CASE WHEN isnan(\"VAL\") THEN NULL ELSE \"VAL\" END"#;
@@ -13,6 +18,7 @@ const VAL_AS_NULL: &str = r#"CASE WHEN isnan(\"VAL\") THEN NULL ELSE \"VAL\" END
 const CHECKED_FINITE: &str = "vs_checked_finite(ln(";
 /// The guard a bare `VAL` filter adds when a NaN could satisfy it.
 const VAL_NOT_NAN: &str = r#"(NOT isnan(\"VAL\"))"#;
+const K_NOT_NAN: &str = r#"(NOT isnan(\"K\"))"#;
 
 fn table() -> String {
     vs_table(DOUBLE_NAN_VS, DOUBLE_NAN_TABLE)
@@ -38,21 +44,83 @@ fn assert_match_native(cases: &[(&str, &str)]) {
     );
 }
 
+/// The seeded data files in [`DOUBLE_NAN_FILES`] order, then [`DOUBLE_NAN_UNCOUNTED_FILE`], each
+/// with its footer.
+fn seeded_files() -> Vec<(String, ParquetMetaData)> {
+    let fixture = runtime().block_on(resolve_fixture_files(
+        DOUBLE_NAN_NAMESPACE,
+        DOUBLE_NAN_TABLE,
+    ));
+    let mut files: Vec<(String, ParquetMetaData)> = fixture
+        .into_iter()
+        .map(|file| {
+            let footer = read_footer(&file.path);
+            (file.path, footer)
+        })
+        .collect();
+    files.sort_by(|left, right| {
+        row_group_range(&left.1, "id")
+            .0
+            .total_cmp(&row_group_range(&right.1, "id").0)
+    });
+    files
+}
+
+/// The min and max that the only row group of `footer` records for `column`.
+#[track_caller]
+fn row_group_range(footer: &ParquetMetaData, column: &str) -> (f64, f64) {
+    assert_eq!(
+        footer.num_row_groups(),
+        1,
+        "each seeded file holds one row group"
+    );
+    let chunk = footer
+        .row_group(0)
+        .columns()
+        .iter()
+        .find(|chunk| chunk.column_path().string() == column)
+        .unwrap_or_else(|| panic!("the footer holds column {column}"));
+    match chunk.statistics() {
+        Some(Statistics::Double(range)) => (
+            *range.min_opt().expect("a min"),
+            *range.max_opt().expect("a max"),
+        ),
+        Some(Statistics::Int64(range)) => (
+            *range.min_opt().expect("a min") as f64,
+            *range.max_opt().expect("a max") as f64,
+        ),
+        other => panic!("{column} records no numeric min and max: {other:?}"),
+    }
+}
+
+/// The row groups of the first and third data files hold a NaN outside their statistics, which
+/// span every number they hold, so a filter that holds over that range skips the row check.
 /// Scenario: A filter over a bare DOUBLE column reads a stored NaN as NULL
 #[test]
 fn bare_double_filter_reads_stored_nan_as_null() {
+    double_nan_vs();
+    let files = seeded_files();
+    assert_eq!(row_group_range(&files[0].1, "k"), (2.0, 2.0));
+    assert_eq!(row_group_range(&files[2].1, "val"), (-5.0, 120.0));
     assert_match_native(&[
         ("SELECT ID FROM {T} WHERE VAL > 100", VAL_NOT_NAN),
         ("SELECT ID FROM {T} WHERE VAL >= 120", VAL_NOT_NAN),
         ("SELECT ID FROM {T} WHERE VAL <> 0", VAL_NOT_NAN),
         ("SELECT ID FROM {T} WHERE VAL = K", VAL_NOT_NAN),
-        ("SELECT ID FROM {T} WHERE VAL < 50", SCAN_FILTER),
-        ("SELECT ID FROM {T} WHERE VAL = 0", SCAN_FILTER),
+        ("SELECT ID FROM {T} WHERE VAL < 50", VAL_NOT_NAN),
+        ("SELECT ID FROM {T} WHERE VAL = 0", VAL_NOT_NAN),
         (
             "SELECT ID FROM {T} WHERE VAL BETWEEN 0 AND 200",
-            SCAN_FILTER,
+            VAL_NOT_NAN,
         ),
-        ("SELECT ID FROM {T} WHERE VAL IN (0, 1)", SCAN_FILTER),
+        ("SELECT ID FROM {T} WHERE VAL IN (0, 1)", VAL_NOT_NAN),
+        (
+            "SELECT ID FROM {T} WHERE VAL BETWEEN -10 AND 300",
+            VAL_NOT_NAN,
+        ),
+        ("SELECT ID FROM {T} WHERE VAL < 200", VAL_NOT_NAN),
+        ("SELECT ID FROM {T} WHERE K = 2", K_NOT_NAN),
+        ("SELECT ID FROM {T} WHERE K IN (2, 3)", K_NOT_NAN),
         ("SELECT ID FROM {T} WHERE VAL IS NULL", r#"isnan(\"VAL\")"#),
         ("SELECT ID FROM {T} WHERE VAL IS NOT NULL", VAL_NOT_NAN),
         ("SELECT ID FROM {T} WHERE NOT (VAL <= 100)", VAL_AS_NULL),
@@ -102,6 +170,7 @@ fn null_test_keeps_file_of_nans() {
     let mut conn = exa_conn();
     let expected = DOUBLE_NAN_FILES
         .iter()
+        .chain([&DOUBLE_NAN_UNCOUNTED_FILE])
         .flat_map(|file| file.iter())
         .filter(|row| row.1.is_none_or(f64::is_nan))
         .count() as i64;
@@ -112,6 +181,44 @@ fn null_test_keeps_file_of_nans() {
             expected,
             "{filter} counts the NULL rows and the NaN rows of every file"
         );
+    }
+}
+
+/// The data files hold, in `K`: NaN and 2; numbers only; NULL and numbers; a number. In `VAL`: only
+/// NaN; NULL and numbers; NaN and numbers; only NaN. The fourth records no NaN count, so no null
+/// test can skip it.
+/// Scenario: A null test on a float or double column also tests for NaN
+#[test]
+fn null_test_prunes_iceberg_files_by_nan_count() {
+    double_nan_vs();
+    let mut conn = exa_conn();
+    create_native_copy(&mut conn, &table(), "VAL, K");
+    let names: Vec<String> = seeded_files()
+        .into_iter()
+        .map(|(path, _)| path.rsplit('/').next().unwrap_or_default().to_string())
+        .collect();
+    let cases = [
+        ("K IS NULL", [true, false, true, true]),
+        ("VAL IS NULL", [true, true, true, true]),
+        ("VAL IS NOT NULL", [false, true, true, true]),
+    ];
+    for (filter, expected) in cases {
+        let query = format!("SELECT COUNT(*) FROM {{T}} WHERE {filter}");
+        let plan = isolated_pushdown_statement(&mut conn, &query.replace("{T}", &table()));
+        let planned: Vec<bool> = names
+            .iter()
+            .map(|name| plan.contains(name.as_str()))
+            .collect();
+        assert_eq!(planned, expected, "{filter}: planned per data file: {plan}");
+        let mismatch = native_copy_mismatch(
+            &mut conn,
+            &table(),
+            NATIVE_COPY,
+            &query,
+            PathCheck::Unchecked,
+            Expect::Rows,
+        );
+        assert!(mismatch.is_none(), "{}", mismatch.unwrap_or_default());
     }
 }
 

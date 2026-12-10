@@ -79,6 +79,7 @@ fn every_leaf_and_junction_lowers_to_its_iceberg_predicate() {
     let id_is = |value: i32| Reference::new("id").equal_to(Datum::int(value));
     let amount = || Reference::new("amount");
     let name = || Reference::new("name");
+    let score = || Reference::new("score");
     let on_amount = |kind: &str| compare(kind, col("AMOUNT"), num_lit(100));
     let cases = [
         (predicate_equal(col("ID"), num_lit(5)), id_is(5)),
@@ -111,6 +112,14 @@ fn every_leaf_and_junction_lowers_to_its_iceberg_predicate() {
             name()
                 .is_not_null()
                 .and(name().not_equal_to(Datum::string(""))),
+        ),
+        (
+            is_null(col("SCORE")),
+            score().is_null().or(score().is_nan()),
+        ),
+        (
+            is_not_null(col("SCORE")),
+            score().is_not_null().and(score().is_not_nan()),
         ),
         (
             in_list(col("NAME"), [str_lit("alice"), str_lit("bob")]),

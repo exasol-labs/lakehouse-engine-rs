@@ -2188,27 +2188,32 @@ fn a_numeric_function_that_can_compute_in_floating_point_is_checked_finite() {
     }
 }
 
+/// A NaN row passes in a row group whose statistics, which leave NaN out, prove every row
+/// matches, so every comparison is guarded.
 #[test]
 fn a_filter_over_a_bare_double_column_keeps_the_bare_column() {
     let f = || col("F");
     let one = || num_lit(1);
     let cases = [
-        (predicate_equal(f(), one()), r#"("F" = 1)"#.to_string()),
+        (
+            predicate_equal(f(), one()),
+            r#"(("F" = 1) AND (NOT isnan("F")))"#.to_string(),
+        ),
         (
             compare("predicate_less", f(), one()),
-            r#"("F" < 1)"#.to_string(),
+            r#"(("F" < 1) AND (NOT isnan("F")))"#.to_string(),
         ),
         (
             compare("predicate_lessequal", f(), one()),
-            r#"("F" <= 1)"#.to_string(),
+            r#"(("F" <= 1) AND (NOT isnan("F")))"#.to_string(),
         ),
         (
             in_list(f(), [one(), num_lit(2)]),
-            r#"("F" IN (1, 2))"#.to_string(),
+            r#"(("F" IN (1, 2)) AND (NOT isnan("F")))"#.to_string(),
         ),
         (
             between(f(), num_lit(0), one()),
-            r#"("F" BETWEEN 0 AND 1)"#.to_string(),
+            r#"(("F" BETWEEN 0 AND 1) AND (NOT isnan("F")))"#.to_string(),
         ),
         (
             compare("predicate_greater", f(), one()),
@@ -2225,7 +2230,7 @@ fn a_filter_over_a_bare_double_column_keeps_the_bare_column() {
         // A literal on the left reads as the mirrored comparison.
         (
             compare("predicate_greater", one(), f()),
-            r#"(1 > "F")"#.to_string(),
+            r#"((1 > "F") AND (NOT isnan("F")))"#.to_string(),
         ),
         (
             compare("predicate_less", one(), f()),

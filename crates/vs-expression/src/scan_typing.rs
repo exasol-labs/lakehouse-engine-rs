@@ -787,19 +787,24 @@ impl<'a> ScanTyping<'a> {
         }
         match node {
             Expr::InList { expression, values } => {
-                let (kind, _) = bare_column(expression)?;
+                let (kind, column) = bare_column(expression)?;
                 values
                     .iter()
                     .all(|value| kind.admits(value))
-                    .then_some(BareForm::Unguarded)
+                    .then(|| kind.form(CompareOp::Equal, &column))
             }
             Expr::Between {
                 expression,
                 low,
                 high,
             } => {
-                let (kind, _) = bare_column(expression)?;
-                (kind.admits(low) && kind.admits(high)).then_some(BareForm::Unguarded)
+                let (kind, column) = bare_column(expression)?;
+                let guarded = kind.may_satisfy(CompareOp::GreaterEqual)
+                    && kind.may_satisfy(CompareOp::LessEqual);
+                (kind.admits(low) && kind.admits(high)).then(|| match guarded {
+                    true => BareForm::Guarded(kind.excluded(&column)),
+                    false => BareForm::Unguarded,
+                })
             }
             // Only a string literal is admitted for a string column, so a DOUBLE never matches.
             Expr::Like {
@@ -826,10 +831,7 @@ impl<'a> ScanTyping<'a> {
                     }
                     _ => return None,
                 };
-                Some(match kind.may_satisfy(op) {
-                    true => BareForm::Guarded(kind.excluded(&column)),
-                    false => BareForm::Unguarded,
-                })
+                Some(kind.form(op, &column))
             }
             _ => None,
         }
@@ -907,14 +909,24 @@ impl NullLike {
         )
     }
 
-    /// Whether `column <op> literal` can be TRUE for the null-like value: the empty string sorts
-    /// below every string, and DataFusion sorts NaN above every number.
+    /// Whether the scan can return `column <op> literal` TRUE for the null-like value. The empty
+    /// string sorts below every string. Any comparison passes a NaN: DataFusion skips the row check
+    /// of a row group whose statistics prove every row matches, and Parquet statistics leave NaN out.
     fn may_satisfy(self, op: CompareOp) -> bool {
-        match op {
-            CompareOp::NotEqual => true,
-            CompareOp::Less | CompareOp::LessEqual => self == Self::EmptyString,
-            CompareOp::Greater | CompareOp::GreaterEqual => self == Self::NaN,
-            CompareOp::Equal => false,
+        match (self, op) {
+            (Self::NaN, _) => true,
+            (Self::EmptyString, CompareOp::NotEqual | CompareOp::Less | CompareOp::LessEqual) => {
+                true
+            }
+            (Self::EmptyString, _) => false,
+        }
+    }
+
+    /// The bare form of `column <op> literal`.
+    fn form(self, op: CompareOp, column: &str) -> BareForm {
+        match self.may_satisfy(op) {
+            true => BareForm::Guarded(self.excluded(column)),
+            false => BareForm::Unguarded,
         }
     }
 }
@@ -922,7 +934,7 @@ impl NullLike {
 /// A predicate over bare string or DOUBLE columns that reads a null-like value as NULL without
 /// wrapping the column, which statistics pruning could not read through.
 enum BareForm {
-    /// A predicate that is never TRUE for a null-like value.
+    /// A string predicate that is never TRUE for the empty string. No DOUBLE predicate is.
     Unguarded,
     /// A predicate that could be TRUE for a null-like value, with the SQL that excludes it.
     Guarded(String),

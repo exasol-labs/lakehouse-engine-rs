@@ -5,7 +5,7 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 ## Background
 
 * Exasol's DOUBLE has no NaN and no infinity: Exasol reads a NaN as NULL, and its functions raise where the result would be non-finite. DataFusion keeps a NaN as a value that sorts above every number and equals itself.
-* Iceberg, Delta, and Parquet DOUBLE and FLOAT columns can store NaN, and a file's null count does not count it.
+* Iceberg, Delta, and Parquet DOUBLE and FLOAT columns can store NaN. A file's null count does not count it, and a Parquet row group's min and max statistics leave it out.
 * The scan emits a stored NaN as NULL, because Exasol counts an emitted NaN in `COUNT(DISTINCT)` although it displays it as NULL. A bare projected column therefore stays bare in the pushed scan SQL.
 * The empty-string counterpart of this rule is `pushdown-types/pushdown-planning-scan-empty-string`. Division follows `sql-comprehension/vs-expression-translator-float-div`.
 
@@ -14,10 +14,12 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 ### Scenario: A filter over a bare DOUBLE column reads a stored NaN as NULL
 
 * *GIVEN* a virtual table whose DOUBLE column `val` stores NaN in some rows, NULL in others, and numbers in the rest, and a DOUBLE column `k`
+* *AND* a data file whose row-group statistics for `val` span every number the file stores and leave out its NaNs
 * *AND* a WHERE filter that compares the bare column `val` with numeric literals or with `k`, reached from the filter's root through `AND` and `OR` only
 * *WHEN* the adapter renders the filter for the scan
-* *THEN* `val < 50`, `val <= 50`, `val = 0`, `val IN (0, 1)`, and `val BETWEEN 0 AND 200` SHALL render over the bare column with no added condition, because none is TRUE for a NaN
-* *AND* `val > 100`, `val >= 100`, `val <> 0`, and `val = k` SHALL render over the bare column joined by `AND` with `NOT isnan("VAL")`
+* *THEN* `val < 50`, `val <= 50`, `val = 0`, `val > 100`, `val >= 100`, `val <> 0`, `val = k`, `val IN (0, 1)`, and `val BETWEEN 0 AND 200` SHALL render over the bare column joined by `AND` with `NOT isnan("VAL")`, because the scan skips the row check of a row group whose statistics prove that every row matches
+* *AND* the comparison over the bare column SHALL still prune data files and row groups by their statistics
+* *AND* a filter whose range holds every number of that data file, such as `val BETWEEN -10 AND 300` or `val < 200`, SHALL NOT return a row that stores NaN
 * *AND* `val IS NULL` SHALL render as `("VAL" IS NULL) OR isnan("VAL")`, and `val IS NOT NULL` as `("VAL" IS NOT NULL) AND (NOT isnan("VAL"))`, in a filter and in the select list
 * *AND* a comparison under `NOT`, or in the select list, SHALL read `val` as `CASE WHEN isnan("VAL") THEN NULL ELSE "VAL" END`
 * *AND* every such query SHALL return the rows it returns over a native copy of the table
@@ -37,7 +39,7 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 
 * *GIVEN* the table of the preceding scenarios, whose first data file holds NaNs in `val` and no NULL
 * *WHEN* a query filters on `val IS NULL` or `NOT (val IS NOT NULL)`
-* *THEN* the adapter SHALL NOT prune a data file by its null count for that filter
+* *THEN* the adapter SHALL keep every data file that holds a NaN in `val`, although its null count is 0
 * *AND* the query SHALL count the rows that store NULL and the rows that store NaN, in every data file
 
 ### Scenario: A pushed function whose result is not finite fails the query

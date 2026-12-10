@@ -100,7 +100,8 @@ pub const EMPTY_STRING_TEXT_VS: &str = "EMPTY_STRING_TEXT_VS";
 
 pub const DOUBLE_NAN_VS: &str = "DOUBLE_NAN_VS";
 
-/// The stored-NaN table in its own namespace, one data file per entry of [`DOUBLE_NAN_FILES`].
+/// The stored-NaN table in its own namespace, one data file per entry of [`DOUBLE_NAN_FILES`] and
+/// one that records no NaN count.
 pub fn double_nan_vs() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
@@ -110,8 +111,8 @@ pub fn double_nan_vs() {
             .unwrap_or_else(|e| panic!("seed readings: {e:?}"));
         assert_eq!(
             seeded.data_file_paths.len(),
-            DOUBLE_NAN_FILES.len(),
-            "readings must hold one data file per seeded batch: {:?}",
+            DOUBLE_NAN_FILES.len() + 1,
+            "readings must hold one data file per seeded batch and the uncounted one: {:?}",
             seeded.data_file_paths
         );
         create_virtual_schema(

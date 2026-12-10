@@ -40,6 +40,8 @@ A `LIKE` without `ESCAPE` prunes with `\` as its escape character, Exasol's defa
 
 A literal prunes only when the column's type holds it exactly. `f > 0.2` on a 32-bit `float` column, `amount = 1.555` on a `decimal(10,2)` column, and a timestamp literal finer than the column's unit prune nothing, and still return the correct rows. A quoted number compared with an integer column, such as `part_nr = '47'`, prunes as `part_nr = 47` does when it is digits with an optional minus sign and has no more digits than the column's precision, at most 18.
 
+Exasol reads a NaN stored in a `float` or `double` column as NULL, so `IS [NOT] NULL` on such a column also tests for NaN. Iceberg prunes it by each file's null and NaN counts and by partition values, and keeps a file whose writer recorded no NaN count. Delta and Hive tables prune `IS NULL` by partition values only. Delta still prunes `IS NOT NULL` by each file's null count.
+
 | Format | Prunes by |
 |---|---|
 | Iceberg | Partition values and per-file column bounds. `LIKE 'ab%'` prunes as `starts_with`. |

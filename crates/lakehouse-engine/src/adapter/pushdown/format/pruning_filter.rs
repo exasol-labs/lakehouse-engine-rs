@@ -29,6 +29,11 @@ pub(super) enum PruningFilter<C> {
         column: C,
         is_null: bool,
     },
+    /// Only over a floating-point column. NULL for NULL, as Iceberg's `is_nan` reads it.
+    NanTest {
+        column: C,
+        is_nan: bool,
+    },
     /// Only over a string column.
     Like {
         column: C,
@@ -78,32 +83,14 @@ impl<C: Clone> PruningFilter<C> {
             Expr::IsNull(subject) | Expr::IsNotNull(subject) => {
                 let (column, data_type) = resolve(column_name(subject)?)?;
                 let is_null = matches!(node, Expr::IsNull(_));
-                // shortcut: a file's null count leaves out the NaNs Exasol reads as NULL, so this
-                // prunes no file for `IS NULL`; read Iceberg's NaN counts if such a filter turns hot.
-                if data_type.as_ref().is_some_and(DataType::is_floating) {
-                    let null_test = Self::NullTest { column, is_null };
-                    return Some(match is_null {
-                        true => Self::Or(vec![null_test, Self::Opaque]),
-                        false => Self::And(vec![null_test, Self::Opaque]),
-                    });
-                }
-                let empty = data_type.as_ref().and_then(empty_value).map(|literal| {
-                    let comparison = if is_null {
-                        CompareOp::Equal
-                    } else {
-                        CompareOp::NotEqual
-                    };
-                    Self::Compare {
-                        column: column.clone(),
-                        comparison,
-                        literal,
-                    }
-                });
+                let null_like = data_type
+                    .as_ref()
+                    .and_then(|data_type| Self::null_like(&column, data_type, is_null));
                 let null_test = Self::NullTest { column, is_null };
-                match empty {
+                match null_like {
                     None => null_test,
-                    Some(empty) if is_null => Self::Or(vec![null_test, empty]),
-                    Some(empty) => Self::And(vec![null_test, empty]),
+                    Some(null_like) if is_null => Self::Or(vec![null_test, null_like]),
+                    Some(null_like) => Self::And(vec![null_test, null_like]),
                 }
             }
             Expr::InList { expression, values } => {
@@ -154,10 +141,31 @@ impl<C: Clone> PruningFilter<C> {
             _ => return None,
         })
     }
+
+    /// For `is_null`, TRUE where a `data_type` column holds a value Exasol reads as NULL although
+    /// a file's null count leaves it out; otherwise TRUE where it holds another value.
+    fn null_like(column: &C, data_type: &DataType, is_null: bool) -> Option<Self> {
+        let column = column.clone();
+        if data_type.is_floating() {
+            return Some(Self::NanTest {
+                column,
+                is_nan: is_null,
+            });
+        }
+        let comparison = if is_null {
+            CompareOp::Equal
+        } else {
+            CompareOp::NotEqual
+        };
+        Some(Self::Compare {
+            literal: empty_value(data_type)?,
+            column,
+            comparison,
+        })
+    }
 }
 
-/// The value of a `data_type` column that Exasol reads as NULL although a file's null count
-/// leaves it out: the empty string, and the empty value of a variable-length binary column.
+/// The empty value of a string or variable-length binary `data_type`, which Exasol reads as NULL.
 fn empty_value(data_type: &DataType) -> Option<ScalarValue> {
     match data_type {
         DataType::Binary => Some(ScalarValue::Binary(Some(Vec::new()))),
@@ -181,6 +189,8 @@ pub(super) trait StatisticsTarget {
     /// `None` when the format cannot hold a literal, which constrains nothing.
     fn in_list(&self, column: &Self::Column, literals: &[ScalarValue]) -> Option<Self::Predicate>;
     fn null_test(&self, column: &Self::Column, is_null: bool) -> Self::Predicate;
+    /// NULL for NULL. `None` when the format cannot test for NaN, which constrains nothing.
+    fn nan_test(&self, column: &Self::Column, is_nan: bool) -> Option<Self::Predicate>;
     /// True exactly for the values that start with `prefix`.
     fn starts_with(&self, column: &Self::Column, prefix: String) -> Self::Predicate;
     /// Called with at least one predicate.
@@ -210,6 +220,9 @@ impl<C> PruningFilter<C> {
             }
             Self::NullTest { column, is_null } => {
                 Some(Translated::exact(target.null_test(column, *is_null)))
+            }
+            Self::NanTest { column, is_nan } => {
+                target.nan_test(column, *is_nan).map(Translated::exact)
             }
             Self::Like { column, pattern } => Some(match pattern.bound()? {
                 LikeBound::Equal(value) => Translated::exact(target.compare(

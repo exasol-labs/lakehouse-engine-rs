@@ -4,7 +4,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use vs_expression::{CompareOp, Expr};
 
+use crate::scan::spec::LogicalField;
 use crate::scan::{non_null_partition_value, partition_scalar};
+use crate::types::mapping::arrow_type_from_tag;
 
 use super::filter_operands::holds;
 use super::pruning_filter::PruningFilter;
@@ -20,24 +22,61 @@ impl PartitionPredicate {
     /// `declared` types the partition columns (uppercase fold); an undeclared one compares as
     /// `utf8`, the type direct storage declares. `None` keeps every file.
     pub(super) fn from_filter(filter: Option<&Expr>, declared: &[(String, DataType)]) -> Self {
-        let resolve = |column: &str| {
-            let column = column.to_uppercase();
-            let declared = declared
-                .iter()
-                .find(|(name, _)| folds_to(name, &column))
-                .map_or(DataType::Utf8, |(_, data_type)| data_type.clone());
-            Some((column, Some(declared)))
-        };
         Self {
-            root: filter.map_or(PruningFilter::Opaque, |node| {
-                PruningFilter::parse(node, &resolve)
-            }),
+            root: parse(filter, declared),
+        }
+    }
+
+    /// Decides only the null and NaN tests of `filter`, and keeps a file for every other node.
+    pub(super) fn null_tests_from_filter(
+        filter: Option<&Expr>,
+        declared: &[(String, DataType)],
+    ) -> Self {
+        Self {
+            root: only_null_tests(parse(filter, declared)),
         }
     }
 
     /// Column names match partition keys case-insensitively (uppercase fold).
     pub(super) fn keeps(&self, partition_values: &BTreeMap<String, Option<String>>) -> bool {
         reachable(&self.root, partition_values).can_be_true
+    }
+}
+
+/// Typed from the logical schema's tags, exactly as the scan types each partition column.
+pub(super) fn partition_column_types(
+    logical_schema: &[LogicalField],
+    partition_columns: &[String],
+) -> Vec<(String, DataType)> {
+    logical_schema
+        .iter()
+        .filter(|field| partition_columns.contains(&field.name))
+        .map(|field| (field.name.clone(), arrow_type_from_tag(&field.arrow_type)))
+        .collect()
+}
+
+fn parse(filter: Option<&Expr>, declared: &[(String, DataType)]) -> PruningFilter<String> {
+    let resolve = |column: &str| {
+        let column = column.to_uppercase();
+        let declared = declared
+            .iter()
+            .find(|(name, _)| folds_to(name, &column))
+            .map_or(DataType::Utf8, |(_, data_type)| data_type.clone());
+        Some((column, Some(declared)))
+    };
+    filter.map_or(PruningFilter::Opaque, |node| {
+        PruningFilter::parse(node, &resolve)
+    })
+}
+
+fn only_null_tests(filter: PruningFilter<String>) -> PruningFilter<String> {
+    let all = |operands: Vec<_>| operands.into_iter().map(only_null_tests).collect();
+    match filter {
+        PruningFilter::NullTest { .. } | PruningFilter::NanTest { .. } => filter,
+        PruningFilter::And(operands) => PruningFilter::And(all(operands)),
+        PruningFilter::Or(operands) => PruningFilter::Or(all(operands)),
+        PruningFilter::Not(operand) => PruningFilter::Not(Box::new(only_null_tests(*operand))),
+        _ => PruningFilter::Opaque,
     }
 }
 
@@ -108,6 +147,17 @@ fn reachable(
             .map_or(Reachable::ANY, |value| {
                 Reachable::exactly(Some(value.is_none() == *is_null))
             }),
+        PruningFilter::NanTest { column, is_nan } => {
+            of_value(
+                column,
+                &|value| match partition_scalar(value, &DataType::Float64) {
+                    Ok(ScalarValue::Float64(Some(value))) => {
+                        Reachable::exactly(Some(value.is_nan() == *is_nan))
+                    }
+                    _ => Reachable::ANY,
+                },
+            )
+        }
         PruningFilter::Like { column, pattern } => of_value(column, &|value| {
             Reachable::exactly(Some(pattern.matches(value)))
         }),
