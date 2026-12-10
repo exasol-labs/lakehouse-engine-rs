@@ -13,7 +13,7 @@ The scan UDF computes node-local aggregates in DataFusion and emits per-shard pa
 * Group-key columns are coerced like the partial-aggregate columns, to the exact type the adapter declares for each `GK_i` (`pushdown-aggregates/pushdown-planning-split-aggregate-types`).
 * The declared-`Numeric` payload rule is owned by `datafusion-scan/scan-execution-value-conversion` and applies on both emit paths. It covers an out-of-range `precision` or `scale` only, because `ExaType::Numeric` holds no absent one.
 * `partial_row_from_batch` converts each coerced cell to a `Value` through `arrow_value_at`, which reads the array at its own unit, so a `TIMESTAMP(9)` column keeps its digits. `MIN` and `MAX` are valid over any comparable type, so `MIN`/`MAX` over a nanosecond timestamp column reaches this path.
-* A NaN in a partial-aggregate column fails the query before coercion, and a NaN in a group-key column reads as NULL (`pushdown-types/pushdown-planning-scan-double-nan`).
+* An aggregate that computes a NaN fails the query (`pushdown-types/pushdown-planning-scan-double-nan`).
 * `Value::Timestamp` carries a nanosecond-resolved `chrono::NaiveDateTime`. Whether the SLC's wire encoding preserves those digits is measured on the live engine, because the encoding lives in the language container.
 
 ## Scenarios

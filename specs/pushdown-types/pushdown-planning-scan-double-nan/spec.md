@@ -54,7 +54,6 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 
 ### Scenario: An aggregate that computes a NaN fails the query
 
-* *GIVEN* a pushed `SUM` or `AVG` over a DOUBLE argument whose rows on one shard add up to both +Inf and -Inf, such as a column that stores both infinities
-* *WHEN* the scan computes the shard's partial aggregate, alone or per group
-* *THEN* the query SHALL fail with an error that contains `numeric value out of range`, as native Exasol fails it, and SHALL NOT read the NaN partial as NULL
-* *AND* a group key that stores NaN SHALL still read as NULL and SHALL NOT fail the query
+* *GIVEN* a pushed aggregate that computes a NaN, such as a `SUM` over +Inf and -Inf
+* *WHEN* the query runs
+* *THEN* the query SHALL fail with an error that contains `numeric value out of range`, as native Exasol fails it
