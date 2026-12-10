@@ -2392,7 +2392,7 @@ fn date_addition_renders_scan_function_calls() {
                 .render_expression(&ast(&timestamp_column))
                 .unwrap()
                 .sql,
-            format!("{scan_name}(CAST(vs_floor_timestamp(\"TS\", 6) AS TIMESTAMP(6)), 2)"),
+            format!("{scan_name}(CAST(\"TS\" AS TIMESTAMP(6)), 2)"),
             "{exasol_name} over a TIMESTAMP column"
         );
         let date_literal = scalar_fn(exasol_name, [date_lit("2024-02-28"), num_lit(1)]);
@@ -2414,7 +2414,7 @@ fn date_addition_renders_scan_function_calls() {
                 .unwrap()
                 .sql,
             format!(
-                "{scan_name}(CAST(vs_floor_timestamp(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)'), 6) AS TIMESTAMP(6)), 30)"
+                "{scan_name}(CAST(arrow_cast('2024-01-01 00:00:00.5', 'Timestamp(Microsecond, None)') AS TIMESTAMP(6)), 30)"
             ),
             "{exasol_name} over a TIMESTAMP literal"
         );
@@ -2451,7 +2451,7 @@ fn date_addition_renders_scan_function_calls() {
             .render_expression(&ast(&over_a_timestamp_result))
             .unwrap()
             .sql,
-        "vs_add_days(CAST(vs_floor_timestamp(vs_add_hours(CAST(\"D\" AS DATE), 1), 6) AS TIMESTAMP(6)), 2)"
+        "vs_add_days(CAST(vs_add_hours(CAST(\"D\" AS DATE), 1) AS TIMESTAMP(6)), 2)"
     );
 }
 

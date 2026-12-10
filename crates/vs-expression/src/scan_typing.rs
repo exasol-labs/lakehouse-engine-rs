@@ -1030,7 +1030,7 @@ fn date_addition(
         )));
     };
     refuse_constant_count_beyond_scan_limit(node, call)?;
-    Ok(vec![cast_from(&first, first_type, cast_target)?, count])
+    Ok(vec![scan_sql::cast(&first, cast_target)?, count])
 }
 
 /// An `HOURS_BETWEEN`, `MINUTES_BETWEEN`, or `SECONDS_BETWEEN`, which the scan computes over a
@@ -1070,28 +1070,17 @@ fn time_difference(
             short(node)
         )));
     };
-    let at_own_unit = |sql: &str, ty: Inferred, digits: u8| -> Result<(String, u8), UdfError> {
+    let at_own_unit = |sql: &str, digits: u8| -> Result<(String, u8), UdfError> {
         let unit = TimestampUnit::holding(digits).digits();
-        Ok((cast_from(sql, ty, ExasolType::timestamp(unit))?, unit))
+        Ok((scan_sql::cast(sql, ExasolType::timestamp(unit))?, unit))
     };
-    let first = at_own_unit(&first, first_type, first_digits)?;
-    let second = at_own_unit(&second, second_type, second_digits)?;
+    let first = at_own_unit(&first, first_digits)?;
+    let second = at_own_unit(&second, second_digits)?;
     Ok(scan_sql::time_difference(
         unit_seconds,
         first_precision.max(second_precision),
         [(&first.0, first.1), (&second.0, second.1)],
     ))
-}
-
-/// The CAST of `sql`, of type `source`, to `target`. A TIMESTAMP source gets Exasol's flooring
-/// narrowing; a DATE does not need it, and comparing one with a TIMESTAMP spans only 1677-2262.
-fn cast_from(sql: &str, source: Inferred, target: ExasolType) -> Result<String, UdfError> {
-    match target {
-        ExasolType::Timestamp { precision } if source.is_timestamp() => {
-            scan_sql::timestamp_cast(sql, precision)
-        }
-        _ => scan_sql::cast(sql, target),
-    }
 }
 
 fn refuse_constant_count_beyond_scan_limit(node: &Expr, call: &ScalarCall) -> Result<(), UdfError> {
@@ -1446,7 +1435,7 @@ fn unify_branches(
         .zip(types)
         .map(|(branch, ty)| {
             if casts(*ty) {
-                cast_from(&branch, *ty, target)
+                scan_sql::cast(&branch, target)
             } else {
                 Ok(branch)
             }
@@ -1497,7 +1486,7 @@ fn scan_cast(target: ExasolType, argument: Operand) -> Result<String, UdfError> 
             argument.sql
         }
     };
-    cast_from(&inner, source, target)
+    scan_sql::cast(&inner, target)
 }
 
 #[cfg(test)]

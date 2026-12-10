@@ -41,12 +41,6 @@ pub const ADD_HOURS_FN: &str = "vs_add_hours";
 /// See [`ADD_DAYS_FN`].
 pub const ADD_MINUTES_FN: &str = "vs_add_minutes";
 
-/// The scalar UDF the scan floors a TIMESTAMP with before narrowing it, registered by
-/// `lakehouse-engine`. It takes a TIMESTAMP of any unit and the fractional digits to keep (0, 3, 6,
-/// or 9), and returns the value floored to 10^-digits seconds in the unit holding those digits, or
-/// unchanged in its own unit when that is no finer.
-pub const FLOOR_TIMESTAMP_FN: &str = "vs_floor_timestamp";
-
 /// The scalar UDF the scan renders `TO_TIMESTAMP(text, format)` as, registered by
 /// `lakehouse-engine`. It takes the text, a strftime pattern, and the fractional digits to keep,
 /// and returns `Timestamp(Microsecond, None)` for up to 6 digits, else nanoseconds.
@@ -134,20 +128,6 @@ pub(crate) fn cast(inner: &str, target: ExasolType) -> Result<String, UdfError> 
         }
     };
     Ok(format!("CAST({inner} AS {target})"))
-}
-
-/// `inner`, a TIMESTAMP, cast to `TIMESTAMP(precision)`. Arrow narrows a count toward zero, while
-/// Exasol floors a value before 1970, so the scan floors first. `inner` renders once, so nested
-/// casts grow the SQL linearly.
-pub(crate) fn timestamp_cast(inner: &str, precision: u8) -> Result<String, UdfError> {
-    let target = ExasolType::timestamp(precision);
-    if TimestampUnit::holding(precision) == TimestampUnit::Nanosecond {
-        return cast(inner, target);
-    }
-    cast(
-        &format!("{FLOOR_TIMESTAMP_FN}({inner}, {precision})"),
-        target,
-    )
 }
 
 /// An integer operand converted to text.

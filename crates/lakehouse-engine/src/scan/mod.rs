@@ -35,7 +35,6 @@ pub use sql_support::build_alias_items;
 
 mod checked_div;
 mod datetime_add;
-mod floor_timestamp;
 mod to_timestamp;
 pub use datetime_add::CountArithmetic;
 mod exasol_numeric;
@@ -153,7 +152,6 @@ pub fn scan_session_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> 
     binary_text::register_binary_text_udf(&ctx);
     checked_div::register_checked_float_div_udf(&ctx, raised.clone());
     datetime_add::register_datetime_add_udfs(&ctx, count_arithmetic, raised.clone());
-    floor_timestamp::register_floor_timestamp_udf(&ctx);
     to_timestamp::register_to_timestamp_udf(&ctx, raised);
     json_value::register_json_value_udfs(&ctx);
     ctx

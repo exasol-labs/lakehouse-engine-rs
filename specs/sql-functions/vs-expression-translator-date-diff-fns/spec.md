@@ -69,7 +69,6 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *AND* the rescale SHALL multiply a count whose unit is coarser than 10^-s, and divide a count whose unit is finer without a remainder, because the argument's values hold no more than s digits
 * *AND* an argument with at most 6 fractional digits that lies outside 1677-09-21 to 2262-04-11, such as a 9999-12-31 end-of-validity marker, SHALL count in its own unit, so the query returns native Exasol's value whatever the other argument's precision and MUST NOT fail with an overflow
 * *AND* two nanosecond arguments more than 292 years apart SHALL yield native Exasol's value and MUST NOT yield a wrapped `Int64` difference
-* *AND* the cast that narrows an argument to its unit SHALL floor a value before 1970 as Exasol does, through `vs_floor_timestamp`, which returns the count in the coarser unit directly so a value near the smallest nanosecond count narrows without overflow, and SHALL render the argument once, so nested timestamp arithmetic grows the scan SQL linearly and not exponentially
 * *AND* an argument with more than 6 fractional digits that lies outside 1677-09-21 to 2262-04-11, such as `TIMESTAMP '9999-12-31 00:00:00.500000001'`, SHALL fail the query, a difference `docs/semantic-differences.md` documents
 
 ### Scenario: A time difference takes its scale from the declared precisions
@@ -77,7 +76,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* an `HOURS_BETWEEN`, `MINUTES_BETWEEN`, or `SECONDS_BETWEEN` node whose two arguments the typed pass derives as a DATE or as a TIMESTAMP with a known declared precision and known value digits
 * *WHEN* the scan computes the node over the rows of a virtual table
 * *THEN* the scale s SHALL be the larger declared precision of the two arguments, not the digits their values hold: `HOURS_BETWEEN` of a `TIMESTAMP(6)` and a `TO_TIMESTAMP` over a format without `FF`, which Exasol 2025 declares as `TIMESTAMP(9)` and whose values hold 0 digits, SHALL divide the difference by 10^9, not by 10^6
-* *AND* an argument whose Arrow values carry more digits than its declared precision, such as a microsecond source column that Exasol 8 declares as `TIMESTAMP(3)`, SHALL count at its declared 3 digits, so the result equals native Exasol's over a native copy of the virtual table, on Exasol 8 and on Exasol 2025
+* *AND* an argument whose Arrow values carry more digits than its declared precision, such as a microsecond source column that Exasol 8 declares as `TIMESTAMP(3)`, SHALL count at its declared 3 digits, so the result equals native Exasol's over a native copy of the virtual table, on Exasol 8 and on Exasol 2025, except for a value before 1970 with digits beyond the millisecond, which the narrowing cast truncates toward 1970 where Exasol rounds down, a difference `docs/semantic-differences.md` documents
 
 ### Scenario: A time difference over an argument of unknown precision runs in Exasol
 

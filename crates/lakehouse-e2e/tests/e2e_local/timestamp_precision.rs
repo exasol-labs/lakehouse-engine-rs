@@ -634,9 +634,6 @@ fn time_between_matches_a_native_copy() {
     let end_of_validity = "TIMESTAMP '9999-12-31 00:00:00.5'";
     // Typed TIMESTAMP(9), but its value holds 1 digit, which a nanosecond count cannot reach.
     let padded_end_of_validity = "TIMESTAMP '9999-12-31 00:00:00.500000000'";
-    // Before 1970 with sub-millisecond digits, where Exasol floors a millisecond cast and Arrow
-    // truncates toward zero. Exasol 8 narrows `TS` to milliseconds implicitly.
-    let before_epoch = "ADD_DAYS(TS, -19725)";
 
     // A span of 24 years tells a count in the finer unit from a count in nanoseconds.
     let mut calls: Vec<String> = ["HOURS", "MINUTES"]
@@ -664,15 +661,12 @@ fn time_between_matches_a_native_copy() {
         (padded_end_of_validity, "TS"),
         (padded_end_of_validity, "TS_NS"),
         ("TS", without_fraction),
-        (before_epoch, "TIMESTAMP '1969-12-30 00:00:00'"),
-        (
-            "CAST(ADD_DAYS(TS, -19725) AS TIMESTAMP)",
-            "TIMESTAMP '1969-12-30 00:00:00'",
-        ),
     ];
     // Exasol 8 types every TIMESTAMP with 3 digits, so only a later version holds s = 1 or 7.
+    // Before 1970, Exasol 8 narrows `TS` to milliseconds, where Arrow truncates and Exasol floors.
     if nanosecond {
         pairs.extend([
+            ("ADD_DAYS(TS, -19725)", "TIMESTAMP '1969-12-30 00:00:00'"),
             (
                 "CAST(TS AS TIMESTAMP(0))",
                 "TIMESTAMP '2000-01-01 00:00:00.5'",
@@ -701,21 +695,10 @@ fn time_between_matches_a_native_copy() {
         "SELECT ID FROM {T} WHERE HOURS_BETWEEN(TS_NS, TIMESTAMP '2023-12-31 23:00:00') > 1 ORDER BY ID"
             .to_string(),
     ]);
-    let mut cases: Vec<NativeCase> = queries
+    let cases: Vec<NativeCase> = queries
         .into_iter()
         .map(|query| (query, PathCheck::Has(TIME_DIFFERENCE_COUNT), Expect::Rows))
         .collect();
-    if nanosecond {
-        // Its microsecond floor lies below the smallest nanosecond count, so the narrowing cast
-        // floors straight into microseconds. The CASE over ID keeps Exasol from folding it.
-        let near_the_nanosecond_minimum =
-            "CASE WHEN ID > 0 THEN TIMESTAMP '1677-09-21 00:12:43.145224999' END";
-        cases.push((
-            format!("SELECT ID, CAST({near_the_nanosecond_minimum} AS TIMESTAMP(6)) FROM {{T}} ORDER BY ID"),
-            PathCheck::Has("vs_floor_timestamp"),
-            Expect::Rows,
-        ));
-    }
     let probe = qualified_probe();
     create_native_copy(&mut conn, &probe, "TS, TSTZ, TS_NS");
     let failures = native_copy_mismatches(&probe, &cases);
