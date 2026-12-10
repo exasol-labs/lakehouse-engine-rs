@@ -153,7 +153,6 @@ fn declared_physical_name_binds_the_renamed_physical_column() {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -163,7 +162,6 @@ fn declared_physical_name_binds_the_renamed_physical_column() {
             initial_default: None,
             nested: None,
             physical_name: Some("col-abc".to_string()),
-            constant: None,
         },
         LogicalField {
             field_id: Some(7),
@@ -173,7 +171,6 @@ fn declared_physical_name_binds_the_renamed_physical_column() {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ];
     let name_mapping = vec![NameMappingEntry {
@@ -235,7 +232,6 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     };
 
     let logical_schema = vec![
@@ -248,7 +244,6 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -258,7 +253,6 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
             initial_default: Some("42".to_string()),
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ];
     let spec = raw_scan_spec(
@@ -305,7 +299,6 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ];
     let error_spec = raw_scan_spec(
@@ -388,7 +381,6 @@ fn mixed_column_parquet_file_emits_json_for_populated_list_and_struct() {
             initial_default: None,
             nested,
             physical_name: None,
-            constant: None,
         };
     let logical_schema = vec![
         LogicalField {

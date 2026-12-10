@@ -107,7 +107,6 @@ fn basic_partitioned_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -117,7 +116,6 @@ fn basic_partitioned_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -127,7 +125,6 @@ fn basic_partitioned_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ]
 }
@@ -315,7 +312,6 @@ fn logical_schema_with_flag() -> Vec<LogicalField> {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     });
     fields
 }
@@ -436,7 +432,6 @@ fn one_off_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -446,7 +441,6 @@ fn one_off_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ]
 }
@@ -612,7 +606,6 @@ fn unpartitioned_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: None,
@@ -622,7 +615,6 @@ fn unpartitioned_logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ]
 }

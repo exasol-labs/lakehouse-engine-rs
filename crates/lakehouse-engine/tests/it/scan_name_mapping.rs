@@ -97,7 +97,6 @@ fn logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
         LogicalField {
             field_id: Some(2),
@@ -107,7 +106,6 @@ fn logical_schema() -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         },
     ]
 }

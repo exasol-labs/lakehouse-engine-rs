@@ -795,7 +795,7 @@ fn e2e_unreadable_initial_default_refuses_only_its_column() {
 /// Scenario: A top-level unknown column reads as an all-NULL VARCHAR column
 /// Scenario: A query reading a promoted unknown column before REFRESH fails cleanly when the stored type is not text
 /// Scenario: A promoted unknown column reads NULL from files written before the promotion
-/// Scenario: A stored field is ignored while its column's current type is unknown
+/// Scenario: A nested unknown member renders as JSON null
 #[test]
 fn e2e_unknown_column_reads_null_and_promotes() {
     const VS: &str = "UNKNOWN_PROMO_VS";
@@ -813,7 +813,7 @@ fn e2e_unknown_column_reads_null_and_promotes() {
     let table = format!("{VS}.{}", UNKNOWN_PROMO_TABLE.to_uppercase());
     let declared = |conn: &mut ExaConn| declared_types(conn, VS, UNKNOWN_PROMO_TABLE);
     let typed = |types: [&str; 5]| -> Vec<(String, String)> {
-        ["ID", "U_INT", "U_STR", "NAME", "U_STORED"]
+        ["ID", "U_INT", "U_STR", "NAME", "S"]
             .into_iter()
             .zip(types)
             .map(|(n, t)| (n.to_string(), t.to_string()))
@@ -832,13 +832,17 @@ fn e2e_unknown_column_reads_null_and_promotes() {
     );
     assert_text_columns(
         &mut conn,
-        &format!("SELECT id, u_int, u_str, name, u_stored FROM {table} ORDER BY id"),
+        &format!("SELECT id, u_int, u_str, name, s FROM {table} ORDER BY id"),
         &[
             [Some("1"), Some("2"), Some("3")],
             [None, None, None],
             [None, None, None],
             [Some("n1"), Some("n2"), Some("n3")],
-            [None, None, None],
+            [
+                Some(r#"{"a":"a1","u":null}"#),
+                Some(r#"{"a":"a2","u":null}"#),
+                Some(r#"{"a":"a3","u":null}"#),
+            ],
         ],
     );
     assert_eq!(
@@ -902,11 +906,10 @@ fn e2e_unknown_column_reads_null_and_promotes() {
     );
     assert_text_columns(
         &mut conn,
-        &format!("SELECT u_int, u_str, u_stored FROM {table} ORDER BY id"),
+        &format!("SELECT u_int, u_str FROM {table} ORDER BY id"),
         &[
             [None, None, None, Some("40"), Some("50"), Some("60")],
             [None, None, None, Some("s4"), Some("s5"), Some("s6")],
-            [None; 6],
         ],
     );
     assert_eq!(

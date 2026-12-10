@@ -2073,8 +2073,8 @@ async fn seed_v3_added_columns(
 pub const UNKNOWN_PROMO_TABLE: &str = "unknown_promo";
 pub const UNKNOWN_PROMO_COL_INT: &str = "u_int";
 pub const UNKNOWN_PROMO_COL_STR: &str = "u_str";
-/// Stays `unknown`, yet the pre-promotion file stores a string under its field id.
-pub const UNKNOWN_PROMO_COL_STORED: &str = "u_stored";
+/// A struct whose member `u` stays `unknown`.
+pub const UNKNOWN_PROMO_COL_STRUCT: &str = "s";
 pub const UNKNOWN_PROMO_PRE_IDS: (i64, i64) = (1, 3);
 pub const UNKNOWN_PROMO_POST_IDS: (i64, i64) = (4, 6);
 
@@ -2090,6 +2090,10 @@ pub fn unknown_promo_name(id: i64) -> String {
     format!("n{id}")
 }
 
+pub fn unknown_promo_member(id: i64) -> String {
+    format!("a{id}")
+}
+
 fn unknown_promo_schema(
     schema_id: i32,
     int_type: PrimitiveType,
@@ -2102,19 +2106,26 @@ fn unknown_promo_schema(
             NestedField::optional(2, UNKNOWN_PROMO_COL_INT, Type::Primitive(int_type)).into(),
             NestedField::optional(3, UNKNOWN_PROMO_COL_STR, Type::Primitive(str_type)).into(),
             NestedField::optional(4, "name", Type::Primitive(PrimitiveType::String)).into(),
-            NestedField::optional(
-                5,
-                UNKNOWN_PROMO_COL_STORED,
-                Type::Primitive(PrimitiveType::Unknown),
-            )
-            .into(),
+            unknown_promo_struct().into(),
         ])
         .build()
         .context("build unknown_promo Iceberg schema")
 }
 
-/// A v3 table whose `u_int`, `u_str`, and `u_stored` have type `unknown`, with one file of ids
-/// 1 to 3 that leaves out `u_int` and `u_str` but, like a non-compliant writer, stores `u_stored`.
+/// `s` with a `string` member `a` and an `unknown` member `u`.
+fn unknown_promo_struct() -> NestedField {
+    NestedField::optional(
+        5,
+        UNKNOWN_PROMO_COL_STRUCT,
+        Type::Struct(StructType::new(vec![
+            NestedField::optional(6, "a", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(7, "u", Type::Primitive(PrimitiveType::Unknown)).into(),
+        ])),
+    )
+}
+
+/// A v3 table whose `u_int`, `u_str`, and `s.u` have type `unknown`, with one file of ids 1 to 3
+/// that, as the spec requires, stores none of them.
 pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
     let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
@@ -2165,8 +2176,11 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
                 NestedField::optional(4, "name", Type::Primitive(PrimitiveType::String)).into(),
                 NestedField::optional(
                     5,
-                    UNKNOWN_PROMO_COL_STORED,
-                    Type::Primitive(PrimitiveType::String),
+                    UNKNOWN_PROMO_COL_STRUCT,
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(6, "a", Type::Primitive(PrimitiveType::String))
+                            .into(),
+                    ])),
                 )
                 .into(),
             ])
@@ -2175,20 +2189,34 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
     );
     let (a0, a1) = UNKNOWN_PROMO_PRE_IDS;
     let ids: Vec<i64> = (a0..=a1).collect();
+    let member = Field::new("a", DataType::Utf8, true).with_metadata(HashMap::from([(
+        PARQUET_FIELD_ID_META_KEY.to_string(),
+        "6".to_string(),
+    )]));
+    let members = StructArray::try_new(
+        Fields::from(vec![member]),
+        vec![Arc::new(StringArray::from_iter_values(
+            ids.iter().map(|&id| unknown_promo_member(id)),
+        ))],
+        None,
+    )
+    .context("build unknown_promo struct")?;
     let batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8, true),
-            Field::new(UNKNOWN_PROMO_COL_STORED, DataType::Utf8, true),
+            Field::new(
+                UNKNOWN_PROMO_COL_STRUCT,
+                DataType::Struct(members.fields().clone()),
+                true,
+            ),
         ])),
         vec![
             Arc::new(Int64Array::from(ids.clone())),
             Arc::new(StringArray::from_iter_values(
                 ids.iter().map(|&id| unknown_promo_name(id)),
             )),
-            Arc::new(StringArray::from_iter_values(
-                ids.iter().map(|&id| unknown_promo_str(id)),
-            )),
+            Arc::new(members),
         ],
     )
     .context("build unknown_promo pre-promotion batch")?;
@@ -2196,13 +2224,7 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
         &table,
         UNKNOWN_PROMO_TABLE,
         Struct::empty(),
-        // iceberg-rust cannot decode a manifest bound for an `unknown` field.
-        WriterProperties::builder()
-            .set_column_statistics_enabled(
-                UNKNOWN_PROMO_COL_STORED.into(),
-                parquet::file::properties::EnabledStatistics::None,
-            )
-            .build(),
+        WriterProperties::default(),
         file_schema,
         [batch],
     )
@@ -2212,7 +2234,8 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
 }
 
 /// Promotes `u_int` to `int` and `u_str` to `string` through the REST catalog, because
-/// iceberg-rust's schema update cannot change a type, then appends ids 4 to 6 with values.
+/// iceberg-rust's schema update cannot change a type, then appends ids 4 to 6 with values and
+/// no `s`.
 pub async fn seed_unknown_promotion_after(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
     let ident = TableIdent::new(
@@ -2274,7 +2297,7 @@ pub async fn seed_unknown_promotion_after(catalog_url: &str, warehouse: &str) ->
                     .as_struct()
                     .fields()
                     .iter()
-                    .filter(|field| field.name != UNKNOWN_PROMO_COL_STORED)
+                    .filter(|field| field.name != UNKNOWN_PROMO_COL_STRUCT)
                     .cloned()
                     .collect::<Vec<_>>(),
             )

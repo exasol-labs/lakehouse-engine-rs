@@ -386,16 +386,3 @@ fn junctions_of_many_terms_nest_as_a_balanced_tree_in_term_order() {
     assert_eq!(IcebergTarget::or(Vec::new()), Predicate::AlwaysFalse);
     assert_eq!(IcebergTarget::and(Vec::new()), Predicate::AlwaysTrue);
 }
-
-#[test]
-fn a_constant_column_imposes_no_constraint() {
-    let declared = [LogicalField {
-        constant: Some(None),
-        ..declared_field(3, "name")
-    }];
-
-    assert_eq!(
-        to_iceberg_predicate(&ast(&is_null(col("NAME"))), &declared, &test_schema()),
-        None
-    );
-}

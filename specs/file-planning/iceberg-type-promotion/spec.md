@@ -1,6 +1,6 @@
 # Feature: Iceberg Type Promotion
 
-Decides at plan time which Iceberg type promotions this engine reads. The engine reads `int` to `long`, `float` to `double`, and decimal precision widening through the format-neutral relaxation cast, reads a top-level `unknown` column and its promotion to any type through the absent-field NULL fill, and refuses a `date` to `timestamp` or `timestamp_ns` promotion by name. A promoted table either returns correct rows or says why it cannot.
+Decides at plan time which Iceberg type promotions this engine reads. The engine reads `int` to `long`, `float` to `double`, and decimal precision widening through the format-neutral relaxation cast, reads an `unknown` column and its promotion to any type through the absent-field NULL fill, as Delta `void` is read, and refuses a `date` to `timestamp` or `timestamp_ns` promotion by name. A promoted table either returns correct rows or says why it cannot.
 
 ## Background
 
@@ -25,8 +25,10 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * The spec's read rule for `unknown`: § Primitive Types requires it to be "Must be optional with `null` defaults; not stored in data files", and § Parquet states "When reading an `unknown` column, any corresponding column must be ignored and replaced with `null` values". Such a column is absent from every data file, which the per-file NULL fill of `scan-read-path/scan-execution-field-id-projection-absent-fields` already answers.
 * An Iceberg table's logical schema comes from its current schema, so a promoted column has its current type. `scan-types/type-relaxation` owns the scan's cast.
 * Every failure returns an error, never a panic, and no error text carries a credential value.
-* The plan sets `"constant":null` on each declared column whose type in the table's current schema is `unknown`, so the scan never reads a stored field under its id. The constant ends at promotion. Pruning skips a constant column: its value is known, and a file storing the field with a null count of 0 would otherwise be skipped by `IS NULL`, as iceberg-java binds `IS NULL` on an `unknown` column to always true.
-* A top-level `unknown` column declares `VARCHAR(2000000)`. Exasol has no all-NULL type, and `REFRESH` re-declares a promoted column at its new type.
+* Iceberg `unknown` and Delta `void` mean the same thing, so the scan and pruning treat them the same. A top-level `unknown` column is an ordinary logical field that declares `VARCHAR(2000000)` (`utf8`), because Exasol has no all-NULL type. `REFRESH` re-declares a promoted column at its new type. A nested `unknown` member renders as JSON `null`, as a nested `void` does.
+* The engine adds no code for a non-compliant writer that stores an `unknown` field, as iceberg-java reads such a field and Spark and delta-kernel fail on a stored `void` field. Such a field binds like any other column: a Null or text column is read, and any other type fails with the type-mismatch error of `scan-types/type-relaxation`.
+* An `unknown` column has no Arrow type, so pruning translates only `IS NULL` and `IS NOT NULL` on it to statistics checks and never a comparison. A compliant file holds no statistics for the column, so it is kept.
+* Known limit: a non-compliant writer that records bounds for an `unknown` field makes the Iceberg library fail to read the manifest, so the whole table fails to load, not only the column.
 
 ## Scenarios
 
@@ -81,14 +83,6 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * *AND* every row SHALL read NULL for the column, and the table's other columns SHALL read their stored values
 * *AND* a filter `IS NULL` on the column SHALL keep every row, and `IS NOT NULL` SHALL keep none
 
-### Scenario: A stored field is ignored while its column's current type is unknown
-
-* *GIVEN* an Iceberg table whose top-level column has type `unknown` in the current schema, and a data file that stores a field with that column's field ID
-* *WHEN* a query reads the column
-* *THEN* every row SHALL read NULL for the column, because Iceberg "Parquet" requires a reader to ignore a stored field while the current type is `unknown`
-* *AND* the decision SHALL follow the table's current schema, not the type the virtual schema declared
-* *AND* a filter `IS NULL` on the column SHALL NOT prune the file, even when its statistics record no nulls
-
 ### Scenario: A promoted unknown column reads NULL from files written before the promotion
 
 * *GIVEN* a format-version 3 Iceberg table whose top-level `unknown` column was promoted to `int` or to `string`, with data files written before and after the promotion
@@ -105,8 +99,9 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * *AND* a query that does not read the column SHALL return its rows
 * *AND* a column promoted to `string` SHALL read NULL from files written before the promotion and its stored values from later files, before `REFRESH`
 
-### Scenario: A nested unknown member is refused by name
+### Scenario: A nested unknown member renders as JSON null
 
-* *GIVEN* an Iceberg column whose struct member, list element, or map key or value has type `unknown`
-* *WHEN* the pushdown plans a request that reads or emits the column
-* *THEN* the request SHALL fail at plan time with a reason naming the column, the member path, and the type `unknown`
+* *GIVEN* an Iceberg column whose struct member has type `unknown`, and a data file that stores the column without that member
+* *WHEN* a query reads the column
+* *THEN* the column SHALL be declared, not refused
+* *AND* the member SHALL render as an explicit JSON `null`, and the column's other members SHALL render their stored values

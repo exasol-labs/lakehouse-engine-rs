@@ -21,7 +21,7 @@ use datafusion::physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
 };
 use datafusion::scalar::ScalarValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Only field-id-bound logical fields are tagged with it.
@@ -512,8 +512,6 @@ pub(crate) struct FieldIdResolution {
     pub(crate) defaults: HashMap<String, ScalarValue>,
     /// Keyed by logical name.
     pub(crate) nested_members: HashMap<String, NestedMembers>,
-    /// Logical names that never bind a physical field; their fill is in `defaults` or NULL.
-    pub(crate) constants: HashSet<String>,
 }
 
 impl FieldIdResolution {
@@ -526,11 +524,6 @@ impl FieldIdResolution {
             declared_physical_names: index_declared_physical_names(logical_schema),
             defaults: reconstruct_initial_defaults(logical_schema)?,
             nested_members: index_nested_members(logical_schema),
-            constants: logical_schema
-                .iter()
-                .filter(|lf| lf.constant.is_some())
-                .map(|lf| lf.name.clone())
-                .collect(),
         })
     }
 }
@@ -1034,9 +1027,6 @@ fn bind_columns(
         })
         .collect();
     let (claims, ambiguous_folds) = claim_by_case_fold(physical, &keys, &exact);
-    let claims = claims
-        .into_iter()
-        .map(|claim| claim.filter(|&index| !resolution.constants.contains(keys[index].name)));
 
     let mut nested: HashMap<String, NestedResolution> = HashMap::new();
     let renamed_fields: Vec<arrow::datatypes::FieldRef> = physical
@@ -1186,12 +1176,7 @@ fn reconstruct_initial_defaults(
     logical_schema
         .iter()
         .filter_map(|lf| {
-            // A constant wins over `initial_default`; a NULL constant needs no default.
-            let encoded = match &lf.constant {
-                Some(constant) => constant.as_ref(),
-                None => lf.initial_default.as_ref(),
-            };
-            encoded.map(|encoded| {
+            lf.initial_default.as_ref().map(|encoded| {
                 reconstruct_initial_default(&lf.arrow_type, encoded)
                     .map(|value| (lf.name.clone(), value))
             })

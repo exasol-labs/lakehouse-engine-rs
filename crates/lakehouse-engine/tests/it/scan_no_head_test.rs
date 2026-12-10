@@ -205,7 +205,6 @@ fn raw_spec_with_logical_schema(files: Vec<(String, u64)>, table_root: String) -
                 initial_default: None,
                 nested: None,
                 physical_name: None,
-                constant: None,
             },
             LogicalField {
                 field_id: Some(2),
@@ -215,7 +214,6 @@ fn raw_spec_with_logical_schema(files: Vec<(String, u64)>, table_root: String) -
                 initial_default: None,
                 nested: None,
                 physical_name: None,
-                constant: None,
             },
         ],
         ..Default::default()
@@ -237,7 +235,6 @@ fn wide_logical_fields(columns: usize) -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         })
         .collect()
 }

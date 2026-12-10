@@ -26,7 +26,6 @@ fn field(name: &str) -> LogicalField {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     }
 }
 

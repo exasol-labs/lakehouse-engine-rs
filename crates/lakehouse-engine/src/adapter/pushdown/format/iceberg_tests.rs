@@ -470,7 +470,6 @@ fn identity_partitioned_logical_fields() -> Vec<LogicalField> {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     };
     vec![
         field(1, "id", "int64", false),
@@ -947,41 +946,6 @@ fn metadata_with_schema_history(
         .expect("synthetic Iceberg table metadata must deserialize")
 }
 
-/// Scenario: A stored field is ignored while its column's current type is unknown
-#[test]
-fn only_columns_unknown_in_the_current_schema_read_a_null_constant() {
-    let metadata = metadata_with_schema_history(
-        serde_json::json!([
-            {"type": "struct", "schema-id": 0, "fields": [
-                {"id": 1, "name": "promoted", "required": false, "type": "unknown"},
-                {"id": 2, "name": "still_unknown", "required": false, "type": "unknown"}
-            ]},
-            {"type": "struct", "schema-id": 1, "fields": [
-                {"id": 1, "name": "promoted", "required": false, "type": "int"},
-                {"id": 2, "name": "still_unknown", "required": false, "type": "unknown"}
-            ]}
-        ]),
-        1,
-    );
-    // Declared while both were unknown; the virtual schema was not refreshed.
-    let declared = |field_id| LogicalField {
-        field_id,
-        name: format!("c{}", field_id.unwrap_or(0)),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-        constant: None,
-    };
-    let fields = [declared(Some(1)), declared(Some(2)), declared(None)];
-
-    assert_eq!(
-        unknown_column_constants(&metadata, &fields).collect::<Vec<_>>(),
-        vec![("c2".to_string(), None)]
-    );
-}
-
 #[test]
 fn date_to_timestamp_promotion_is_refused_naming_table_column_both_types_and_the_issue() {
     let metadata = metadata_with_schema_history(
@@ -1363,7 +1327,6 @@ async fn a_readable_iceberg_promotion_plans_normally_and_carries_the_current_typ
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     };
     assert_eq!(
         resolved.logical_schema,
@@ -1565,12 +1528,10 @@ fn relaxed_nullability_is_matched_by_declared_field_id() {
     }
 }
 
-/// Scenario: A nested unknown member is refused by name
 #[test]
 fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
     use iceberg::spec::{
-        GeographyType, GeometryType, ListType, NestedField, PrimitiveType, StructType, Type,
-        VariantType,
+        GeographyType, GeometryType, ListType, NestedField, PrimitiveType, Type, VariantType,
     };
 
     let refusal = |field: NestedField| declaration(&field).refused.expect("must be refused");
@@ -1592,22 +1553,6 @@ fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
         )),
         format!("Iceberg column 'c' {}", unread_type_cause("geography"))
     );
-    let top_level_unknown = declaration(&primitive(PrimitiveType::Unknown));
-    assert_eq!(top_level_unknown.refused, None);
-    assert_eq!(top_level_unknown.source_type.arrow_type, "utf8");
-    assert!(top_level_unknown.source_type.nullable);
-
-    let struct_of_unknown = NestedField::optional(
-        1,
-        "s",
-        Type::Struct(StructType::new(vec![
-            NestedField::optional(2, "u", Type::Primitive(PrimitiveType::Unknown)).into(),
-        ])),
-    );
-    assert!(
-        refusal(struct_of_unknown)
-            .starts_with("Iceberg column 's', whose member 's.u' has type 'unknown'")
-    );
 
     let list_of_variant = NestedField::optional(
         1,
@@ -1620,6 +1565,23 @@ fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
         refusal(list_of_variant)
             .starts_with("Iceberg column 'l', whose member 'l.element' has type 'variant'")
     );
+}
+
+/// A nested `unknown` member is declared only while iceberg-rust's Arrow conversion accepts it.
+#[test]
+fn iceberg_arrow_conversion_accepts_a_struct_with_an_unknown_member() {
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, StructType, Type};
+
+    let unknown = NestedField::optional(2, "u", Type::Primitive(PrimitiveType::Unknown));
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::optional(1, "s", Type::Struct(StructType::new(vec![unknown.into()])))
+                .into(),
+        ])
+        .build()
+        .unwrap();
+
+    iceberg::arrow::schema_to_arrow_schema(&schema).expect("a nested unknown must convert");
 }
 
 fn theta_blob(

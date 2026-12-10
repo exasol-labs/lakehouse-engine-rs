@@ -157,7 +157,6 @@ fn logical_fields(fields: &[(&str, &str)]) -> Vec<LogicalField> {
             initial_default: None,
             nested: None,
             physical_name: None,
-            constant: None,
         })
         .collect()
 }

@@ -1027,7 +1027,6 @@ fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     }];
 
     let sql = guard_dispatch_sql(
@@ -1085,7 +1084,6 @@ fn nonzero_offset_nulls_the_effective_limit() {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     }];
 
     let sql = guard_dispatch_sql(
@@ -1140,7 +1138,6 @@ fn declined_order_by_extension_runs_after_topn_detection() {
         initial_default: None,
         nested: None,
         physical_name: None,
-        constant: None,
     }];
 
     let sql = guard_dispatch_sql(
