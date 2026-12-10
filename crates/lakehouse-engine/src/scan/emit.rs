@@ -5,13 +5,11 @@ use crate::scan::exasol_numeric::numeric_overflow;
 use crate::scan::raised_failure::session_raised_failure;
 use crate::types::exasol_type::{ExasolType, UdfColumnType, exasol_type_from_column_info};
 use crate::types::mapping::{arrow_time_unit, emitted_unit};
-use arrow::array::{Array, ArrayRef, AsArray, PrimitiveArray};
-use arrow::buffer::{BooleanBuffer, NullBuffer};
-use arrow::compute::CastOptions;
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::kernels::cast::cast_with_options;
-use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Field, Float32Type, Float64Type, Schema, TimeUnit,
-};
+use arrow::compute::{CastOptions, nullif};
+use arrow::datatypes::{DataType, Field, Float64Type, Schema, TimeUnit};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
@@ -170,70 +168,47 @@ pub(crate) fn coerce_column(
     target: &DataType,
 ) -> Result<ArrayRef, UdfError> {
     let target = &emitted_target(column.data_type(), target);
-    if column.data_type() == target {
-        return Ok(nan_as_null(column.clone()));
-    }
     let options = CastOptions {
         safe: false,
         ..Default::default()
     };
-    cast_with_options(column.as_ref(), target, &options)
-        .map(nan_as_null)
-        .map_err(|e| {
-            if let DataType::Decimal128(p, s) = target
-                && column.data_type().is_decimal()
-            {
-                return UdfError::User(numeric_overflow(format!(
-                    "output column {} exceeds DECIMAL({p},{s}): {e}",
-                    declared.name
-                )));
-            }
-            UdfError::User(format!(
-                "emit failed: output column {} could not be coerced from {:?} to {target:?}: {e}",
-                declared.name,
-                column.data_type()
-            ))
-        })
+    let coerced = match column.data_type() == target {
+        true => Ok(column.clone()),
+        false => cast_with_options(column.as_ref(), target, &options),
+    };
+    coerced.and_then(nan_as_null).map_err(|e| {
+        if let DataType::Decimal128(p, s) = target
+            && column.data_type().is_decimal()
+        {
+            return UdfError::User(numeric_overflow(format!(
+                "output column {} exceeds DECIMAL({p},{s}): {e}",
+                declared.name
+            )));
+        }
+        UdfError::User(format!(
+            "emit failed: output column {} could not be coerced from {:?} to {target:?}: {e}",
+            declared.name,
+            column.data_type()
+        ))
+    })
 }
 
 /// Exasol's DOUBLE has no NaN, and Exasol counts an emitted one in `COUNT(DISTINCT)` although it
-/// displays it as NULL (#393).
-fn nan_as_null(column: ArrayRef) -> ArrayRef {
-    fn masked<T: ArrowPrimitiveType>(
-        column: &ArrayRef,
-        is_nan: impl Fn(T::Native) -> bool,
-    ) -> ArrayRef {
-        let array = column.as_primitive::<T>();
-        let valid = NullBuffer::new(BooleanBuffer::collect_bool(array.len(), |row| {
-            !is_nan(array.value(row))
-        }));
-        let nulls = NullBuffer::union(array.nulls(), Some(&valid));
-        Arc::new(PrimitiveArray::<T>::new(array.values().clone(), nulls))
-    }
+/// displays it as NULL (#393). Every DOUBLE is `Float64` once coerced to its emitted type.
+fn nan_as_null(column: ArrayRef) -> Result<ArrayRef, ArrowError> {
+    let Some(values) = column.as_primitive_opt::<Float64Type>() else {
+        return Ok(column);
+    };
     if !holds_nan(&column) {
-        return column;
+        return Ok(column);
     }
-    match column.data_type() {
-        DataType::Float64 => masked::<Float64Type>(&column, f64::is_nan),
-        DataType::Float32 => masked::<Float32Type>(&column, f32::is_nan),
-        _ => column,
-    }
+    nullif(&column, &BooleanArray::from_unary(values, f64::is_nan))
 }
 
 fn holds_nan(column: &ArrayRef) -> bool {
-    match column.data_type() {
-        DataType::Float64 => column
-            .as_primitive::<Float64Type>()
-            .values()
-            .iter()
-            .any(|v| v.is_nan()),
-        DataType::Float32 => column
-            .as_primitive::<Float32Type>()
-            .values()
-            .iter()
-            .any(|v| v.is_nan()),
-        _ => false,
-    }
+    column
+        .as_primitive_opt::<Float64Type>()
+        .is_some_and(|values| values.values().iter().any(|v| v.is_nan()))
 }
 
 /// `target`, except that a timestamp coarser than it widens only to milliseconds: the SLC emits
