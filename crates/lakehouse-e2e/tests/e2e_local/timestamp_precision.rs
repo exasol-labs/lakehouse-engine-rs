@@ -626,6 +626,7 @@ const TIME_DIFFERENCE_COUNT: &str = "AS BIGINT) AS DECIMAL(19,0))";
 /// Scenario: SECONDS_BETWEEN returns an exact decimal at the larger declared precision
 /// Scenario: A time difference counts each argument in its own unit
 /// Scenario: A time difference takes its scale from the declared precisions
+/// Scenario: A time difference over an argument of unknown precision runs in Exasol
 #[test]
 fn time_between_matches_a_native_copy() {
     setup();
@@ -695,10 +696,17 @@ fn time_between_matches_a_native_copy() {
         "SELECT ID FROM {T} WHERE HOURS_BETWEEN(TS_NS, TIMESTAMP '2023-12-31 23:00:00') > 1 ORDER BY ID"
             .to_string(),
     ]);
-    let cases: Vec<NativeCase> = queries
+    let mut cases: Vec<NativeCase> = queries
         .into_iter()
         .map(|query| (query, PathCheck::Has(TIME_DIFFERENCE_COUNT), Expect::Rows))
         .collect();
+    // A TIMESTAMP WITH LOCAL TIME ZONE has no known precision, so Exasol computes the difference.
+    cases.push((
+        "SELECT ID, SECONDS_BETWEEN(CAST(TS AS TIMESTAMP WITH LOCAL TIME ZONE), TS_NS) FROM {T} ORDER BY ID"
+            .to_string(),
+        PathCheck::Lacks(TIME_DIFFERENCE_COUNT),
+        Expect::Rows,
+    ));
     let probe = qualified_probe();
     create_native_copy(&mut conn, &probe, "TS, TSTZ, TS_NS");
     let failures = native_copy_mismatches(&probe, &cases);

@@ -1767,7 +1767,6 @@ fn time_between_counts_each_argument_in_its_own_unit() {
     }
 }
 
-/// Scenario: A time difference over an argument of unknown precision runs in Exasol
 #[test]
 fn time_between_over_an_argument_of_unknown_precision_declines() {
     let cases = [
