@@ -51,3 +51,10 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 * *AND* a NULL argument SHALL yield NULL and SHALL NOT fail the query
 * *AND* a call over exact numbers only, such as a DECIMAL `MULT`, SHALL render unchecked, because DataFusion raises on its overflow itself
 * *AND* an `EXP`, `SINH`, `COSH`, or `DEGREES` call, or a DOUBLE `ADD` or `SUB`, that overflows SHALL fail the query only where its infinity reaches a projected value or an aggregate, and a filter SHALL compare the infinity, as native Exasol does
+
+### Scenario: An aggregate that computes a NaN fails the query
+
+* *GIVEN* a pushed `SUM` or `AVG` over a DOUBLE argument whose rows on one shard add up to both +Inf and -Inf, such as a column that stores both infinities
+* *WHEN* the scan computes the shard's partial aggregate, alone or per group
+* *THEN* the query SHALL fail with an error that contains `numeric value out of range`, as native Exasol fails it, and SHALL NOT read the NaN partial as NULL
+* *AND* a group key that stores NaN SHALL still read as NULL and SHALL NOT fail the query

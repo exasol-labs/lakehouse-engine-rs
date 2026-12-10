@@ -1,5 +1,5 @@
-use arrow::array::ArrayRef;
-use arrow::datatypes::DataType;
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::{DataType, Float64Type};
 use datafusion::execution::context::SessionContext;
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
@@ -11,6 +11,7 @@ use crate::scan::emit::{
     check_declared_arity, check_emitted_dates_in_range, classify_scan_error, coerce_column,
     declared_output_columns, target_arrow_type,
 };
+use crate::scan::exasol_numeric::numeric_overflow;
 use crate::scan::spec::{AggregatePlan, PartialAggColumn, ScanSpec, partial_column_name};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
@@ -113,7 +114,7 @@ async fn run_grouped_partial_aggregate(
 
     while let Some(result) = stream.next().await {
         let batch = result.map_err(|e| classify_scan_error(e, &secrets))?;
-        let columns = coerce_partial_agg_columns(&batch, &declared)?;
+        let columns = coerce_partial_agg_columns(&batch, group_keys.len(), &declared)?;
 
         for row_idx in 0..batch.num_rows() {
             let row_values = columns
@@ -279,7 +280,7 @@ fn partial_row_from_batch(
     batch: &arrow::record_batch::RecordBatch,
     declared: &[ColumnInfo],
 ) -> Result<Vec<Value>, UdfError> {
-    let columns = coerce_partial_agg_columns(batch, declared)?;
+    let columns = coerce_partial_agg_columns(batch, 0, declared)?;
     let mut row: Vec<Value> = Vec::with_capacity(columns.len());
     let mut col = 0usize;
     for plan in aggregates {
@@ -292,11 +293,15 @@ fn partial_row_from_batch(
     Ok(row)
 }
 
+/// The first `key_count` columns are group keys, the rest partial aggregates.
 fn coerce_partial_agg_columns(
     batch: &arrow::record_batch::RecordBatch,
+    key_count: usize,
     declared: &[ColumnInfo],
 ) -> Result<Vec<ArrayRef>, UdfError> {
     check_declared_arity(declared, batch.num_columns())?;
+    // Before coercion, which reads a NaN as NULL.
+    check_partials_not_nan(&batch.columns()[key_count.min(batch.num_columns())..])?;
     let columns: Vec<ArrayRef> = batch
         .columns()
         .iter()
@@ -308,6 +313,21 @@ fn coerce_partial_agg_columns(
         .collect::<Result<_, UdfError>>()?;
     check_emitted_dates_in_range(&columns, declared)?;
     Ok(columns)
+}
+
+/// Aggregate arguments read a stored NaN as NULL, so a NaN partial was computed, such as a `SUM`
+/// of +Inf and -Inf, and native Exasol fails the query (#393). A group key may hold a stored NaN.
+fn check_partials_not_nan(partials: &[ArrayRef]) -> Result<(), UdfError> {
+    let nan = |c: &ArrayRef| {
+        c.as_primitive_opt::<Float64Type>()
+            .is_some_and(|c| c.iter().flatten().any(f64::is_nan))
+    };
+    if partials.iter().any(nan) {
+        return Err(UdfError::User(numeric_overflow(
+            "an aggregate evaluates to NaN, and Exasol's DOUBLE admits no non-finite value",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
