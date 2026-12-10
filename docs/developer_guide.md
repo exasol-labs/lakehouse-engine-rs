@@ -11,7 +11,8 @@ rules for writing tests live in [`specs/testing.md`](../specs/testing.md).
 ## Local stack
 
 `make e2e-up` starts the local stack and waits until it is healthy. The stack runs Exasol, SeaweedFS,
-an Iceberg REST catalog, and a forward proxy. On arm64 hosts it runs Exasol Nano, because
+an Iceberg REST catalog, a forward proxy, and `seaweedfs-throttled`, an nginx that serves SeaweedFS
+at 32 KiB/s per request. On arm64 hosts it runs Exasol Nano, because
 `exasol/docker-db` is amd64-only. `make e2e-down` removes the stack with its volumes.
 
 Every E2E suite has its own `make <stack>-up` and `make <stack>-down` targets. The suite table in

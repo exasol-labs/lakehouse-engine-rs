@@ -78,7 +78,7 @@ start() {
     e2e)
       up exasol proxy
       up --wait seaweedfs iceberg-rest
-      up spark-iceberg-fixtures
+      up seaweedfs-throttled spark-iceberg-fixtures
       ;;
     # iceberg-rest holds the source tables of `make test-lakekeeper-local`.
     lakekeeper) lakekeeper_start seaweedfs iceberg-rest keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;

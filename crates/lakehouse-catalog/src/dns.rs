@@ -15,10 +15,10 @@ use aws_smithy_http_client::{Builder, ConnectorBuilder};
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use futures::future::BoxFuture;
-use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::client::{HttpClient, HttpConnector, ReqwestConnector};
+use object_store::{ClientOptions, RetryConfig};
 use rand::seq::SliceRandom;
 
 /// The JVM's default for `networkaddress.cache.ttl`. A failure is never kept: a client's retries
@@ -139,25 +139,55 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().dns_resolver(CachingResolver)
 }
 
-/// The options every `object_store` client starts from: the default ones with the DNS cache.
+/// The longest a storage request waits for its answer's headers or the next part of its body.
+const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The options every `object_store` client starts from: the DNS cache, and a request that ends
+/// only on a stall, so a slow download that keeps receiving data completes (#734).
 #[expect(
     clippy::disallowed_methods,
     reason = "the factory of object_store client options"
 )]
 pub fn caching_client_options() -> ClientOptions {
-    ClientOptions::new().with_dns_resolver(Arc::new(CachingResolver))
+    ClientOptions::new()
+        .with_dns_resolver(Arc::new(CachingResolver))
+        .with_timeout_disabled()
+        .with_read_timeout(STALL_TIMEOUT)
 }
 
-/// An S3 store builder that already holds [`caching_client_options`].
+/// The read timeout runs from sending a request until its answer's headers, so for a write it
+/// also covers sending the body, up to 5 MiB per export part.
+const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// [`caching_client_options`] for a client that writes: it waits longer for an answer's headers.
+pub fn upload_client_options() -> ClientOptions {
+    caching_client_options().with_read_timeout(UPLOAD_ANSWER_TIMEOUT)
+}
+
+/// A retry re-sends the request as first signed, so the window stays under the 15 minutes S3
+/// and Azure accept between a request's signing time and their own clock.
+fn storage_retry() -> RetryConfig {
+    RetryConfig {
+        retry_timeout: Duration::from_secs(10 * 60),
+        ..RetryConfig::default()
+    }
+}
+
+/// An S3 store builder that already holds [`caching_client_options`] and the storage retries.
 #[expect(clippy::disallowed_methods, reason = "the factory of S3 stores")]
 pub(crate) fn s3_store_builder() -> AmazonS3Builder {
-    AmazonS3Builder::new().with_client_options(caching_client_options())
+    AmazonS3Builder::new()
+        .with_client_options(caching_client_options())
+        .with_retry(storage_retry())
 }
 
-/// An ADLS Gen2 store builder that already holds [`caching_client_options`].
+/// An ADLS Gen2 store builder that already holds [`caching_client_options`] and the storage
+/// retries.
 #[expect(clippy::disallowed_methods, reason = "the factory of ADLS stores")]
 pub fn adls_store_builder() -> MicrosoftAzureBuilder {
-    MicrosoftAzureBuilder::new().with_client_options(caching_client_options())
+    MicrosoftAzureBuilder::new()
+        .with_client_options(caching_client_options())
+        .with_retry(storage_retry())
 }
 
 /// One HTTP client for every store built with it, so stores that sign with different credentials

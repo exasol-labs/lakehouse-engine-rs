@@ -34,6 +34,7 @@ mod pruning;
 mod refresh;
 mod scan;
 mod statement_reuse;
+mod storage_timeouts;
 mod table_filter;
 mod text_conversion;
 mod timestamp_precision;

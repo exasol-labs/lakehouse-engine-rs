@@ -849,6 +849,22 @@ Every `loadTable` asks only for the snapshots that branches and tags reference (
 
 The AWS Glue Data Catalog kind and direct storage do not send their requests through this client. The Glue Data Catalog client applies its own limits through the AWS SDK, see [AWS Glue Data Catalog](#aws-glue-data-catalog-catalog_kind--glue).
 
+## Storage request timeouts and retries
+
+No request to S3-compatible storage or ADLS Gen2 has a limit on its whole duration, and a download is cancelled only when it stalls. This covers listings, the reads of table files, Iceberg metadata and manifest files, Delta log files, and delete files, and the export's writes. A download that keeps receiving data over a slow link, such as a busy forward proxy, completes however long it takes. No virtual schema property changes these limits.
+
+| Limit | Value |
+|---|---|
+| Whole request | No limit |
+| Read timeout: the wait for the answer's headers, and then for each next part of the body | 10 seconds |
+| Export write: the wait from the start of sending the body, up to 5 MiB, until the answer's headers | 2 minutes |
+| Retries per request | 10 |
+| Retry window: no retry starts after it | 10 minutes after the first attempt started |
+
+A request that reaches one of these timeouts, that the storage refuses or resets, or that is answered with HTTP 408, 429, or 5xx is retried. A retried download resumes at its first byte not yet received. A retry sends the request as first signed, and S3 and Azure accept a signature for 15 minutes, so the 10-minute window never outlasts it.
+
+A storage endpoint that accepts connections and never answers fails the statement within 3 minutes: 11 attempts of 10 seconds and the waits between them. The error states `operation timed out`.
+
 ## Addressing
 
 The adapter UDF runs **inside** the Exasol container. Every address in the CONNECTION must resolve from there, through the node's system resolver, which reads `/etc/hosts`, `/etc/resolv.conf`, and any other name service `/etc/nsswitch.conf` names. Each UDF VM keeps a resolved address for 30 seconds. It keeps no failed lookup, so a retry looks the name up again. Use internal hostnames, for example `iceberg-rest`, `seaweedfs`, `lakekeeper`, `keycloak`, or `unitycatalog`. Never use `localhost` or the Docker host gateway. A Databricks-managed Unity Catalog is a public HTTPS endpoint, so it needs no internal hostname — just network egress from the Exasol node. A network that allows egress only through a forward proxy needs the [proxy settings](install.md#proxy).
