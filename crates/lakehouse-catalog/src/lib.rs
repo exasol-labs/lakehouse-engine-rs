@@ -5,8 +5,8 @@ mod aws_credential;
 mod aws_error;
 mod catalog_http;
 mod client;
+mod client_options;
 mod creds;
-mod dns;
 mod error_chain;
 mod expiring;
 mod glue;
@@ -37,8 +37,10 @@ pub use client::{
     IcebergRestCatalogClient, PartitionFormat, SkipReason, SkippedTable, TableAdmission,
     TableFormat, catalog_identifier_string,
 };
+pub use client_options::{
+    SharedHttp, adls_store_builder, caching_client_options, upload_client_options,
+};
 pub use creds::{CatalogProps, ConnectionCreds, StorageCreds, StorageProps};
-pub use dns::{SharedHttp, adls_store_builder, caching_client_options, upload_client_options};
 pub use error_chain::error_chain;
 pub use expiring::{
     AtRenewalPoint, EpochClock, ExpiringCredential, Lease, RenewalPoint, system_clock,

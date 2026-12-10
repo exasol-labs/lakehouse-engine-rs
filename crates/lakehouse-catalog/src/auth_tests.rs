@@ -56,7 +56,7 @@ async fn oauth2_grant_built_from_client_credentials() {
 
     let (builder, carried) = auth
         .apply(
-            crate::dns::http_client_builder()
+            crate::client_options::http_client_builder()
                 .build()
                 .unwrap()
                 .get("http://catalog.example/v1/config"),

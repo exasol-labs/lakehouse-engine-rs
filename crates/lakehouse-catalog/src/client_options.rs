@@ -252,5 +252,5 @@ fn aws_http_client() -> SharedHttpClient {
 }
 
 #[cfg(test)]
-#[path = "dns_tests.rs"]
+#[path = "client_options_tests.rs"]
 mod tests;

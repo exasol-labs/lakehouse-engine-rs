@@ -602,7 +602,7 @@ async fn every_iceberg_rest_request_kind_succeeds_after_one_503() {
     let (_, carried) = oauth_session
         .auth
         .apply(
-            crate::dns::http_client_builder()
+            crate::client_options::http_client_builder()
                 .build()
                 .unwrap()
                 .get("http://catalog.example/v1/config"),

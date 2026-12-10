@@ -2,7 +2,7 @@
 //! client and of the vended-storage policy both catalog kinds share, so neither can drift.
 //! Credential values never appear in a returned error.
 
-use crate::dns::{
+use crate::client_options::{
     SharedHttp, adls_store_builder, caching_client_options, s3_store_builder, upload_client_options,
 };
 use crate::object_storage::object_file_io;
