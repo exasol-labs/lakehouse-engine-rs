@@ -116,7 +116,7 @@ fn fact_dim_join(vs: &str, select: &str, tail: &str) -> String {
 /// The pushdown SQL of `query`, and the statistics line of each leg it logs, from
 /// `LHJOINSTATS` on, in the order written.
 fn explain_with_legs(query: &str, legs: usize) -> (String, Vec<String>) {
-    let output = ScriptOutput::listen();
+    let output = ScriptOutput::since_now();
     let mut conn = exa_conn();
     output.attach(&mut conn);
     let pushed = explain_virtual_sql(&mut conn, query);
@@ -294,7 +294,7 @@ fn join_collects_counts_of_join_and_filter_columns_per_leg() {
 fn single_table_request_logs_no_join_statistics() {
     stats_vs();
     let dim = table(STATS_VS, DIM_TABLE);
-    let output = ScriptOutput::listen();
+    let output = ScriptOutput::since_now();
     let mut conn = exa_conn();
     output.attach(&mut conn);
     for query in [
@@ -321,7 +321,7 @@ fn single_table_request_logs_no_join_statistics() {
 #[test]
 fn join_statistics_are_logged_only_at_debug_level() {
     stats_vs();
-    let output = ScriptOutput::listen();
+    let output = ScriptOutput::since_now();
     let mut conn = exa_conn();
     output.attach(&mut conn);
     explain_virtual_sql(&mut conn, &fact_dim_join(STATS_DEFAULT_VS, "d.NAME", ""));

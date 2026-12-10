@@ -343,25 +343,32 @@ pub fn proxy_log_since(since: &str) -> String {
 
 /// The proxy container's log, as its stdout and stderr streams.
 fn proxy_logs(args: &[&str]) -> (Vec<u8>, Vec<u8>) {
+    service_logs("proxy", args)
+}
+
+/// The log of the stack's `service` container, as its stdout and stderr streams.
+pub fn service_logs(service: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>) {
     let network = network_name();
     let out = std::process::Command::new("docker")
         .args([
             "ps",
             "--filter",
-            "label=com.docker.compose.service=proxy",
+            &format!("label=com.docker.compose.service={service}"),
             "--filter",
             &format!("network={network}"),
             "--format",
             "{{.Names}}",
         ])
         .output()
-        .expect("docker ps for the proxy container");
+        .unwrap_or_else(|e| panic!("docker ps for the {service} container: {e}"));
     let container = String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| panic!("no running `proxy` Compose service on the {network} network"))
+        .unwrap_or_else(|| {
+            panic!("no running `{service}` Compose service on the {network} network")
+        })
         .to_string();
     let out = std::process::Command::new("docker")
         .arg("logs")
