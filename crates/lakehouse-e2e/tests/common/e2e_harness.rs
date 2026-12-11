@@ -1067,6 +1067,21 @@ pub fn int_column(column: &[serde_json::Value]) -> Vec<i64> {
     column.iter().map(parse_int).collect()
 }
 
+/// `(COLUMN_NAME, COLUMN_IS_NULLABLE)` of the virtual table `table` in column order.
+pub fn column_nullability(conn: &mut ExaConn, vs_name: &str, table: &str) -> Vec<(String, String)> {
+    let columns = conn.query_columns(&format!(
+        "SELECT COLUMN_NAME, CAST(COLUMN_IS_NULLABLE AS VARCHAR(5)) FROM SYS.EXA_ALL_COLUMNS \
+         WHERE COLUMN_SCHEMA = '{vs_name}' AND COLUMN_TABLE = '{}' \
+         ORDER BY COLUMN_ORDINAL_POSITION",
+        table.to_uppercase()
+    ));
+    columns[0]
+        .iter()
+        .zip(&columns[1])
+        .map(|(name, nullable)| (value_to_string(name), value_to_string(nullable)))
+        .collect()
+}
+
 /// `(COLUMN_NAME, COLUMN_TYPE)` of one virtual table in column order, the type with its
 /// whitespace and character-set suffix removed, so `VARCHAR(2000000) UTF8` reads `VARCHAR(2000000)`.
 pub fn declared_types(conn: &mut ExaConn, vs_name: &str, table: &str) -> Vec<(String, String)> {
