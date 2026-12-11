@@ -57,7 +57,7 @@ services:
 
   # One-shot: Spark authors fixtures iceberg-rust cannot: it commits no delete files, writes no deletion vectors, and cannot change a column's type.
   spark-iceberg-fixtures:
-    image: exadockerci4/spark-lakehouse:4.1.1-iceberg-1
+    image: exadockerci4/spark-lakehouse:spark4.1.4-iceberg1.12.0-r2
     depends_on:
       seaweedfs:
         condition: service_healthy
