@@ -1,6 +1,8 @@
 //! The DataFusion SQL of every form the scan writes differently from Exasol, over rendered
 //! operands. Only the typed pass calls these, so every scan expression is typed before it renders.
 
+use std::cmp::Ordering;
+
 use exasol_udf_sdk::error::UdfError;
 
 use crate::datetime_format::{FormatTarget, strftime_pattern};
@@ -199,6 +201,52 @@ pub(crate) fn seconds(arg: &str, fraction: u8) -> Result<String, UdfError> {
     ))
 }
 
+/// Two timestamps between 0001-01-01 and 9999-12-31 lie less than 10^12 seconds apart.
+const SECONDS_BETWEEN_INTEGER_DIGITS: u8 = 12;
+
+/// Holds every BIGINT.
+const BIGINT_DECIMAL: ExasolType = ExasolType::decimal(19, 0);
+
+/// `HOURS_BETWEEN`, `MINUTES_BETWEEN`, or `SECONDS_BETWEEN` (`unit_seconds` 3600, 60, or 1) of two
+/// arguments, each a TIMESTAMP at the unit of the given fractional digits, from their exact
+/// difference in units of 10^-`scale` seconds: the exact `DECIMAL(12+scale, scale)` for seconds,
+/// else a DOUBLE. `scale` is the larger declared precision, as native Exasol takes it (#614), so
+/// no argument's values hold more than `scale` digits.
+pub(crate) fn time_difference(unit_seconds: u32, scale: u8, arguments: [(&str, u8); 2]) -> String {
+    let [first, second] = arguments.map(|(timestamp, unit)| scaled_count(timestamp, unit, scale));
+    let difference = format!("({first} - {second})");
+    if unit_seconds == 1 {
+        let seconds = ExasolType::decimal(SECONDS_BETWEEN_INTEGER_DIGITS + scale, scale);
+        if scale == 0 {
+            return format!("CAST({difference} AS {seconds})");
+        }
+        let step = ExasolType::decimal(scale, scale);
+        let width = usize::from(scale);
+        return format!(
+            "CAST(({difference} * CAST('0.{:0>width$}' AS {step})) AS {seconds})",
+            1
+        );
+    }
+    // Native Exasol rounds after each division, so one division by 10^s × unit misses its last bit.
+    let scale = 10u64.pow(scale.into());
+    format!("((CAST({difference} AS DOUBLE) / {scale}) / {unit_seconds})")
+}
+
+/// The DECIMAL count of `timestamp`, at the unit of `unit` digits, in units of 10^-`scale` seconds.
+/// Only DECIMAL holds a 9999-12-31 count rescaled to nanoseconds. A finer unit divides exactly,
+/// because the values hold no more than `scale` digits.
+fn scaled_count(timestamp: &str, unit: u8, scale: u8) -> String {
+    let count = format!("CAST(CAST({timestamp} AS BIGINT) AS {BIGINT_DECIMAL})");
+    match unit.cmp(&scale) {
+        Ordering::Equal => count,
+        Ordering::Less => format!("({count} * {})", 10u64.pow((scale - unit).into())),
+        Ordering::Greater => format!(
+            "{CHECKED_INT_DIV_FN}({count}, {})",
+            10u64.pow((unit - scale).into())
+        ),
+    }
+}
+
 /// DataFusion has no `EXTRACT(field FROM expr)` planner by default. The typed pass renders SECOND
 /// through [`seconds`].
 pub(crate) fn extract(field: ExtractField, argument: &str) -> String {
@@ -359,15 +407,10 @@ fn scalar_rewrite(
         ScanRewrite::DaysBetween => {
             format!("(CAST({} AS DATE) - CAST({} AS DATE))", args[0], args[1])
         }
-        ScanRewrite::EpochDifference { unit_seconds } => {
-            let seconds = format!(
-                "(date_part('epoch', {}) - date_part('epoch', {}))",
-                args[0], args[1]
-            );
-            match unit_seconds {
-                1 => seconds,
-                unit_seconds => format!("({seconds} / {unit_seconds})"),
-            }
+        ScanRewrite::EpochDifference { .. } => {
+            return Err(UdfError::User(format!(
+                "{name} renders only through the typed pass, whose argument precisions give its scale"
+            )));
         }
         ScanRewrite::ToDate => {
             let pattern = strftime_argument(FormatTarget::Date, call)?;

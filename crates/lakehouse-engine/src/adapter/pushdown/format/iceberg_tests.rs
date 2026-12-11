@@ -1553,10 +1553,6 @@ fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
         )),
         format!("Iceberg column 'c' {}", unread_type_cause("geography"))
     );
-    assert!(
-        refusal(primitive(PrimitiveType::Unknown))
-            .starts_with("Iceberg column 'c' has type 'unknown'")
-    );
 
     let list_of_variant = NestedField::optional(
         1,
@@ -1569,6 +1565,23 @@ fn iceberg_v3_types_without_an_exasol_rendering_are_refused_at_declaration() {
         refusal(list_of_variant)
             .starts_with("Iceberg column 'l', whose member 'l.element' has type 'variant'")
     );
+}
+
+/// A nested `unknown` member is declared only while iceberg-rust's Arrow conversion accepts it.
+#[test]
+fn iceberg_arrow_conversion_accepts_a_struct_with_an_unknown_member() {
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, StructType, Type};
+
+    let unknown = NestedField::optional(2, "u", Type::Primitive(PrimitiveType::Unknown));
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::optional(1, "s", Type::Struct(StructType::new(vec![unknown.into()])))
+                .into(),
+        ])
+        .build()
+        .unwrap();
+
+    iceberg::arrow::schema_to_arrow_schema(&schema).expect("a nested unknown must convert");
 }
 
 fn theta_blob(

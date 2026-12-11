@@ -7,7 +7,7 @@ use aws_sdk_glue::error::{ProvideErrorMetadata, SdkError};
 
 use crate::ConnectionCreds;
 use crate::aws_error::{SdkFailure, sdk_failure};
-use crate::dns;
+use crate::client_options;
 
 const MAX_ATTEMPTS: u32 = 5;
 /// Bounds each call, retries included, because it runs inside a pushdown.
@@ -37,7 +37,7 @@ pub(super) fn glue_client(
                 .operation_timeout(OPERATION_TIMEOUT)
                 .build(),
         );
-    dns::glue_client(config)
+    client_options::glue_client(config)
 }
 
 /// Glue rejects an empty `CatalogId`, so a blank `warehouse` sends none and Glue uses the

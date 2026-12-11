@@ -187,7 +187,8 @@ pub(crate) enum ScanRewrite {
     /// A date subtraction, which yields a day count in DataFusion. Exasol uses only the date part
     /// of a timestamp.
     DaysBetween,
-    /// The difference of two epochs in seconds, divided by the seconds of the function's unit.
+    /// Declined. The typed pass renders the difference of the two arguments' epoch counts itself,
+    /// because their declared precisions give its scale.
     EpochDifference { unit_seconds: u32 },
     /// `to_date(<text>, <strftime pattern>)`. Declines a call without a format, which Exasol
     /// parses by the session's NLS settings, and a format without an exact strftime equivalent.
