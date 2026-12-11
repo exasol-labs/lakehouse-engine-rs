@@ -1439,16 +1439,112 @@ fn a_date_compared_with_a_timestamp_casts_to_the_timestamp_unit() {
     }
 }
 
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 #[test]
-fn date_trunc_over_a_date_returns_a_date() {
-    assert_eq!(
-        render(&scalar_fn("DATE_TRUNC", [str_lit("month"), col("D")])).unwrap(),
-        r#"CAST(date_trunc('month', "D") AS DATE)"#
+fn date_trunc_computes_on_calendar_fields() {
+    let first_of = |source: &str, month: &str| {
+        format!(r#"make_date(date_part('year', "{source}"), {month}, 1)"#)
+    };
+    let month = |source: &str| format!(r#"date_part('month', "{source}")"#);
+    let quarter = format!("CAST({m} - ({m} - 1) % 3 AS INT)", m = month("D"));
+    let cases = [
+        ("day", "D", r#""D""#.to_string()),
+        ("MICROSECONDS", "D", r#""D""#.to_string()),
+        ("month", "D", first_of("D", &month("D"))),
+        ("Mon", "D", first_of("D", &month("D"))),
+        ("quarter", "D", first_of("D", &quarter)),
+        ("YEAR", "D", first_of("D", "1")),
+        ("hour", "TS", r#"date_trunc('hour', "TS")"#.to_string()),
+        ("day", "TS0", r#"date_trunc('day', "TS0")"#.to_string()),
+        (
+            "month",
+            "TS",
+            format!("CAST({} AS TIMESTAMP(6))", first_of("TS", &month("TS"))),
+        ),
+        (
+            "year",
+            "TS3",
+            format!("CAST({} AS TIMESTAMP(6))", first_of("TS3", "1")),
+        ),
+        ("month", "TS9", r#"date_trunc('month', "TS9")"#.to_string()),
+    ];
+    for (unit, source, expected) in cases {
+        assert_eq!(
+            render(&scalar_fn("DATE_TRUNC", [str_lit(unit), col(source)])).unwrap(),
+            expected,
+            "DATE_TRUNC('{unit}', {source})"
+        );
+    }
+    // A TIMESTAMP(9) whose values hold no fraction computes below nanoseconds.
+    let coarse = scalar_fn("TO_TIMESTAMP", [col("S"), str_lit("YYYY-MM-DD")]);
+    let sql = render(&scalar_fn("DATE_TRUNC", [str_lit("month"), coarse])).unwrap();
+    assert!(
+        sql.starts_with("CAST(make_date(") && sql.ends_with(" AS TIMESTAMP(6))"),
+        "{sql}"
     );
-    assert_eq!(
-        render(&scalar_fn("DATE_TRUNC", [str_lit("month"), col("TS")])).unwrap(),
-        r#"date_trunc('month', "TS")"#
-    );
+}
+
+/// Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
+#[test]
+fn date_trunc_declines_what_the_scan_cannot_match() {
+    let cases = [
+        ("week", scalar_fn("DATE_TRUNC", [str_lit("week"), col("D")])),
+        (
+            "week",
+            scalar_fn("DATE_TRUNC", [str_lit("WEEK"), col("TS")]),
+        ),
+        (
+            "decade",
+            scalar_fn("DATE_TRUNC", [str_lit("decade"), col("TS")]),
+        ),
+        (
+            "century",
+            scalar_fn("DATE_TRUNC", [str_lit("century"), col("D")]),
+        ),
+        (
+            "millennium",
+            scalar_fn("DATE_TRUNC", [str_lit("millennium"), col("TS9")]),
+        ),
+        (
+            "unit Exasol rejects",
+            scalar_fn("DATE_TRUNC", [str_lit("months"), col("D")]),
+        ),
+        (
+            "unit that is no literal",
+            scalar_fn("DATE_TRUNC", [col("S"), col("D")]),
+        ),
+        (
+            "local-time-zone source",
+            scalar_fn("DATE_TRUNC", [str_lit("month"), col("LTZ")]),
+        ),
+    ];
+    for (label, expr) in cases {
+        assert!(
+            render(&expr).is_err(),
+            "DATE_TRUNC over a {label} must decline"
+        );
+    }
+}
+
+/// Scenario: TRUNC and ROUND run in the scan only over numbers
+#[test]
+fn trunc_and_round_push_only_over_numbers() {
+    for name in ["TRUNC", "ROUND"] {
+        for source in ["D", "TS", "TS9", "LTZ"] {
+            assert!(
+                render(&scalar_fn(name, [col(source)])).is_err(),
+                "{name}({source}) must decline"
+            );
+        }
+        assert!(
+            render(&scalar_fn(name, [col("D"), str_lit("MM")])).is_err(),
+            "{name}(D, 'MM') must decline"
+        );
+        assert_eq!(
+            render(&scalar_fn(name, [col("N"), num_lit(1)])).unwrap(),
+            format!(r#"{}("N", 1)"#, name.to_lowercase())
+        );
+    }
 }
 
 #[test]

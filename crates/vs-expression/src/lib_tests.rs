@@ -956,10 +956,10 @@ fn renders_math_scalar_functions() {
     assert_eq!(render_expression(&expr).unwrap(), r#"atan2("Y", "X")"#);
 
     let expr = scalar_fn("ROUND", [col("v"), num_lit(2)]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"round("V", 2)"#);
+    assert_eq!(typed_scan(&expr).unwrap(), r#"round("V", 2)"#);
 
     let expr = scalar_fn("TRUNC", [col("v")]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"trunc("V")"#);
+    assert_eq!(typed_scan(&expr).unwrap(), r#"trunc("V")"#);
 
     let expr = scalar_fn("ABS", [col("x"), col("y")]);
     assert!(render_expression(&expr).is_err());
@@ -1327,11 +1327,8 @@ fn renders_year_month_day_extract() {
 
 #[test]
 fn renders_date_trunc() {
-    let expr = scalar_fn("DATE_TRUNC", [str_lit("month"), col("ts")]);
-    assert_eq!(
-        render_expression(&expr).unwrap(),
-        r#"date_trunc('month', "TS")"#
-    );
+    let expr = scalar_fn("DATE_TRUNC", [str_lit("hour"), col("ts")]);
+    assert_eq!(typed_scan(&expr).unwrap(), r#"date_trunc('hour', "TS")"#);
 }
 
 #[test]
@@ -1687,7 +1684,7 @@ fn renders_math_family_verbatim_in_exasol_dialect() {
             "the Exasol dialect must render {exasol_name} verbatim"
         );
         assert_eq!(
-            render_expression(&expr).unwrap(),
+            typed_scan(&expr).unwrap(),
             scan_math(exasol_name, format!(r#"{df_name}("V", 2)"#)),
             "the DataFusion dialect must stay unchanged for {exasol_name}"
         );
@@ -1868,15 +1865,12 @@ fn renders_week_as_native_week_in_exasol_dialect() {
 
 #[test]
 fn renders_date_trunc_verbatim_in_exasol_dialect() {
-    let expr = scalar_fn("DATE_TRUNC", [str_lit("month"), col("ts")]);
+    let expr = scalar_fn("DATE_TRUNC", [str_lit("hour"), col("ts")]);
     assert_eq!(
         render_expression_exasol(&expr),
-        r#"DATE_TRUNC('month', "TS")"#
+        r#"DATE_TRUNC('hour', "TS")"#
     );
-    assert_eq!(
-        render_expression(&expr).unwrap(),
-        r#"date_trunc('month', "TS")"#
-    );
+    assert_eq!(typed_scan(&expr).unwrap(), r#"date_trunc('hour', "TS")"#);
 }
 
 #[test]

@@ -151,7 +151,8 @@ pub(crate) enum ScanForm {
     DatePart(&'static str),
     /// The named scan UDF, whose first argument the typed pass casts to a DATE or TIMESTAMP.
     DateAddition(&'static str),
-    /// `date_trunc(<unit>, <a>)`, which the typed pass casts back to DATE over a DATE.
+    /// `date_trunc(<unit>, <a>)`. The typed pass computes a DATE, or a coarse unit, on calendar
+    /// fields instead.
     DateTrunc,
     /// [`crate::CHECKED_INT_DIV_FN`], which the typed pass declines over a non-integer operand.
     IntegerDiv,

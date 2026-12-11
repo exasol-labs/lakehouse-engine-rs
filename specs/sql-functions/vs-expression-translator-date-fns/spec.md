@@ -52,16 +52,21 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *AND* the rendered fragment MUST NOT contain `date_part`
 * *AND* the DataFusion-dialect rendering of the same node SHALL follow the preceding scenario, or the scenarios of `sql-functions/vs-expression-translator-second` for `SECOND`
 
-### Scenario: DATE_TRUNC translates to the DataFusion date_trunc call
+### Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 
-* *GIVEN* a VS expression node of type `function_scalar` named `DATE_TRUNC` with a precision/unit literal argument and a source datetime argument
-* *WHEN* `render_expression` processes the node
-* *THEN* the translator SHALL return `date_trunc(<unit_sql>, <source_sql>)` with both arguments rendered recursively
-* *AND* the unit literal MUST be passed through as a string argument DataFusion's `date_trunc` accepts (e.g. `'year'`, `'month'`, `'day'`, `'hour'`)
-* *AND* over a DATE the translator SHALL return `CAST(date_trunc(<unit_sql>, <source_sql>) AS DATE)`, because Exasol returns a DATE and DataFusion a timestamp
-* *AND* the scan SHALL fail on a source outside 1677-09-21 to 2262-04-11 that is a DATE, or a TIMESTAMP truncated to `week`, `month`, `quarter`, or `year`, because DataFusion converts it to nanoseconds, and `docs/semantic-differences.md` SHALL list this difference
-* *AND* a TIMESTAMP truncated to `second`, `minute`, `hour`, or `day` SHALL return native Exasol's value across Exasol's whole range
-* *AND* `render_expression_exasol` SHALL return `DATE_TRUNC(<unit_sql>, <source_sql>)`, Exasol's own PostgreSQL-compatible `DATE_TRUNC` takes the same argument order, so the unit literal Exasol sent is forwarded unchanged and Exasol applies its own `NLS_FIRST_DAY_OF_WEEK` for the `'week'` unit
+* *GIVEN* `DATE_TRUNC(<unit>, x)` whose unit is a string literal naming `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `month`, `mon`, `quarter`, or `year`, in any letter case
+* *AND* `x` is a DATE, or a TIMESTAMP whose values hold at most 6 fractional digits, in the typed scan pass
+* *WHEN* a query applies the call in the select list, `WHERE`, `GROUP BY`, or `MAX`
+* *THEN* the result SHALL match native Exasol for every value Exasol holds, `0001-01-01` and `9999-12-31` included
+* *AND* the call SHALL return a DATE over a DATE and a `TIMESTAMP(p)` over a `TIMESTAMP(p)`
+* *AND* `render_expression_exasol` SHALL return `DATE_TRUNC(<unit_sql>, <source_sql>)`, forwarding the unit Exasol sent
+
+### Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
+
+* *GIVEN* `DATE_TRUNC(<unit>, x)` whose unit is `week`, `decade`, `century`, `millennium`, any other text, or no string literal, or whose `x` is neither a DATE nor a TIMESTAMP in the typed scan pass
+* *WHEN* the DataFusion dialect renders the node
+* *THEN* it SHALL decline the node, so Exasol computes the call
+* *AND* a query over `DATE_TRUNC('week', x)` SHALL match native Exasol under every `NLS_FIRST_DAY_OF_WEEK`, because the adapter does not receive the session's first day of the week
 
 ### Scenario: TO_DATE and TO_TIMESTAMP translate to DataFusion conversion calls
 
