@@ -37,6 +37,11 @@ fn is_allow_listed(feature: &TableFeature) -> bool {
             | TableFeature::TypeWideningPreview
             | TableFeature::V2Checkpoint
             | TableFeature::VacuumProtocolCheck
+            // The column type gate refuses each `variant` column, so the other columns read.
+            | TableFeature::VariantType
+            | TableFeature::VariantTypePreview
+            | TableFeature::VariantShredding
+            | TableFeature::VariantShreddingPreview
     )
 }
 

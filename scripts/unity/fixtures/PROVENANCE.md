@@ -12,7 +12,7 @@ in spike #317. Apache-2.0 licensed. They are read fixtures — never mutated.
 | `basic_partitioned/` | `basic_partitioned` (dir) | **Partitioned** (`letter`), 6 data files, minRV1 | #319, #321 | `[letter,number,a_float]`, 6 rows |
 | `multi-part-stats/` | `v1-multi-part-struct-stats-only` (dir) | **Multi-file + per-file stats** (5 files) | #321 | `[id,value]`, 5 rows |
 | `stats-all-types/` | `stats-writing-all-types/delta` | **Broad types**: `array` maps to text-rendered VARCHAR, `map`/`struct`/`binary` refused per column (#350); declares `timestampNtz` (mapped to Exasol TIMESTAMP, not gated) +`columnMapping` | #322 (types, closed) | 16 cols, 13 mappable, 4 rows |
-| `unshredded-variant/` | `unshredded-variant.tar.zst` | **Unsupported reader feature** `variantType-preview` + nested variant/array/struct/map | #322 (fail-loud) | reads in kernel, 102 rows |
+| `unshredded-variant/` | `unshredded-variant.tar.zst` | **Variant** `variantType-preview` + nested variant/array/struct/map | #510 | reads in kernel, 102 rows; `id` queryable, the six variant-bearing columns refused per column |
 | `type-widening/` | `type-widening` (dir) | **Type widening** `typeWidening-preview` (+`timestampNtz`); numeric/decimal widening, read across the widening boundary | #349 (read), was #322 (fail-loud) | reads in kernel, 2 rows; 11 of 13 columns queryable, `byte_decimal`/`short_decimal` refused per column (outside the protocol's supported list) |
 
 All verified over SeaweedFS/S3 during the spike: `UC resolve → UC vend static creds →
@@ -22,12 +22,9 @@ delta-kernel-rs read with a client-side SeaweedFS endpoint override`.
 (`variantType`, `typeWidening`, `timestampNtz`) without error — so #322's fail-loud
 check could not rely on the kernel erroring. #322 shipped a plan-time gate that
 inspects the Delta `protocol.readerFeatures` directly, independently of kernel
-capability. The gate is default-DENY: it allow-lists exactly seven reader features
-(`columnMapping`, `deletionVectors`, `timestampNtz`, `v2Checkpoint`,
-`vacuumProtocolCheck`, `typeWidening`, `typeWidening-preview`) and refuses every
-other reader feature, including any feature a future `delta_kernel` upgrade adds.
-`variantType`/`variantType-preview` is this fixture set's remaining concrete
-refused case, not the gate's full refusal list. `timestampNtz` sits on the
+capability. The gate is default-DENY and refuses every reader feature outside its
+allow-list (`delta/delta-reader-feature-gating`), including any feature a future
+`delta_kernel` upgrade adds. No vendored fixture is refused by the gate. `timestampNtz` sits on the
 allow-list, so `stats-all-types` resolved the "gate vs. map to Exasol TIMESTAMP"
 question in favor of mapping — the column reads as Exasol TIMESTAMP, not a
 refusal.
