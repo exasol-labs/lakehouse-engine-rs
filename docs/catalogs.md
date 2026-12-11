@@ -39,6 +39,12 @@ Iceberg tables are read with their deletes applied: Parquet positional-delete fi
 format-version-3 deletion vectors. A query on a table that needs equality deletes, or that holds
 ORC or Avro data or delete files, fails with an error naming the mechanism.
 
+An Iceberg format-version-3 `unknown` column reads as an all-NULL `VARCHAR(2000000)` column. After
+the source promotes it to another type, run `ALTER VIRTUAL SCHEMA ... REFRESH`: the column then
+declares its new type, rows from files written before the promotion read NULL, and later rows read
+their stored values. Until the `REFRESH`, a query fails when it reads a file written after the
+promotion of the column to a non-text type, with an error naming the column and both types.
+
 The steps here cover only the catalog CONNECTION and the Virtual Schema. They are the
 [Point the VS at your data](install.md#point-the-vs-at-your-data) step of [Install](install.md).
 First copy the `.so` to BucketFS and create the scripts.
@@ -173,6 +179,10 @@ those notes against the table's current snapshot.
 - A column declared required that the source makes optional fails every query on the table until
   `REFRESH`. The error names the column and `ALTER VIRTUAL SCHEMA ... REFRESH`. A required
   declaration would otherwise let the scan drop rows whose value is NULL.
+- A required column is declared `NOT NULL` in Exasol, so `SYS.EXA_ALL_COLUMNS` shows
+  `COLUMN_IS_NULLABLE = FALSE` (NULL on Exasol 8.x). A refused column, and a `VARCHAR` or `DOUBLE`
+  one, stays nullable, because Exasol reads an empty string and `NaN` as `NULL`. A source change to optional takes
+  effect at `REFRESH`.
 - A column added at the source stays undeclared until `REFRESH`.
 - A filter prunes files through each column's declared field id, bound against the schema of the
   snapshot the query reads. A filter on a renamed column prunes by that column's own bounds. A
@@ -385,6 +395,9 @@ Databricks keeps its entries so. An OSS Unity Catalog registrant must send them.
   different partition columns fail the query, naming the table and the part that disagrees. A
   column declared non-nullable that the log allows NULL in fails the query too. Correct the catalog
   entry, then run `ALTER VIRTUAL SCHEMA ... REFRESH`.
+- A column whose `type_json` sets `nullable` to `false` is declared `NOT NULL` in Exasol, so
+  `SYS.EXA_ALL_COLUMNS` shows `COLUMN_IS_NULLABLE = FALSE` (NULL on Exasol 8.x). A refused column,
+  a `VARCHAR` or `DOUBLE` column, and every Parquet column stay nullable.
 - A table with a reader feature the engine does not support is still listed. Every query on it
   fails, naming the feature.
 - A catalog-managed table (Delta feature `catalogManaged`) reads at the latest version Unity
@@ -848,6 +861,22 @@ An answer body whose next part does not arrive within 10 seconds fails the reque
 Every `loadTable` asks only for the snapshots that branches and tags reference (`snapshots=refs`), so a long snapshot history does not enlarge the answer.
 
 The AWS Glue Data Catalog kind and direct storage do not send their requests through this client. The Glue Data Catalog client applies its own limits through the AWS SDK, see [AWS Glue Data Catalog](#aws-glue-data-catalog-catalog_kind--glue).
+
+## Storage request timeouts and retries
+
+No request to S3-compatible storage or ADLS Gen2 has a limit on its whole duration, and a download is cancelled only when it stalls. This covers listings, the reads of table files, Iceberg metadata and manifest files, Delta log files, and delete files, and the export's writes. A download that keeps receiving data over a slow link, such as a busy forward proxy, completes however long it takes. No virtual schema property changes these limits.
+
+| Limit | Value |
+|---|---|
+| Whole request | No limit |
+| Read timeout: the wait for the answer's headers, and then for each next part of the body | 10 seconds |
+| Export write: the wait from the start of sending the body, up to 5 MiB, until the answer's headers | 2 minutes |
+| Retries per request | 10 |
+| Retry window: no retry starts after it | 10 minutes after the first attempt started |
+
+A request that reaches one of these timeouts, that the storage refuses or resets, or that is answered with HTTP 408, 429, or 5xx is retried. A retried download resumes at its first byte not yet received. A retry sends the request as first signed, and S3 and Azure accept a signature for 15 minutes, so the 10-minute window never outlasts it.
+
+A storage endpoint that accepts connections and never answers fails the statement within 3 minutes: 11 attempts of 10 seconds and the waits between them. The error states `operation timed out`.
 
 ## Addressing
 

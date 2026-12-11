@@ -17,8 +17,9 @@ use crate::common::seed::{
     PART_FILE_NAME_URL_CHARS, PART_NORTH_IDS, PART_ROWS_PER_FILE, PART_TOTAL_ROWS,
     PART_VAL_CENTRAL, PART_VAL_NORTH, PART_VALUES, SEED_LABELS_ROWS, SEED_ROWS_SCORE_GT_15,
     SEED_TOTAL_ROWS, STRUCT_BINARY_VALUES_TEXT, TIME64_VALUES_TEXT, TIMESTAMP_VALUES_TEXT,
-    TYPED_COL_DECIMAL_A, TYPED_COL_DECIMAL_B, UUID_MAP_VALUES_TEXT, UUID_SIGNED_BOUNDS_ROWS,
-    initdef_columns, seed_added_columns_initial_default, seed_renamed_column,
+    TYPED_COL_DECIMAL_A, TYPED_COL_DECIMAL_B, UNKNOWN_PROMO_TABLE, UUID_MAP_VALUES_TEXT,
+    UUID_SIGNED_BOUNDS_ROWS, initdef_columns, seed_added_columns_initial_default,
+    seed_renamed_column, seed_unknown_promotion_after, seed_unknown_promotion_before,
     seed_unreadable_initial_default, typed_decimal_a_avg_stddev, typed_decimal_b_avg_stddev,
     typed_id_avg_stddev,
 };
@@ -32,8 +33,8 @@ use crate::common::timestamp_precision::{
 };
 use crate::fixtures::{
     LAKEHOUSE_VS, TYPED_COLUMNS, emits_clause, events_table, explain_virtual_pushdown_sql,
-    lakehouse_vs, pushed_scan_spec, spec_u64, typed_table, vs_dim_table, vs_fact_table,
-    vs_lineitem_table,
+    lakehouse_vs, pushed_scan_spec, refresh, spec_u64, stack, typed_table, vs_dim_table,
+    vs_fact_table, vs_lineitem_table,
 };
 
 /// Its pushed `df_threads_per_udf` reads back the core count the adapter VM detected.
@@ -788,6 +789,132 @@ fn e2e_unreadable_initial_default_refuses_only_its_column() {
             [Some("1"), Some("2"), Some("3")],
             [Some("42"), Some("42"), Some("42")],
         ],
+    );
+}
+
+/// Scenario: A top-level unknown column reads as an all-NULL VARCHAR column
+/// Scenario: A query reading a promoted unknown column before REFRESH fails cleanly when the stored type is not text
+/// Scenario: A promoted unknown column reads NULL from files written before the promotion
+/// Scenario: A nested unknown member renders as JSON null
+#[test]
+fn e2e_unknown_column_reads_null_and_promotes() {
+    const VS: &str = "UNKNOWN_PROMO_VS";
+    stack();
+    runtime().block_on(async {
+        seed_unknown_promotion_before(&iceberg_catalog_url(), "s3://warehouse/")
+            .await
+            .expect("seed unknown_promo before the promotion");
+    });
+    let mut conn = exa_conn();
+    create_virtual_schema(
+        &mut conn,
+        &VsProps::new(VS, E2E_NAMESPACE).with_parallelism_factor(1),
+    );
+    let table = format!("{VS}.{}", UNKNOWN_PROMO_TABLE.to_uppercase());
+    let declared = |conn: &mut ExaConn| declared_types(conn, VS, UNKNOWN_PROMO_TABLE);
+    let typed = |types: [&str; 5]| -> Vec<(String, String)> {
+        ["ID", "U_INT", "U_STR", "NAME", "S"]
+            .into_iter()
+            .zip(types)
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    };
+
+    assert_eq!(
+        declared(&mut conn),
+        typed([
+            "DECIMAL(20,0)",
+            "VARCHAR(2000000)",
+            "VARCHAR(2000000)",
+            "VARCHAR(2000000)",
+            "VARCHAR(2000000)"
+        ])
+    );
+    assert_text_columns(
+        &mut conn,
+        &format!("SELECT id, u_int, u_str, name, s FROM {table} ORDER BY id"),
+        &[
+            [Some("1"), Some("2"), Some("3")],
+            [None, None, None],
+            [None, None, None],
+            [Some("n1"), Some("n2"), Some("n3")],
+            [
+                Some(r#"{"a":"a1","u":null}"#),
+                Some(r#"{"a":"a2","u":null}"#),
+                Some(r#"{"a":"a3","u":null}"#),
+            ],
+        ],
+    );
+    assert_eq!(
+        conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {table} WHERE u_int IS NULL")),
+        3
+    );
+    assert_eq!(
+        conn.query_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE u_int IS NOT NULL"
+        )),
+        0
+    );
+
+    runtime().block_on(async {
+        seed_unknown_promotion_after(&iceberg_catalog_url(), "s3://warehouse/")
+            .await
+            .expect("promote unknown_promo and append");
+    });
+    let error = query_error(&mut conn, &format!("SELECT u_int FROM {table}")).to_lowercase();
+    for fragment in ["'u_int'", "int32", "utf8"] {
+        assert!(
+            error.contains(fragment),
+            "pre-REFRESH u_int must be refused naming {fragment}: {error}"
+        );
+    }
+    let post_values = [
+        [
+            Some("1"),
+            Some("2"),
+            Some("3"),
+            Some("4"),
+            Some("5"),
+            Some("6"),
+        ],
+        [None, None, None, Some("s4"), Some("s5"), Some("s6")],
+        [
+            Some("n1"),
+            Some("n2"),
+            Some("n3"),
+            Some("n4"),
+            Some("n5"),
+            Some("n6"),
+        ],
+    ];
+    assert_text_columns(
+        &mut conn,
+        &format!("SELECT id, u_str, name FROM {table} ORDER BY id"),
+        &post_values,
+    );
+
+    refresh(VS);
+    assert_eq!(
+        declared(&mut conn),
+        typed([
+            "DECIMAL(20,0)",
+            "DECIMAL(10,0)",
+            "VARCHAR(2000000)",
+            "VARCHAR(2000000)",
+            "VARCHAR(2000000)"
+        ])
+    );
+    assert_text_columns(
+        &mut conn,
+        &format!("SELECT u_int, u_str FROM {table} ORDER BY id"),
+        &[
+            [None, None, None, Some("40"), Some("50"), Some("60")],
+            [None, None, None, Some("s4"), Some("s5"), Some("s6")],
+        ],
+    );
+    assert_eq!(
+        conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {table} WHERE u_int IS NULL")),
+        3
     );
 }
 

@@ -75,7 +75,7 @@ fn session_at(address: &str) -> GlueCatalogSession {
     .expect("a signing region");
     let config = session.client.config();
     let retry = config.retry_config().expect("a retry policy").clone();
-    session.client = crate::dns::glue_client(
+    session.client = crate::client_options::glue_client(
         config
             .to_builder()
             .retry_config(retry.with_initial_backoff(Duration::from_millis(1)))

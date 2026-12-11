@@ -82,3 +82,26 @@ async fn a_failed_lookup_is_not_cached_and_names_the_host() {
         );
     }
 }
+
+/// Scenario: Storage client options end a request only on a stall
+#[test]
+fn storage_requests_end_only_on_a_stall_and_retry_for_ten_minutes() {
+    use object_store::ClientConfigKey;
+    let options = caching_client_options();
+    assert_eq!(options.get_config_value(&ClientConfigKey::Timeout), None);
+    assert_eq!(
+        options.get_config_value(&ClientConfigKey::ReadTimeout),
+        Some("10s".to_string())
+    );
+
+    let upload = upload_client_options();
+    assert_eq!(upload.get_config_value(&ClientConfigKey::Timeout), None);
+    assert_eq!(
+        upload.get_config_value(&ClientConfigKey::ReadTimeout),
+        Some("2m".to_string())
+    );
+
+    let retry = storage_retry();
+    assert_eq!(retry.retry_timeout, Duration::from_secs(600));
+    assert_eq!(retry.max_retries, 10);
+}

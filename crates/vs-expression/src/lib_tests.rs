@@ -382,15 +382,18 @@ fn renders_like_escape_in_the_datafusion_dialect_as_a_backslash_pattern() {
 
 #[test]
 fn a_like_escape_the_datafusion_dialect_cannot_rewrite_declines() {
-    for (pattern, escape) in [("A!", "!"), ("A%", "!!")] {
-        assert!(
-            render_expression(&like_escape(col("name"), pattern, escape)).is_err(),
-            "{pattern} ESCAPE {escape}"
-        );
-    }
     let mut column_pattern = like_escape(col("name"), "A%", "!");
     column_pattern["pattern"] = col("other");
-    assert!(render_expression(&column_pattern).is_err());
+    let cases = [
+        like_escape(col("name"), "A!", "!"),
+        like_escape(col("name"), "A%", "!!"),
+        column_pattern,
+    ];
+    let text = ExasolType::WIDEST_VARCHAR;
+    for like in cases {
+        let err = scan_over(&[("name", text), ("other", text)], &like).unwrap_err();
+        assert!(err.to_string().contains("LIKE ESCAPE"), "{like}: {err}");
+    }
 }
 
 #[test]
@@ -1405,27 +1408,6 @@ fn renders_days_between_as_date_difference() {
 }
 
 #[test]
-fn renders_time_between_as_epoch_difference() {
-    let hours = scalar_fn("HOURS_BETWEEN", [col("a"), col("b")]);
-    assert_eq!(
-        render_expression(&hours).unwrap(),
-        r#"((date_part('epoch', "A") - date_part('epoch', "B")) / 3600)"#
-    );
-
-    let minutes = scalar_fn("MINUTES_BETWEEN", [col("a"), col("b")]);
-    assert_eq!(
-        render_expression(&minutes).unwrap(),
-        r#"((date_part('epoch', "A") - date_part('epoch', "B")) / 60)"#
-    );
-
-    let seconds = scalar_fn("SECONDS_BETWEEN", [col("a"), col("b")]);
-    assert_eq!(
-        render_expression(&seconds).unwrap(),
-        r#"(date_part('epoch', "A") - date_part('epoch', "B"))"#
-    );
-}
-
-#[test]
 fn between_fns_reject_wrong_arity() {
     for name in [
         "DAYS_BETWEEN",
@@ -1969,25 +1951,15 @@ fn renders_days_between_verbatim_in_exasol_dialect() {
     );
 }
 
+/// Scenario: Date-difference functions render verbatim in the Exasol dialect
 #[test]
 fn renders_between_family_verbatim_in_exasol_dialect() {
-    let df_epoch = r#"(date_part('epoch', "A") - date_part('epoch', "B"))"#;
-    let cases = [
-        ("HOURS_BETWEEN", format!("({df_epoch} / 3600)")),
-        ("MINUTES_BETWEEN", format!("({df_epoch} / 60)")),
-        ("SECONDS_BETWEEN", df_epoch.to_string()),
-    ];
-    for (name, df_expected) in cases {
+    for name in ["HOURS_BETWEEN", "MINUTES_BETWEEN", "SECONDS_BETWEEN"] {
         let expr = scalar_fn(name, [col("a"), col("b")]);
         assert_eq!(
             render_expression_exasol(&expr),
             format!(r#"{name}("A", "B")"#),
             "the Exasol dialect must render {name} verbatim"
-        );
-        assert_eq!(
-            render_expression(&expr).unwrap(),
-            df_expected,
-            "the DataFusion dialect must stay unchanged for {name}"
         );
     }
 }
@@ -2079,7 +2051,7 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
         "MINUTES_BETWEEN",
         "SECONDS_BETWEEN",
     ] {
-        fixtures.push(verbatim(name, vec![col("a"), col("b")]));
+        fixtures.push(verbatim(name, vec![col("ts"), col("d")]));
     }
     for name in ["DIV", "MOD"] {
         fixtures.push(verbatim(name, vec![col("a"), col("b")]));
