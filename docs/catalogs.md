@@ -39,6 +39,12 @@ Iceberg tables are read with their deletes applied: Parquet positional-delete fi
 format-version-3 deletion vectors. A query on a table that needs equality deletes, or that holds
 ORC or Avro data or delete files, fails with an error naming the mechanism.
 
+An Iceberg format-version-3 `unknown` column reads as an all-NULL `VARCHAR(2000000)` column. After
+the source promotes it to another type, run `ALTER VIRTUAL SCHEMA ... REFRESH`: the column then
+declares its new type, rows from files written before the promotion read NULL, and later rows read
+their stored values. Until the `REFRESH`, a query fails when it reads a file written after the
+promotion of the column to a non-text type, with an error naming the column and both types.
+
 The steps here cover only the catalog CONNECTION and the Virtual Schema. They are the
 [Point the VS at your data](install.md#point-the-vs-at-your-data) step of [Install](install.md).
 First copy the `.so` to BucketFS and create the scripts.

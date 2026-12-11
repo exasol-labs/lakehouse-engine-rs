@@ -780,10 +780,8 @@ fn refused_primitive_cause(primitive: &iceberg::spec::PrimitiveType) -> Option<S
     match primitive {
         Geometry(_) => Some(unread_type_cause("geometry")),
         Geography(_) => Some(unread_type_cause("geography")),
-        Unknown => Some(
-            "has type 'unknown', which holds only nulls and has no Exasol column type".to_string(),
-        ),
-        Boolean
+        Unknown
+        | Boolean
         | Int
         | Long
         | Float
@@ -802,8 +800,8 @@ fn refused_primitive_cause(primitive: &iceberg::spec::PrimitiveType) -> Option<S
     }
 }
 
-/// The Iceberg arm of [`super::declare_columns`]. Refuses every `geometry`, `geography`,
-/// `variant`, and `unknown` column at any depth.
+/// The Iceberg arm of [`super::declare_columns`]. Refuses every `geometry`, `geography`, and
+/// `variant` column at any depth.
 pub(super) fn declaration(field: &iceberg::spec::NestedField) -> ColumnDeclaration {
     let refused = first_refused_member(&field.field_type, &field.name).map(|(path, cause)| {
         let member_path = (path != field.name).then_some(path.as_str());
