@@ -2,7 +2,9 @@
 //! client and of the vended-storage policy both catalog kinds share, so neither can drift.
 //! Credential values never appear in a returned error.
 
-use crate::dns::{SharedHttp, adls_store_builder, caching_client_options, s3_store_builder};
+use crate::client_options::{
+    SharedHttp, adls_store_builder, caching_client_options, s3_store_builder, upload_client_options,
+};
 use crate::object_storage::object_file_io;
 use crate::{ConnectionCreds, StorageProps};
 use exasol_udf_sdk::error::UdfError;
@@ -113,8 +115,9 @@ impl StorageBackend {
         }))
     }
 
-    /// [`Self::file_io`] whose S3 requests sign with the credential `credentials` gives for each
-    /// request, so a writer's credentials can be renewed while it runs. Fails on ADLS storage.
+    /// [`Self::file_io`] for a writer, whose S3 requests sign with the credential `credentials`
+    /// gives for each request, so its credentials can be renewed while it runs. Fails on ADLS
+    /// storage.
     pub fn file_io_signed_by(
         &self,
         credentials: Arc<dyn CredentialProvider<Credential = object_store::aws::AwsCredential>>,
@@ -127,7 +130,7 @@ impl StorageBackend {
         };
         let storage = storage.clone();
         Ok(object_file_io(Arc::new(move |root: &str| {
-            let builder = s3_address(&storage, location_host(root), caching_client_options())
+            let builder = s3_address(&storage, location_host(root), upload_client_options())
                 .with_credentials(credentials.clone());
             Ok(Arc::new(builder.build()?) as Arc<dyn ObjectStore>)
         })))

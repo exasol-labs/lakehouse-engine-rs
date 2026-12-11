@@ -9,7 +9,7 @@ use lakehouse_catalog::{
     AssumedRole, CatalogSession, ConnectionCreds, EpochClock, StaticStoreAddress, StorageBackend,
     StorageCreds, VendedBackendKind, VendedCredentialSet, adls_store_builder,
     classify_vended_scheme, object_file_io, resolve_vended_storage, root_of, scheme_of,
-    with_bucket_region,
+    upload_client_options, with_bucket_region,
 };
 use object_store::ObjectStore;
 use std::sync::Arc;
@@ -165,6 +165,7 @@ fn adls_storage(
             });
         }
         let store = adls_store_builder()
+            .with_client_options(upload_client_options())
             .with_url(root)
             .with_credentials(provider.clone())
             .build()?;
