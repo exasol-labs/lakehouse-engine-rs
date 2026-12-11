@@ -3439,7 +3439,7 @@ fn unity_join_logs_ndv_from_table_properties() {
         &local_stack_connection_password(),
     );
 
-    let output = ScriptOutput::listen();
+    let output = ScriptOutput::since_now();
     let mut session = exa_conn();
     output.attach(&mut session);
     explain_virtual_sql(

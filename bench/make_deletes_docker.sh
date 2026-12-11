@@ -59,7 +59,7 @@ docker run --rm \
   --network "$COMPOSE_NETWORK" \
   -e AWS_REGION=us-east-1 \
   -v "${SCRIPT_DIR}/../scripts/spark-fixtures:/fixtures:ro" \
-  exadockerci4/spark-lakehouse:4.1.1-iceberg-1 \
+  exadockerci4/spark-lakehouse:spark4.1.4-iceberg1.12.0-r2 \
   /opt/spark/bin/spark-sql "${SPARK_CONF[@]}" \
   -d "catalog=${CATALOG}" -d "source_ns=${SOURCE_NS}" -d "target_ns=${TARGET_NS}" \
   -f /fixtures/create_tpch_deletes.sql

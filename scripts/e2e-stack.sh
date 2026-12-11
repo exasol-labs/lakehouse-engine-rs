@@ -76,7 +76,7 @@ lakekeeper_start() {
 start() {
   case "$stack" in
     e2e)
-      up exasol proxy
+      up exasol proxy script-output
       up --wait seaweedfs iceberg-rest
       up spark-iceberg-fixtures
       ;;
@@ -84,11 +84,11 @@ start() {
     lakekeeper) lakekeeper_start seaweedfs iceberg-rest keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
     azure) lakekeeper_start keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
     unity)
-      up exasol
+      up exasol script-output
       up --wait seaweedfs unitycatalog proxy
       ./scripts/unity/seed.sh
       ;;
-    glue) up exasol proxy ;;
+    glue) up exasol proxy script-output ;;
     *) usage ;;
   esac
 }
