@@ -13,6 +13,26 @@ use tokio::net::{TcpListener, TcpStream};
 const UNEXPECTED_EOF_MESSAGE: &str = "peer closed connection without sending TLS close_notify: \
      https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
 
+/// Fails every lookup at once, so a DNS failure never waits on the host's DNS server.
+struct Unresolvable;
+
+impl reqwest::dns::Resolve for Unresolvable {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err(IoError::other("Name or service not known").into()) })
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "injects a DNS failure in place of the caching resolver"
+)]
+fn unresolvable_client() -> reqwest::Client {
+    crate::client_options::http_client_builder()
+        .dns_resolver(Unresolvable)
+        .build()
+        .unwrap()
+}
+
 fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
@@ -1032,10 +1052,12 @@ async fn a_tls_client_against_a_plain_http_listener_connects_once() {
 #[tokio::test]
 async fn an_unresolvable_host_fails_at_the_first_attempt() {
     let shortest_first_wait = ms(2500);
-    let http = CatalogHttp::with_policy(RetryPolicy {
+    let policy = RetryPolicy {
         backoff_base: shortest_first_wait * 2,
         ..CATALOG_POLICY
-    });
+    };
+    let client = unresolvable_client();
+    let http = CatalogHttp { client, policy };
     let started = Instant::now();
 
     let error = http
@@ -1068,6 +1090,7 @@ async fn transport_failures_are_classified_by_their_typed_cause() {
         .read_timeout(TLS_HANDSHAKE_POLICY.read_timeout)
         .build()
         .unwrap();
+    let unresolvable = unresolvable_client();
     let failure = |url: String| {
         let client = client.clone();
         async move { client.get(&url).send().await.expect_err(&url) }
@@ -1085,10 +1108,7 @@ async fn transport_failures_are_classified_by_their_typed_cause() {
         format!("http://{closing}/"),
         format!("http://{silent}/"),
     ];
-    let final_ = [
-        "http://catalog.invalid/".to_owned(),
-        format!("https://{plain}/"),
-    ];
+    let final_ = [format!("https://{plain}/")];
 
     for url in transient {
         let error = failure(url.clone()).await;
@@ -1106,6 +1126,16 @@ async fn transport_failures_are_classified_by_their_typed_cause() {
             error_chain(&error)
         );
     }
+    let error = unresolvable
+        .get("http://catalog.invalid/")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        !is_transient_transport_failure(&error),
+        "{}",
+        error_chain(&error)
+    );
 }
 
 /// A commit's path; the client never reads the path, so one request kind stands for all three.
