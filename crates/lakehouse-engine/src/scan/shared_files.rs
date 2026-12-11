@@ -7,10 +7,13 @@ use datafusion::common::DataFusionError;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use object_store::OBJECT_STORE_COALESCE_DEFAULT;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -21,7 +24,7 @@ use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 /// A contiguous part of a file held in memory.
 #[derive(Debug)]
@@ -48,6 +51,67 @@ pub(super) fn reserved(
     let reserved = reservation.new_empty();
     reserved.try_grow(bytes)?;
     Ok(reserved)
+}
+
+/// The read budget is the pool's limit divided by this: a quarter slowed fast scans by about 12%,
+/// and the whole pool left a large top-N short of memory.
+const READ_BUDGET_POOL_SHARE: usize = 2;
+
+/// Bounds the row-group bytes that all readers of one scan invocation hold at once.
+#[derive(Debug)]
+pub(crate) struct ReadBudget {
+    kib: Arc<Semaphore>,
+    total_kib: u32,
+}
+
+impl ReadBudget {
+    pub(crate) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        let bytes = match pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => bytes / READ_BUDGET_POOL_SHARE,
+            _ => usize::MAX,
+        };
+        let total_kib = (bytes / 1024).clamp(1, u32::MAX as usize) as u32;
+        Self {
+            kib: Arc::new(Semaphore::new(total_kib as usize)),
+            total_kib,
+        }
+    }
+
+    /// Waits in arrival order. A reader that needs more than the budget takes all of it, so it
+    /// reads alone.
+    async fn admit(&self, bytes: u64) -> (OwnedSemaphorePermit, usize) {
+        let kib = bytes.div_ceil(1024).clamp(1, u64::from(self.total_kib)) as u32;
+        let permit = Arc::clone(&self.kib)
+            .acquire_many_owned(kib)
+            .await
+            .expect("the read budget is never closed");
+        (permit, kib as usize * 1024)
+    }
+}
+
+/// The most a scan of `columns` top-level columns holds of one row group of the file: the
+/// `columns` largest of its largest row group, plus a coalesced gap between each pair of them,
+/// capped at the row group. The store merges ranges less than `OBJECT_STORE_COALESCE_DEFAULT`
+/// apart, and the slices of a merged read keep all of it alive.
+// shortcut: counts the largest columns, not the projected ones; bind the projection when narrow
+// scans of wide tables wait on the budget.
+fn row_group_bytes(metadata: &ParquetMetaData, columns: usize) -> u64 {
+    let schema = metadata.file_metadata().schema_descr();
+    let roots = schema.root_schema().get_fields().len();
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| {
+            let mut sizes = vec![0u64; roots];
+            for (leaf, column) in row_group.columns().iter().enumerate() {
+                sizes[schema.get_column_root_idx(leaf)] += column.compressed_size() as u64;
+            }
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            let gaps = columns.min(roots).saturating_sub(1) as u64 * OBJECT_STORE_COALESCE_DEFAULT;
+            (sizes.iter().take(columns).sum::<u64>() + gaps).min(row_group.compressed_size() as u64)
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn external(e: object_store::Error) -> ParquetError {
@@ -173,6 +237,8 @@ pub(super) struct ScanFiles {
     held_bytes: MemoryReservation,
     files: HashMap<Path, SharedFile>,
     deletes: Option<DeleteLoads>,
+    /// The budget and the number of columns the scan projects. `None` reads without a bound.
+    read_budget: Option<(Arc<ReadBudget>, usize)>,
 }
 
 impl std::fmt::Debug for ScanFiles {
@@ -209,7 +275,31 @@ impl ScanFiles {
                 })
                 .collect(),
             deletes,
+            read_budget: None,
         }
+    }
+
+    pub(super) fn with_read_budget(mut self, budget: Arc<ReadBudget>, columns: usize) -> Self {
+        self.read_budget = Some((budget, columns));
+        self
+    }
+
+    /// Admits one reader's row groups, which it holds one at a time, and counts them in the pool.
+    async fn admit(
+        &self,
+        file: &SharedFile,
+        loads: &FileLoads,
+    ) -> Result<Option<(OwnedSemaphorePermit, MemoryReservation)>> {
+        let Some((budget, columns)) = &self.read_budget else {
+            return Ok(None);
+        };
+        let footer = self.footer(file, loads).await?;
+        let (permit, bytes) = budget
+            .admit(row_group_bytes(&footer.metadata, *columns))
+            .await;
+        let reserved = self.held_bytes.new_empty();
+        reserved.grow(bytes);
+        Ok(Some((permit, reserved)))
     }
 
     pub(super) fn applies_deletes(&self) -> bool {
@@ -365,6 +455,7 @@ impl ParquetFileReaderFactory for SharedReaderFactory {
             location,
             loads,
             range,
+            admitted: None,
         }))
     }
 }
@@ -374,6 +465,8 @@ struct SharedFileReader {
     location: Path,
     loads: Arc<FileLoads>,
     range: Range<u64>,
+    /// Held from the first row-group fetch until the reader closes.
+    admitted: Option<(OwnedSemaphorePermit, MemoryReservation)>,
 }
 
 impl SharedFileReader {
@@ -406,7 +499,7 @@ impl AsyncFileReader for SharedFileReader {
 
     fn get_byte_ranges(&mut self, ranges: Vec<Range<u64>>) -> BoxFuture<'_, Result<Vec<Bytes>>> {
         async move {
-            let file = self.file();
+            let file = &self.files.files[&self.location];
             let mut held = Vec::with_capacity(ranges.len());
             for range in &ranges {
                 held.push(self.files.held(file, &self.loads, range).await?);
@@ -417,6 +510,11 @@ impl AsyncFileReader for SharedFileReader {
                 .filter(|(_, held)| held.is_none())
                 .map(|(range, _)| range.clone())
                 .collect();
+            // A reader waits only before it holds row-group bytes and never again, so waiting in
+            // arrival order cannot deadlock.
+            if !missing.is_empty() && self.admitted.is_none() {
+                self.admitted = self.files.admit(file, &self.loads).await?;
+            }
             let mut fetched = if missing.is_empty() {
                 Vec::new()
             } else {

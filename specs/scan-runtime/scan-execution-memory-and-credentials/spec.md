@@ -6,7 +6,7 @@ The scan UDF sizes its DataFusion memory pool from the per-instance memory limit
 
 * `ctx.memory_limit()` returns the per-instance limit in bytes, with `0` meaning unknown. For a positive limit the pool is `fraction × (limit − overhead_bytes)`, floored at a minimum non-zero budget, which leaves headroom below the Exasol engine's 80% concurrency-stall threshold. For `0`, the UDF uses a conservative default budget and ignores the fraction and overhead.
 * The memory-pool fraction (default `0.6`) and the per-instance container overhead in megabytes (default `200`) are VS properties carried in the scan spec. A spec without them deserializes to those defaults.
-* The DataFusion memory pool bounds aggregation, sort, and join, but not the Parquet-to-Arrow decode and scan buffers. The scan spec's `batch_size` bounds that working set. A spec without it deserializes to a built-in default, and a value below 1 is clamped to 1.
+* The DataFusion memory pool bounds aggregation, sort, and join, and the read budget bounds the fetched row-group bytes, but neither bounds the Parquet-to-Arrow decode buffers. The scan spec's `batch_size` bounds that working set. A spec without it deserializes to a built-in default, and a value below 1 is clamped to 1.
 * The row-position delete state (`scan-read-path/scan-execution-row-position-deletes`) is built as data files are opened. A data file's deleted positions live until its access plan is built, and the plan lives while the file is read. Their size is a non-spillable reservation in the memory pool, so a large delete set shrinks the pool left for aggregation, sort, and join, and a delete set larger than the pool fails the scan instead of exhausting the instance.
 * The bytes fetched with a data file's footer and its page index are held while the file is read (`datafusion-scan/scan-execution-file-metadata`). They are reserved in the pool. Bytes that do not fit are not held and are read from the store when needed, so they never fail a scan. A file's held bytes and its parsed footer are dropped once no reader of the file is open and its finished byte ranges cover it.
 * The deleted-position sets are reserved as they grow. Each decoded batch of a positional-delete file joins its set before the next batch decodes, so no unreserved copy of the positions outlives one batch. The reservation equals the sets' serialized size. A decoded deletion vector is reserved once it is decoded.
@@ -113,3 +113,12 @@ The scan UDF sizes its DataFusion memory pool from the per-instance memory limit
 * *THEN* the UDF SHALL reserve the held bytes in the DataFusion memory pool
 * *AND* the UDF SHALL release them once no reader of the file is open and the finished byte ranges cover the file
 * *AND* bytes that do not fit the pool SHALL NOT be held, and the scan SHALL read them from the store and return the same rows
+
+### Scenario: Row-group reads wait for the scan's read budget
+
+* *GIVEN* a scan invocation whose memory pool reports a limit, and data files read by several streams, both sides of a join included
+* *WHEN* a reader of a data file first fetches row-group bytes that the scan does not hold
+* *THEN* the reader SHALL first take a share of the invocation's one read budget, half of the pool's limit, and hold it, reserved in the DataFusion memory pool, until it closes
+* *AND* the share SHALL be the largest row group of the file over as many of its largest top-level columns as the scan projects, or the whole budget when that is larger
+* *AND* a reader whose share does not fit the budget's free part SHALL wait, in arrival order, and fetch nothing while it waits
+* *AND* reads served from held footer, page-index, or file bytes SHALL take no share, and a pool that reports no limit SHALL leave the reads unbounded

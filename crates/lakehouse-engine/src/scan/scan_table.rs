@@ -6,7 +6,7 @@ use crate::scan::parquet_reader::object_meta_for;
 use crate::scan::partition_values::PartitionedScanGroups;
 use crate::scan::raw_scan::scan_table_parquet_format;
 use crate::scan::row_deletes::{ShardDeletes, redact};
-use crate::scan::shared_files::{ScanFiles, SharedReaderFactory};
+use crate::scan::shared_files::{ReadBudget, ScanFiles, SharedReaderFactory};
 use crate::scan::spec::{FileEntry, StorageBackend};
 use crate::scan::{FieldIdExprAdapterFactory, FieldIdResolution, reconstruct_abs_uri};
 use arrow::datatypes::SchemaRef;
@@ -133,6 +133,7 @@ impl ParquetScanTable {
         &self,
         state: &dyn Session,
         files: &[PartitionedFile],
+        projected_columns: usize,
     ) -> Result<ScanFiles, UdfError> {
         let runtime = state.runtime_env();
         let store = runtime.object_store(&self.object_store_url).map_err(|e| {
@@ -162,13 +163,19 @@ impl ParquetScanTable {
                 delete_key,
             )
         });
+        // One budget for every table of the invocation, both join sides included.
+        let read_budget = state
+            .config()
+            .get_extension::<ReadBudget>()
+            .unwrap_or_else(|| Arc::new(ReadBudget::new(&runtime.memory_pool)));
         Ok(ScanFiles::new(
             store,
             metadata_size_hint,
             &runtime.memory_pool,
             shared,
             deletes,
-        ))
+        )
+        .with_read_budget(read_budget, projected_columns))
     }
 }
 
@@ -192,7 +199,11 @@ impl TableProvider for ParquetScanTable {
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let external = |e: UdfError| DataFusionError::External(Box::new(e));
         let files = self.partitioned_files().map_err(external)?;
-        let scan_files = Arc::new(self.scan_files(state, &files).map_err(external)?);
+        let projected_columns = projection.map_or(usize::MAX, <[usize]>::len);
+        let scan_files = Arc::new(
+            self.scan_files(state, &files, projected_columns)
+                .map_err(external)?,
+        );
 
         let mut files_by_group = vec![Vec::new(); self.schema.groups().len()];
         for (index, file) in files.into_iter().enumerate() {

@@ -1,9 +1,10 @@
 use super::*;
 use crate::scan::test_support::{CountingObjectStore, parquet_bytes};
-use arrow::array::{Int64Array, RecordBatch};
+use arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
 use object_store::memory::InMemory;
 use object_store::{GetRange, PutPayload};
+use std::time::Duration;
 
 const NAME: &str = "data/a.parquet";
 
@@ -29,13 +30,20 @@ struct Fixture {
 
 impl Fixture {
     async fn new(pool: Arc<dyn MemoryPool>, metadata_size_hint: usize) -> Self {
-        Self::with(pool, metadata_size_hint, None).await
+        Self::with(pool, metadata_size_hint, None, None).await
+    }
+
+    /// Readers share the read budget of `pool` and project every column.
+    async fn budgeted(pool: Arc<dyn MemoryPool>, metadata_size_hint: usize) -> Self {
+        let budget = Arc::new(ReadBudget::new(&pool));
+        Self::with(pool, metadata_size_hint, None, Some(budget)).await
     }
 
     async fn with(
         pool: Arc<dyn MemoryPool>,
         metadata_size_hint: usize,
         delete_key: Option<String>,
+        read_budget: Option<Arc<ReadBudget>>,
     ) -> Self {
         let bytes = data_file();
         let store = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
@@ -43,13 +51,17 @@ impl Fixture {
             .put(&Path::from(NAME), PutPayload::from(bytes.clone()))
             .await
             .unwrap();
-        let files = Arc::new(ScanFiles::new(
+        let mut files = ScanFiles::new(
             Arc::clone(&store) as Arc<dyn ObjectStore>,
             Some(metadata_size_hint),
             &pool,
             [(Path::from(NAME), bytes.len() as u64, delete_key)],
             None,
-        ));
+        );
+        if let Some(budget) = read_budget {
+            files = files.with_read_budget(budget, usize::MAX);
+        }
+        let files = Arc::new(files);
         Self {
             bytes,
             store,
@@ -285,7 +297,13 @@ async fn a_read_mixes_held_and_fetched_ranges_in_request_order() {
 /// Scenario: A delete-carrying data file is never read without its access plan
 #[tokio::test]
 async fn a_delete_carrying_file_without_its_access_plan_is_refused() {
-    let fixture = Fixture::with(unbounded(), 0, Some("memory:///data/a.parquet".into())).await;
+    let fixture = Fixture::with(
+        unbounded(),
+        0,
+        Some("memory:///data/a.parquet".into()),
+        None,
+    )
+    .await;
     let factory = SharedReaderFactory(Arc::clone(&fixture.files));
     let metrics = ExecutionPlanMetricsSet::new();
 
@@ -300,4 +318,141 @@ async fn a_delete_carrying_file_without_its_access_plan_is_refused() {
     let mut planned = fixture.part(None);
     planned.extensions.insert(ParquetAccessPlan::new_all(10));
     assert!(factory.create_reader(0, planned, None, &metrics).is_ok());
+}
+
+const HINT: usize = 16 * 1024;
+
+/// The bytes the read budget admits for a reader of every column of [`data_file`].
+fn data_file_weight() -> usize {
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&data_file())
+        .unwrap();
+    row_group_bytes(&metadata, usize::MAX).div_ceil(1024) as usize * 1024
+}
+
+/// Scenario: Row-group reads wait for the scan's read budget
+#[tokio::test]
+async fn a_second_reader_waits_until_the_admitted_reader_closes() {
+    let weight = data_file_weight();
+    for (case, pool_bytes) in [
+        ("a budget of one row group", 2 * weight),
+        ("a budget below one row group, read alone", weight),
+    ] {
+        let fixture = Fixture::budgeted(Arc::new(GreedyMemoryPool::new(pool_bytes)), HINT).await;
+        let mut first = fixture.reader(None);
+        let mut second = fixture.reader(None);
+        let chunks = column_chunks(&first.get_metadata(None).await.unwrap());
+
+        let before = fixture.pool.reserved();
+        first.get_byte_ranges(chunks[0..2].to_vec()).await.unwrap();
+        // The budget counts whole KiB.
+        let share = weight.min(pool_bytes / 2 / 1024 * 1024);
+        assert_eq!(fixture.pool.reserved() - before, share, "{case}: reserved");
+        let requests = fixture.requests().len();
+        let mut waiting = second.get_byte_ranges(chunks[2..4].to_vec());
+        assert!((&mut waiting).now_or_never().is_none(), "{case}");
+        assert_eq!(
+            fixture.requests().len(),
+            requests,
+            "{case}: a waiter fetches nothing"
+        );
+
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: closing the admitted reader admits the waiter"))
+            .unwrap();
+        drop(second);
+        assert_eq!(
+            fixture.pool.reserved(),
+            0,
+            "{case}: closing releases the share"
+        );
+    }
+}
+
+/// Scenario: Row-group reads wait for the scan's read budget
+#[tokio::test]
+async fn reads_of_held_footer_bytes_take_no_budget() {
+    let fixture = Fixture::budgeted(
+        Arc::new(GreedyMemoryPool::new(2 * data_file_weight())),
+        HINT,
+    )
+    .await;
+    let size = fixture.size();
+    let mut first = fixture.reader(None);
+    let mut second = fixture.reader(None);
+    let chunks = column_chunks(&first.get_metadata(None).await.unwrap());
+    first.get_byte_ranges(chunks[0..2].to_vec()).await.unwrap();
+
+    let tail = second
+        .get_byte_ranges(std::iter::once(size - 100..size - 50).collect())
+        .now_or_never()
+        .expect("held bytes are served while the budget is taken")
+        .unwrap();
+    assert_eq!(
+        tail[0],
+        fixture.bytes.slice(size as usize - 100..size as usize - 50)
+    );
+}
+
+#[tokio::test]
+async fn an_unbounded_pool_admits_every_reader() {
+    let fixture = Fixture::budgeted(unbounded(), HINT).await;
+    let mut first = fixture.reader(None);
+    let mut second = fixture.reader(None);
+    let chunks = column_chunks(&first.get_metadata(None).await.unwrap());
+    first.get_byte_ranges(chunks[0..2].to_vec()).await.unwrap();
+
+    let requests = fixture.requests().len();
+    let mut read = second.get_byte_ranges(chunks[2..4].to_vec());
+    let _ = (&mut read).now_or_never();
+    assert_eq!(
+        fixture.requests().len(),
+        requests + 1,
+        "the read reaches the store at once"
+    );
+    read.await.unwrap();
+}
+
+#[test]
+fn a_reader_weighs_the_largest_columns_of_the_largest_row_group() {
+    const ROWS: i64 = 3_000;
+    // The middle row group carries the long strings, so it is the largest and `text` leads it.
+    let text = (0..ROWS).map(|i| {
+        let len = if (1_000..2_000).contains(&i) { 64 } else { 4 };
+        format!("{i:0>len$}")
+    });
+    let batch = RecordBatch::try_from_iter([
+        (
+            "flag",
+            Arc::new(Int64Array::from(vec![0; ROWS as usize])) as _,
+        ),
+        ("text", Arc::new(StringArray::from_iter_values(text)) as _),
+        ("id", Arc::new(Int64Array::from_iter_values(0..ROWS)) as _),
+    ])
+    .unwrap();
+    let bytes = Bytes::from(parquet_bytes(batch, Some(1_000)));
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes)
+        .unwrap();
+    let middle = metadata.row_group(1);
+    let size = |column: usize| middle.column(column).compressed_size() as u64;
+
+    for (columns, expected) in [
+        (0, 0),
+        (1, size(1)),
+        (
+            2,
+            (size(1) + size(2) + OBJECT_STORE_COALESCE_DEFAULT)
+                .min(middle.compressed_size() as u64),
+        ),
+        (usize::MAX, middle.compressed_size() as u64),
+    ] {
+        assert_eq!(
+            row_group_bytes(&metadata, columns),
+            expected,
+            "{columns} columns"
+        );
+    }
 }
