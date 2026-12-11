@@ -1,6 +1,6 @@
 use super::declared_columns_test_support::{declared, numeric, varchar};
 use super::*;
-use crate::scan::checked_div::CheckedFloatDivError;
+use crate::scan::checked_numeric::CheckedNumericError;
 use crate::scan::scan_session_context;
 use arrow::array::Int32Array;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -279,7 +279,7 @@ async fn resources_exhausted_surfaces_as_memory_error_not_storage_error() {
 
 #[test]
 fn classify_scan_error_names_a_checked_division_failure_without_the_storage_prefix() {
-    let zero_divisor = || CheckedFloatDivError::ZeroDivisor {
+    let zero_divisor = || CheckedNumericError::ZeroDivisor {
         numerator: 7.0,
         divisor: 0.0,
     };
@@ -320,7 +320,7 @@ fn classify_scan_error_names_a_checked_division_failure_without_the_storage_pref
 
 #[test]
 fn classify_scan_error_keeps_an_out_of_range_division_distinct_from_a_zero_divisor() {
-    let overflow = DataFusionError::External(Box::new(CheckedFloatDivError::NonFiniteResult {
+    let overflow = DataFusionError::External(Box::new(CheckedNumericError::NonFiniteResult {
         numerator: 1e300,
         divisor: 1e-300,
         quotient: f64::INFINITY,
@@ -345,7 +345,7 @@ fn classify_scan_error_keeps_an_out_of_range_division_distinct_from_a_zero_divis
 #[test]
 fn classify_scan_error_redacts_secrets_from_a_checked_division_failure() {
     let secret = "AKIAIOSFODNN7EXAMPLE";
-    let wrapped = DataFusionError::External(Box::new(CheckedFloatDivError::ZeroDivisor {
+    let wrapped = DataFusionError::External(Box::new(CheckedNumericError::ZeroDivisor {
         numerator: 7.0,
         divisor: 0.0,
     }))
@@ -1152,4 +1152,41 @@ async fn coerce_fails_when_a_value_does_not_fit_its_declared_target() {
         ctx.batches.is_empty(),
         "no batch may be emitted, and no NULL may be substituted for the value"
     );
+}
+
+/// Exasol counts an emitted NaN in `COUNT(DISTINCT)`, although it displays one as NULL (#393).
+/// A Float64 column already has DOUBLE's type, and a stored NaN can sit in a required column.
+#[test]
+fn an_emitted_nan_becomes_null() {
+    let declared = declared(&[("V", ExaType::Double)]);
+    let cases: [(ArrayRef, bool); 3] = [
+        (
+            Arc::new(arrow::array::Float64Array::from(vec![
+                Some(1.5),
+                Some(f64::NAN),
+                None,
+            ])),
+            true,
+        ),
+        (
+            Arc::new(arrow::array::Float32Array::from(vec![
+                Some(1.5),
+                Some(f32::NAN),
+                None,
+            ])),
+            true,
+        ),
+        (
+            Arc::new(arrow::array::Float64Array::from(vec![1.5, f64::NAN])),
+            false,
+        ),
+    ];
+    for (source, nullable) in cases {
+        let schema = Schema::new(vec![Field::new("V", source.data_type().clone(), nullable)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![source.clone()]).unwrap();
+        let coerced = coerce_batch_to_exa_types(batch, &declared).expect("coercion must succeed");
+        let emitted = coerced.column(0);
+        let nulls: Vec<bool> = (0..emitted.len()).map(|row| emitted.is_null(row)).collect();
+        assert_eq!(nulls, [false, true, true][..source.len()], "{source:?}");
+    }
 }

@@ -4,8 +4,8 @@ use crate::scan_fixture::WithFiles;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, BinaryArray, FixedSizeBinaryArray, Int64Array, ListBuilder, StringArray, StringBuilder,
-    StringViewArray,
+    Array, BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, ListBuilder, StringArray,
+    StringBuilder, StringViewArray,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -643,6 +643,73 @@ async fn guarded_string_filter_skips_row_groups() {
             sum_pruned(plan.as_ref(), "row_groups_pruned_statistics"),
             Some(3),
             "{filter} must prune the three row groups whose string statistics exclude it"
+        );
+    }
+}
+
+/// Three row groups of `val`: [NaN, 5, NaN, 10] for ids 1 to 4, whose statistics leave the NaNs
+/// out, [100, 200, 300, 400] for ids 5 to 8, and [14, NaN, 16, 18] for ids 9 to 12.
+fn write_double_parquet(dir: &std::path::Path) -> String {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Float64, true),
+    ]));
+    let path = dir.join("double.parquet");
+    let file = std::fs::File::create(&path).expect("create parquet file");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from((1..=12).collect::<Vec<i64>>())),
+            Arc::new(Float64Array::from(vec![
+                f64::NAN,
+                5.0,
+                f64::NAN,
+                10.0,
+                100.0,
+                200.0,
+                300.0,
+                400.0,
+                14.0,
+                f64::NAN,
+                16.0,
+                18.0,
+            ])),
+        ],
+    )
+    .expect("record batch");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close writer");
+    url::Url::from_file_path(&path)
+        .expect("file path must be absolute")
+        .to_string()
+}
+
+/// Pins the DataFusion behavior the DOUBLE guard works around: a row group whose NaN-free
+/// statistics prove the pushed filter for every row skips the row check, so NaN rows pass, while
+/// a row group the filter only partly matches still checks each row.
+/// The guarded filter is the text the adapter renders over a bare DOUBLE column
+/// (`pushdown-types/pushdown-planning-scan-double-nan`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn datafusion_full_match_skips_row_filter_over_nan_free_stats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_url = write_double_parquet(tmp.path());
+    let fields = [("id", "int64"), ("val", "float64")];
+
+    let cases: [(&str, Vec<i64>); 2] = [
+        (r#"("VAL" < 15)"#, vec![1, 2, 3, 4, 9]),
+        (r#"(("VAL" < 15) AND (NOT isnan("VAL")))"#, vec![2, 4, 9]),
+    ];
+    for (filter, expected) in cases {
+        let (ids, plan) = run_id_scan(&id_scan_spec(&file_url, filter, &fields)).await;
+        assert_eq!(ids, expected, "{filter}");
+        assert_eq!(
+            sum_pruned(plan.as_ref(), "row_groups_pruned_statistics"),
+            Some(1),
+            "{filter} must still prune the row group whose statistics exclude it"
         );
     }
 }

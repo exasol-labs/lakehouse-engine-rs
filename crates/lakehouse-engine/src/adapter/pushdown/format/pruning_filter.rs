@@ -78,6 +78,15 @@ impl<C: Clone> PruningFilter<C> {
             Expr::IsNull(subject) | Expr::IsNotNull(subject) => {
                 let (column, data_type) = resolve(column_name(subject)?)?;
                 let is_null = matches!(node, Expr::IsNull(_));
+                // shortcut: a file's null count leaves out the NaNs Exasol reads as NULL, so this
+                // prunes no file for `IS NULL`; read Iceberg's NaN counts if such a filter turns hot.
+                if data_type.as_ref().is_some_and(DataType::is_floating) {
+                    let null_test = Self::NullTest { column, is_null };
+                    return Some(match is_null {
+                        true => Self::Or(vec![null_test, Self::Opaque]),
+                        false => Self::And(vec![null_test, Self::Opaque]),
+                    });
+                }
                 let empty = data_type.as_ref().and_then(empty_value).map(|literal| {
                     let comparison = if is_null {
                         CompareOp::Equal

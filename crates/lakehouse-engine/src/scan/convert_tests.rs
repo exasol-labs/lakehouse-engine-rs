@@ -151,17 +151,18 @@ fn int64_uint32_uint64_convert_identically_through_flat_arms() {
     }
 }
 
+/// A pushed function raises on its own non-finite result, so only a stored NaN arrives here.
 #[test]
-fn nan_double_and_float_are_domain_errors() {
+fn nan_double_and_float_read_as_null() {
     let mut f64b = Float64Builder::new();
-    f64b.append_value((-1.0_f64).sqrt());
+    f64b.append_value(f64::NAN);
     let batch = single_col_batch("x", Arc::new(f64b.finish()));
-    assert!(arrow_value_at(batch.column(0), 0).is_err());
+    assert_eq!(arrow_value_at(batch.column(0), 0).unwrap(), Value::Null);
 
     let mut f32b = Float32Builder::new();
-    f32b.append_value((2.0_f32).asin());
+    f32b.append_value(f32::NAN);
     let batch = single_col_batch("x", Arc::new(f32b.finish()));
-    assert!(arrow_value_at(batch.column(0), 0).is_err());
+    assert_eq!(arrow_value_at(batch.column(0), 0).unwrap(), Value::Null);
 
     let mut ok_f64b = Float64Builder::new();
     ok_f64b.append_value((4.0_f64).sqrt());

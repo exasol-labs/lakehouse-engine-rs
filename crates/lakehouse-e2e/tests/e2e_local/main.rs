@@ -13,6 +13,7 @@ mod count_distinct;
 mod credential_exposure;
 mod date_add;
 mod direct_storage;
+mod double_nan;
 mod emit_declaration;
 mod empty_string;
 mod export;

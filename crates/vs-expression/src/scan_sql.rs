@@ -25,6 +25,12 @@ use crate::{
 /// fails in a filter exactly as in a projection.
 pub const CHECKED_FLOAT_DIV_FN: &str = "vs_checked_float_div";
 
+/// The scalar UDF the scan wraps a numeric call in when it may compute in floating point,
+/// registered by `lakehouse-engine`. It MUST take the value and the Exasol function name as a
+/// string literal, return the value unchanged, propagate `NULL`, and raise on a `NaN` or infinite
+/// `Float32` or `Float64` value, because Exasol's DOUBLE admits none and its functions raise.
+pub const CHECKED_FINITE_FN: &str = "vs_checked_finite";
+
 /// The scalar UDF the scan renders `DIV` as, registered by `lakehouse-engine`.
 /// It raises on a zero divisor, so division by zero fails in a filter exactly as in a projection.
 pub const CHECKED_INT_DIV_FN: &str = "vs_checked_int_div";
@@ -151,6 +157,17 @@ pub(crate) fn boolean_number(inner: &str) -> String {
 /// DataFusion keeps one as a value (#203).
 pub(crate) fn empty_as_null(inner: &str) -> String {
     format!("nullif({inner}, '')")
+}
+
+/// A DOUBLE operand with a NaN read as NULL, because Exasol's DOUBLE has no NaN and DataFusion
+/// orders one above every number (#393).
+pub(crate) fn nan_as_null(inner: &str) -> String {
+    format!("CASE WHEN isnan({inner}) THEN NULL ELSE {inner} END")
+}
+
+/// `call` raising on a non-finite result, as the Exasol function `name` raises.
+pub(crate) fn checked_finite(call: &str, name: &str) -> String {
+    format!("{CHECKED_FINITE_FN}({call}, {})", quote_literal(name))
 }
 
 /// A string function's numeric argument as the `Int64` DataFusion requires, rounded as Exasol
