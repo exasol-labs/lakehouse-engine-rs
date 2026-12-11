@@ -47,6 +47,8 @@ pub(crate) struct ParquetScanTable {
     /// Shared by every provider of one invocation (both join sides included), so the whole
     /// instance stays within one N-permit budget.
     delete_path_read_limiter: Arc<Semaphore>,
+    /// Shared by every provider of one invocation, both join sides included.
+    read_budget: Arc<ReadBudget>,
 }
 
 /// At most `target` groups, which set the stream count only: DataFusion's streams share one
@@ -91,6 +93,7 @@ impl ParquetScanTable {
         table_root: String,
         storage: &StorageBackend,
         delete_path_read_limiter: Arc<Semaphore>,
+        read_budget: Arc<ReadBudget>,
     ) -> Self {
         let secrets = storage
             .secret_values()
@@ -108,6 +111,7 @@ impl ParquetScanTable {
             secrets,
             format,
             delete_path_read_limiter,
+            read_budget,
         }
     }
 
@@ -163,19 +167,15 @@ impl ParquetScanTable {
                 delete_key,
             )
         });
-        // One budget for every table of the invocation, both join sides included.
-        let read_budget = state
-            .config()
-            .get_extension::<ReadBudget>()
-            .unwrap_or_else(|| Arc::new(ReadBudget::new(&runtime.memory_pool)));
         Ok(ScanFiles::new(
             store,
             metadata_size_hint,
             &runtime.memory_pool,
             shared,
             deletes,
-        )
-        .with_read_budget(read_budget, projected_columns))
+            Arc::clone(&self.read_budget),
+            projected_columns,
+        ))
     }
 }
 

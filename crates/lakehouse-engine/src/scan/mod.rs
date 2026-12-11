@@ -139,10 +139,7 @@ pub fn scan_session_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> 
         .with_config(
             config
                 .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
-                .with_extension(raised.clone())
-                .with_extension(Arc::new(shared_files::ReadBudget::new(
-                    &runtime.memory_pool,
-                ))),
+                .with_extension(raised.clone()),
         )
         .with_runtime_env(runtime)
         .with_default_features()

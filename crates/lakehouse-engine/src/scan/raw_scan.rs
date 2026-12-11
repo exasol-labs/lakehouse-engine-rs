@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::scan::emit::{classify_scan_error, emit_stream};
 use crate::scan::render_nested_column_as_json;
+use crate::scan::shared_files::ReadBudget;
 use crate::scan::spec::{
     FileEntry, NameMappingEntry, ProjectionItem, ScanSpec, reconstruct_abs_uri,
 };
@@ -129,6 +130,7 @@ pub async fn register_files(
         &spec.common.partition_columns,
         storage.primary(),
         delete_path_read_limiter,
+        Arc::new(ReadBudget::new(&ctx.runtime_env().memory_pool)),
     )
     .await
 }
@@ -140,8 +142,8 @@ pub async fn register_files(
 /// [`PartitionedScanGroups`]). Each side of a join registers through this same
 /// provider, so both apply their own deletes.
 ///
-/// `delete_path_read_limiter` must be the SAME `Arc` for every call in one invocation, including
-/// both join sides, so the instance stays within one N-permit budget.
+/// `delete_path_read_limiter` and `read_budget` must be the SAME `Arc`s for every call in one
+/// invocation, including both join sides, so the instance stays within one budget of each.
 ///
 /// [`ParquetScanTable`]: crate::scan::scan_table::ParquetScanTable
 #[allow(clippy::too_many_arguments)]
@@ -155,6 +157,7 @@ pub(super) async fn register_file_list(
     partition_columns: &[String],
     storage: &crate::scan::spec::StorageBackend,
     delete_path_read_limiter: Arc<Semaphore>,
+    read_budget: Arc<ReadBudget>,
 ) -> Result<(), UdfError> {
     let first = files.first().ok_or_else(|| {
         UdfError::User(format!(
@@ -206,6 +209,7 @@ pub(super) async fn register_file_list(
         table_root.to_string(),
         storage,
         delete_path_read_limiter,
+        read_budget,
     );
 
     ctx.register_table(table_name, Arc::new(table))

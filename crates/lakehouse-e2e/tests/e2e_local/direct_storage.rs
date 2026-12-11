@@ -26,9 +26,9 @@ use crate::common::seed::{
     decimal_36_6_values, decimal_38_10_values, fixed_16_values, float32_values, int8_values,
     int16_values, int32_values, struct_binary_values, text_values, time64_values,
 };
-use crate::common::stack::{CatalogConnectionPassword, seaweedfs_url_internal};
+use crate::common::stack::CatalogConnectionPassword;
 use crate::common::timestamp_precision::engine_honors_declared_precision;
-use crate::fixtures::{stack, vs_table};
+use crate::fixtures::{direct_storage_password, stack, vs_table};
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
@@ -89,18 +89,6 @@ const CONN_REFRESH_NAMES: &str = "DIRECT_STORAGE_REFRESH_NAMES_CREDS";
 const CONN_TABLE_FILTER: &str = "DIRECT_STORAGE_TABLE_FILTER_CREDS";
 const CONN_AWKWARD: &str = "DIRECT_STORAGE_AWKWARD_NAMES_CREDS";
 const CONN_PUBLIC: &str = "DIRECT_STORAGE_PUBLIC_CREDS";
-
-/// No `warehouse`: the direct-storage kind rejects that field.
-fn direct_storage_password() -> CatalogConnectionPassword {
-    CatalogConnectionPassword {
-        endpoint: seaweedfs_url_internal(),
-        region: "us-east-1".to_string(),
-        access_key: "lhadmin".to_string(),
-        secret_key: "lhadminsecret123".to_string(),
-        path_style: true,
-        ..Default::default()
-    }
-}
 
 fn direct_vs<'a>(vs_name: &'a str, conn_name: &'a str) -> VsProps<'a> {
     VsProps::new(vs_name, "")

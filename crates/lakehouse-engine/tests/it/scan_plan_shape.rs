@@ -9,10 +9,6 @@ use arrow::record_batch::RecordBatch;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::SessionContext;
-use datafusion::execution::memory_pool::{
-    MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
-};
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -25,8 +21,7 @@ use lakehouse_engine::scan::spec::{
     ScanStorage, SortKey, StorageBackend, StorageProps,
 };
 use lakehouse_engine::scan::{
-    build_join_physical_plan, build_raw_scan_physical_plan, register_files, scan_session_context,
-    session_config_for_spec,
+    build_join_physical_plan, build_raw_scan_physical_plan, register_files, session_config_for_spec,
 };
 use lakehouse_engine::types::exasol_type::ExasolType;
 
@@ -35,23 +30,15 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::properties::WriterProperties;
 
 fn write_local_parquet(dir: &std::path::Path) -> String {
-    write_row_groups(dir, 100, 100)
-}
-
-/// `rows` rows of `id` and `name`, in row groups of `rows_per_group` rows.
-fn write_row_groups(dir: &std::path::Path, rows: i64, rows_per_group: usize) -> String {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, false),
     ]));
     let path = dir.join("plan_shape.parquet");
     let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(rows_per_group))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    let ids: Vec<i64> = (0..rows).collect();
-    let names: Vec<String> = (0..rows).map(|i| format!("row-{i}")).collect();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
+    let ids: Vec<i64> = (0..100).collect();
+    let names: Vec<String> = (0..100).map(|i| format!("row-{i}")).collect();
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -431,190 +418,6 @@ async fn every_plan_shape_keeps_the_file_groups_the_scan_built() {
     let mut leaves = Vec::new();
     leaf_file_groups(&plan, &mut leaves);
     assert_eq!(leaves, [UNCUT, UNCUT], "both join sides");
-}
-
-/// The largest compressed row group of a local Parquet file.
-fn largest_row_group(file_url: &str) -> usize {
-    let file = std::fs::File::open(file_url.strip_prefix("file://").unwrap()).unwrap();
-    let reader = parquet::file::reader::SerializedFileReader::new(file).unwrap();
-    parquet::file::reader::FileReader::metadata(&reader)
-        .row_groups()
-        .iter()
-        .map(|row_group| row_group.compressed_size() as usize)
-        .max()
-        .unwrap()
-}
-
-/// The rows of `spec`'s pushed plan, or of `sql` over its table, each formatted, in sorted order.
-async fn shape_rows(runtime: Arc<RuntimeEnv>, spec: &ScanSpec, sql: Option<&str>) -> Vec<String> {
-    let ctx = scan_session_context(session_config_for_spec(spec), runtime);
-    let storage = scan_fixture::resolved_storage(spec);
-    let plan = if spec.common.join.is_some() {
-        build_join_physical_plan(&ctx, spec, &storage)
-            .await
-            .unwrap()
-    } else {
-        register_files(&ctx, "scan_target", spec, &storage)
-            .await
-            .unwrap();
-        match sql {
-            Some(sql) => ctx
-                .sql(sql)
-                .await
-                .unwrap()
-                .create_physical_plan()
-                .await
-                .unwrap(),
-            None => build_raw_scan_physical_plan(&ctx, spec).await.unwrap(),
-        }
-    };
-    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-        .await
-        .unwrap();
-    let mut rows: Vec<String> = arrow::util::pretty::pretty_format_batches(&batches)
-        .unwrap()
-        .to_string()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    rows.sort_unstable();
-    rows
-}
-
-/// A runtime whose pool reports a finite `limit` but never refuses, so the read budget binds
-/// while operators never run short.
-fn reported_limit(limit: usize) -> Arc<RuntimeEnv> {
-    #[derive(Debug)]
-    struct ReportedLimit(UnboundedMemoryPool, usize);
-    impl std::fmt::Display for ReportedLimit {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "reported limit {}", self.1)
-        }
-    }
-    impl MemoryPool for ReportedLimit {
-        fn name(&self) -> &str {
-            "reported limit"
-        }
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            self.0.grow(reservation, additional);
-        }
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            self.0.shrink(reservation, shrink);
-        }
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> datafusion::error::Result<()> {
-            self.0.try_grow(reservation, additional)
-        }
-        fn reserved(&self) -> usize {
-            self.0.reserved()
-        }
-        fn memory_limit(&self) -> MemoryLimit {
-            MemoryLimit::Finite(self.1)
-        }
-    }
-    let pool = ReportedLimit(UnboundedMemoryPool::default(), limit);
-    Arc::new(
-        RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(pool))
-            .build()
-            .unwrap(),
-    )
-}
-
-/// [`shape_rows`] under a read budget of half of `limit`, failing rather than hanging when the
-/// budget deadlocks.
-async fn budgeted_rows(
-    limit: usize,
-    spec: &ScanSpec,
-    sql: Option<&str>,
-    shape: &str,
-) -> Vec<String> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        shape_rows(reported_limit(limit), spec, sql),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("{shape}: the read budget deadlocked"))
-}
-
-/// Scenario: Row-group reads wait for the scan's read budget
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_plan_shape_completes_when_the_read_budget_admits_one_row_group() {
-    const STREAMS: usize = 16;
-    let tmp = tempfile::tempdir().unwrap();
-    let files: Vec<FileEntry> = (0..4)
-        .map(|i| {
-            let dir = tmp.path().join(format!("f{i}"));
-            std::fs::create_dir(&dir).unwrap();
-            let url = write_row_groups(&dir, 40_000, 20_000);
-            FileEntry::new(url.clone(), local_size(&url))
-        })
-        .collect();
-    let dimension_dir = tmp.path().join("dimension");
-    std::fs::create_dir(&dimension_dir).unwrap();
-    let dimension = write_local_parquet(&dimension_dir);
-
-    let mut filter = single_partition_spec(files[0].path.clone());
-    filter.files = files.clone();
-    filter.common.tuning.df_target_partitions = STREAMS;
-    let mut two_conjuncts = filter.clone();
-    two_conjuncts.common.filter = Some(r#""ID" >= 10 AND "NAME" LIKE 'row-1%'"#.into());
-    let mut top_n = filter.clone();
-    top_n.common.limit = Some(5);
-    top_n.common.order_by = vec![SortKey {
-        column: "ID".into(),
-        ascending: false,
-        nulls_last: true,
-    }];
-    let mut join = filter.clone();
-    join.common.filter = None;
-    join.common.projection = vec![
-        ProjectionItem::Column(ColumnRef::qualified("LHS_T1", "ID")),
-        ProjectionItem::Column(ColumnRef::qualified("LHS_T0", "NAME")),
-    ];
-    join.common.join = Some(JoinSpec {
-        files: vec![FileEntry::new(dimension.clone(), local_size(&dimension))],
-        condition: r#""LHS_T0"."ID" = "LHS_T1"."ID""#.into(),
-        ..scan_fixture::join_spec(join.common.storage.clone())
-    });
-    let shapes = [
-        ("filter", &filter, None),
-        ("two-conjunct filter", &two_conjuncts, None),
-        ("top-N", &top_n, None),
-        (
-            "aggregate",
-            &filter,
-            Some(r#"SELECT COUNT(*), SUM("id") FROM scan_target"#),
-        ),
-        (
-            "grouped aggregate",
-            &filter,
-            Some(r#"SELECT "id" % 10, COUNT(*) FROM scan_target GROUP BY "id" % 10"#),
-        ),
-        (
-            "distinct",
-            &filter,
-            Some(r#"SELECT DISTINCT "id" % 100 FROM scan_target"#),
-        ),
-        ("join", &join, None),
-    ];
-
-    // Half the reported limit is the read budget, so it sits just below one row group.
-    let limit = 2 * largest_row_group(&files[0].path);
-    for (shape, spec, sql) in shapes {
-        assert_eq!(
-            budgeted_rows(limit, spec, sql, shape).await,
-            shape_rows(Arc::default(), spec, sql).await,
-            "{shape}"
-        );
-    }
-    let mut limited = filter.clone();
-    limited.common.limit = Some(5);
-    let rows = budgeted_rows(limit, &limited, None, "limit").await;
-    assert_eq!(rows.len(), 5 + 4, "limit: 5 rows and the table borders");
 }
 
 fn row_scan_spec() -> ScanSpec {

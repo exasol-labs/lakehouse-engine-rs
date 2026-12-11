@@ -59,13 +59,13 @@ const READ_BUDGET_POOL_SHARE: usize = 2;
 
 /// Bounds the row-group bytes that all readers of one scan invocation hold at once.
 #[derive(Debug)]
-pub(crate) struct ReadBudget {
+pub(super) struct ReadBudget {
     kib: Arc<Semaphore>,
     total_kib: u32,
 }
 
 impl ReadBudget {
-    pub(crate) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+    pub(super) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
         let bytes = match pool.memory_limit() {
             MemoryLimit::Finite(bytes) => bytes / READ_BUDGET_POOL_SHARE,
             _ => usize::MAX,
@@ -79,13 +79,12 @@ impl ReadBudget {
 
     /// Waits in arrival order. A reader that needs more than the budget takes all of it, so it
     /// reads alone.
-    async fn admit(&self, bytes: u64) -> (OwnedSemaphorePermit, usize) {
+    async fn admit(&self, bytes: u64) -> OwnedSemaphorePermit {
         let kib = bytes.div_ceil(1024).clamp(1, u64::from(self.total_kib)) as u32;
-        let permit = Arc::clone(&self.kib)
+        Arc::clone(&self.kib)
             .acquire_many_owned(kib)
             .await
-            .expect("the read budget is never closed");
-        (permit, kib as usize * 1024)
+            .expect("the read budget is never closed")
     }
 }
 
@@ -93,8 +92,8 @@ impl ReadBudget {
 /// `columns` largest of its largest row group, plus a coalesced gap between each pair of them,
 /// capped at the row group. The store merges ranges less than `OBJECT_STORE_COALESCE_DEFAULT`
 /// apart, and the slices of a merged read keep all of it alive.
-// shortcut: counts the largest columns, not the projected ones; bind the projection when narrow
-// scans of wide tables wait on the budget.
+// shortcut: counts the largest columns, not the projected ones, so a narrow read reserves unread
+// columns; bind the projection when narrow scans of wide tables wait or leave operators short.
 fn row_group_bytes(metadata: &ParquetMetaData, columns: usize) -> u64 {
     let schema = metadata.file_metadata().schema_descr();
     let roots = schema.root_schema().get_fields().len();
@@ -237,8 +236,8 @@ pub(super) struct ScanFiles {
     held_bytes: MemoryReservation,
     files: HashMap<Path, SharedFile>,
     deletes: Option<DeleteLoads>,
-    /// The budget and the number of columns the scan projects. `None` reads without a bound.
-    read_budget: Option<(Arc<ReadBudget>, usize)>,
+    read_budget: Arc<ReadBudget>,
+    projected_columns: usize,
 }
 
 impl std::fmt::Debug for ScanFiles {
@@ -250,13 +249,16 @@ impl std::fmt::Debug for ScanFiles {
 }
 
 impl ScanFiles {
-    /// `files` pairs each data file with its [`DeleteLoads`] key, if it carries deletes.
+    /// `files` pairs each data file with its [`DeleteLoads`] key, if it carries deletes. Every
+    /// reader is admitted by `read_budget` and weighed over `projected_columns` columns.
     pub(super) fn new(
         store: Arc<dyn ObjectStore>,
         metadata_size_hint: Option<usize>,
         pool: &Arc<dyn MemoryPool>,
         files: impl IntoIterator<Item = (Path, u64, Option<String>)>,
         deletes: Option<DeleteLoads>,
+        read_budget: Arc<ReadBudget>,
+        projected_columns: usize,
     ) -> Self {
         Self {
             store,
@@ -275,13 +277,9 @@ impl ScanFiles {
                 })
                 .collect(),
             deletes,
-            read_budget: None,
+            read_budget,
+            projected_columns,
         }
-    }
-
-    pub(super) fn with_read_budget(mut self, budget: Arc<ReadBudget>, columns: usize) -> Self {
-        self.read_budget = Some((budget, columns));
-        self
     }
 
     /// Admits one reader's row groups, which it holds one at a time, and counts them in the pool.
@@ -289,17 +287,13 @@ impl ScanFiles {
         &self,
         file: &SharedFile,
         loads: &FileLoads,
-    ) -> Result<Option<(OwnedSemaphorePermit, MemoryReservation)>> {
-        let Some((budget, columns)) = &self.read_budget else {
-            return Ok(None);
-        };
+    ) -> Result<(OwnedSemaphorePermit, MemoryReservation)> {
         let footer = self.footer(file, loads).await?;
-        let (permit, bytes) = budget
-            .admit(row_group_bytes(&footer.metadata, *columns))
-            .await;
+        let bytes = row_group_bytes(&footer.metadata, self.projected_columns);
+        let permit = self.read_budget.admit(bytes).await;
         let reserved = self.held_bytes.new_empty();
-        reserved.grow(bytes);
-        Ok(Some((permit, reserved)))
+        reserved.grow(bytes as usize);
+        Ok((permit, reserved))
     }
 
     pub(super) fn applies_deletes(&self) -> bool {
@@ -510,10 +504,10 @@ impl AsyncFileReader for SharedFileReader {
                 .filter(|(_, held)| held.is_none())
                 .map(|(range, _)| range.clone())
                 .collect();
-            // A reader waits only before it holds row-group bytes and never again, so waiting in
-            // arrival order cannot deadlock.
+            // Waiting is safe only while every reader holding a share is read until it closes. A
+            // merge directly over the scan partitions breaks that; the E2E read-budget shapes guard it.
             if !missing.is_empty() && self.admitted.is_none() {
-                self.admitted = self.files.admit(file, &self.loads).await?;
+                self.admitted = Some(self.files.admit(file, &self.loads).await?);
             }
             let mut fetched = if missing.is_empty() {
                 Vec::new()

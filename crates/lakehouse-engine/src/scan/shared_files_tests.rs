@@ -1,9 +1,12 @@
 use super::*;
 use crate::scan::test_support::{CountingObjectStore, parquet_bytes};
-use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::array::{Int64Array, RecordBatch};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
 use object_store::memory::InMemory;
 use object_store::{GetRange, PutPayload};
+use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
 use std::time::Duration;
 
 const NAME: &str = "data/a.parquet";
@@ -30,20 +33,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(pool: Arc<dyn MemoryPool>, metadata_size_hint: usize) -> Self {
-        Self::with(pool, metadata_size_hint, None, None).await
+        Self::with(pool, metadata_size_hint, None).await
     }
 
     /// Readers share the read budget of `pool` and project every column.
-    async fn budgeted(pool: Arc<dyn MemoryPool>, metadata_size_hint: usize) -> Self {
-        let budget = Arc::new(ReadBudget::new(&pool));
-        Self::with(pool, metadata_size_hint, None, Some(budget)).await
-    }
-
     async fn with(
         pool: Arc<dyn MemoryPool>,
         metadata_size_hint: usize,
         delete_key: Option<String>,
-        read_budget: Option<Arc<ReadBudget>>,
     ) -> Self {
         let bytes = data_file();
         let store = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
@@ -51,17 +48,15 @@ impl Fixture {
             .put(&Path::from(NAME), PutPayload::from(bytes.clone()))
             .await
             .unwrap();
-        let mut files = ScanFiles::new(
+        let files = Arc::new(ScanFiles::new(
             Arc::clone(&store) as Arc<dyn ObjectStore>,
             Some(metadata_size_hint),
             &pool,
             [(Path::from(NAME), bytes.len() as u64, delete_key)],
             None,
-        );
-        if let Some(budget) = read_budget {
-            files = files.with_read_budget(budget, usize::MAX);
-        }
-        let files = Arc::new(files);
+            Arc::new(ReadBudget::new(&pool)),
+            usize::MAX,
+        ));
         Self {
             bytes,
             store,
@@ -297,13 +292,7 @@ async fn a_read_mixes_held_and_fetched_ranges_in_request_order() {
 /// Scenario: A delete-carrying data file is never read without its access plan
 #[tokio::test]
 async fn a_delete_carrying_file_without_its_access_plan_is_refused() {
-    let fixture = Fixture::with(
-        unbounded(),
-        0,
-        Some("memory:///data/a.parquet".into()),
-        None,
-    )
-    .await;
+    let fixture = Fixture::with(unbounded(), 0, Some("memory:///data/a.parquet".into())).await;
     let factory = SharedReaderFactory(Arc::clone(&fixture.files));
     let metrics = ExecutionPlanMetricsSet::new();
 
@@ -322,15 +311,14 @@ async fn a_delete_carrying_file_without_its_access_plan_is_refused() {
 
 const HINT: usize = 16 * 1024;
 
-/// The bytes the read budget admits for a reader of every column of [`data_file`].
+/// The share of a reader of every column of [`data_file`].
 fn data_file_weight() -> usize {
     let metadata = ParquetMetaDataReader::new()
         .parse_and_finish(&data_file())
         .unwrap();
-    row_group_bytes(&metadata, usize::MAX).div_ceil(1024) as usize * 1024
+    row_group_bytes(&metadata, usize::MAX) as usize
 }
 
-/// Scenario: Row-group reads wait for the scan's read budget
 #[tokio::test]
 async fn a_second_reader_waits_until_the_admitted_reader_closes() {
     let weight = data_file_weight();
@@ -338,16 +326,18 @@ async fn a_second_reader_waits_until_the_admitted_reader_closes() {
         ("a budget of one row group", 2 * weight),
         ("a budget below one row group, read alone", weight),
     ] {
-        let fixture = Fixture::budgeted(Arc::new(GreedyMemoryPool::new(pool_bytes)), HINT).await;
+        let fixture = Fixture::new(Arc::new(GreedyMemoryPool::new(pool_bytes)), HINT).await;
         let mut first = fixture.reader(None);
         let mut second = fixture.reader(None);
         let chunks = column_chunks(&first.get_metadata(None).await.unwrap());
 
         let before = fixture.pool.reserved();
         first.get_byte_ranges(chunks[0..2].to_vec()).await.unwrap();
-        // The budget counts whole KiB.
-        let share = weight.min(pool_bytes / 2 / 1024 * 1024);
-        assert_eq!(fixture.pool.reserved() - before, share, "{case}: reserved");
+        assert_eq!(
+            fixture.pool.reserved() - before,
+            weight,
+            "{case}: the whole share is reserved, also beyond the budget"
+        );
         let requests = fixture.requests().len();
         let mut waiting = second.get_byte_ranges(chunks[2..4].to_vec());
         assert!((&mut waiting).now_or_never().is_none(), "{case}");
@@ -371,10 +361,9 @@ async fn a_second_reader_waits_until_the_admitted_reader_closes() {
     }
 }
 
-/// Scenario: Row-group reads wait for the scan's read budget
 #[tokio::test]
 async fn reads_of_held_footer_bytes_take_no_budget() {
-    let fixture = Fixture::budgeted(
+    let fixture = Fixture::new(
         Arc::new(GreedyMemoryPool::new(2 * data_file_weight())),
         HINT,
     )
@@ -398,7 +387,7 @@ async fn reads_of_held_footer_bytes_take_no_budget() {
 
 #[tokio::test]
 async fn an_unbounded_pool_admits_every_reader() {
-    let fixture = Fixture::budgeted(unbounded(), HINT).await;
+    let fixture = Fixture::new(unbounded(), HINT).await;
     let mut first = fixture.reader(None);
     let mut second = fixture.reader(None);
     let chunks = column_chunks(&first.get_metadata(None).await.unwrap());
@@ -415,43 +404,50 @@ async fn an_unbounded_pool_admits_every_reader() {
     read.await.unwrap();
 }
 
-#[test]
-fn a_reader_weighs_the_largest_columns_of_the_largest_row_group() {
-    const ROWS: i64 = 3_000;
-    // The middle row group carries the long strings, so it is the largest and `text` leads it.
-    let text = (0..ROWS).map(|i| {
-        let len = if (1_000..2_000).contains(&i) { 64 } else { 4 };
-        format!("{i:0>len$}")
-    });
-    let batch = RecordBatch::try_from_iter([
-        (
-            "flag",
-            Arc::new(Int64Array::from(vec![0; ROWS as usize])) as _,
-        ),
-        ("text", Arc::new(StringArray::from_iter_values(text)) as _),
-        ("id", Arc::new(Int64Array::from_iter_values(0..ROWS)) as _),
-    ])
-    .unwrap();
-    let bytes = Bytes::from(parquet_bytes(batch, Some(1_000)));
-    let metadata = ParquetMetaDataReader::new()
-        .parse_and_finish(&bytes)
-        .unwrap();
-    let middle = metadata.row_group(1);
-    let size = |column: usize| middle.column(column).compressed_size() as u64;
+const MIB: i64 = 1024 * 1024;
 
-    for (columns, expected) in [
-        (0, 0),
-        (1, size(1)),
-        (
-            2,
-            (size(1) + size(2) + OBJECT_STORE_COALESCE_DEFAULT)
-                .min(middle.compressed_size() as u64),
-        ),
-        (usize::MAX, middle.compressed_size() as u64),
-    ] {
+/// A footer of two row groups: one of 1 KiB columns, then one whose top-level columns are 2, 5, 3
+/// and 1 MiB, and a group of two leaves of 1 and 3 MiB.
+fn footer_of_row_groups() -> ParquetMetaData {
+    let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+        parse_message_type(
+            "message m { required int64 a; required int64 b; required int64 c; required int64 d; \
+             required group e { required int64 x; required int64 y; } }",
+        )
+        .unwrap(),
+    )));
+    let row_group = |sizes: [i64; 6]| {
+        let columns = sizes
+            .iter()
+            .enumerate()
+            .map(|(leaf, size)| {
+                ColumnChunkMetaData::builder(schema.column(leaf))
+                    .set_total_compressed_size(*size)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        RowGroupMetaData::builder(Arc::clone(&schema))
+            .set_num_rows(1)
+            .set_column_metadata(columns)
+            .build()
+            .unwrap()
+    };
+    let row_groups = vec![
+        row_group([1024; 6]),
+        row_group([2 * MIB, 5 * MIB, 3 * MIB, MIB, MIB, 3 * MIB]),
+    ];
+    let file = FileMetaData::new(1, 2, None, None, Arc::clone(&schema), None);
+    ParquetMetaData::new(file, row_groups)
+}
+
+#[test]
+fn a_reader_weighs_the_largest_columns_and_their_gaps_in_the_largest_row_group() {
+    let footer = footer_of_row_groups();
+    for (columns, mib) in [(0, 0), (1, 5), (2, 10), (3, 14), (4, 15), (usize::MAX, 15)] {
         assert_eq!(
-            row_group_bytes(&metadata, columns),
-            expected,
+            row_group_bytes(&footer, columns),
+            mib * MIB as u64,
             "{columns} columns"
         );
     }
