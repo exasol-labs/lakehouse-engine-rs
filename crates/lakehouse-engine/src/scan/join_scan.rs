@@ -4,6 +4,7 @@ use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::ExecutionPlan;
 use exasol_udf_sdk::error::UdfError;
 
+use crate::scan::shared_files::ReadBudget;
 use crate::scan::spec::{JoinSpec, JoinType, ProjectionItem, ScanSpec};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
@@ -39,6 +40,7 @@ pub(super) async fn register_join_tables(
     // One delete-path read semaphore is shared by BOTH sides: DataFusion plans the two scan
     // leaves concurrently, so a per-side semaphore would allow 2N concurrent reads instead of N.
     let delete_path_read_limiter = delete_path_read_limiter(spec);
+    let read_budget = Arc::new(ReadBudget::new(&ctx.runtime_env().memory_pool));
     register_file_list(
         ctx,
         JOIN_FACT_TABLE,
@@ -49,6 +51,7 @@ pub(super) async fn register_join_tables(
         &spec.common.partition_columns,
         storage.primary(),
         Arc::clone(&delete_path_read_limiter),
+        Arc::clone(&read_budget),
     )
     .await?;
     register_file_list(
@@ -61,6 +64,7 @@ pub(super) async fn register_join_tables(
         &join.partition_columns,
         dimension_backend,
         delete_path_read_limiter,
+        read_budget,
     )
     .await?;
     Ok(())

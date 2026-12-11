@@ -19,8 +19,8 @@ use crate::common::stack::{
     ASSUME_ROLE_ARN, ASSUME_ROLE_BASE_ACCESS_KEY, ASSUME_ROLE_BASE_SECRET_KEY,
     ASSUME_ROLE_EXTERNAL_ID, CatalogConnectionPassword, ICEBERG_REST_VIA_PROXY,
     PROXY_ADAPTER_SCHEMA, SEAWEEDFS_VIA_PROXY, iceberg_catalog_url,
-    local_stack_connection_password, proxy_url_internal, wait_for_exasol, wait_for_iceberg_catalog,
-    wait_for_seaweedfs,
+    local_stack_connection_password, proxy_url_internal, seaweedfs_url_internal, wait_for_exasol,
+    wait_for_iceberg_catalog, wait_for_seaweedfs,
 };
 use arrow::array::{Float64Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
@@ -31,6 +31,19 @@ use iceberg_catalog_rest::RestCatalog;
 use std::sync::{Arc, OnceLock};
 
 pub const LAKEHOUSE_VS: &str = "MY_LAKEHOUSE";
+
+/// The local SeaweedFS credentials of a `DIRECT_STORAGE` virtual schema. No `warehouse`: the
+/// direct-storage kind rejects that field.
+pub fn direct_storage_password() -> CatalogConnectionPassword {
+    CatalogConnectionPassword {
+        endpoint: seaweedfs_url_internal(),
+        region: "us-east-1".to_string(),
+        access_key: "lhadmin".to_string(),
+        secret_key: "lhadminsecret123".to_string(),
+        path_style: true,
+        ..Default::default()
+    }
+}
 
 pub fn stack() {
     static DONE: OnceLock<()> = OnceLock::new();

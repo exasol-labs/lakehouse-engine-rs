@@ -32,6 +32,7 @@ mod positional_deletes;
 mod property_validation;
 mod proxy;
 mod pruning;
+mod read_budget;
 mod refresh;
 mod scan;
 mod statement_reuse;
