@@ -1097,7 +1097,7 @@ fn date_and_timestamp_types_follow_their_source() {
             timestamp(9),
         ),
         (
-            "TIMESTAMP literals with 2 and 4 digits",
+            "TIMESTAMP literals with 2 and 4 digits, whose values hold 2",
             scalar_fn(
                 "GREATEST",
                 [
@@ -1105,7 +1105,10 @@ fn date_and_timestamp_types_follow_their_source() {
                     timestamp_lit("2024-01-01 00:00:00.1200"),
                 ],
             ),
-            timestamp(4),
+            Inferred::CoarseTimestamp {
+                precision: 4,
+                digits: 2,
+            },
         ),
         (
             "NULLIF over a DATE and a TIMESTAMP",
@@ -1573,12 +1576,28 @@ fn unmatched_date_addition_forms_decline() {
 #[test]
 fn a_date_addition_computes_in_the_unit_that_holds_its_argument() {
     let cases = [
-        (col("TS0"), r#"vs_add_days(CAST("TS0" AS TIMESTAMP(6)), 1)"#),
-        (col("TS"), r#"vs_add_days(CAST("TS" AS TIMESTAMP(6)), 1)"#),
-        (col("TS9"), r#"vs_add_days(CAST("TS9" AS TIMESTAMP(9)), 1)"#),
+        (
+            col("TS0"),
+            format!("vs_add_days({}, 1)", narrowed(r#""TS0""#, 6)),
+        ),
+        (
+            col("TS"),
+            format!("vs_add_days({}, 1)", narrowed(r#""TS""#, 6)),
+        ),
+        (
+            col("TS9"),
+            r#"vs_add_days(CAST("TS9" AS TIMESTAMP(9)), 1)"#.to_string(),
+        ),
+        // Its value holds 1 digit, so it computes in microseconds, not the 7 digits it spells.
         (
             timestamp_lit("2024-01-01 00:00:00.1000000"),
-            "vs_add_days(CAST(arrow_cast('2024-01-01 00:00:00.1000000', 'Timestamp(Microsecond, None)') AS TIMESTAMP(9)), 1)",
+            format!(
+                "vs_add_days({}, 1)",
+                narrowed(
+                    "arrow_cast('2024-01-01 00:00:00.1000000', 'Timestamp(Microsecond, None)')",
+                    6
+                )
+            ),
         ),
     ];
     for (argument, expected) in cases {
@@ -1586,6 +1605,190 @@ fn a_date_addition_computes_in_the_unit_that_holds_its_argument() {
             render(&scalar_fn("ADD_DAYS", [argument, num_lit(1)])).unwrap(),
             expected
         );
+    }
+}
+
+const TIME_BETWEEN_FUNCTIONS: [&str; 3] = ["HOURS_BETWEEN", "MINUTES_BETWEEN", "SECONDS_BETWEEN"];
+
+/// `inner` cast to `TIMESTAMP(precision)`.
+fn narrowed(inner: &str, precision: u8) -> String {
+    format!("CAST({inner} AS TIMESTAMP({precision}))")
+}
+
+/// The DECIMAL count of `timestamp`, the SQL of a TIMESTAMP at the unit of its digits.
+fn count(timestamp: &str) -> String {
+    format!("CAST(CAST({timestamp} AS BIGINT) AS DECIMAL(19,0))")
+}
+
+fn render_time_between(function: &str, version: ExasolVersion, arguments: [Json; 2]) -> String {
+    ScanTyping::new(&columns(), version)
+        .render_expression(&ast(&scalar_fn(function, arguments)))
+        .unwrap_or_else(|err| panic!("{function} must render: {err:?}"))
+        .sql
+}
+
+/// Scenario: HOURS_BETWEEN and MINUTES_BETWEEN divide the exact difference by the scale, then by the unit
+/// Scenario: SECONDS_BETWEEN returns an exact decimal at the larger declared precision
+#[test]
+fn time_between_converts_the_exact_difference_once() {
+    let d = format!(
+        "(({} * 1000) - {})",
+        count(&narrowed(r#""TS3""#, 3)),
+        count(&narrowed(r#""TS""#, 6))
+    );
+    let expected = [
+        format!("((CAST({d} AS DOUBLE) / 1000000) / 3600)"),
+        format!("((CAST({d} AS DOUBLE) / 1000000) / 60)"),
+        format!("CAST(({d} * CAST('0.000001' AS DECIMAL(6,6))) AS DECIMAL(18,6))"),
+    ];
+    for (function, expected) in TIME_BETWEEN_FUNCTIONS.into_iter().zip(expected) {
+        let sql = render_time_between(function, ExasolVersion::Exasol2025, [col("TS3"), col("TS")]);
+        assert_eq!(sql, expected, "{function}");
+    }
+}
+
+/// Scenario: A time difference counts each argument in its own unit
+/// Scenario: A time difference takes its scale from the declared precisions
+#[test]
+fn time_between_counts_each_argument_in_its_own_unit() {
+    use ExasolVersion::{Exasol8, Exasol2025};
+    let without_fraction = scalar_fn("TO_TIMESTAMP", [col("S"), str_lit("YYYY-MM-DD HH24:MI:SS")]);
+    let ts0 = count(&narrowed(r#""TS0""#, 0));
+    let date = count(r#"CAST("D" AS TIMESTAMP(0))"#);
+    let ts3 = count(&narrowed(r#""TS3""#, 3));
+    let ts1 = count(&narrowed(r#""TS1""#, 3));
+    let ts6 = count(&narrowed(r#""TS""#, 6));
+    let ts7 = count(r#"CAST("TS7" AS TIMESTAMP(9))"#);
+    let ts9 = count(r#"CAST("TS9" AS TIMESTAMP(9))"#);
+    let micro_literal =
+        |value: &str| format!("arrow_cast('{value}', 'Timestamp(Microsecond, None)')");
+    // (label, version, arguments, exact difference, scale)
+    let cases = [
+        (
+            "both in seconds",
+            Exasol2025,
+            [col("TS0"), col("TS0")],
+            format!("({ts0} - {ts0})"),
+            0,
+        ),
+        (
+            "two DATEs in seconds",
+            Exasol2025,
+            [col("D"), col("D")],
+            format!("({date} - {date})"),
+            0,
+        ),
+        (
+            "the DATE's second count multiplied",
+            Exasol2025,
+            [col("D"), col("TS")],
+            format!("(({date} * 1000000) - {ts6})"),
+            6,
+        ),
+        (
+            "the microsecond count multiplied",
+            Exasol2025,
+            [col("TS"), col("TS9")],
+            format!("(({ts6} * 1000) - {ts9})"),
+            9,
+        ),
+        (
+            "both millisecond counts divided",
+            Exasol2025,
+            [col("TS1"), col("TS1")],
+            format!("(vs_checked_int_div({ts1}, 100) - vs_checked_int_div({ts1}, 100))"),
+            1,
+        ),
+        (
+            "the microsecond count multiplied and the nanosecond count divided",
+            Exasol2025,
+            [col("TS"), col("TS7")],
+            format!("(({ts6} * 10) - vs_checked_int_div({ts7}, 100))"),
+            7,
+        ),
+        (
+            "the literal's nanosecond count divided",
+            Exasol2025,
+            [col("TS"), timestamp_lit("2024-01-01 00:00:00.12345678")],
+            format!(
+                "(({ts6} * 100) - vs_checked_int_div({}, 10))",
+                count(
+                    "CAST(arrow_cast('2024-01-01 00:00:00.12345678', 'Timestamp(Nanosecond, None)') AS TIMESTAMP(9))"
+                )
+            ),
+            8,
+        ),
+        (
+            "a TIMESTAMP(9) whose values hold 0 digits, counted in seconds",
+            Exasol2025,
+            [col("TS"), without_fraction],
+            format!(
+                "(({ts6} * 1000) - ({} * 1000000000))",
+                count(&narrowed(
+                    r#"vs_to_timestamp(nullif("S", ''), '%Y-%m-%d %H:%M:%S', 0)"#,
+                    0
+                ))
+            ),
+            9,
+        ),
+        (
+            "a literal spelling 9 digits whose value holds 1, counted in milliseconds",
+            Exasol2025,
+            [timestamp_lit("9999-12-31 00:00:00.500000000"), col("TS")],
+            format!(
+                "(({} * 1000000) - ({ts6} * 1000))",
+                count(&narrowed(
+                    &micro_literal("9999-12-31 00:00:00.500000000"),
+                    3
+                ))
+            ),
+            9,
+        ),
+        (
+            "Exasol 8, which types a 6-digit literal as TIMESTAMP(3)",
+            Exasol8,
+            [col("TS3"), timestamp_lit("2024-01-01 00:00:00.123456")],
+            format!(
+                "({ts3} - {})",
+                count(&narrowed(&micro_literal("2024-01-01 00:00:00.123456"), 3))
+            ),
+            3,
+        ),
+    ];
+    for (label, version, arguments, difference, scale) in cases {
+        let sql = render_time_between("SECONDS_BETWEEN", version, arguments);
+        assert!(
+            sql.starts_with(&format!("CAST(({difference} "))
+                || sql.starts_with(&format!("CAST({difference} ")),
+            "{label}: {sql}"
+        );
+        let decimal = format!("AS DECIMAL({},{scale}))", 12 + scale);
+        assert!(sql.ends_with(&decimal), "{label}: scale {scale}: {sql}");
+    }
+}
+
+#[test]
+fn time_between_over_an_argument_of_unknown_precision_declines() {
+    let cases = [
+        (ExasolVersion::Exasol2025, col("LTZ")),
+        (
+            ExasolVersion::Unknown,
+            timestamp_lit("2024-01-01 00:00:00.123456"),
+        ),
+    ];
+    for (version, unknown) in cases {
+        for function in TIME_BETWEEN_FUNCTIONS {
+            for arguments in [[col("TS"), unknown.clone()], [unknown.clone(), col("TS")]] {
+                let expr = scalar_fn(function, arguments);
+                let err = ScanTyping::new(&columns(), version)
+                    .render_expression(&ast(&expr))
+                    .expect_err(&format!("{expr} must decline on {version:?}"));
+                assert!(
+                    err.to_string().contains(function),
+                    "the decline must name the expression: {err}"
+                );
+            }
+        }
     }
 }
 
@@ -1768,8 +1971,11 @@ fn a_literal_against_a_unified_timestamp_is_floored_to_the_unified_precision() {
         case_when([col("B")], [col("TS0"), col("TS3")]),
         timestamp_lit("2024-01-01 00:00:00.0005"),
     );
-    let union =
-        r#"(CASE WHEN "B" THEN CAST("TS0" AS TIMESTAMP(3)) ELSE CAST("TS3" AS TIMESTAMP(3)) END)"#;
+    let union = format!(
+        r#"(CASE WHEN "B" THEN {} ELSE {} END)"#,
+        narrowed(r#""TS0""#, 3),
+        narrowed(r#""TS3""#, 3)
+    );
     assert_eq!(
         scan_sql(&filter),
         format!(

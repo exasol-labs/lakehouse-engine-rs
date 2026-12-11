@@ -174,3 +174,26 @@ fn a_refused_partition_column_fails_the_parse_naming_the_column_and_its_reason()
          (binary); the scan cannot materialize a partition column absent from the logical schema"
     );
 }
+
+#[test]
+fn only_a_non_nullable_unrefused_readable_note_declares_not_null() {
+    let declaration = |nullable: bool, refused: Option<&str>| {
+        ColumnDeclaration {
+            source_type: LogicalField {
+                nullable,
+                ..nullable_field("id", "int64")
+            },
+            partition: None,
+            refused: refused.map(str::to_string),
+        }
+        .encode()
+    };
+    for (note, expected) in [
+        (declaration(false, None), true),
+        (declaration(true, None), false),
+        (declaration(false, Some("unread type")), false),
+        ("not json".to_string(), false),
+    ] {
+        assert_eq!(declares_not_null(&note), expected, "{note}");
+    }
+}

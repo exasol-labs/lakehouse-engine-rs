@@ -1429,6 +1429,9 @@ fn e2e_days_between_matches_exasol() {
     );
 }
 
+/// The scan's integer count of one time-difference argument, which no other scan form renders.
+const TIME_DIFFERENCE_COUNT: &str = "AS BIGINT) AS DECIMAL(19,0))";
+
 #[test]
 fn e2e_time_between_matches_exasol() {
     lakehouse_vs();
@@ -1438,9 +1441,7 @@ fn e2e_time_between_matches_exasol() {
     let anchor = "TIMESTAMP '2024-01-01 02:30:00'";
 
     let hours_sql = format!("SELECT HOURS_BETWEEN(event_ts, {anchor}) FROM {t} WHERE id = 6");
-    // The expression is embedded in the single-quoted `LAKEHOUSE_SCAN('…')` argument, so
-    // its quotes are doubled.
-    assert_select_pushed_down(&mut conn, &hours_sql, "date_part(''epoch''");
+    assert_select_pushed_down(&mut conn, &hours_sql, TIME_DIFFERENCE_COUNT);
     let hours = parse_numeric(&conn.query_columns(&hours_sql)[0][0]);
     assert!(
         (hours - 2.5).abs() < 1e-9,
@@ -1448,7 +1449,7 @@ fn e2e_time_between_matches_exasol() {
     );
 
     let minutes_sql = format!("SELECT MINUTES_BETWEEN(event_ts, {anchor}) FROM {t} WHERE id = 6");
-    assert_select_pushed_down(&mut conn, &minutes_sql, "date_part(''epoch''");
+    assert_select_pushed_down(&mut conn, &minutes_sql, TIME_DIFFERENCE_COUNT);
     let minutes = parse_numeric(&conn.query_columns(&minutes_sql)[0][0]);
     assert!(
         (minutes - 150.0).abs() < 1e-9,
@@ -1456,7 +1457,7 @@ fn e2e_time_between_matches_exasol() {
     );
 
     let seconds_sql = format!("SELECT SECONDS_BETWEEN(event_ts, {anchor}) FROM {t} WHERE id = 6");
-    assert_select_pushed_down(&mut conn, &seconds_sql, "date_part(''epoch''");
+    assert_select_pushed_down(&mut conn, &seconds_sql, TIME_DIFFERENCE_COUNT);
     let seconds = parse_numeric(&conn.query_columns(&seconds_sql)[0][0]);
     assert!(
         (seconds - 9000.0).abs() < 1e-9,

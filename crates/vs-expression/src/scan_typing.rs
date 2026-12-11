@@ -890,10 +890,15 @@ fn exact_numeric_type(value: &str) -> Inferred {
         })
 }
 
+/// Exasol types a literal by every digit it spells, but its value holds only its significant
+/// ones, so `.500000000` near 9999-12-31 computes in a unit that reaches that far.
 fn timestamp_literal_type(value: &str, version: ExasolVersion) -> Inferred {
-    let precision = u8::try_from(TimestampLiteral(value).type_precision()).ok();
-    match precision {
-        Some(p) if p <= TimestampUnit::Nanosecond.digits() => derived_timestamp(p, version),
+    let literal = TimestampLiteral(value);
+    match u8::try_from(literal.type_precision()) {
+        Ok(p) if p <= TimestampUnit::Nanosecond.digits() => {
+            let digits = u8::try_from(literal.significant_digits()).unwrap_or(p);
+            derived_timestamp(p, version).holding(digits)
+        }
         _ => Inferred::Partial(Partial::Timestamp),
     }
 }
@@ -935,6 +940,9 @@ fn scan_scalar(
     if function.result == ResultRule::Unified {
         let arguments = unify_branches(node, arguments, &types, ty)?;
         return scan_sql::scalar(call, &arguments);
+    }
+    if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = function.scan {
+        return time_difference(node, unit_seconds, arguments, &types);
     }
     let mut arguments = if let ScanForm::DateAddition(_) = function.scan {
         date_addition(node, call, arguments, &types)?
@@ -1023,6 +1031,56 @@ fn date_addition(
     };
     refuse_constant_count_beyond_scan_limit(node, call)?;
     Ok(vec![scan_sql::cast(&first, cast_target)?, count])
+}
+
+/// An `HOURS_BETWEEN`, `MINUTES_BETWEEN`, or `SECONDS_BETWEEN`, which the scan computes over a
+/// DATE or a TIMESTAMP of known declared precision. Native Exasol takes the scale from the
+/// declared precisions, not from the digits the values hold, so the scan passes both.
+fn time_difference(
+    node: &Expr,
+    unit_seconds: u32,
+    arguments: Vec<String>,
+    types: &[Inferred],
+) -> Result<String, UdfError> {
+    refuse_implicit_text(node, types)?;
+    let (Ok([first, second]), &[first_type, second_type]) =
+        (<[String; 2]>::try_from(arguments), types)
+    else {
+        return Err(decline(format!(
+            "a time difference takes 2 arguments, got {}: {}",
+            types.len(),
+            short(node)
+        )));
+    };
+    let precision_and_digits = |ty: Inferred| -> Option<(u8, u8)> {
+        if ty == DATE {
+            return Some((0, 0));
+        }
+        let precision = ty
+            .timestamp_precision()
+            .filter(|precision| *precision <= MAX_FRACTIONAL_DIGITS)?;
+        Some((precision, ty.value_digits()?))
+    };
+    let (Some((first_precision, first_digits)), Some((second_precision, second_digits))) = (
+        precision_and_digits(first_type),
+        precision_and_digits(second_type),
+    ) else {
+        return Err(decline(format!(
+            "a time difference over a value without a known DATE or TIMESTAMP precision: {}",
+            short(node)
+        )));
+    };
+    let at_own_unit = |sql: &str, digits: u8| -> Result<(String, u8), UdfError> {
+        let unit = TimestampUnit::holding(digits).digits();
+        Ok((scan_sql::cast(sql, ExasolType::timestamp(unit))?, unit))
+    };
+    let first = at_own_unit(&first, first_digits)?;
+    let second = at_own_unit(&second, second_digits)?;
+    Ok(scan_sql::time_difference(
+        unit_seconds,
+        first_precision.max(second_precision),
+        [(&first.0, first.1), (&second.0, second.1)],
+    ))
 }
 
 fn refuse_constant_count_beyond_scan_limit(node: &Expr, call: &ScalarCall) -> Result<(), UdfError> {
