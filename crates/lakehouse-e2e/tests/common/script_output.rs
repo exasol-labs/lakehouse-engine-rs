@@ -1,75 +1,37 @@
-//! Reads the adapter's debug log: a listener the Exasol container reaches through
+//! Reads the adapter's debug log: the stack's `script-output` service, which the session names in
 //! `SCRIPT_OUTPUT_ADDRESS`, and an adapter schema whose script sets `%udf_debug_level debug`.
-//! Accepts one connection per UDF instance, because every script VM opens its own.
+//! The service stays on the stack's Docker network, so Exasol reaches it the same way on every
+//! host. Every script VM opens its own connection, which socat serves in a forked child.
 
-use std::io::Read;
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::e2e_harness::{
     ADAPTER_SCRIPT_NAME, LANG_ALIAS, SO_UDF_OBJECT_PATH, create_schema_and_scripts_in,
 };
 use super::exasol_ws::ExaConn;
-use super::stack::env_or;
+use super::stack::{env_or, service_logs};
 
-/// Collects every line any script VM writes to it.
+const SERVICE: &str = "script-output";
+
+/// What the `script-output` service received after this value was made.
 pub struct ScriptOutput {
-    port: u16,
-    received: Arc<Mutex<String>>,
-    accepted: Arc<AtomicUsize>,
-    closed: Arc<AtomicUsize>,
+    start: usize,
 }
 
 impl ScriptOutput {
-    /// Binds every interface, because the container connects through the network's gateway.
-    pub fn listen() -> Self {
-        let listener = TcpListener::bind("0.0.0.0:0").expect("bind the script output listener");
-        let port = listener.local_addr().expect("a bound port").port();
-        let received = Arc::new(Mutex::new(String::new()));
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let closed = Arc::new(AtomicUsize::new(0));
-        let (sink, opened, ended) = (
-            Arc::clone(&received),
-            Arc::clone(&accepted),
-            Arc::clone(&closed),
-        );
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                opened.fetch_add(1, Ordering::SeqCst);
-                let (sink, ended) = (Arc::clone(&sink), Arc::clone(&ended));
-                std::thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut buffer = [0u8; 4096];
-                    while let Ok(read @ 1..) = stream.read(&mut buffer) {
-                        sink.lock()
-                            .unwrap()
-                            .push_str(&String::from_utf8_lossy(&buffer[..read]));
-                    }
-                    ended.fetch_add(1, Ordering::SeqCst);
-                });
-            }
-        });
+    /// Marks the end of the service's log, so this value sees only later script calls.
+    pub fn since_now() -> Self {
         Self {
-            port,
-            received,
-            accepted,
-            closed,
+            start: service_log().len(),
         }
     }
 
-    /// The address a session sets as `SCRIPT_OUTPUT_ADDRESS`: the host side of the stack's
-    /// Docker network.
-    pub fn address(&self) -> String {
-        format!("{}.0.1:{}", env_or("LH_SUBNET_PREFIX", "10.84"), self.port)
-    }
-
-    /// Points `conn`'s later script calls at this listener.
+    /// Points `conn`'s later script calls at the service.
     pub fn attach(&self, conn: &mut ExaConn) {
         conn.execute(&format!(
-            "ALTER SESSION SET SCRIPT_OUTPUT_ADDRESS = '{}'",
-            self.address()
+            "ALTER SESSION SET SCRIPT_OUTPUT_ADDRESS = '{}.0.13:7000'",
+            env_or("LH_SUBNET_PREFIX", "10.84")
         ));
     }
 
@@ -85,17 +47,33 @@ impl ScriptOutput {
             assert!(
                 Instant::now() < deadline,
                 "expected {count} '{marker}' lines in the script output, got: {:?}",
-                self.received.lock().unwrap()
+                self.received()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
     }
 
-    /// Waits until every accepted connection was read to its end, so an absence check sees all
-    /// output of the calls before. Panics after 30 seconds.
+    /// Waits until every connection accepted since [`Self::since_now`] was read to its end, so
+    /// an absence check sees all output of the calls before. Panics after 30 seconds.
     pub fn wait_until_drained(&self) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while self.closed.load(Ordering::SeqCst) < self.accepted.load(Ordering::SeqCst) {
+        loop {
+            let received = self.received();
+            // A child logs its exit after its data on the same stream, so its output is all in.
+            let forked: HashSet<&str> = received
+                .lines()
+                .filter_map(|line| line.split_once("forked off child process "))
+                .map(|(_, pid)| pid.trim())
+                .collect();
+            let exited: HashSet<&str> = received
+                .lines()
+                .filter(|line| line.contains("] N exiting with status"))
+                .filter_map(|line| line.split_once("socat[")?.1.split_once(']'))
+                .map(|(pid, _)| pid)
+                .collect();
+            if forked.is_subset(&exited) {
+                return;
+            }
             assert!(
                 Instant::now() < deadline,
                 "a script output connection stayed open"
@@ -106,14 +84,25 @@ impl ScriptOutput {
 
     /// The received lines holding `marker` so far.
     pub fn lines(&self, marker: &str) -> Vec<String> {
-        self.received
-            .lock()
-            .unwrap()
+        self.received()
             .lines()
             .filter(|line| line.contains(marker))
             .map(str::to_string)
             .collect()
     }
+
+    fn received(&self) -> String {
+        let log = service_log();
+        let grown = log
+            .get(self.start..)
+            .expect("the script-output log must only grow while a test runs");
+        String::from_utf8_lossy(grown).into_owned()
+    }
+}
+
+/// socat writes the received data and its own connection log to stderr, in order.
+fn service_log() -> Vec<u8> {
+    service_logs(SERVICE, &[]).1
 }
 
 /// `schema` with every script of [`create_schema_and_scripts_in`] and an adapter script at

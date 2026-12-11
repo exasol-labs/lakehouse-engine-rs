@@ -1167,7 +1167,7 @@ fn glue_hive_join_logs_ndv_from_glue_statistics(run: &GlueRun, conn: &mut ExaCon
         env.redact(&response["exception"].to_string())
     );
 
-    let output = ScriptOutput::listen();
+    let output = ScriptOutput::since_now();
     let mut session = exa_conn();
     output.attach(&mut session);
     explain_virtual_sql(&mut session, &hive_self_join(STATS_VS));
