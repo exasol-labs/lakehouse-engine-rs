@@ -1,7 +1,7 @@
-//! The scalar function every DataFusion-dialect `FLOAT_DIV` renders as, so division by zero
-//! fails the query instead of silently changing a pushed filter's row count (#370). Safe because
-//! it sees only operands of a division the pushdown synthesised, unlike `arrow_value_at`'s
-//! `is_nan()` guard, which cannot tell a computed non-finite from a stored one.
+//! The scalar functions that make a pushed computation fail the query on a non-finite DOUBLE,
+//! which Exasol cannot hold, instead of silently changing a pushed filter's row count: the one
+//! every DataFusion-dialect `FLOAT_DIV` renders as (#370), and the one wrapping every other call
+//! that may compute in floating point (#394). The scan reads a stored NaN as NULL before either.
 
 use super::exasol_numeric::numeric_overflow;
 use super::raised_failure::RaisedFailure;
@@ -17,15 +17,15 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use vs_expression::CHECKED_FLOAT_DIV_FN;
+use vs_expression::{CHECKED_FINITE_FN, CHECKED_FLOAT_DIV_FN};
 
 /// Arrow keeps the values buffer full-length behind the null mask; nothing reads this slot.
 const NULL_ROW_FILLER: f64 = 0.0;
 
-/// Recognised BY TYPE via [`find_checked_float_div_error`], never by message text. `ZeroDivisor`
+/// Recognised BY TYPE via [`find_checked_numeric_error`], never by message text. `ZeroDivisor`
 /// wins whenever the divisor is zero; `NonFiniteResult` covers any other non-finite quotient.
 #[derive(Debug)]
-pub(super) enum CheckedFloatDivError {
+pub(super) enum CheckedNumericError {
     /// Either sign: IEEE-754 `-0.0` equals `0.0`.
     ZeroDivisor { numerator: f64, divisor: f64 },
     /// An overflow from two finite operands, or a non-finite operand read from the table.
@@ -34,9 +34,11 @@ pub(super) enum CheckedFloatDivError {
         divisor: f64,
         quotient: f64,
     },
+    /// The non-finite result of the Exasol function `function`.
+    NonFiniteCall { function: String, value: f64 },
 }
 
-impl fmt::Display for CheckedFloatDivError {
+impl fmt::Display for CheckedNumericError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroDivisor { numerator, divisor } => write!(
@@ -53,20 +55,22 @@ impl fmt::Display for CheckedFloatDivError {
                 "{CHECKED_FLOAT_DIV_FN}({numerator}, {divisor}) evaluates to {quotient}, and \
                  Exasol's DOUBLE admits no non-finite value"
             ))),
+            Self::NonFiniteCall { function, value } => f.write_str(&numeric_overflow(format_args!(
+                "{function} evaluates to {value} for an argument outside its domain or range, and \
+                 Exasol's DOUBLE admits no non-finite value"
+            ))),
         }
     }
 }
 
-impl Error for CheckedFloatDivError {}
+impl Error for CheckedNumericError {}
 
 /// DataFusion may wrap the error in `External`, `Context`, `ArrowError::ExternalError`, or an
 /// `Arc`; walking `Error::source` recognises it through all of them.
-pub(super) fn find_checked_float_div_error(
-    error: &DataFusionError,
-) -> Option<&CheckedFloatDivError> {
+pub(super) fn find_checked_numeric_error(error: &DataFusionError) -> Option<&CheckedNumericError> {
     let mut level: &(dyn Error + 'static) = error;
     loop {
-        if let Some(found) = level.downcast_ref::<CheckedFloatDivError>() {
+        if let Some(found) = level.downcast_ref::<CheckedNumericError>() {
             return Some(found);
         }
         level = level.source()?;
@@ -159,7 +163,7 @@ fn divide_checked(
     left: &[f64],
     right: &[f64],
     nulls: Option<&NullBuffer>,
-) -> Result<Vec<f64>, CheckedFloatDivError> {
+) -> Result<Vec<f64>, CheckedNumericError> {
     let mut quotients = Vec::with_capacity(left.len());
     for (row, (&numerator, &divisor)) in left.iter().zip(right).enumerate() {
         if nulls.is_some_and(|mask| mask.is_null(row)) {
@@ -174,27 +178,111 @@ fn divide_checked(
 /// Exasol admits no non-finite DOUBLE (rejects `CAST('inf' AS DOUBLE)` at `22018`, `1E400` at
 /// `22003`), so no non-finite quotient is ever correct. Checking `divisor == 0.0` after the
 /// finiteness test also classifies `-0.0` as zero.
-fn checked_quotient(numerator: f64, divisor: f64) -> Result<f64, CheckedFloatDivError> {
+fn checked_quotient(numerator: f64, divisor: f64) -> Result<f64, CheckedNumericError> {
     let quotient = numerator / divisor;
     if quotient.is_finite() {
         return Ok(quotient);
     }
     if divisor == 0.0 {
-        return Err(CheckedFloatDivError::ZeroDivisor { numerator, divisor });
+        return Err(CheckedNumericError::ZeroDivisor { numerator, divisor });
     }
-    Err(CheckedFloatDivError::NonFiniteResult {
+    Err(CheckedNumericError::NonFiniteResult {
         numerator,
         divisor,
         quotient,
     })
 }
 
+/// Returns its first argument unchanged and raises on a non-finite `Float32` or `Float64` value.
+/// Any other type passes through, so the pushdown need not know which type DataFusion computes.
+/// `Immutable` for the same reason as [`CheckedFloatDivUdf`].
+#[derive(Debug)]
+struct CheckedFiniteUdf {
+    signature: Signature,
+    raised: Arc<RaisedFailure>,
+}
+
+impl CheckedFiniteUdf {
+    fn new(raised: Arc<RaisedFailure>) -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+            raised,
+        }
+    }
+}
+
+/// The recorded failure is session state, not identity, so it is excluded from plan comparison.
+impl PartialEq for CheckedFiniteUdf {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+    }
+}
+
+impl Eq for CheckedFiniteUdf {}
+
+impl Hash for CheckedFiniteUdf {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+    }
+}
+
+impl ScalarUDFImpl for CheckedFiniteUdf {
+    fn name(&self) -> &str {
+        CHECKED_FINITE_FN
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::error::Result<ColumnarValue> {
+        let [value, function] = args.args.as_slice() else {
+            return Err(DataFusionError::Execution(format!(
+                "{CHECKED_FINITE_FN} takes exactly two arguments, got {}",
+                args.args.len()
+            )));
+        };
+        let non_finite = match value.data_type() {
+            DataType::Float32 | DataType::Float64 => {
+                let values = value.to_array(args.number_rows)?;
+                let widened = arrow::compute::cast(&values, &DataType::Float64)?;
+                widened
+                    .as_primitive::<Float64Type>()
+                    .iter()
+                    .flatten()
+                    .find(|value| !value.is_finite())
+            }
+            _ => None,
+        };
+        let Some(value_found) = non_finite else {
+            return Ok(value.clone());
+        };
+        let failure = CheckedNumericError::NonFiniteCall {
+            function: match function {
+                ColumnarValue::Scalar(name) => name.to_string(),
+                ColumnarValue::Array(_) => CHECKED_FINITE_FN.to_string(),
+            },
+            value: value_found,
+        };
+        self.raised.record(failure.to_string());
+        Err(DataFusionError::External(Box::new(failure)))
+    }
+}
+
 /// Registered unconditionally once per session: every scan path splices the same rendered
-/// expressions, and a spec with no division is unaffected.
-pub(super) fn register_checked_float_div_udf(ctx: &SessionContext, raised: Arc<RaisedFailure>) {
-    ctx.register_udf(ScalarUDF::from(CheckedFloatDivUdf::new(raised)));
+/// expressions, and a spec with no checked call is unaffected.
+pub(super) fn register_checked_numeric_udfs(ctx: &SessionContext, raised: Arc<RaisedFailure>) {
+    ctx.register_udf(ScalarUDF::from(CheckedFloatDivUdf::new(raised.clone())));
+    ctx.register_udf(ScalarUDF::from(CheckedFiniteUdf::new(raised)));
 }
 
 #[cfg(test)]
-#[path = "checked_div_tests.rs"]
+#[path = "checked_numeric_tests.rs"]
 mod tests;

@@ -66,4 +66,5 @@ The Iceberg, Delta, and Hive partition pruning paths translate the same filter s
 * *AND* `col IS NOT NULL` SHALL translate as the column is not NULL and differs from `''`, so `NOT (col IS NOT NULL)` keeps that file too
 * *AND* `SELECT COUNT(*) FROM t WHERE col IS NULL` SHALL count the rows that store `''`
 * *AND* over the variable-length binary column, read as hex text or under `BINARY_AS_STRING`, `col IS NULL` and `NOT (col IS NOT NULL)` SHALL keep the file that holds the empty value, and `SELECT COUNT(*) FROM t WHERE col IS NULL` SHALL count its rows
+* *AND* over a `float` or `double` column, whose NaN Exasol reads as NULL and a file's null count leaves out, `col IS NULL` and `NOT (col IS NOT NULL)` SHALL keep every file, as `pushdown-types/pushdown-planning-scan-double-nan` states
 * *AND* a null test on a column of any other type SHALL translate as the column is NULL, or for `IS NOT NULL` as the column is not NULL

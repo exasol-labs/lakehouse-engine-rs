@@ -894,6 +894,7 @@ fn grouped_coercion_coerces_a_group_key_to_its_declared_type() {
     ]);
     let columns = coerce_partial_agg_columns(
         &batch,
+        1,
         &declared(&[("GK_0", numeric(18, 0)), ("PARTIAL_sum_0", ExaType::Int64)]),
     )
     .expect("the grouped coercion must succeed");
@@ -904,6 +905,38 @@ fn grouped_coercion_coerces_a_group_key_to_its_declared_type() {
         "a group key travels in its declared type, like any partial"
     );
     assert_eq!(columns[1].data_type(), &DataType::Int64);
+}
+
+/// Scenario: An aggregate that computes a NaN fails the query
+#[test]
+fn computed_nan_partial_fails_and_nan_group_key_reads_as_null() {
+    use arrow::array::{BooleanArray, Float64Array};
+    let types = declared(&[
+        ("GK_0", ExaType::Double),
+        ("PARTIAL_sum_0", ExaType::Double),
+    ]);
+    let coerce = |key: f64, sum: ArrayRef| {
+        let batch = one_row_batch(vec![
+            ("GK_0", Arc::new(Float64Array::from(vec![key]))),
+            ("PARTIAL_sum_0", sum),
+        ]);
+        coerce_partial_agg_columns(&batch, 1, &types)
+    };
+    let nan: ArrayRef = Arc::new(Float64Array::from(vec![f64::NAN]));
+
+    let err = coerce(1.0, nan.clone()).expect_err("a NaN partial sum must fail the query");
+    assert!(
+        err.to_string().contains("numeric value out of range"),
+        "{err}"
+    );
+    let columns = coerce(f64::NAN, Arc::new(Float64Array::from(vec![2.0]))).expect("NaN key");
+    assert!(
+        columns[0].is_null(0),
+        "a stored NaN group key reads as NULL"
+    );
+    // A NULL slot may keep a NaN behind its null mask.
+    let masked = arrow::compute::nullif(&nan, &BooleanArray::from(vec![true])).expect("nullif");
+    coerce(1.0, masked).expect("a NULL partial must not fail the query");
 }
 
 #[test]

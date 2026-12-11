@@ -9,6 +9,8 @@ use arrow::datatypes::{DataType, Float64Type};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::prelude::SessionConfig;
+use datafusion::scalar::ScalarValue;
+use vs_expression::CHECKED_FINITE_FN;
 
 /// Asserts observable output only.
 fn divide(left: ArrayRef, right: ArrayRef) -> Result<Float64Array, DataFusionError> {
@@ -180,13 +182,14 @@ fn checked_float_div_raises_on_an_overflow_to_infinity() {
     );
 }
 
+/// Scenario: A checked float division raises rather than producing a non-finite value
 #[test]
 fn checked_float_div_raises_on_a_stored_non_finite_operand() {
-    let message = raised(float64(vec![Some(f64::NAN)]), float64(vec![Some(2.0)])).to_string();
+    let message = raised(float64(vec![Some(f64::INFINITY)]), float64(vec![Some(2.0)])).to_string();
 
     assert!(
         message.contains("numeric value out of range"),
-        "a stored NaN operand must name an out-of-range value, got: {message}"
+        "a stored infinite operand must name an out-of-range value, got: {message}"
     );
 }
 
@@ -241,7 +244,7 @@ async fn checked_float_div_over_two_literals_surfaces_a_division_by_zero_message
          route it leaves the scan, got: {message}"
     );
     assert!(
-        find_checked_float_div_error(&error).is_some(),
+        find_checked_numeric_error(&error).is_some(),
         "the raised error must stay recognisable by type on the DataFusion \
          error chain, so the classifier never has to match message text, \
          got: {message}"
@@ -268,7 +271,7 @@ async fn checked_float_div_records_its_failure_on_the_session() {
     assert_eq!(
         session_raised_failure(&ctx),
         Some(
-            CheckedFloatDivError::ZeroDivisor {
+            CheckedNumericError::ZeroDivisor {
                 numerator: 7.0,
                 divisor: 0.0,
             }
@@ -313,7 +316,7 @@ async fn a_second_session_records_no_failure_from_the_first() {
     assert_eq!(
         session_raised_failure(&divided),
         Some(
-            CheckedFloatDivError::ZeroDivisor {
+            CheckedNumericError::ZeroDivisor {
                 numerator: 7.0,
                 divisor: 0.0,
             }
@@ -354,4 +357,88 @@ fn checked_float_div_refuses_an_argument_count_other_than_two() {
              caller can see what it passed, got: {message}"
         );
     }
+}
+
+fn checked_finite(value: ArrayRef) -> Result<ArrayRef, DataFusionError> {
+    let rows = value.len();
+    let args = vec![
+        ColumnarValue::Array(value),
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some("LN".into()))),
+    ];
+    invoke_scalar_udf(&CheckedFiniteUdf::new(Arc::default()), args, rows)?.to_array(rows)
+}
+
+#[test]
+fn checked_finite_returns_finite_values_and_nulls_unchanged() {
+    let values = float64(vec![Some(1.5), None, Some(-0.0), Some(f64::MAX)]);
+    assert_eq!(
+        checked_finite(values.clone()).unwrap().as_ref(),
+        values.as_ref()
+    );
+}
+
+#[test]
+fn checked_finite_raises_on_every_non_finite_value() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let error = checked_finite(float64(vec![Some(1.0), Some(value)]))
+            .expect_err("a non-finite result must raise");
+        let message = error.to_string();
+        assert!(
+            message.contains("numeric value out of range") && message.contains("LN"),
+            "the message must name the range and the function, got: {message}"
+        );
+        assert!(
+            find_checked_numeric_error(&error).is_some(),
+            "the raised error must stay recognisable by type, got: {message}"
+        );
+    }
+    let float32: ArrayRef = Arc::new(Float32Array::from(vec![f32::NAN]));
+    assert!(checked_finite(float32).is_err(), "a Float32 NaN must raise");
+}
+
+#[test]
+fn checked_finite_refuses_an_argument_count_other_than_two() {
+    for arguments in [
+        vec![float64(vec![Some(1.0)])],
+        vec![float64(vec![Some(1.0)]); 3],
+    ] {
+        let count = arguments.len();
+        let args = arguments.into_iter().map(ColumnarValue::Array).collect();
+        let message = invoke_scalar_udf(&CheckedFiniteUdf::new(Arc::default()), args, 1)
+            .expect_err("an argument count other than two must be refused")
+            .to_string();
+        assert!(
+            message.contains("takes exactly two arguments"),
+            "a {count}-argument call must name the arity, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn checked_finite_passes_an_exact_numeric_value_through() {
+    let values = decimal(vec![Some(150), None]);
+    assert_eq!(
+        checked_finite(values.clone()).unwrap().as_ref(),
+        values.as_ref()
+    );
+}
+
+#[tokio::test]
+async fn checked_finite_records_its_failure_on_the_session() {
+    let ctx = scan_session();
+    let sql = format!(
+        "SELECT {CHECKED_FINITE_FN}(ln(x), 'LN') AS l FROM (VALUES (CAST(-1.0 AS DOUBLE))) AS t(x)"
+    );
+    let error = ctx
+        .sql(&sql)
+        .await
+        .expect("the statement must plan")
+        .collect()
+        .await
+        .expect_err("LN of a negative number must raise");
+    assert!(find_checked_numeric_error(&error).is_some(), "{error}");
+    assert!(
+        session_raised_failure(&ctx).is_some_and(|failure| failure.contains("LN")),
+        "the session must hold the raised failure"
+    );
 }

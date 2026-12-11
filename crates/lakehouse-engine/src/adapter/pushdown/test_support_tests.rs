@@ -176,6 +176,17 @@ pub(crate) fn column_plan(kind: AggKind, column: &str) -> AggregatePlan {
     }
 }
 
+/// The partial plan of `kind` over a bare DOUBLE `column`, which reads its NaNs as NULL.
+pub(crate) fn double_plan(kind: AggKind, column: &str) -> AggregatePlan {
+    AggregatePlan {
+        kind,
+        column: None,
+        arg_expr: Some(format!(
+            r#"CASE WHEN isnan("{column}") THEN NULL ELSE "{column}" END"#
+        )),
+    }
+}
+
 /// The numeric columns the aggregate fixtures sum, average, or deviate over, typed DOUBLE
 /// PRECISION so the scan computes their aggregates.
 pub(crate) const AGGREGATED: [(&str, ExasolType); 12] = [

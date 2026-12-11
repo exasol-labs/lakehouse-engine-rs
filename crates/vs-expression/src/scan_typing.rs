@@ -541,12 +541,12 @@ impl<'a> ScanTyping<'a> {
     /// writes the node for DataFusion.
     fn type_at<'e>(self, node: &'e Expr, position: Position) -> Result<Typed, UdfError> {
         let bare = self.bare_form(node, position);
-        // A bare form reads the empty strings of its string columns as NULL itself.
+        // A bare form reads the null-like values of its columns as NULL itself.
         let wraps_columns = bare.is_none();
         let operand = |child: &'e Expr| -> Result<Operand<'e>, UdfError> {
             let (sql, ty) = self.type_at(child, Position::Value)?;
             let sql = if wraps_columns {
-                empty_as_null(child, sql, ty)
+                null_like_as_null(child, sql, ty)
             } else {
                 sql
             };
@@ -765,60 +765,73 @@ impl<'a> ScanTyping<'a> {
             .map(|fraction| Seconds::OfTimestamp { fraction })
     }
 
-    /// The form of `node` that keeps its string columns bare, so statistics still prune it.
+    /// The form of `node` that keeps its string and DOUBLE columns bare, so statistics still prune
+    /// it.
     fn bare_form(self, node: &Expr, position: Position) -> Option<BareForm> {
-        let text_column = |operand: &Expr| {
-            operand
-                .as_column()
-                .filter(|column| self.column_type(column).is_text())
-                .map(column_sql)
-        };
-        let literal = |operand: &Expr| {
-            matches!(
-                operand.as_literal(),
-                Some(Literal::String(_) | Literal::Null)
-            )
+        let bare_column = |operand: &Expr| {
+            let column = operand.as_column()?;
+            let null_like = NullLike::of(self.column_type(column))?;
+            Some((null_like, column_sql(column)))
         };
         match node {
-            Expr::IsNull(subject) => return text_column(subject).map(BareForm::OrEmpty),
-            Expr::IsNotNull(subject) => return text_column(subject).map(BareForm::Guarded),
+            Expr::IsNull(subject) => {
+                return bare_column(subject)
+                    .map(|(kind, column)| BareForm::OrNullLike(kind.test(&column)));
+            }
+            Expr::IsNotNull(subject) => {
+                return bare_column(subject)
+                    .map(|(kind, column)| BareForm::Guarded(kind.excluded(&column)));
+            }
             _ if position == Position::Value => return None,
             _ => {}
         }
         match node {
-            Expr::InList { expression, values } => text_column(expression)
-                .filter(|_| values.iter().all(literal))
-                .map(|_| BareForm::Unguarded),
+            Expr::InList { expression, values } => {
+                let (kind, column) = bare_column(expression)?;
+                values
+                    .iter()
+                    .all(|value| kind.admits(value))
+                    .then(|| kind.form(CompareOp::Equal, &column))
+            }
             Expr::Between {
                 expression,
                 low,
                 high,
-            } => text_column(expression)
-                .filter(|_| literal(low) && literal(high))
-                .map(|_| BareForm::Unguarded),
+            } => {
+                let (kind, column) = bare_column(expression)?;
+                let guarded = kind.may_satisfy(CompareOp::GreaterEqual)
+                    && kind.may_satisfy(CompareOp::LessEqual);
+                (kind.admits(low) && kind.admits(high)).then(|| match guarded {
+                    true => BareForm::Guarded(kind.excluded(&column)),
+                    false => BareForm::Unguarded,
+                })
+            }
+            // Only a string literal is admitted for a string column, so a DOUBLE never matches.
             Expr::Like {
                 expression,
                 pattern,
                 ..
-            } => text_column(expression)
-                .filter(|_| literal(pattern))
-                .map(BareForm::Guarded),
+            } => {
+                let (kind, column) = bare_column(expression)?;
+                kind.admits(pattern)
+                    .then(|| BareForm::Guarded(kind.excluded(&column)))
+            }
             Expr::Compare { op, left, right } => {
-                let (column, op) = match (text_column(left), text_column(right)) {
-                    (Some(column), _) if literal(right) => (column, *op),
-                    (_, Some(column)) if literal(left) => (column, op.mirrored()),
-                    // Equal columns are both empty or neither, so one guard covers both.
-                    (Some(column), Some(_)) if *op == CompareOp::Equal => {
-                        return Some(BareForm::Guarded(column));
+                let ((kind, column), op) = match (bare_column(left), bare_column(right)) {
+                    (Some((kind, column)), _) if kind.admits(right) => ((kind, column), *op),
+                    (_, Some((kind, column))) if kind.admits(left) => {
+                        ((kind, column), op.mirrored())
+                    }
+                    // Equal columns both hold the null-like value or neither, so one guard covers
+                    // both.
+                    (Some((kind, column)), Some((other, _)))
+                        if *op == CompareOp::Equal && kind == other =>
+                    {
+                        return Some(BareForm::Guarded(kind.excluded(&column)));
                     }
                     _ => return None,
                 };
-                Some(match op {
-                    CompareOp::NotEqual | CompareOp::Less | CompareOp::LessEqual => {
-                        BareForm::Guarded(column)
-                    }
-                    _ => BareForm::Unguarded,
-                })
+                Some(kind.form(op, &column))
             }
             _ => None,
         }
@@ -833,38 +846,108 @@ enum Position {
     Value,
 }
 
-/// The SQL of operand `node` with a string column's empty strings read as NULL.
-pub(crate) fn empty_as_null(node: &Expr, sql: String, ty: Inferred) -> String {
-    if matches!(node, Expr::Column(_)) && ty.is_text() {
-        scan_sql::empty_as_null(&sql)
-    } else {
-        sql
+/// The SQL of operand `node` with a column's null-like value read as NULL.
+pub(crate) fn null_like_as_null(node: &Expr, sql: String, ty: Inferred) -> String {
+    match NullLike::of(ty) {
+        Some(kind) if matches!(node, Expr::Column(_)) => kind.as_null(&sql),
+        _ => sql,
     }
 }
 
-/// A predicate over bare string columns that reads an empty string as NULL without wrapping the
-/// column, which statistics pruning could not read through. Each guard holds its column's SQL.
+/// A stored value that DataFusion keeps but Exasol reads as NULL: Exasol has no empty string, and
+/// its DOUBLE has no NaN.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullLike {
+    EmptyString,
+    NaN,
+}
+
+impl NullLike {
+    fn of(ty: Inferred) -> Option<Self> {
+        if ty.is_text() {
+            Some(Self::EmptyString)
+        } else if ty == DOUBLE {
+            Some(Self::NaN)
+        } else {
+            None
+        }
+    }
+
+    fn as_null(self, column: &str) -> String {
+        match self {
+            Self::EmptyString => scan_sql::empty_as_null(column),
+            Self::NaN => scan_sql::nan_as_null(column),
+        }
+    }
+
+    /// TRUE exactly when `column` holds the null-like value, NULL for NULL.
+    fn test(self, column: &str) -> String {
+        match self {
+            Self::EmptyString => compare_sql(CompareOp::Equal, column, "''"),
+            Self::NaN => format!("isnan({column})"),
+        }
+    }
+
+    /// TRUE exactly when `column` holds another value, NULL for NULL.
+    fn excluded(self, column: &str) -> String {
+        match self {
+            Self::EmptyString => compare_sql(CompareOp::NotEqual, column, "''"),
+            Self::NaN => format!("(NOT isnan({column}))"),
+        }
+    }
+
+    /// Whether a literal compares with a column of this kind without a conversion.
+    fn admits(self, operand: &Expr) -> bool {
+        matches!(
+            (self, operand.as_literal()),
+            (_, Some(Literal::Null))
+                | (Self::EmptyString, Some(Literal::String(_)))
+                | (
+                    Self::NaN,
+                    Some(Literal::Double(_) | Literal::ExactNumeric(_))
+                )
+        )
+    }
+
+    /// Whether the scan can return `column <op> literal` TRUE for the null-like value. The empty
+    /// string sorts below every string. Any comparison passes a NaN: DataFusion skips the row check
+    /// of a row group whose statistics prove every row matches, and Parquet statistics leave NaN out.
+    fn may_satisfy(self, op: CompareOp) -> bool {
+        match (self, op) {
+            (Self::NaN, _) => true,
+            (Self::EmptyString, CompareOp::NotEqual | CompareOp::Less | CompareOp::LessEqual) => {
+                true
+            }
+            (Self::EmptyString, _) => false,
+        }
+    }
+
+    /// The bare form of `column <op> literal`.
+    fn form(self, op: CompareOp, column: &str) -> BareForm {
+        match self.may_satisfy(op) {
+            true => BareForm::Guarded(self.excluded(column)),
+            false => BareForm::Unguarded,
+        }
+    }
+}
+
+/// A predicate over bare string or DOUBLE columns that reads a null-like value as NULL without
+/// wrapping the column, which statistics pruning could not read through.
 enum BareForm {
-    /// A predicate that is never TRUE for an empty string.
+    /// A string predicate that is never TRUE for the empty string. No DOUBLE predicate is.
     Unguarded,
-    /// A predicate that could be TRUE for an empty string, so it adds that the column is not one.
+    /// A predicate that could be TRUE for a null-like value, with the SQL that excludes it.
     Guarded(String),
-    /// `IS NULL`, which also holds for an empty string.
-    OrEmpty(String),
+    /// `IS NULL`, with the SQL that also holds for a null-like value.
+    OrNullLike(String),
 }
 
 impl BareForm {
     fn apply(self, sql: String) -> String {
         match self {
             Self::Unguarded => sql,
-            Self::Guarded(column) => {
-                let non_empty = compare_sql(CompareOp::NotEqual, &column, "''");
-                junction_sql(vec![sql, non_empty], " AND ", "TRUE")
-            }
-            Self::OrEmpty(column) => {
-                let empty = compare_sql(CompareOp::Equal, &column, "''");
-                junction_sql(vec![sql, empty], " OR ", "FALSE")
-            }
+            Self::Guarded(guard) => junction_sql(vec![sql, guard], " AND ", "TRUE"),
+            Self::OrNullLike(test) => junction_sql(vec![sql, test], " OR ", "FALSE"),
         }
     }
 }
@@ -982,8 +1065,22 @@ fn scan_scalar(
             scan_sql::cast(&scalar, ExasolType::Date)
         }
         _ if function.result == ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
+        _ if may_compute_non_finite(function, &types) => {
+            Ok(scan_sql::checked_finite(&scalar, function.name))
+        }
         _ => Ok(scalar),
     }
+}
+
+/// Whether DataFusion may return a non-finite value for `function` over arguments of these types:
+/// arithmetic over exact numbers raises on overflow itself.
+fn may_compute_non_finite(function: &ScalarFunction, types: &[Inferred]) -> bool {
+    function.checks_finite
+        && (function.result != ResultRule::Arithmetic
+            || types.iter().all(|ty| ty.is_numeric())
+                && types
+                    .iter()
+                    .any(|&ty| ty == DOUBLE || ty == Inferred::Partial(Partial::Number)))
 }
 
 /// The arguments of an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES`, which the scan

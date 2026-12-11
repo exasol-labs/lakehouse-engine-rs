@@ -1,14 +1,15 @@
-use crate::scan::checked_div::find_checked_float_div_error;
+use crate::scan::checked_numeric::find_checked_numeric_error;
 use crate::scan::convert::check_date32_in_exasol_range;
 use crate::scan::diagnostics::PhaseTimers;
 use crate::scan::exasol_numeric::numeric_overflow;
 use crate::scan::raised_failure::session_raised_failure;
 use crate::types::exasol_type::{ExasolType, UdfColumnType, exasol_type_from_column_info};
 use crate::types::mapping::{arrow_time_unit, emitted_unit};
-use arrow::array::ArrayRef;
-use arrow::compute::CastOptions;
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::kernels::cast::cast_with_options;
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::compute::{CastOptions, nullif};
+use arrow::datatypes::{DataType, Field, Float64Type, Schema, TimeUnit};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
@@ -124,6 +125,7 @@ pub fn coerce_batch_to_exa_types(
         .iter()
         .zip(&targets)
         .all(|(f, t)| f.data_type() == t)
+        && !batch.columns().iter().any(holds_nan)
     {
         check_emitted_dates_in_range(batch.columns(), declared)?;
         return Ok(batch);
@@ -143,7 +145,7 @@ pub fn coerce_batch_to_exa_types(
         new_fields.push(Field::new(
             field.name(),
             coerced.data_type().clone(),
-            field.is_nullable(),
+            field.is_nullable() || coerced.null_count() > 0,
         ));
         new_columns.push(coerced);
     }
@@ -166,14 +168,15 @@ pub(crate) fn coerce_column(
     target: &DataType,
 ) -> Result<ArrayRef, UdfError> {
     let target = &emitted_target(column.data_type(), target);
-    if column.data_type() == target {
-        return Ok(column.clone());
-    }
     let options = CastOptions {
         safe: false,
         ..Default::default()
     };
-    cast_with_options(column.as_ref(), target, &options).map_err(|e| {
+    let coerced = match column.data_type() == target {
+        true => Ok(column.clone()),
+        false => cast_with_options(column.as_ref(), target, &options),
+    };
+    coerced.and_then(nan_as_null).map_err(|e| {
         if let DataType::Decimal128(p, s) = target
             && column.data_type().is_decimal()
         {
@@ -188,6 +191,24 @@ pub(crate) fn coerce_column(
             column.data_type()
         ))
     })
+}
+
+/// Exasol's DOUBLE has no NaN, and Exasol counts an emitted one in `COUNT(DISTINCT)` although it
+/// displays it as NULL (#393). Every DOUBLE is `Float64` once coerced to its emitted type.
+fn nan_as_null(column: ArrayRef) -> Result<ArrayRef, ArrowError> {
+    let Some(values) = column.as_primitive_opt::<Float64Type>() else {
+        return Ok(column);
+    };
+    if !holds_nan(&column) {
+        return Ok(column);
+    }
+    nullif(&column, &BooleanArray::from_unary(values, f64::is_nan))
+}
+
+fn holds_nan(column: &ArrayRef) -> bool {
+    column
+        .as_primitive_opt::<Float64Type>()
+        .is_some_and(|values| values.values().iter().any(|v| v.is_nan()))
 }
 
 /// `target`, except that a timestamp coarser than it widens only to milliseconds: the SLC emits
@@ -240,13 +261,13 @@ fn drifted_decimal(declared: &ColumnInfo, precision: u32, scale: u32) -> UdfErro
     ))
 }
 
-/// A checked-division failure is recognised first, BY TYPE, so a user's division by zero is not
-/// framed as a storage failure. `find_root()` sees `ResourcesExhausted` through any
+/// A checked numeric failure is recognised first, BY TYPE, so a user's division by zero or
+/// out-of-domain function is not framed as a storage failure. `find_root()` sees `ResourcesExhausted` through any
 /// `Context`/`External`/`ArrowError` nesting (DataFusion's sort wraps OOM with `.context()`).
 /// Credential redaction applies on every path.
 pub fn classify_scan_error(e: DataFusionError, secrets: &[&str]) -> UdfError {
-    if let Some(division) = find_checked_float_div_error(&e) {
-        return raised_failure_error(&division.to_string(), secrets);
+    if let Some(failure) = find_checked_numeric_error(&e) {
+        return raised_failure_error(&failure.to_string(), secrets);
     }
     match e.find_root() {
         DataFusionError::ResourcesExhausted(msg) => resources_exhausted_error(msg, secrets),
