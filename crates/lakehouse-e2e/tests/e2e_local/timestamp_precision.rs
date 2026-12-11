@@ -954,17 +954,22 @@ fn date_truncation_matches_a_native_copy() {
             ]);
         }
     }
-    for call in [
-        "TRUNC(TS)",
-        "ROUND(TS)",
-        "TRUNC(CAST(TS AS DATE))",
-        "ROUND(CAST(TS AS DATE))",
+    // Each runs in Exasol, so the scan returns raw rows for a query grouped by it.
+    for (call, marker) in [
+        ("TRUNC(TS)", "trunc("),
+        ("ROUND(TS)", "round("),
+        ("TRUNC(CAST(TS AS DATE))", "trunc("),
+        ("ROUND(CAST(TS AS DATE))", "round("),
+        ("TRUNC(CAST(TS AS DATE), 'MM')", "trunc("),
+        ("DATE_TRUNC('decade', TS)", "date_trunc"),
+        ("DATE_TRUNC('century', TS)", "date_trunc"),
+        ("DATE_TRUNC('millennium', TS)", "date_trunc"),
+        (
+            "DATE_TRUNC(CASE WHEN ID > 0 THEN 'month' END, TS)",
+            "date_trunc",
+        ),
     ] {
-        let lacks = PathCheck::Lacks(if call.starts_with("TRUNC") {
-            "trunc("
-        } else {
-            "round("
-        });
+        let lacks = PathCheck::Lacks(marker);
         cases.extend([
             (format!("SELECT ID, {call} FROM {{T}}"), lacks, Expect::Rows),
             (
@@ -974,7 +979,7 @@ fn date_truncation_matches_a_native_copy() {
             ),
             (
                 format!("SELECT {call}, COUNT(*) FROM {{T}} GROUP BY {call}"),
-                lacks,
+                PathCheck::Wrapper,
                 Expect::Rows,
             ),
             (
@@ -984,6 +989,11 @@ fn date_truncation_matches_a_native_copy() {
             ),
         ]);
     }
+    cases.push((
+        "SELECT DATE_TRUNC('month', TS), COUNT(*) FROM {T} GROUP BY DATE_TRUNC('month', TS)".into(),
+        PathCheck::Split,
+        Expect::Rows,
+    ));
     let mut failures = native_copy_mismatches(&qualified, &cases);
 
     let week = "DATE_TRUNC('week', TS)";
