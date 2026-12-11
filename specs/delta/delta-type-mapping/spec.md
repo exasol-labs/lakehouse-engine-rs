@@ -76,7 +76,7 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 * *AND* `struct` and `map` MUST NOT appear in this set on their own account
 * *AND* the refusal reason SHALL name the ACTUAL cause per type: `variant` because its on-disk form is an opaque `(metadata BINARY, value BINARY)` pair in a Delta-specific binary encoding whose Arrow form is a struct, so a rendering would be a meaningless blob rather than the value; and a container by naming its own declared type, the PATH of the offending member, and that member's reason
 * *AND* ONE composer SHALL build every container refusal, for an `array`'s element, a `struct`'s field, and a `map`'s key or value alike, so nesting adds no message layer per kind and no operator is told the column has a member's type
-* *AND* `variant`'s refusal SHALL stand INDEPENDENTLY of the reader-feature gate that also refuses `variantType` and `variantType-preview` (`delta/delta-reader-feature-gating`), so a table declaring a `variant` column without declaring the feature is still refused
+* *AND* `variant`'s refusal SHALL be the ONLY refusal of a `variant` column, because the reader-feature gate admits the variant features (`delta/delta-reader-feature-gating`)
 * *AND* the type classification SHALL run BEFORE the column's `delta.columnMapping.*` binding key is read, so a refused column is refused for its TYPE and never for a missing annotation on a column the engine will not read
 
 ### Scenario: A refused column refuses only the requests that read or emit it

@@ -89,6 +89,7 @@ const ALL_TYPES_PARQUET_LOCATION: &str = "s3://warehouse/unity_parquet/all_types
 const DELTA_EXTRA_TYPES_LOCATION: &str = "s3://warehouse/unity_delta/delta_extra_types";
 const CM_NAME_MODE_PARTITIONED_LOCATION: &str =
     "s3://warehouse/unity_delta/cm_name_mode_partitioned";
+const UNKNOWN_READER_FEATURE_LOCATION: &str = "s3://warehouse/unity_delta/unknown_reader_feature";
 
 const PRUNING_DELTA_LOCATION: &str = "s3://warehouse/delta_pruning/pruning_cases";
 const PRUNING_PARQUET_BASE: &str = "s3://warehouse/parquet_pruning/";
@@ -161,6 +162,7 @@ fn setup() {
         seed_all_types_parquet_table();
         seed_delta_extra_types_table();
         seed_cm_name_mode_partitioned_table();
+        seed_unknown_reader_feature_table();
         seed_pruning_delta_table();
         seed_typed_partitions_table();
 
@@ -666,6 +668,36 @@ fn seed_cm_name_mode_partitioned_table() {
     register_unity_table(&table);
 }
 
+/// A reader feature no Delta reader implements, so no kernel upgrade makes this table readable.
+fn seed_unknown_reader_feature_table() {
+    let columns = [("id", json!("long"), "LONG")];
+    let table = UnityTable {
+        namespace: UNITY_NAMESPACE,
+        name: "unknown_reader_feature",
+        format: "DELTA",
+        location: UNKNOWN_READER_FEATURE_LOCATION,
+        columns: &columns,
+        partitions: &[],
+        name_mapped: false,
+    };
+    let batch = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1])) as _)])
+        .expect("unknown_reader_feature batch");
+    write_delta_table_with_protocol(
+        &table,
+        &json!({
+            "minReaderVersion": 3, "minWriterVersion": 7,
+            "readerFeatures": ["someFutureFeature"], "writerFeatures": ["someFutureFeature"]
+        }),
+        &[DeltaDataFile {
+            path: "part-00000.parquet".to_string(),
+            partition_values: json!({}),
+            parquet: encode_parquet(&batch),
+            stats: json!({"numRecords": 1}),
+        }],
+    );
+    register_unity_table(&table);
+}
+
 /// One data file of a `write_delta_table` commit, at `path` relative to the table root.
 struct DeltaDataFile {
     path: String,
@@ -677,6 +709,10 @@ struct DeltaDataFile {
 /// Drops `location` and writes one commit anew, so no run overwrites a live log entry or data file
 /// (Delta PROTOCOL.md § Creation of New Log Entries).
 fn write_delta_table(table: &UnityTable, files: &[DeltaDataFile]) {
+    write_delta_table_with_protocol(table, &delta_protocol(table), files);
+}
+
+fn write_delta_table_with_protocol(table: &UnityTable, protocol: &Json, files: &[DeltaDataFile]) {
     let UnityTable {
         location,
         columns,
@@ -694,7 +730,7 @@ fn write_delta_table(table: &UnityTable, files: &[DeltaDataFile]) {
         .next()
         .expect("a table location has a last path segment");
     let mut log = vec![
-        json!({"protocol": delta_protocol(table)}),
+        json!({"protocol": protocol}),
         json!({"metaData": {
             "id": id, "format": {"provider": "parquet", "options": {}},
             "schemaString": json!({"type": "struct", "fields": fields}).to_string(),
@@ -1518,6 +1554,34 @@ const TYPE_WIDENING_SUPPORTED_COLUMNS: &str = "BYTE_LONG, INT_LONG, FLOAT_DOUBLE
      DECIMAL_DECIMAL_SAME_SCALE, DECIMAL_DECIMAL_GREATER_SCALE, INT_DECIMAL, LONG_DECIMAL, \
      DATE_TIMESTAMP_NTZ";
 
+/// Scenario: Every allow-listed reader feature keeps its table queryable
+/// Scenario: A refused column refuses only the requests that read or emit it
+#[test]
+fn unity_delta_variant_table_reads_its_other_columns() {
+    setup();
+    let mut conn = exa_conn();
+    let table = table_ref("UNSHREDDED_VARIANT");
+
+    // The log adds ids 0 to 99, then 0 and 1 again, and removes no file.
+    let columns = conn.query_columns(&format!(
+        "SELECT COUNT(*), COUNT(DISTINCT ID), SUM(ID) FROM {table}"
+    ));
+    let row: Vec<i64> = columns.iter().map(|column| parse_int(&column[0])).collect();
+    assert_eq!(
+        row,
+        [102, 100, 4951],
+        "the variantType-preview table must read its non-variant ID column"
+    );
+
+    let sql = format!("SELECT * FROM {table}");
+    let msg = error_text(&conn.try_execute(&sql), &sql);
+    assert!(
+        msg.contains("variant") && msg.contains("'v'"),
+        "SELECT * must be refused naming the variant column V: {msg}"
+    );
+    assert_eq!(conn.query_scalar_i64("SELECT 1 FROM DUAL"), 1);
+}
+
 /// Scenario: A refused table fails the query with a SQL error and leaves the session usable
 /// Scenario: A pushdown request under the Unity Catalog kind is planned as a Delta scan
 /// Scenario: A reader feature outside the allow-list fails the query
@@ -1526,24 +1590,13 @@ fn unity_delta_unsupported_reader_feature_fails_the_query_loud() {
     setup();
     let mut conn = exa_conn();
 
-    let table = "UNSHREDDED_VARIANT";
-    let feature = "variantType-preview";
+    let table = "UNKNOWN_READER_FEATURE";
+    let feature = "someFutureFeature";
     let sql = format!("SELECT * FROM {} LIMIT 1", table_ref(table));
     let msg = error_text(&conn.try_execute(&sql), &sql);
     assert!(
-        msg.contains(feature) && msg.contains("/unshredded-variant"),
+        msg.contains(feature) && msg.contains("/unknown_reader_feature"),
         "{table}'s error must name its unsupported reader feature and its table root: {msg}"
-    );
-    assert!(
-        !msg.contains("#349"),
-        "{table}'s error must not cite issue #349: type widening is no longer \
-         refused, so a closed issue cited in a shipped refusal would read as an \
-         unfixed gap with no owner: {msg}"
-    );
-    assert!(
-        !msg.contains("#350") && !msg.to_lowercase().contains("does not map at plan time"),
-        "{table}'s error must be the protocol-gate refusal, not a column-typed \
-         type-mapping error: {msg}"
     );
     assert!(
         !msg.to_lowercase().contains("lhadminsecret123"),
