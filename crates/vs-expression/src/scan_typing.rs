@@ -1044,6 +1044,15 @@ fn scan_scalar(
         arguments
     };
     match function.scan {
+        // A DATE or TIMESTAMP form of TRUNC or ROUND has no DataFusion namesake.
+        ScanForm::Call("trunc" | "round") if !types.iter().all(|ty| ty.is_numeric()) => {
+            return Err(decline(format!(
+                "{} computes over numbers only: {}",
+                function.name,
+                short(node)
+            )));
+        }
+        ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types),
         ScanForm::IntegerDiv if !types.iter().all(|ty| ty.is_integer()) => {
             return Err(decline(format!(
                 "{} computes over integer operands only: {}",
@@ -1060,15 +1069,51 @@ fn scan_scalar(
     }
     let scalar = scan_sql::scalar(call, &arguments)?;
     match function.scan {
-        // DataFusion truncates a DATE to a timestamp, so the scan casts the result back to DATE.
-        ScanForm::DateTrunc if types.get(1) == Some(&DATE) => {
-            scan_sql::cast(&scalar, ExasolType::Date)
-        }
         _ if function.result == ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
         _ if may_compute_non_finite(function, &types) => {
             Ok(scan_sql::checked_finite(&scalar, function.name))
         }
         _ => Ok(scalar),
+    }
+}
+
+/// `DATE_TRUNC` on calendar fields, because DataFusion's `date_trunc` passes a DATE, and a
+/// TIMESTAMP truncated to `week` or coarser, through nanoseconds, which span only 1677 to 2262.
+fn date_trunc(
+    node: &Expr,
+    call: &ScalarCall,
+    arguments: &[String],
+    types: &[Inferred],
+) -> Result<String, UdfError> {
+    let refuse = |why: &str| Err(decline(format!("DATE_TRUNC {why}: {}", short(node))));
+    let unit = call.arguments.first().and_then(Expr::as_string_literal);
+    let (Some(unit), [_, source], &[_, source_type]) = (unit, arguments, types) else {
+        return refuse("over a unit that is not a literal");
+    };
+    let month = format!("date_part('month', {source})");
+    let first_month = match unit.to_lowercase().as_str() {
+        "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" => None,
+        "month" | "mon" => Some(month),
+        // make_date refuses the DECIMAL the scan types integer arithmetic as.
+        "quarter" => Some(format!("CAST({month} - ({month} - 1) % 3 AS INT)")),
+        "year" => Some("1".to_string()),
+        // `week` starts on the session's NLS_FIRST_DAY_OF_WEEK, which the adapter cannot see.
+        _ => {
+            return refuse(&format!(
+                "to the unit '{unit}', which the scan does not match"
+            ));
+        }
+    };
+    let first_day = first_month.map(|m| format!("make_date(date_part('year', {source}), {m}, 1)"));
+    let microsecond = TimestampUnit::Microsecond.digits();
+    match (first_day, source_type.value_digits()) {
+        (None, _) if source_type == DATE => Ok(source.clone()),
+        (Some(first_day), _) if source_type == DATE => Ok(first_day),
+        (Some(first_day), Some(p)) if p <= microsecond => {
+            scan_sql::cast(&first_day, ExasolType::timestamp(microsecond))
+        }
+        (_, Some(_)) => scan_sql::scalar(call, arguments),
+        (_, None) => refuse("over a source that is no proven DATE or TIMESTAMP"),
     }
 }
 

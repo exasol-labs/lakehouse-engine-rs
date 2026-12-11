@@ -299,6 +299,11 @@ An aggregate that appears only in `ORDER BY`, as in
 keys, such as `GROUP BY qty * 2`, need a `CAST` to a fixed type. See
 [Aggregation](capabilities.md#aggregation).
 
+`DATE_TRUNC('week', d)` runs in Exasol, because the engine can't see the session's
+`NLS_FIRST_DAY_OF_WEEK`. So do `DATE_TRUNC` to `decade`, `century`, or `millennium`, and `TRUNC(d)`
+or `ROUND(d)` over a `DATE` or `TIMESTAMP`. A query grouped by any of them sends every row to
+Exasol. `GROUP BY DATE_TRUNC('month', d)` runs in the engine.
+
 ### Aggregate over a join
 
 Over a broadcast join of two tables the engine splits an aggregation the same way: every node

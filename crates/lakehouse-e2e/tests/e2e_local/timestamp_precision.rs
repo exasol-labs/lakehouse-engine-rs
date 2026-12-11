@@ -901,54 +901,144 @@ fn a_derived_timestamp_operand_compares_with_a_finer_literal_like_native() {
     }
 }
 
-/// Scenario: DATE_TRUNC translates to the DataFusion date_trunc call
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+/// Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
+/// Scenario: TRUNC and ROUND run in the scan only over numbers
 #[test]
-fn date_trunc_outside_the_nanosecond_range_fails_in_the_scan() {
+fn date_truncation_matches_a_native_copy() {
     setup();
     let mut conn = exa_conn();
     let qualified = qualified_probe();
     create_native_copy(&mut conn, &qualified, "TS");
 
-    // ADD_DAYS moves each value to about 9964, which a column, unlike a literal, does not fold.
-    let row_cases = [
-        "SELECT ID, DATE_TRUNC('day', ADD_DAYS(TS, 2900000)) FROM {T}",
-        "SELECT ID, DATE_TRUNC('second', ADD_DAYS(TS, 2900000)) FROM {T}",
-        "SELECT ID, ADD_DAYS(DATE_TRUNC('month', CAST(TS AS DATE)), 1) FROM {T}",
+    // Each source is unfolded: a CASE over ID, or ADD_DAYS moving the column to about 9964.
+    let sources = [
+        "CASE WHEN ID > 0 THEN DATE '0001-01-01' END",
+        "CASE WHEN ID > 0 THEN DATE '9999-12-31' END",
+        "CASE WHEN ID > 0 THEN TIMESTAMP '0001-01-01 12:34:56.123456' END",
+        "CASE WHEN ID > 0 THEN TIMESTAMP '9999-12-31 23:59:59.999999' END",
+        "ADD_DAYS(TS, 2900000)",
+        // A TIMESTAMP(9) whose values hold no fraction.
+        "TO_TIMESTAMP(CASE WHEN ID > 0 THEN '9999-12-31' END, 'YYYY-MM-DD')",
     ];
-    let failures = case_failures(&row_cases, exa_conn, |conn, query| {
-        native_copy_mismatch(
-            conn,
-            &qualified,
-            NATIVE_COPY,
-            query,
-            PathCheck::Has("date_trunc"),
+    let mut cases: Vec<NativeCase> = Vec::new();
+    for source in sources {
+        for unit in ["day", "month", "quarter", "year"] {
+            let call = format!("DATE_TRUNC('{unit}', {source})");
+            let in_scan = match (unit, source.contains("DATE '")) {
+                ("day", false) => PathCheck::Has("date_trunc"),
+                ("day", true) => PathCheck::Lacks("date_trunc"),
+                _ => PathCheck::Has("make_date"),
+            };
+            cases.extend([
+                (
+                    format!("SELECT ID, {call} FROM {{T}}"),
+                    in_scan,
+                    Expect::Rows,
+                ),
+                (
+                    format!("SELECT ID FROM {{T}} WHERE {call} <> DATE '2000-01-01'"),
+                    PathCheck::Unchecked,
+                    Expect::Rows,
+                ),
+                (
+                    format!("SELECT {call}, COUNT(*) FROM {{T}} GROUP BY {call}"),
+                    PathCheck::Unchecked,
+                    Expect::Rows,
+                ),
+                (
+                    format!("SELECT MAX({call}) FROM {{T}}"),
+                    PathCheck::Unchecked,
+                    Expect::Rows,
+                ),
+            ]);
+        }
+    }
+    // Each runs in Exasol, so the scan returns raw rows for a query grouped by it.
+    for (call, marker) in [
+        ("TRUNC(TS)", "trunc("),
+        ("ROUND(TS)", "round("),
+        ("TRUNC(CAST(TS AS DATE))", "trunc("),
+        ("ROUND(CAST(TS AS DATE))", "round("),
+        ("TRUNC(CAST(TS AS DATE), 'MM')", "trunc("),
+        ("DATE_TRUNC('decade', TS)", "date_trunc"),
+        ("DATE_TRUNC('century', TS)", "date_trunc"),
+        ("DATE_TRUNC('millennium', TS)", "date_trunc"),
+        (
+            "DATE_TRUNC(CASE WHEN ID > 0 THEN 'month' END, TS)",
+            "date_trunc",
+        ),
+    ] {
+        let lacks = PathCheck::Lacks(marker);
+        cases.extend([
+            (format!("SELECT ID, {call} FROM {{T}}"), lacks, Expect::Rows),
+            (
+                format!("SELECT ID FROM {{T}} WHERE {call} <> DATE '2000-01-01'"),
+                lacks,
+                Expect::Rows,
+            ),
+            (
+                format!("SELECT {call}, COUNT(*) FROM {{T}} GROUP BY {call}"),
+                PathCheck::Wrapper,
+                Expect::Rows,
+            ),
+            (
+                format!("SELECT MIN({call}) FROM {{T}}"),
+                lacks,
+                Expect::Rows,
+            ),
+        ]);
+    }
+    cases.push((
+        "SELECT DATE_TRUNC('month', TS), COUNT(*) FROM {T} GROUP BY DATE_TRUNC('month', TS)".into(),
+        PathCheck::Split,
+        Expect::Rows,
+    ));
+    let mut failures = native_copy_mismatches(&qualified, &cases);
+
+    let week = "DATE_TRUNC('week', TS)";
+    let week_cases: Vec<NativeCase> = vec![
+        (
+            format!("SELECT ID, {week} FROM {{T}}"),
+            PathCheck::Lacks("date_trunc"),
             Expect::Rows,
-        )
-    });
+        ),
+        (
+            format!("SELECT ID FROM {{T}} WHERE {week} <> DATE '2000-01-01'"),
+            PathCheck::Lacks("date_trunc"),
+            Expect::Rows,
+        ),
+        (
+            format!("SELECT {week}, COUNT(*) FROM {{T}} GROUP BY {week}"),
+            PathCheck::Wrapper,
+            Expect::Rows,
+        ),
+        (
+            format!("SELECT MAX({week}) FROM {{T}}"),
+            PathCheck::Lacks("date_trunc"),
+            Expect::Rows,
+        ),
+    ];
+    for first_day in [1, 7] {
+        let session = || {
+            let mut conn = exa_conn();
+            conn.execute(&format!(
+                "ALTER SESSION SET NLS_FIRST_DAY_OF_WEEK = {first_day}"
+            ));
+            conn
+        };
+        failures.extend(case_failures(
+            &week_cases,
+            session,
+            |conn, (query, path, expect)| {
+                native_copy_mismatch(conn, &qualified, NATIVE_COPY, query, *path, *expect)
+                    .map(|failure| format!("NLS_FIRST_DAY_OF_WEEK = {first_day}: {failure}"))
+            },
+        ));
+    }
     assert!(
         failures.is_empty(),
-        "DATE_TRUNC must run in the scan and match native:\n{}",
+        "date truncation must match native:\n{}",
         failures.join("\n")
     );
-
-    // docs/semantic-differences.md lists each: native Exasol returns rows for all of them.
-    let error_cases = [
-        (
-            "SELECT ID, DATE_TRUNC('month', CASE WHEN ID > 0 THEN DATE '9999-12-31' END) FROM {T}",
-            "to Timestamp(ns)",
-        ),
-        (
-            "SELECT ID, DATE_TRUNC('month', ADD_DAYS(TS, 2900000)) FROM {T}",
-            "out of range",
-        ),
-    ];
-    for (query, message) in error_cases {
-        let native = conn.query_columns(&query.replace("{T}", NATIVE_COPY));
-        assert!(!native[0].is_empty(), "`{query}` must return rows natively");
-        let error = error_text(&conn.try_execute(&query.replace("{T}", &qualified)), query);
-        assert!(
-            error.contains(message),
-            "`{query}` must fail in the scan with `{message}`, got: {error}"
-        );
-    }
 }

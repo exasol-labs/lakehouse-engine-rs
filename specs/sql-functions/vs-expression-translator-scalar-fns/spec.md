@@ -31,6 +31,13 @@ These constructs are excluded from the verbatim rule and keep a dedicated render
 * *AND* a call of `LN`, `LOG`, `POWER`, `ASIN`, `ACOS`, or `COT` SHALL render wrapped as `vs_checked_finite(<call>, '<NAME>')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* a node whose argument count does not match the function arity SHALL return an error
 
+### Scenario: TRUNC and ROUND run in the scan only over numbers
+
+* *GIVEN* a `TRUNC` or `ROUND` call with an argument that is not a number in the typed scan pass, such as a DATE or TIMESTAMP source, or the format of the two-argument form
+* *WHEN* the DataFusion dialect renders the node
+* *THEN* it SHALL decline the node, so Exasol computes the call
+* *AND* a query applying `TRUNC(x)` or `ROUND(x)` to a DATE or a TIMESTAMP in the select list, `WHERE`, `GROUP BY`, or `MIN` SHALL match native Exasol
+
 ### Scenario: Math scalar functions render verbatim in the Exasol dialect
 
 * *GIVEN* a VS expression node of type `function_scalar` named with one of the math functions listed in the preceding scenario
