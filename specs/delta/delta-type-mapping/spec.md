@@ -23,7 +23,7 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 * Only a struct field carries a name. A Delta `array`'s `elementType` and a `map`'s `keyType` and `valueType` are unnamed members and bind by identity.
 * The nested descriptor is a recursion of `LogicalField`'s own binding-key choice (`field_id`, `physical_name`, or neither), defined by `scan-types/type-mapping`. Delta populates it from `delta.columnMapping.id` under `id` mode, from `delta.columnMapping.physicalName` under `name` mode, and from neither under `none` mode. No Delta-specific struct reaches the wire.
 * `raw_scan` registers the logical schema as the DataFusion table schema, and a column tagged `utf8` over an incompatible physical type fails at file open before any per-value JSON conversion runs. `raw_scan` also treats an empty `logical_schema` as "infer from the first data file", which binds columns by physical file order and name.
-* Every error is a `UdfError`, never a panic, and carries no credential value.
+* Every refusal is a query error and carries no credential value.
 
 ## Scenarios
 
@@ -75,7 +75,7 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 * *THEN* the reader SHALL emit NO logical field for that column, SHALL record the column's name and a refusal reason naming its Delta type, and MUST NOT emit a logical field whose Arrow tag widens, narrows, or otherwise misdescribes the column
 * *AND* `struct` and `map` MUST NOT appear in this set on their own account
 * *AND* the refusal reason SHALL name the ACTUAL cause per type: `variant` because its on-disk form is an opaque `(metadata BINARY, value BINARY)` pair in a Delta-specific binary encoding whose Arrow form is a struct, so a rendering would be a meaningless blob rather than the value; and a container by naming the PATH of the offending member and that member's reason
-* *AND* ONE composer, shared with the Iceberg and Parquet declarations, SHALL build every column refusal, for an `array`'s element, a `struct`'s field, and a `map`'s key or value alike, so every table format states a refusal in one shape, nesting adds no message layer per kind, and no operator is told the column has a member's type
+* *AND* every column refusal SHALL take one shape, in Delta, Iceberg, and Parquet tables alike and for an `array`'s element, a `struct`'s field, and a `map`'s key or value alike, so nesting adds no message layer per kind and no operator is told the column has a member's type
 * *AND* `variant`'s refusal SHALL be the ONLY refusal of a `variant` column, because the reader-feature gate admits the variant features (`delta/delta-reader-feature-gating`)
 * *AND* the type classification SHALL run BEFORE the column's `delta.columnMapping.*` binding key is read, so a refused column is refused for its TYPE and never for a missing annotation on a column the engine will not read
 
@@ -83,7 +83,7 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 
 * *GIVEN* a Delta table whose schema mixes mappable columns, including `array`, `map`, and nested `struct` columns, with one refused column `variant_col`
 * *WHEN* the adapter handles a pushdown request against that table
-* *THEN* the adapter SHALL plan the request normally when it reads and emits only mappable columns, and SHALL return a `UdfError` naming the refused column and its refusal reason when the request would read or emit `variant_col`
+* *THEN* the adapter SHALL plan the request normally when it reads and emits only mappable columns, and SHALL return an error naming the refused column and its refusal reason when the request would read or emit `variant_col`
 * *AND* a request naming a `map` or nested `struct` column SHALL be planned normally, because neither type is refused
 * *AND* the refusal decision for a column an expression names SHALL be taken from the pushdown request's OWN column references, collected by ONE recursive walk over the whole request JSON for every `column` node's name, and MUST NOT be assembled from a per-clause enumeration
 * *AND* the request-JSON half SHALL cover a refused column reached through a WHERE filter, a GROUP BY key, an ORDER BY key, an aggregate argument, or a join condition
@@ -97,7 +97,7 @@ The adapter maps each type a Delta table schema can declare onto an Arrow tag or
 
 * *GIVEN* a Delta table whose EVERY schema column is in the refused set
 * *WHEN* the Delta format reader resolves that table's scan
-* *THEN* the reader SHALL refuse the table with a `UdfError` naming every refused column and its
+* *THEN* the reader SHALL refuse the table with an error naming every refused column and its
   reason, rather than returning an EMPTY logical schema
 * *AND* the refusal SHALL be justified in the reader's own contract by the consequence of the
   alternative: `raw_scan` treats an empty `logical_schema` as "infer the schema from the first data

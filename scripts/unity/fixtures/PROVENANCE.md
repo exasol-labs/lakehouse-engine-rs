@@ -12,7 +12,7 @@ in spike #317. Apache-2.0 licensed. They are read fixtures — never mutated.
 | `basic_partitioned/` | `basic_partitioned` (dir) | **Partitioned** (`letter`), 6 data files, minRV1 | #319, #321 | `[letter,number,a_float]`, 6 rows |
 | `multi-part-stats/` | `v1-multi-part-struct-stats-only` (dir) | **Multi-file + per-file stats** (5 files) | #321 | `[id,value]`, 5 rows |
 | `stats-all-types/` | `stats-writing-all-types/delta` | **Broad types**: `array` maps to text-rendered VARCHAR, `map`/`struct`/`binary` refused per column (#350); declares `timestampNtz` (mapped to Exasol TIMESTAMP, not gated) +`columnMapping` | #322 (types, closed) | 16 cols, 13 mappable, 4 rows |
-| `unshredded-variant/` | `unshredded-variant.tar.zst` | **Variant** `variantType-preview` + nested variant/array/struct/map | #510 (read), was #322 (fail-loud) | reads in kernel, 102 rows; `id` queryable, the six variant-bearing columns refused per column |
+| `unshredded-variant/` | `unshredded-variant.tar.zst` | **Variant** `variantType-preview` + nested variant/array/struct/map | #510 | reads in kernel, 102 rows; `id` queryable, the six variant-bearing columns refused per column |
 | `type-widening/` | `type-widening` (dir) | **Type widening** `typeWidening-preview` (+`timestampNtz`); numeric/decimal widening, read across the widening boundary | #349 (read), was #322 (fail-loud) | reads in kernel, 2 rows; 11 of 13 columns queryable, `byte_decimal`/`short_decimal` refused per column (outside the protocol's supported list) |
 
 All verified over SeaweedFS/S3 during the spike: `UC resolve → UC vend static creds →
@@ -36,10 +36,6 @@ refusal instead applies to any recorded `delta.typeChanges` entry outside the
 Delta protocol's supported-pair list — two of this fixture's thirteen entries
 (`byte_decimal`, `short_decimal`) fall outside that list and stay refused,
 while the other eleven are queryable at their widened types.
-
-**#510 note:** the variant reader features moved onto the allow-list. Each
-`variant`-bearing column is refused per column (`delta/delta-type-mapping`), so
-`unshredded-variant` reads its `id` column.
 
 Separately, `stats-all-types`'s `array`, `map`, `struct`, and `binary` columns
 are classified per COLUMN, not per table: `array` of a mappable element type
