@@ -102,11 +102,26 @@ Julian calendar has, or 1582-10-15. For example, `ADD_DAYS(d, 1)` with `d` = 100
 ## Nanosecond timestamps outside 1677 to 2262
 
 The scan computes a timestamp with more than 6 fractional digits in nanoseconds, which span only
-1677-09-21 to 2262-04-11. It does the same for `DATE_TRUNC` over a DATE, and over a TIMESTAMP to
-`week`, `month`, `quarter`, or `year`. A query fails when such a value meets or produces a date
+1677-09-21 to 2262-04-11. This covers `ADD_DAYS` and its siblings, and the arguments of
+`HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN`. It does the same for `DATE_TRUNC` over
+a DATE, and over a TIMESTAMP to `week`, `month`, `quarter`, or `year`. A query fails when such a value meets or produces a date
 outside that span, such as a `9999-12-31` sentinel. Native Exasol returns rows.
 
 Workaround: `CAST(ts_ns AS TIMESTAMP(6))` for a nanosecond column. `DATE_TRUNC` has none.
+
+## Timestamps before 1970 narrowed to fewer fractional digits
+
+When the scan narrows a timestamp to fewer fractional digits, it drops the extra digits toward
+1970, while native Exasol rounds down. The two differ only for a value before 1970 whose digits go
+beyond the target precision: `CAST(TIMESTAMP '1969-12-31 23:59:59.999999' AS TIMESTAMP(3))` returns
+`1970-01-01 00:00:00.000`, and native Exasol returns `1969-12-31 23:59:59.999`. This covers a CAST
+to a TIMESTAMP with fewer digits, `ADD_DAYS` and its siblings, and a CASE, `GREATEST`, or `LEAST`
+over timestamps of different precisions. On Exasol 8, which declares a microsecond column as
+`TIMESTAMP(3)`, it also covers `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN` over such
+a column, whose result can then differ by 1 millisecond.
+
+**Workaround:** exclude the function's capability, for example
+`EXCLUDED_CAPABILITIES = 'FN_SECONDS_BETWEEN'`, so Exasol computes it itself.
 
 ## JSON_VALUE without a DEFAULT ON ERROR
 
