@@ -29,7 +29,7 @@ make unity-down      # tear down + wipe volumes
   | `basic_partitioned` | partition values / partition pruning | #319, #321 |
   | `multi_part_stats` | multi-file stats-based pruning | #321 |
   | `stats_all_types` | broad types: `array` maps to text VARCHAR, `map`/`struct` refused per column, `binary` reads as hex; `timestampNtz` maps to TIMESTAMP | #322, #350 |
-  | `unshredded_variant` | reader feature outside the plan-time gate's seven-feature allow-list (`variantType`, concretely) → fail-loud | #322 |
+  | `unshredded_variant` | `variantType-preview` table: `id` queryable, the six variant-bearing columns refused per column | #510 |
   | `type_widening` | type widening read across the boundary; 11 of 13 columns queryable at their widened types, `byte_decimal`/`short_decimal` refused per column (outside the Delta protocol's supported-pair list) | #349 |
 
 - The credential Unity Catalog vends for `s3://warehouse`: `seed.sh` mints a real

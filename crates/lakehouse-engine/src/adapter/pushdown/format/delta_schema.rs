@@ -7,7 +7,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 use crate::scan::spec::{LogicalField, NestedField, NestedMembers};
 
 use super::RefusedColumn;
-use crate::adapter::column_notes::variant_cause;
+use crate::adapter::column_notes::{column_refusal, variant_cause};
 
 #[cfg(test)]
 #[path = "delta_schema_tests.rs"]
@@ -173,10 +173,12 @@ struct Refusal {
 
 impl Refusal {
     fn stated_for(&self, column: &StructField, label: &str) -> String {
-        match &self.member_path {
-            Some(member_path) => refused_container_member(column, member_path, &self.cause, label),
-            None => refused_column(column, &self.cause, label),
-        }
+        column_refusal(
+            label,
+            column.name(),
+            self.member_path.as_deref(),
+            &self.cause,
+        )
     }
 }
 
@@ -349,23 +351,6 @@ fn refused_type(path: &FieldPath, cause: String) -> Walked<MappedType> {
         member_path: path.member_path(),
         cause,
     })
-}
-
-fn refused_column(column: &StructField, cause: &str, label: &str) -> String {
-    format!("{label} column '{}' {cause}", column.name())
-}
-
-fn refused_container_member(
-    column: &StructField,
-    member_path: &str,
-    cause: &str,
-    label: &str,
-) -> String {
-    format!(
-        "{label} column '{}' has type '{}', whose member '{member_path}' {cause}",
-        column.name(),
-        column.data_type(),
-    )
 }
 
 /// Per the Delta protocol's § Type Change Metadata.

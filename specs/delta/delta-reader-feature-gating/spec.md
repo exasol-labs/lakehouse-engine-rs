@@ -5,40 +5,34 @@ The adapter refuses a Delta table whose reader-feature set the engine does not i
 ## Background
 
 * The Delta protocol requires a reader to implement and respect every feature in `readerFeatures`. `readerFeatures` exists only when `minReaderVersion` is 3, and a table at Reader Version 3 must carry it. A reader does not gate `writerFeatures`, so a write-only feature never refuses a table.
-* The gate is default-deny. It matches an allow-list of nine reader features (`catalogManaged`, `catalogOwned-preview`, `columnMapping`, `deletionVectors`, `timestampNtz`, `typeWidening`, `typeWidening-preview`, `v2Checkpoint`, `vacuumProtocolCheck`) and refuses every other feature. A `TableFeature` variant that a newer `delta_kernel` adds is refused until reviewed. The allow-list is the only enumeration in production code.
-* `delta_kernel`'s own support check is not a substitute. The kernel checks reader features at snapshot load (`Operation::SnapshotLoad`) and at scan build (`Operation::Scan`). It classifies `variantType`, `variantType-preview`, `variantShredding`, and `variantShredding-preview` as supported because it can read their log, not because this engine can interpret their data, so for those four features this gate is the only refusal.
+* The gate is default-deny. It matches an allow-list of reader features (`catalogManaged`, `catalogOwned-preview`, `columnMapping`, `deletionVectors`, `timestampNtz`, `typeWidening`, `typeWidening-preview`, `v2Checkpoint`, `vacuumProtocolCheck`, `variantType`, `variantType-preview`, `variantShredding`, `variantShredding-preview`) and refuses every other feature, including a feature that a `delta_kernel` upgrade starts to recognize.
+* `delta_kernel`'s own support check is not a substitute: the kernel treats a feature as supported when it can read the feature's log, not when this engine can interpret its data. The four variant features are admitted because `delta/delta-type-mapping` refuses each `variant` column, so the table's other columns stay queryable.
 * The kernel rejects `geospatial`, `adaptiveMetadata-preview`, and every unrecognized name at snapshot load. The snapshot loads before this gate runs, so such a table fails with the kernel's error wrapped with the table root, naming only the first feature the kernel rejects. This is a scoped exception to the one-error-names-every-refusal rule. A table whose protocol declares `catalogManaged` or `catalogOwned-preview` and for which Unity Catalog reports no ratified version also fails at snapshot load, naming the table root (`delta/delta-table-planning`). The allow-list still omits these features, so a kernel that starts loading them leaves them refused by this gate.
-* `TableFeature::Unknown(_)` is the kernel's catch-all for an unrecognized `readerFeatures` name. The gate refuses it and reports the name verbatim.
-* `typeWidening` and `typeWidening-preview` name the same read contract at Reader Version 3 and Writer Version 7. The preview name identifies the client that enabled the feature. The engine's format-neutral column-binding adapter chain performs the widening cast per file (`scan-types/type-relaxation`). `delta_kernel` performs no cast. `delta/delta-type-mapping` refuses a column whose recorded `delta.typeChanges` the engine cannot perform.
+* `typeWidening` and `typeWidening-preview` name the same read contract at Reader Version 3 and Writer Version 7. The preview name identifies the client that enabled the feature. The engine casts each file's values to the widened type (`scan-types/type-relaxation`). `delta/delta-type-mapping` refuses a column whose recorded `delta.typeChanges` the engine cannot perform.
 * Writer-only features never appear in `readerFeatures`, so they are not on the allow-list. This includes `domainMetadata` and `inCommitTimestamp`.
 * `delta_kernel` rejects a `minReaderVersion` outside 1 to 3 at snapshot load, and a version-3 `protocol` action without `readerFeatures` while it parses the log. Such a table fails with the kernel's error wrapped with the table root, so the gate checks only the feature list.
-* The reader-feature accessors (`Snapshot::table_configuration`, `TableConfiguration::protocol`, `Protocol::reader_features`, `TableFeature`) need the `internal-api` cargo feature on `delta_kernel`. The kernel's `extract_enabled_reader_features` is unreachable, so the engine implements the equivalent logic.
-* Every error is a `UdfError`, never a panic, and no error text carries a credential value.
+* Every refusal is a query error, and no error text carries a credential value.
 
 ## Scenarios
 
 ### Scenario: A reader feature outside the allow-list fails the query
 
 * *GIVEN* a Delta table whose `protocol` action declares `minReaderVersion` 3 and a `readerFeatures`
-  list holding at least one feature outside this engine's allow-list, such as `variantType`,
-  `variantType-preview`, `variantShredding`, `variantShredding-preview`,
+  list holding at least one feature outside this engine's allow-list, such as
   `adaptiveMetadata-preview`, `geospatial`, or a name `delta_kernel` does not recognize
 * *WHEN* a query reads the table
 * *THEN* the query SHALL fail with an error naming the table root and EVERY refused feature by its
-  Delta protocol name, the `readerFeatures` spelling, so `variantType-preview` is reported as
-  `variantType-preview` and an unrecognized name is reported verbatim
+  Delta protocol name, the `readerFeatures` spelling, so an unrecognized name is reported verbatim
 * *AND* where `delta_kernel` itself rejects a feature at snapshot load, the error SHALL be the
   kernel's error wrapped with the table root, which names the first feature the kernel rejects, as
   the Background records
-* *AND* the refusal MUST NOT rely on `delta_kernel`, because `delta_kernel` loads and scans a table
-  carrying any of the four variant features without error
+* *AND* the refusal MUST NOT rely on `delta_kernel`, because a `delta_kernel` upgrade can load and
+  scan a table carrying a feature this engine does not implement
 
 ### Scenario: Every allow-listed reader feature keeps its table queryable
 
 * *GIVEN* a Delta table whose `readerFeatures` list holds only features drawn from this engine's
-  allow-list, which is exactly `catalogManaged`, `catalogOwned-preview`, `columnMapping`,
-  `deletionVectors`, `timestampNtz`, `typeWidening`, `typeWidening-preview`, `v2Checkpoint`, and
-  `vacuumProtocolCheck`
+  allow-list, as the Background lists it
 * *WHEN* the Delta format reader resolves that table's scan
 * *THEN* the reader SHALL pass the gate and resolve the table's schema, partition columns, and active
   file list unchanged
@@ -52,17 +46,16 @@ The adapter refuses a Delta table whose reader-feature set the engine does not i
 * *AND* the gate MUST NOT refuse a table because its `writerFeatures` list holds a feature outside the
   allow-list, because the protocol obliges a READER to respect `readerFeatures` alone and a
   write-only feature changes nothing this engine reads
-* *AND* the allow-list SHALL be the ONLY enumeration in the production code: the gate SHALL match the
-  nine allow-listed variants and refuse the `_` remainder, so a `delta_kernel` upgrade that adds a
-  `TableFeature` variant refuses it rather than admitting it unreviewed
+* *AND* a reader feature that a `delta_kernel` upgrade starts to recognize SHALL be refused until it
+  joins the allow-list
 * *AND* a table that declares `deletionVectors`, `timestampNtz` with `columnMapping`, or `typeWidening` SHALL stay queryable under `scan-read-path/scan-execution-delta-deletion-vectors`, `scan-read-path/scan-execution-partition-values`, `delta/delta-table-planning`, and `delta/delta-type-mapping`
 * *AND* a table that declares `catalogManaged` or `catalogOwned-preview` SHALL stay queryable at the version its catalog ratified, as `delta/delta-table-planning` specifies
+* *AND* a table that declares `variantType`, `variantType-preview`, `variantShredding`, or `variantShredding-preview` SHALL stay queryable on its non-`variant` columns, and a request that reads or emits a `variant` column SHALL be refused by `delta/delta-type-mapping`
 
 ### Scenario: A legacy-protocol table carries no explicit reader-feature list
 
 * *GIVEN* a Delta table whose `protocol` action declares a `minReaderVersion` of 1 or 2 and therefore,
-  per the protocol, carries no `readerFeatures` array, the shape of the `basic_partitioned`,
-  `cm_id_mode`, and `cm_name_mode` fixtures
+  per the protocol, carries no `readerFeatures` array
 * *WHEN* the Delta format reader resolves that table's scan
 * *THEN* the reader SHALL pass the gate, because the only reader feature a
   legacy protocol can imply is `columnMapping` at Reader Version 2 and that feature is allow-listed
@@ -70,8 +63,8 @@ The adapter refuses a Delta table whose reader-feature set the engine does not i
   array exist *"only when `minReaderVersion` is set to `3`"*
 * *AND* a version-3 table carrying an EMPTY `readerFeatures` array SHALL pass the gate, because an
   empty list is a well-formed declaration of no reader features rather than a missing one
-* *AND* the `cm_id_mode` and `cm_name_mode` fixtures, Reader Version 2 with
-  `delta.columnMapping.mode` set, SHALL keep resolving their column-mapping binding keys exactly as
+* *AND* a Reader Version 2 table with `delta.columnMapping.mode` set SHALL keep resolving its
+  column-mapping binding keys exactly as
   `delta/delta-table-planning` specifies, so the gate regresses neither column-mapping mode
 
 ### Scenario: A refused table fails the query with a SQL error and leaves the session usable

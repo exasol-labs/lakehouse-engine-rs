@@ -400,6 +400,9 @@ Databricks keeps its entries so. An OSS Unity Catalog registrant must send them.
   a `VARCHAR` or `DOUBLE` column, and every Parquet column stay nullable.
 - A table with a reader feature the engine does not support is still listed. Every query on it
   fails, naming the feature.
+- A `variant` column, shredded or not, and a `struct`, `array`, or `map` column that holds one at
+  any depth, are refused by name. A query that reads or emits such a column fails, `SELECT *`
+  included, and the table's other columns stay queryable.
 - A catalog-managed table (Delta feature `catalogManaged`) reads at the latest version Unity
   Catalog has committed.
 - A catalog column change takes effect at the next `REFRESH`. Until then, under `name` or `id`

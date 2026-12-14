@@ -6,13 +6,13 @@ use crate::adapter::pushdown::test_support::user_message;
 /// Scenario: A reader feature outside the allow-list fails the query
 #[test]
 fn a_reader_feature_outside_the_allow_list_is_refused_with_no_per_feature_special_case() {
-    let features = [TableFeature::VariantType];
+    let features = [TableFeature::GeospatialType];
 
-    let err = ensure_readable(&features).expect_err("variantType is not on the allow-list");
+    let err = ensure_readable(&features).expect_err("geospatial is not on the allow-list");
 
     let message = user_message(err);
     assert!(
-        message.contains("variantType"),
+        message.contains("geospatial"),
         "refusal must name the feature by its protocol spelling, got: {message}"
     );
     assert!(
@@ -25,7 +25,7 @@ fn a_reader_feature_outside_the_allow_list_is_refused_with_no_per_feature_specia
 #[test]
 fn refusing_multiple_features_names_all_of_them_sorted_in_one_error() {
     let features = [
-        TableFeature::VariantType,
+        TableFeature::GeospatialType,
         TableFeature::DomainMetadata,
         TableFeature::AdaptiveMetadataPreview,
     ];
@@ -39,11 +39,11 @@ fn refusing_multiple_features_names_all_of_them_sorted_in_one_error() {
     let adaptive_metadata_pos = message
         .find("adaptiveMetadata-preview")
         .expect("message must name adaptiveMetadata-preview");
-    let variant_type_pos = message
-        .find("variantType")
-        .expect("message must name variantType");
+    let geospatial_pos = message
+        .find("geospatial")
+        .expect("message must name geospatial");
     assert!(
-        adaptive_metadata_pos < domain_metadata_pos && domain_metadata_pos < variant_type_pos,
+        adaptive_metadata_pos < domain_metadata_pos && domain_metadata_pos < geospatial_pos,
         "refused features must be sorted, got: {message}"
     );
 }
@@ -61,8 +61,22 @@ fn an_empty_reader_feature_list_passes_the_gate() {
     ensure_readable(&[]).expect("an empty list declares no reader features");
 }
 
+/// Scenario: Every allow-listed reader feature keeps its table queryable
 #[test]
-fn all_nine_allow_listed_reader_features_pass_including_both_type_widening_names() {
+fn every_variant_reader_feature_passes_the_gate() {
+    for feature in [
+        TableFeature::VariantType,
+        TableFeature::VariantTypePreview,
+        TableFeature::VariantShredding,
+        TableFeature::VariantShreddingPreview,
+    ] {
+        ensure_readable(std::slice::from_ref(&feature))
+            .unwrap_or_else(|e| panic!("{feature} is on the allow-list: {}", user_message(e)));
+    }
+}
+
+#[test]
+fn all_thirteen_allow_listed_reader_features_pass_together() {
     let features = [
         TableFeature::CatalogManaged,
         TableFeature::CatalogOwnedPreview,
@@ -73,6 +87,10 @@ fn all_nine_allow_listed_reader_features_pass_including_both_type_widening_names
         TableFeature::TypeWideningPreview,
         TableFeature::V2Checkpoint,
         TableFeature::VacuumProtocolCheck,
+        TableFeature::VariantType,
+        TableFeature::VariantTypePreview,
+        TableFeature::VariantShredding,
+        TableFeature::VariantShreddingPreview,
     ];
 
     ensure_readable(&features).expect("every allow-listed feature together is readable");

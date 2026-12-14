@@ -504,28 +504,15 @@ fn refused_set_is_variant_and_containers_of_it() {
     ] {
         let message = refusal_message("col", declared_type.clone());
 
+        let subject = match member_path {
+            Some(member_path) => format!("Delta column 'col', whose member '{member_path}'"),
+            None => "Delta column 'col'".to_string(),
+        };
         assert!(
-            message.contains("Delta column 'col'"),
-            "message was: {message}"
+            message.starts_with(&format!("{subject} has type '{refused_type}'")),
+            "a {declared_type} column must be refused in the shared shape naming the member path \
+             and the refused type {refused_type}: {message}"
         );
-        assert!(
-            message.contains(&format!("has type '{declared_type}'")),
-            "the refusal must name the column's OWN declared type: {message}"
-        );
-        assert!(
-            message.contains(&format!("type '{refused_type}'")),
-            "the refusal must name the refused type {refused_type}: {message}"
-        );
-        match member_path {
-            Some(member_path) => assert!(
-                message.contains(&format!("whose member '{member_path}'")),
-                "the refusal must name the offending member's path {member_path}: {message}"
-            ),
-            None => assert!(
-                !message.contains("whose member"),
-                "a column refused for its OWN type names no member: {message}"
-            ),
-        }
         assert!(!message.contains("#350"), "message was: {message}");
         assert!(!message.contains("#322"), "message was: {message}");
     }
