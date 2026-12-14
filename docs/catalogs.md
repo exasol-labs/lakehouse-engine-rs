@@ -72,6 +72,10 @@ The catalog URI goes in the `TO` clause of the CONNECTION. Every credential fiel
 | `client_secret` | no; rejected under `GLUE` | OAuth2 client secret. Must appear together with `client_id` |
 | `oauth2_server_uri` | no; rejected under `GLUE` | OAuth2 token endpoint override |
 | `scope` | no; rejected under `GLUE` | OAuth2 scope string |
+| `permission_check` | no | `LAKEKEEPER`, any letter case, turns on the [Lakekeeper permission check](security.md#lakekeeper-permission-check) |
+| `user_mapping` | with `permission_check` | The template that maps the querying Exasol user to a Lakekeeper principal; see [user_mapping](security.md#user_mapping) |
+
+The field names are a closed set, the same under every catalog kind. The adapter and the export refuse a CONNECTION whose password holds any other field name, with one error that names each unknown field and, for a close misspelling, the nearest known name: `unknown field 'Warehouse' (did you mean 'warehouse'?)`. Field names are case-sensitive. The error names no field value.
 
 **Mutual exclusivity:** you cannot combine `use_sigv4` with `token`, `client_id`, or `client_secret`. The adapter rejects a CONNECTION that sets both. SigV4 signs the catalog requests itself. A separate catalog token or OAuth2 flow conflicts with it. `use_sigv4` is rejected outright under `CATALOG_KIND = 'UNITY_CATALOG'` — a native Unity Catalog authenticates with a bearer token or Databricks OAuth, never AWS SigV4.
 
@@ -265,7 +269,7 @@ If the catalog or its storage uses plain HTTP, add `ALLOW_HTTP = 'true'`. If not
 - **Base path.** Lakekeeper serves its REST API under the `/catalog` base path, so `TO` must include it, for example `http://lakekeeper:8181/catalog`. The adapter negotiates this base path automatically from the `GET /v1/config?warehouse=` response of the catalog. No other configuration is necessary.
 - **Warehouse is a name, not a path.** Lakekeeper supports many warehouses. `warehouse` is the warehouse **name** that you register with the management API of Lakekeeper, for example `lakehouse_static`. It is not an `s3://` location. The `warehouse` field of Glue uses the same shape with an account id.
 
-A virtual schema over Lakekeeper can also refuse queries per Exasol user with `PERMISSION_CHECK = 'LAKEKEEPER'`. See [Lakekeeper permission check](security.md#lakekeeper-permission-check) for setup and its limits.
+A virtual schema over Lakekeeper can also refuse queries per Exasol user through the CONNECTION field `"permission_check": "LAKEKEEPER"`. See [Lakekeeper permission check](security.md#lakekeeper-permission-check) for setup and its limits.
 
 The adapter supports both credential modes below. They differ only in the Lakekeeper warehouse and the CONNECTION fields that you use.
 

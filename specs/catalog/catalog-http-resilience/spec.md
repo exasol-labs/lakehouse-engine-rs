@@ -66,7 +66,7 @@ Every HTTP request that the adapter sends to an Iceberg REST catalog, a Lakekeep
 
 ### Scenario: Every catalog request kind is bounded and retried
 
-* *GIVEN* an Iceberg REST CONNECTION in OAuth2 mode, an AWS Glue Iceberg REST CONNECTION with `use_sigv4`, a virtual schema with `PERMISSION_CHECK = 'LAKEKEEPER'`, and a Unity Catalog CONNECTION in OAuth machine-to-machine mode
+* *GIVEN* an Iceberg REST CONNECTION in OAuth2 mode, an AWS Glue Iceberg REST CONNECTION with `use_sigv4`, an Iceberg REST CONNECTION whose payload sets `permission_check` to `LAKEKEEPER`, and a Unity Catalog CONNECTION in OAuth machine-to-machine mode
 * *WHEN* each catalog request kind of the Background answers its first attempt with HTTP 503 and its second attempt with a valid answer
 * *THEN* each request SHALL succeed at its second attempt, so the enumeration, the pushdown's table loads, the batch-check, and the temporary-credentials request each complete
 

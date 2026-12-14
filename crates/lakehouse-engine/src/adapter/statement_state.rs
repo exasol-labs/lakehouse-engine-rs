@@ -9,6 +9,7 @@ use exasol_udf_sdk::error::UdfError;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
+use crate::adapter::permission::PermissionSettings;
 use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{LoadedTable, ScanCatalog};
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
@@ -66,6 +67,10 @@ pub(crate) struct VirtualSchemaState {
 impl VirtualSchemaState {
     pub(crate) fn new(runtime: Runtime, catalog: StatementCatalog) -> Self {
         Self { catalog, runtime }
+    }
+
+    pub(crate) fn permission(&self) -> &PermissionSettings {
+        &self.catalog.connection.permission
     }
 
     /// Runs one request's planning on the runtime that built the state's sessions and tables.

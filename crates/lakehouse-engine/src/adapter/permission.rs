@@ -1,8 +1,8 @@
-//! The opt-in Lakekeeper permission check (#415): its properties, the `USER_MAPPING` template,
+//! The opt-in Lakekeeper permission check (#415): its CONNECTION fields, the `user_mapping` template,
 //! and the gate that authorizes a request's tables. No other module names the template engine.
 
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::adapter::properties::{PERMISSION_CHECK, USER_MAPPING};
+use crate::connection::{CHECK_FIELD, MAPPING_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
     CatalogSession, ConnectionCreds, TableReadDecision, lakekeeper_batch_check,
@@ -15,17 +15,18 @@ const LAKEKEEPER: &str = "LAKEKEEPER";
 const RENDER_FUEL: u64 = 100_000;
 
 const REQUIRES_ICEBERG_REST: &str =
-    "PERMISSION_CHECK = 'LAKEKEEPER' requires the Iceberg REST catalog kind";
+    "permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind";
 
-/// The parsed permission properties of one request. `Off` reads neither `USER_MAPPING` nor the
-/// current user, so a virtual schema without `PERMISSION_CHECK` behaves exactly as before.
+/// The parsed permission fields of one CONNECTION. `Off` reads neither `user_mapping` nor the
+/// current user, so a CONNECTION without `permission_check` changes no request.
+#[derive(Debug)]
 pub(crate) enum PermissionSettings {
     Off,
     Lakekeeper(Box<UserMapping>),
 }
 
 impl PermissionSettings {
-    /// Compiles `USER_MAPPING` without rendering it, so createVirtualSchema, refresh, and
+    /// Compiles `user_mapping` without rendering it, so createVirtualSchema, refresh, and
     /// setProperties reject a template syntax error without knowing any user.
     pub(crate) fn parse(
         permission_check: Option<&str>,
@@ -36,20 +37,20 @@ impl PermissionSettings {
         };
         if !value.eq_ignore_ascii_case(LAKEKEEPER) {
             return Err(UdfError::User(format!(
-                "unrecognized '{PERMISSION_CHECK}' value '{value}'; set it to '{LAKEKEEPER}', \
+                "unrecognized '{CHECK_FIELD}' value '{value}'; set it to '{LAKEKEEPER}', \
                  or leave it absent to turn the permission check off"
             )));
         }
         let template = user_mapping.ok_or_else(|| {
             UdfError::User(format!(
-                "{PERMISSION_CHECK} = '{LAKEKEEPER}' requires a '{USER_MAPPING}' template that \
+                "{CHECK_FIELD} = '{LAKEKEEPER}' requires a '{MAPPING_FIELD}' template that \
                  maps the querying Exasol user to a Lakekeeper principal"
             ))
         })?;
         Ok(Self::Lakekeeper(Box::new(UserMapping::compile(template)?)))
     }
 
-    /// Runs before the CONNECTION is read, so a wrong kind costs no request. A comparison, not a
+    /// Runs before any catalog request, so a wrong kind costs none. A comparison, not a
     /// match, so a new kind is refused without an edit here.
     pub(crate) fn require_supported_kind(&self, kind: CatalogKind) -> Result<(), UdfError> {
         match self {
@@ -96,7 +97,8 @@ pub(crate) enum PermissionCheck {
 }
 
 /// The user name is a template value, never compiled; strict undefined, no loader, and fuel stop
-/// injection. Principal uniqueness and ownership are unchecked: setting the property needs ALTER.
+/// injection. Principal uniqueness and ownership are unchecked: the template is the CONNECTION's.
+#[derive(Debug)]
 pub(crate) struct UserMapping {
     environment: Environment<'static>,
 }
@@ -110,10 +112,10 @@ impl UserMapping {
         environment.set_trim_blocks(true);
         environment.set_lstrip_blocks(true);
         environment
-            .add_template_owned(USER_MAPPING, source.to_string())
+            .add_template_owned(MAPPING_FIELD, source.to_string())
             .map_err(|error| {
                 UdfError::User(format!(
-                    "the '{USER_MAPPING}' template does not compile: {}",
+                    "the '{MAPPING_FIELD}' template does not compile: {}",
                     describe(&error)
                 ))
             })?;
@@ -123,7 +125,7 @@ impl UserMapping {
     pub(crate) fn principal_for(&self, user: &str) -> Result<String, UdfError> {
         let rendered = self
             .environment
-            .get_template(USER_MAPPING)
+            .get_template(MAPPING_FIELD)
             .and_then(|template| template.render(context! { user }))
             .map_err(|error| {
                 unmappable(
@@ -154,14 +156,14 @@ impl UserMapping {
 fn no_current_user() -> UdfError {
     UdfError::User(format!(
         "the Lakekeeper permission check refuses the query: the request names no \
-         current Exasol user, so '{USER_MAPPING}' cannot map it to a Lakekeeper principal"
+         current Exasol user, so '{MAPPING_FIELD}' cannot map it to a Lakekeeper principal"
     ))
 }
 
 fn unmappable(user: &str, reason: &str) -> UdfError {
     UdfError::User(format!(
         "the Lakekeeper permission check refuses the query of Exasol user '{user}': \
-         '{USER_MAPPING}' cannot map it to a Lakekeeper principal, because {reason}"
+         '{MAPPING_FIELD}' cannot map it to a Lakekeeper principal, because {reason}"
     ))
 }
 
@@ -176,7 +178,7 @@ fn describe(error: &minijinja::Error) -> String {
     text
 }
 
-/// One request's Exasol user and the Lakekeeper principal that `USER_MAPPING` maps it to.
+/// One request's Exasol user and the Lakekeeper principal that `user_mapping` maps it to.
 pub(crate) struct PermissionGate {
     user: String,
     principal: String,
@@ -211,7 +213,7 @@ impl PermissionGate {
         let (user, principal) = (&self.user, &self.principal);
         Err(UdfError::User(format!(
             "the Lakekeeper permission check refuses the query: Exasol user '{user}', mapped by \
-             '{USER_MAPPING}' to the Lakekeeper principal '{principal}', may not read {}. \
+             '{MAPPING_FIELD}' to the Lakekeeper principal '{principal}', may not read {}. \
              Lakekeeper denies read_data on each, or the table does not exist. Only a Lakekeeper \
              grant that names the principal '{principal}' lets this user read a table",
             denied.join(", ")

@@ -132,42 +132,37 @@ Grant the export role only to users who may write any rows into any table throug
 
 ## Lakekeeper permission check
 
-With `PERMISSION_CHECK = 'LAKEKEEPER'`, the adapter maps the querying Exasol user to a Lakekeeper principal through `USER_MAPPING` and refuses a query over any table that principal may not read. The check runs when the adapter plans a query, so it covers `SELECT` and `EXPLAIN VIRTUAL`. Creating, refreshing, or altering a virtual schema lists tables as the CONNECTION's identity and checks no user.
+When the CONNECTION payload of a virtual schema sets `"permission_check": "LAKEKEEPER"`, the adapter maps the querying Exasol user to a Lakekeeper principal through the payload's `user_mapping` and refuses a query over any table that principal may not read. The check runs when the adapter plans a query, so it covers `SELECT` and `EXPLAIN VIRTUAL`. Creating, refreshing, or altering a virtual schema lists tables as the CONNECTION's identity and checks no user.
 
 A user who can [bypass the adapter](#who-can-bypass-the-adapter) bypasses this check too, because the adapter never plans that user's scan and Lakekeeper is never asked.
 
 ### Setup
 
-The check needs the Iceberg REST catalog kind, a catalog URI that ends in `/catalog` (a gateway that rewrites paths is not supported), and a Lakekeeper server with an authorization backend such as OpenFGA. Every other catalog kind fails with `PERMISSION_CHECK = 'LAKEKEEPER' requires the Iceberg REST catalog kind`.
+The check needs the Iceberg REST catalog kind, a catalog URI that ends in `/catalog` (a gateway that rewrites paths is not supported), and a Lakekeeper server with an authorization backend such as OpenFGA. Every other catalog kind fails with `permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind`.
 
 Grant the CONNECTION's identity `manage_grants` on the warehouse or on the namespace. Lakekeeper answers a check for another identity only when the caller holds `can_read_assignments` on each checked table. Without that grant, every query fails with 403 `CannotInspectPermissions`. The same grant lets the identity manage grants, so the CONNECTION's client secret is a grant-administration credential.
 
-```sql
-CREATE VIRTUAL SCHEMA MY_LAKEHOUSE
-USING LHVS.LAKEHOUSE_ADAPTER WITH
-  CATALOG_CONNECTION = 'LAKEHOUSE_CATALOG_CREDS'
-  NAMESPACE          = 'default'
-  PERMISSION_CHECK   = 'LAKEKEEPER'
-  USER_MAPPING       = 'oidc~{{ user|lower }}@corp.net';
+Add both fields to the CONNECTION payload of the [Lakekeeper recipe](catalogs.md#lakekeeper-oidc-via-keycloak--seaweedfs):
+
+```json
+"permission_check": "LAKEKEEPER",
+"user_mapping":     "oidc~{{ user|lower }}@corp.net"
 ```
 
-To turn the check on for an existing virtual schema, set `USER_MAPPING` first, because the adapter refuses `PERMISSION_CHECK = 'LAKEKEEPER'` without it:
+The payload is JSON, so a template of several lines is written with `\n` escapes and a double quote inside it as `\"`.
 
-```sql
-ALTER VIRTUAL SCHEMA MY_LAKEHOUSE SET USER_MAPPING = 'oidc~{{ user|lower }}@corp.net';
-ALTER VIRTUAL SCHEMA MY_LAKEHOUSE SET PERMISSION_CHECK = 'LAKEKEEPER';
-```
+The adapter reads the policy with the CONNECTION on every create, refresh, and `SET`, and once per statement for its queries, so an `ALTER CONNECTION` applies from the next statement.
 
-Grant each table in Lakekeeper to the principal that `USER_MAPPING` produces for the Exasol user. Lakekeeper accepts a grant to a principal that has never logged in. A Lakekeeper server started with `LAKEKEEPER__OPENID_SUBJECT_CLAIM=preferred_username` builds the Lakekeeper user id from the token's `preferred_username` claim, so a mapping can reproduce a user name instead of an opaque subject.
+Grant each table in Lakekeeper to the principal that `user_mapping` produces for the Exasol user. Lakekeeper accepts a grant to a principal that has never logged in. A Lakekeeper server started with `LAKEKEEPER__OPENID_SUBJECT_CLAIM=preferred_username` builds the Lakekeeper user id from the token's `preferred_username` claim, so a mapping can reproduce a user name instead of an opaque subject.
 
-### USER_MAPPING
+### user_mapping
 
-`USER_MAPPING` is a Jinja-syntax template with one variable, `user`. The adapter renders it with MiniJinja, so the template can use MiniJinja's built-in filters and tests, such as `lower`, `replace`, and `startingwith`. Exasol reports an undelimited user name in uppercase, so `ALICE` is the value for `alice`. The trimmed output is the Lakekeeper user id. For an OIDC login that id is `oidc~<subject>`, where the subject comes from the token's `oid` claim, then its `sub` claim. The adapter assumes no id format.
+`user_mapping` is a Jinja-syntax template with one variable, `user`. The adapter renders it with MiniJinja, so the template can use MiniJinja's built-in filters and tests, such as `lower`, `replace`, and `startingwith`. Exasol reports an undelimited user name in uppercase, so `ALICE` is the value for `alice`. The trimmed output is the Lakekeeper user id. For an OIDC login that id is `oidc~<subject>`, where the subject comes from the token's `oid` claim, then its `sub` claim. The adapter assumes no id format.
 
 - `oidc~{{ user|lower|replace("_", ".") }}@corp.net` maps `ALICE_COOPER` to `oidc~alice.cooper@corp.net`.
 - `oidc~{% if user is startingwith("BI_") %}svc-reporting{% else %}{{ user|lower }}{% endif %}@corp.net` maps `BI_TABLEAU` and `BI_POWERBI` to the one principal `oidc~svc-reporting@corp.net`.
 
-The adapter refuses a query when the request names no user, when the template fails to render, or when the id is empty or holds a whitespace or control character. A template that does not compile rejects create, refresh, and `SET`. The adapter trusts the template author and checks neither the uniqueness nor the owner of a principal. A template holds up to 100,000 characters. On Exasol 2025.1.16 a longer value is accepted by `SET`, but reading it from `EXA_ALL_VIRTUAL_SCHEMA_PROPERTIES` drops the session.
+The adapter refuses a query when the request names no user, when the template fails to render, or when the id is empty or holds a whitespace or control character. It refuses the user before it assumes an AWS IAM role or sends any catalog request. A `permission_check` or `user_mapping` value that is not a JSON string, and a template that does not compile, reject create, refresh, `SET`, and every query through the CONNECTION. The adapter trusts the template author and checks neither the uniqueness nor the owner of a principal.
 
 ### What the check enforces
 
@@ -176,7 +171,7 @@ A user can query a table only if Lakekeeper allows the mapped principal to read 
 The adapter asks Lakekeeper before the statement first reads a table. Exasol sends each UNION ALL branch, CTE reference, and subquery as its own pushdown request, and each request checks, in one batch, the tables that no earlier request of the statement checked. If the user may not read one or more of those tables, the whole query is refused, and the error names each table of that request the user may not read and no other. A statement whose branches read different forbidden tables is refused at the first such branch that Exasol plans, so its error names only that branch's tables. Lakekeeper reports a missing table as denied, so the error cannot tell a missing table from a forbidden one. Example error for a join without grants:
 
 ```text
-the Lakekeeper permission check refuses the query: Exasol user 'LK_PERM_JOINONE', mapped by 'USER_MAPPING' to the Lakekeeper principal 'oidc~lk.joinone@lakehouse.test', may not read e2e_lakehouse.fact_orders, e2e_lakehouse.dim_customer. Lakekeeper denies read_data on each, or the table does not exist. Only a Lakekeeper grant that names the principal 'oidc~lk.joinone@lakehouse.test' lets this user read a table
+the Lakekeeper permission check refuses the query: Exasol user 'LK_PERM_JOINONE', mapped by 'user_mapping' to the Lakekeeper principal 'oidc~lk.joinone@lakehouse.test', may not read e2e_lakehouse.fact_orders, e2e_lakehouse.dim_customer. Lakekeeper denies read_data on each, or the table does not exist. Only a Lakekeeper grant that names the principal 'oidc~lk.joinone@lakehouse.test' lets this user read a table
 ```
 
 If Lakekeeper is unreachable or does not answer within 30 seconds, retries included, every query on the virtual schema is refused.
@@ -187,7 +182,13 @@ If Lakekeeper is unreachable or does not answer within 30 seconds, retries inclu
 - **Storage access.** Data is read with the CONNECTION's storage credentials, including credentials that Lakekeeper vends, and these are not scoped to the querying user. The check is enforced by the adapter, not by the catalog or the storage layer.
 - **Users who can bypass the adapter.** The virtual schema's owner, every member of an owning role, and every other user listed in [Who can bypass the adapter](#who-can-bypass-the-adapter) can run a scan plan without the check. A reader with only the reader grants cannot obtain a scan plan for a table it may not read, or run one captured by another user.
 - **Exports.** An export writes as the CONNECTION's catalog identity and checks no user. See [Export grants](#export-grants).
-- **Changing the settings.** The virtual schema's owner, every member of an owning role, a user with `ALTER` on the virtual schema, and a user with `ALTER ANY VIRTUAL SCHEMA` can set `PERMISSION_CHECK` to an empty value or change `USER_MAPPING`. Either change turns the check off, or changes the principal, for every user of the virtual schema. A user with only `SELECT` on the virtual schema cannot change either property.
+- **Changing the policy.** Only a user who may alter the CONNECTION can remove `permission_check` or change `user_mapping`. Either change turns the check off, or changes the principal, for every user of the virtual schema. A user with `ALTER` on the virtual schema but no privilege on the CONNECTION gets `insufficient privileges for altering connection`, and its `SET` and `REFRESH` leave the check on.
+- **Another CONNECTION.** A user with `ALTER` on the virtual schema can point `CATALOG_CONNECTION` at another CONNECTION that the adapter can read. The check holds only if the virtual schema's owner holds `ACCESS` on no CONNECTION without `permission_check`.
+
+### Editing the policy
+
+- `ALTER CONNECTION` replaces the whole payload, so an edit of `user_mapping` resends every secret, and every secret rotation rewrites the policy.
+- Exasol stores the payload without checking it, so a broken policy edit fails the next statement through the CONNECTION, not the `ALTER CONNECTION`.
 
 ### Out of scope
 

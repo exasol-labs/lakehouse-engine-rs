@@ -1774,6 +1774,7 @@ fn discovery_scopes_to_first_level_directories_and_namespace_narrows_to_a_subtre
 }
 
 /// Scenario: An unparseable MERGE_SCHEMA or HIVE_PARTITIONING value is rejected, never defaulted
+/// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
 #[test]
 fn malformed_connections_are_rejected_at_create_virtual_schema() {
     setup();
@@ -1782,7 +1783,7 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
     let s3_secret = "SUPER_SECRET_S3_KEY";
     let azure_secret = "SUPER_SECRET_AZURE_KEY";
 
-    let cases: Vec<(&str, String, CatalogConnectionPassword)> = vec![
+    let cases: Vec<(&str, String, CatalogConnectionPassword, &[&str])> = vec![
         (
             "REJECTS_WAREHOUSE",
             BASE_DISCOVERY.to_string(),
@@ -1791,6 +1792,7 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
                 secret_key: s3_secret.to_string(),
                 ..direct_storage_password()
             },
+            &["warehouse"],
         ),
         (
             "REJECTS_TOKEN",
@@ -1800,6 +1802,7 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
                 secret_key: s3_secret.to_string(),
                 ..direct_storage_password()
             },
+            &["token"],
         ),
         (
             "REJECTS_PLAINTEXT_ABFS",
@@ -1809,6 +1812,7 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
                 account_key: Some(azure_secret.to_string()),
                 ..Default::default()
             },
+            &["abfss"],
         ),
         (
             "REJECTS_EMPTY_ADDRESS",
@@ -1817,6 +1821,17 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
                 secret_key: s3_secret.to_string(),
                 ..direct_storage_password()
             },
+            &["address", "storage base path"],
+        ),
+        (
+            "REJECTS_LAKEKEEPER_POLICY",
+            BASE_DISCOVERY.to_string(),
+            CatalogConnectionPassword {
+                secret_key: s3_secret.to_string(),
+                ..direct_storage_password()
+            }
+            .with_permission_check("oidc~{{ user }}"),
+            &["permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind"],
         ),
         (
             "REJECTS_AZURE_CREDS_ON_S3_SCHEME",
@@ -1826,10 +1841,11 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
                 account_key: Some(azure_secret.to_string()),
                 ..Default::default()
             },
+            &["s3"],
         ),
     ];
 
-    for (index, (label, address, password)) in cases.into_iter().enumerate() {
+    for (index, (label, address, password, mentions)) in cases.into_iter().enumerate() {
         let conn_name = format!("DIRECT_STORAGE_BAD_CREDS_{index}");
         let resp = try_create_virtual_schema_with_password(
             &mut conn,
@@ -1846,24 +1862,7 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
             !msg.contains(azure_secret),
             "{label} must not leak the Azure key: {msg}"
         );
-        if label == "REJECTS_WAREHOUSE" {
-            assert_mentions(&msg, &["warehouse"]);
-        }
-        if label == "REJECTS_TOKEN" {
-            assert_mentions(&msg, &["token"]);
-        }
-        if label == "REJECTS_PLAINTEXT_ABFS" {
-            assert_mentions(&msg, &["abfss"]);
-        }
-        if label == "REJECTS_EMPTY_ADDRESS" {
-            assert!(
-                msg.contains("storage base path") || msg.contains("address"),
-                "{label}: {msg}"
-            );
-        }
-        if label == "REJECTS_AZURE_CREDS_ON_S3_SCHEME" {
-            assert_mentions(&msg, &["s3"]);
-        }
+        assert_mentions(&msg, mentions);
     }
 
     let resp = try_create_virtual_schema_with_password(

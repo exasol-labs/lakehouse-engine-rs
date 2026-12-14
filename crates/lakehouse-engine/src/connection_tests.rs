@@ -66,3 +66,14 @@ fn new_auth_fields_default_to_none() {
     assert_eq!(creds.oauth2_server_uri, None);
     assert_eq!(creds.scope, None);
 }
+
+/// Scenario: Every field a CONNECTION reader reads is known under every catalog kind
+#[test]
+fn every_field_a_reader_reads_is_known() {
+    let names = "warehouse endpoint region access_key secret_key session_token path_style \
+                 use_sigv4 use_vended_credentials token client_id client_secret oauth2_server_uri \
+                 scope account_name account_key sas_token aws_assume_role_arn aws_external_id \
+                 aws_sts_endpoint permission_check user_mapping";
+
+    assert_eq!(FIELD_NAMES.join(" "), names);
+}

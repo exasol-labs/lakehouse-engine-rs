@@ -4,10 +4,10 @@
 
 use super::capabilities::{CAPABILITIES, excluded_capability_entries};
 use super::catalog_kind::CatalogKind;
-use super::permission::PermissionSettings;
 use super::table_filter::{TableFilter, parse_patterns};
 use super::time_zone::TimeZone;
 pub(super) use crate::exasol::parse_boolean;
+use crate::exasol::suggestion;
 use crate::exasol::{WholeNumber, parse_whole_number};
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
@@ -37,8 +37,6 @@ pub(super) const PROP_MERGE_SCHEMA: &str = "MERGE_SCHEMA";
 pub(super) const PROP_HIVE_PARTITIONING: &str = "HIVE_PARTITIONING";
 // Like Spark's `spark.sql.parquet.binaryAsString`, for writers that store text as binary.
 const PROP_BINARY_AS_STRING: &str = "BINARY_AS_STRING";
-pub(super) const PERMISSION_CHECK: &str = "PERMISSION_CHECK";
-pub(super) const USER_MAPPING: &str = "USER_MAPPING";
 const PROP_TABLE_INCLUDE: &str = "TABLE_INCLUDE";
 const PROP_TABLE_EXCLUDE: &str = "TABLE_EXCLUDE";
 const PROP_EXCLUDED_CAPABILITIES: &str = "EXCLUDED_CAPABILITIES";
@@ -47,7 +45,7 @@ const PROP_SESSION_TIME_ZONE: &str = "SESSION_TIME_ZONE";
 
 /// Every name a virtual schema may set; the value rules of the properties whose owning module
 /// checks the value stay in that module.
-const PROPERTY_NAMES: [&str; 23] = [
+const PROPERTY_NAMES: [&str; 21] = [
     PROP_CATALOG_KIND,
     PROP_CATALOG_CONNECTION,
     PROP_NAMESPACE,
@@ -65,8 +63,6 @@ const PROPERTY_NAMES: [&str; 23] = [
     PROP_MERGE_SCHEMA,
     PROP_HIVE_PARTITIONING,
     PROP_BINARY_AS_STRING,
-    PERMISSION_CHECK,
-    USER_MAPPING,
     PROP_TABLE_INCLUDE,
     PROP_TABLE_EXCLUDE,
     PROP_EXCLUDED_CAPABILITIES,
@@ -74,7 +70,6 @@ const PROPERTY_NAMES: [&str; 23] = [
 ];
 
 const ERROR_PREFIX: &str = "invalid virtual schema properties: ";
-const SUGGESTION_MAX_EDITS: usize = 2;
 const ECHO_MAX_CHARS: usize = 100;
 
 /// Planning-time only: just the resulting integers reach the scan UDF, which stays mode-agnostic.
@@ -130,7 +125,6 @@ pub(super) struct VsProperties {
     pub(super) hive_partitioning: Option<String>,
     /// The raw value: `capabilities` owns the entry syntax.
     pub(super) excluded_capabilities: Option<String>,
-    pub(super) permission: PermissionSettings,
     pub(super) checked: CheckedProperties,
 }
 
@@ -138,10 +132,6 @@ impl VsProperties {
     pub(super) fn parse(props: &Json, check: Check) -> Result<Self, UdfError> {
         let checked = checked_values(props, check)?;
         let text = |name| nonempty_str(props, name).map(str::to_string);
-        let permission = PermissionSettings::parse(
-            nonempty_str(props, PERMISSION_CHECK),
-            nonempty_str(props, USER_MAPPING),
-        )?;
         Ok(Self {
             catalog_kind: CatalogKind::parse(nonempty_str(props, PROP_CATALOG_KIND))?,
             catalog_connection: text(PROP_CATALOG_CONNECTION),
@@ -149,7 +139,6 @@ impl VsProperties {
             merge_schema: text(PROP_MERGE_SCHEMA),
             hive_partitioning: text(PROP_HIVE_PARTITIONING),
             excluded_capabilities: text(PROP_EXCLUDED_CAPABILITIES),
-            permission,
             checked,
         })
     }
@@ -216,41 +205,6 @@ fn unadvertised_capability_entry(entry: &str) -> String {
         suggestion(entry, CAPABILITIES)
     );
     invalid_entry(PROP_EXCLUDED_CAPABILITIES, entry, &expected)
-}
-
-/// ` (did you mean '<nearest>'?)` when [`nearest_name`] finds a candidate, else empty.
-fn suggestion(name: &str, candidates: &[&str]) -> String {
-    nearest_name(name, candidates)
-        .map(|nearest| format!(" (did you mean '{nearest}'?)"))
-        .unwrap_or_default()
-}
-
-/// The candidate at most [`SUGGESTION_MAX_EDITS`] edits from `unknown`, ignoring case; a tie
-/// goes to the alphabetically first.
-fn nearest_name<'a>(unknown: &str, candidates: &[&'a str]) -> Option<&'a str> {
-    let folded: Vec<char> = unknown.to_uppercase().chars().collect();
-    candidates
-        .iter()
-        .map(|&candidate| {
-            let candidate_chars: Vec<char> = candidate.to_uppercase().chars().collect();
-            (edit_distance(&folded, &candidate_chars), candidate)
-        })
-        .filter(|&(distance, _)| distance <= SUGGESTION_MAX_EDITS)
-        .min()
-        .map(|(_, candidate)| candidate)
-}
-
-fn edit_distance(a: &[char], b: &[char]) -> usize {
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, &a_char) in a.iter().enumerate() {
-        let mut current = vec![i + 1];
-        for (j, &b_char) in b.iter().enumerate() {
-            let substitution = previous[j] + usize::from(a_char != b_char);
-            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
-        }
-        previous = current;
-    }
-    previous[b.len()]
 }
 
 struct TuningChecker<'a> {

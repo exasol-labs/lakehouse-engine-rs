@@ -440,11 +440,21 @@ fn export_plain_http_needs_allow_http() {
 
 /// Scenario: A CONNECTION the export does not support is refused before any data is read
 /// Scenario: A source column name the new table cannot hold is refused before any data is read
+/// Scenario: A CONNECTION payload with an unknown field is refused
+/// Scenario: A CONNECTION that sets permission_check is refused before any data is read
 #[test]
 fn export_refuses_unwritable_connections_and_column_names() {
     stack();
     setup();
     let mut sys = exa_conn();
+    // `warehouse` is misspelled, so a check that ran first would report it as missing.
+    let misspelled = CatalogConnectionPassword {
+        warehouse: String::new(),
+        ..local_stack_connection_password()
+    }
+    .with_field("Warehouse", "s3://warehouse/");
+    let permission_checked =
+        local_stack_connection_password().with_permission_check("oidc~{{ user }}");
     let azure_role = CatalogConnectionPassword {
         aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/export-e2e".to_string()),
         ..azure_connection_password()
@@ -457,6 +467,8 @@ fn export_refuses_unwritable_connections_and_column_names() {
     for (name, password) in [
         ("EXPORT_E2E_AZURE_ROLE_CREDS", &azure_role),
         ("EXPORT_E2E_SIGV4_CREDS", &sigv4),
+        ("EXPORT_E2E_MISSPELLED_CREDS", &misspelled),
+        ("EXPORT_E2E_PERMISSION_CREDS", &permission_checked),
     ] {
         sys.execute(&build_create_connection_sql(name, &catalog, password));
     }
@@ -481,6 +493,8 @@ fn export_refuses_unwritable_connections_and_column_names() {
         "CREATE VIRTUAL SCHEMA",
     );
     assert!(vs_error.contains(role_refusal), "{vs_error}");
+    let permission_refusal = "CONNECTION 'EXPORT_E2E_PERMISSION_CREDS' sets permission_check, \
+                              but the export does not apply the permission check";
     let sigv4_refusal =
         "sets use_sigv4, but the export does not sign catalog requests with AWS SigV4";
     let repeated_name = new_table();
@@ -504,6 +518,21 @@ fn export_refuses_unwritable_connections_and_column_names() {
             "SigV4 signing, SINGLE_COMMIT",
             through("EXPORT_E2E_SIGV4_CREDS", "SINGLE_COMMIT = 'true'"),
             sigv4_refusal,
+        ),
+        (
+            "unknown fields",
+            through("EXPORT_E2E_MISSPELLED_CREDS", ""),
+            "unknown field 'Warehouse' (did you mean 'warehouse'?)",
+        ),
+        (
+            "permission_check",
+            through("EXPORT_E2E_PERMISSION_CREDS", ""),
+            permission_refusal,
+        ),
+        (
+            "permission_check, SINGLE_COMMIT",
+            through("EXPORT_E2E_PERMISSION_CREDS", "SINGLE_COMMIT = 'true'"),
+            permission_refusal,
         ),
         // Exasol refuses the repeated name itself, before the export hook runs.
         (
