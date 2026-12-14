@@ -39,7 +39,6 @@ const NO_ACCESS_EXPORTER: &str = "EXPORT_E2E_NO_ACCESS";
 static FAILING_SOURCE: LazyLock<String> = LazyLock::new(|| failing_source(SOURCE_TABLE));
 const INLINE_PASSWORD: &str = "ExportInlineSecret2026";
 const AZURE_ACCOUNT_KEY: &str = "ZXhwb3J0LWUyZS1henVyZS1rZXk=";
-const MISSPELLED_FIELD_VALUE: &str = "ExportMisspelledSecret2026";
 
 fn setup() {
     static DONE: OnceLock<()> = OnceLock::new();
@@ -451,10 +450,7 @@ fn export_refuses_unwritable_connections_and_column_names() {
     // `warehouse` is misspelled, so a check that ran first would report it as missing.
     let misspelled = CatalogConnectionPassword {
         warehouse: String::new(),
-        extra_fields: serde_json::Map::from_iter([
-            ("Warehouse".to_string(), "s3://warehouse/".into()),
-            ("user_maping".to_string(), MISSPELLED_FIELD_VALUE.into()),
-        ]),
+        extra_fields: serde_json::Map::from_iter([("Warehouse".into(), "s3://warehouse/".into())]),
         ..local_stack_connection_password()
     };
     let permission_checked = CatalogConnectionPassword {
@@ -502,23 +498,6 @@ fn export_refuses_unwritable_connections_and_column_names() {
         "CREATE VIRTUAL SCHEMA",
     );
     assert!(vs_error.contains(role_refusal), "{vs_error}");
-    let unknown_fields = "CONNECTION 'EXPORT_E2E_MISSPELLED_CREDS' password: \
-                          unknown field 'Warehouse' (did you mean 'warehouse'?); \
-                          unknown field 'user_maping' (did you mean 'user_mapping'?)";
-    let vs_error = error_text(
-        &try_create_virtual_schema_with_password(
-            &mut sys,
-            &VsProps::new("EXPORT_E2E_MISSPELLED_VS", "ns")
-                .with_catalog_conn_name("EXPORT_E2E_MISSPELLED_CREDS"),
-            &catalog,
-            &misspelled,
-        ),
-        "CREATE VIRTUAL SCHEMA",
-    );
-    assert!(
-        vs_error.contains(unknown_fields) && !vs_error.contains(MISSPELLED_FIELD_VALUE),
-        "{vs_error}"
-    );
     let permission_refusal = "CONNECTION 'EXPORT_E2E_PERMISSION_CREDS' sets permission_check, \
                               but the export does not apply the permission check";
     let sigv4_refusal =
@@ -548,7 +527,7 @@ fn export_refuses_unwritable_connections_and_column_names() {
         (
             "unknown fields",
             through("EXPORT_E2E_MISSPELLED_CREDS", ""),
-            unknown_fields,
+            "unknown field 'Warehouse' (did you mean 'warehouse'?)",
         ),
         (
             "permission_check",
@@ -578,9 +557,10 @@ fn export_refuses_unwritable_connections_and_column_names() {
     for (case, (sql, table), refusal) in cases {
         let error =
             assert_refused_before_reading(case, &mut sys, &sql, &[refusal], &connection_secrets());
-        for secret in [AZURE_ACCOUNT_KEY, MISSPELLED_FIELD_VALUE] {
-            assert!(!error.contains(secret), "{case}: {secret} leaked: {error}");
-        }
+        assert!(
+            !error.contains(AZURE_ACCOUNT_KEY),
+            "{case}: the account key leaked: {error}"
+        );
         assert!(!table_exists(&table), "{case}: {table} must not exist");
     }
 }

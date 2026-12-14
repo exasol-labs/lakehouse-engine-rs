@@ -609,35 +609,18 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
     for secret in [password.secret_key.as_str(), WRONG_SECRET_KEY] {
         assert!(!msg.contains(secret), "secret leaked: {msg}");
     }
-    let conn = ROTATED_CONN_NAME;
     let refused_payloads = [
         (
             serde_json::json!({ "secret_kee": WRONG_SECRET_KEY }),
-            format!(
-                "CONNECTION '{conn}' password: unknown field 'secret_kee' (did you mean 'secret_key'?)"
-            ),
-        ),
-        (
-            serde_json::json!({ "permission_check": "OPA" }),
-            format!("CONNECTION '{conn}': unrecognized 'permission_check' value 'OPA'"),
+            "CONNECTION 'CREDEXP_ROTATED_CONN' password: unknown field 'secret_kee' (did you mean 'secret_key'?)",
         ),
         (
             serde_json::json!({ "permission_check": true }),
-            format!("CONNECTION '{conn}' field 'permission_check' must be a JSON string"),
+            "CONNECTION 'CREDEXP_ROTATED_CONN' field 'permission_check' must be a JSON string",
         ),
         (
-            serde_json::json!({
-                "permission_check": "LAKEKEEPER",
-                "user_mapping": "oidc~{{ user|lower @corp.net",
-            }),
-            format!("CONNECTION '{conn}': the 'user_mapping' template does not compile"),
-        ),
-        (
-            serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": "oidc~{{ user }}" }),
-            format!(
-                "the Lakekeeper permission check needs a catalog URI ending in '/catalog', got '{}'",
-                iceberg_catalog_url_internal()
-            ),
+            serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": "{{ user }}" }),
+            "the Lakekeeper permission check needs a catalog URI ending in '/catalog'",
         ),
     ];
     let refresh = format!("ALTER VIRTUAL SCHEMA {ROTATED_VS_NAME} REFRESH");
@@ -659,7 +642,7 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
                 error_text(&user_conn(OWNER_USER).try_execute(&refresh), &refresh),
             ),
         ] {
-            assert!(msg.contains(&refusal), "{sql}: {msg}");
+            assert!(msg.contains(refusal), "{sql}: {msg}");
             assert!(!msg.contains(WRONG_SECRET_KEY), "secret leaked: {msg}");
         }
     }

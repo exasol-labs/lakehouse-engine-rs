@@ -142,26 +142,14 @@ The check needs the Iceberg REST catalog kind, a catalog URI that ends in `/cata
 
 Grant the CONNECTION's identity `manage_grants` on the warehouse or on the namespace. Lakekeeper answers a check for another identity only when the caller holds `can_read_assignments` on each checked table. Without that grant, every query fails with 403 `CannotInspectPermissions`. The same grant lets the identity manage grants, so the CONNECTION's client secret is a grant-administration credential.
 
-Add both fields to the CONNECTION payload of the [Lakekeeper recipe](catalogs.md#lakekeeper-oidc-via-keycloak--seaweedfs). A template of several lines is written with `\n` escapes, and a double quote inside it as `\"`, because the payload is JSON:
+Add both fields to the CONNECTION payload of the [Lakekeeper recipe](catalogs.md#lakekeeper-oidc-via-keycloak--seaweedfs):
 
-```sql
-CREATE OR REPLACE CONNECTION LAKEHOUSE_CATALOG_CREDS
-  TO 'http://lakekeeper:8181/catalog'
-  USER ''
-  IDENTIFIED BY '{
-    "warehouse":         "lakehouse_static",
-    "client_id":         "lakehouse",
-    "client_secret":     "<secret>",
-    "oauth2_server_uri": "http://keycloak:8080/realms/iceberg/protocol/openid-connect/token",
-    "endpoint":          "http://seaweedfs:8333",
-    "region":            "us-east-1",
-    "access_key":        "lhadmin",
-    "secret_key":        "lhadminsecret123",
-    "path_style":        true,
-    "permission_check":  "LAKEKEEPER",
-    "user_mapping":      "{% if user == \"ETL_SVC\" %}\n  oidc~6f1c0d2e-58b4-4c39-9a8f-2b1e7d4c0a91\n{% else %}\n  oidc~{{ user|lower }}@corp.net\n{% endif %}"
-  }';
+```json
+"permission_check": "LAKEKEEPER",
+"user_mapping":     "oidc~{{ user|lower }}@corp.net"
 ```
+
+The payload is JSON, so a template of several lines is written with `\n` escapes and a double quote inside it as `\"`.
 
 The adapter reads the policy with the CONNECTION on every create, refresh, and `SET`, and once per statement for its queries, so an `ALTER CONNECTION` applies from the next statement.
 

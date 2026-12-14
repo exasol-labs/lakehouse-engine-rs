@@ -1,9 +1,8 @@
-//! The opt-in Lakekeeper permission check (#415): its CONNECTION fields, the `user_mapping`
-//! template, and the gate that authorizes a request's tables. No other module names the template
-//! engine.
+//! The opt-in Lakekeeper permission check (#415): its CONNECTION fields, the `user_mapping` template,
+//! and the gate that authorizes a request's tables. No other module names the template engine.
 
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::connection::{CHECK_FIELD, MAPPING_FIELD, PolicyFields};
+use crate::connection::{CHECK_FIELD, MAPPING_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
     CatalogSession, ConnectionCreds, TableReadDecision, lakekeeper_batch_check,
@@ -18,7 +17,7 @@ const RENDER_FUEL: u64 = 100_000;
 const REQUIRES_ICEBERG_REST: &str =
     "permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind";
 
-/// The parsed permission fields of one CONNECTION. `Off` compiles no `user_mapping` and reads no
+/// The parsed permission fields of one CONNECTION. `Off` reads neither `user_mapping` nor the
 /// current user, so a CONNECTION without `permission_check` changes no request.
 #[derive(Debug)]
 pub(crate) enum PermissionSettings {
@@ -29,30 +28,30 @@ pub(crate) enum PermissionSettings {
 impl PermissionSettings {
     /// Compiles `user_mapping` without rendering it, so createVirtualSchema, refresh, and
     /// setProperties reject a template syntax error without knowing any user.
-    pub(crate) fn parse(connection: &str, policy: PolicyFields) -> Result<Self, UdfError> {
-        let refused =
-            |reason: String| UdfError::User(format!("CONNECTION '{connection}': {reason}"));
-        let Some(value) = policy.permission_check else {
+    pub(crate) fn parse(
+        permission_check: Option<&str>,
+        user_mapping: Option<&str>,
+    ) -> Result<Self, UdfError> {
+        let Some(value) = permission_check else {
             return Ok(Self::Off);
         };
         if !value.eq_ignore_ascii_case(LAKEKEEPER) {
-            return Err(refused(format!(
+            return Err(UdfError::User(format!(
                 "unrecognized '{CHECK_FIELD}' value '{value}'; set it to '{LAKEKEEPER}', \
                  or leave it absent to turn the permission check off"
             )));
         }
-        let template = policy.user_mapping.ok_or_else(|| {
-            refused(format!(
+        let template = user_mapping.ok_or_else(|| {
+            UdfError::User(format!(
                 "{CHECK_FIELD} = '{LAKEKEEPER}' requires a '{MAPPING_FIELD}' template that \
                  maps the querying Exasol user to a Lakekeeper principal"
             ))
         })?;
-        let mapping = UserMapping::compile(&template).map_err(refused)?;
-        Ok(Self::Lakekeeper(Box::new(mapping)))
+        Ok(Self::Lakekeeper(Box::new(UserMapping::compile(template)?)))
     }
 
-    /// Runs before any catalog request, so a wrong kind costs none. A comparison, not a match, so
-    /// a new kind is refused without an edit here.
+    /// Runs before any catalog request, so a wrong kind costs none. A comparison, not a
+    /// match, so a new kind is refused without an edit here.
     pub(crate) fn require_supported_kind(&self, kind: CatalogKind) -> Result<(), UdfError> {
         match self {
             Self::Lakekeeper(_) if kind != CatalogKind::IcebergRest => {
@@ -105,7 +104,7 @@ pub(crate) struct UserMapping {
 }
 
 impl UserMapping {
-    fn compile(source: &str) -> Result<Self, String> {
+    fn compile(source: &str) -> Result<Self, UdfError> {
         let mut environment = Environment::new();
         environment.set_undefined_behavior(UndefinedBehavior::Strict);
         environment.set_auto_escape_callback(|_| AutoEscape::None);
@@ -115,10 +114,10 @@ impl UserMapping {
         environment
             .add_template_owned(MAPPING_FIELD, source.to_string())
             .map_err(|error| {
-                format!(
+                UdfError::User(format!(
                     "the '{MAPPING_FIELD}' template does not compile: {}",
                     describe(&error)
-                )
+                ))
             })?;
         Ok(Self { environment })
     }

@@ -1,8 +1,8 @@
 //! Credential values never appear in an error message produced by this module.
 
 use crate::connection::{
-    check_field_names, parse_creds, password_object, policy_fields, supplied_azure_fields,
-    supplied_s3_fields, validate_shared_creds,
+    CHECK_FIELD, MAPPING_FIELD, check_field_names, parse_creds, password_object, policy_field,
+    supplied_azure_fields, supplied_s3_fields, validate_shared_creds,
 };
 use crate::exasol::catalog_connection_name;
 use crate::scan::sealed::{
@@ -53,7 +53,11 @@ pub fn read_connection(
 
     let json = password_object(name, &conn.password)?;
     check_field_names(name, &json)?;
-    let permission = PermissionSettings::parse(name, policy_fields(name, &json)?)?;
+    let permission = PermissionSettings::parse(
+        policy_field(name, &json, CHECK_FIELD)?,
+        policy_field(name, &json, MAPPING_FIELD)?,
+    )
+    .map_err(|error| UdfError::User(format!("CONNECTION '{name}': {error}")))?;
     let creds = parse_kind_creds(name, &json, kind)?;
     validate_kind_preconditions(name, &creds, kind, &uri)?;
     validate_shared_creds(name, &creds, &uri)?;

@@ -1,8 +1,8 @@
-//! Reads an Exasol CONNECTION password into `ConnectionCreds` and the permission policy, and runs
-//! the field checks that do not depend on the catalog kind, for the virtual schema adapter and the
-//! export alike. Credential values never appear in an error message produced by this module.
+//! Reads an Exasol CONNECTION password into `ConnectionCreds` and runs the field checks that do
+//! not depend on the catalog kind, for the virtual schema adapter and the export alike.
+//! Credential values never appear in an error message produced by this module.
 
-use crate::suggestion::suggestion;
+use crate::exasol::suggestion;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{ConnectionCreds, StorageCreds};
 
@@ -70,29 +70,22 @@ pub(crate) fn check_field_names(name: &str, json: &serde_json::Value) -> Result<
     )))
 }
 
-/// The permission policy fields, unparsed; an empty string reads as absent.
-#[derive(Debug, Default)]
-pub(crate) struct PolicyFields {
-    pub(crate) permission_check: Option<String>,
-    pub(crate) user_mapping: Option<String>,
-}
-
-/// Refuses a policy value that is not a JSON string, so a policy is never dropped silently.
-pub(crate) fn policy_fields(
+/// A permission policy field, empty read as absent. Another JSON type is refused, so a policy is
+/// never dropped silently.
+pub(crate) fn policy_field<'a>(
     name: &str,
-    json: &serde_json::Value,
-) -> Result<PolicyFields, UdfError> {
-    let text = |field: &str| match json.get(field) {
+    json: &'a serde_json::Value,
+    field: &str,
+) -> Result<Option<&'a str>, UdfError> {
+    match json.get(field) {
         None => Ok(None),
-        Some(serde_json::Value::String(value)) => Ok(Some(value.clone()).filter(|v| !v.is_empty())),
+        Some(serde_json::Value::String(value)) => {
+            Ok(Some(value.as_str()).filter(|v| !v.is_empty()))
+        }
         Some(_) => Err(UdfError::User(format!(
             "CONNECTION '{name}' field '{field}' must be a JSON string"
         ))),
-    };
-    Ok(PolicyFields {
-        permission_check: text(CHECK_FIELD)?,
-        user_mapping: text(MAPPING_FIELD)?,
-    })
+    }
 }
 
 pub(crate) fn parse_creds(json: &serde_json::Value) -> ConnectionCreds {

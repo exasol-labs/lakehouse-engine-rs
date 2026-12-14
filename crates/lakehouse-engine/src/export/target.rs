@@ -101,7 +101,13 @@ pub(super) fn read_connection(
         .map_err(|cause| missing_access(ctx, name, cause))?;
     let json = password_object(name, &object.password).map_err(refusal)?;
     check_field_names(name, &json).map_err(refusal)?;
-    refuse_permission_check(name, &json)?;
+    // Refused whatever its value, because the export applies no permission check.
+    if json.get(CHECK_FIELD).is_some_and(|value| value != "") {
+        return Err(refusal(format_args!(
+            "CONNECTION '{name}' sets {CHECK_FIELD}, but the export does not apply the \
+             permission check"
+        )));
+    }
     let creds = parse_creds(&json);
     check_connection(name, &creds)?;
     validate_shared_creds(name, &creds, &object.address).map_err(refusal)?;
@@ -112,19 +118,6 @@ pub(super) fn read_connection(
     };
     refuse_plain_http(name, &connection)?;
     Ok(connection)
-}
-
-/// Any non-empty value is refused, valid or not, because the export enforces no permission policy;
-/// `user_mapping` is never read.
-fn refuse_permission_check(name: &str, json: &serde_json::Value) -> Result<(), UdfError> {
-    match json.get(CHECK_FIELD) {
-        None => Ok(()),
-        Some(serde_json::Value::String(value)) if value.is_empty() => Ok(()),
-        Some(_) => Err(refusal(format_args!(
-            "CONNECTION '{name}' sets {CHECK_FIELD}, but the export does not apply the \
-             permission check; export through a CONNECTION without {CHECK_FIELD}"
-        ))),
-    }
 }
 
 fn missing_access(ctx: &dyn UdfContext, connection: &str, cause: UdfError) -> UdfError {

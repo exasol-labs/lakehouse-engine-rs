@@ -1079,15 +1079,6 @@ fn uninspecting_password() -> CatalogConnectionPassword {
     }
 }
 
-/// Names a role whose STS endpoint is a closed port, so any role assumption fails.
-fn unassumable_role_password() -> CatalogConnectionPassword {
-    CatalogConnectionPassword {
-        aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-perm".to_string()),
-        aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
-        ..permission_password()
-    }
-}
-
 fn permission_setup() {
     PERMISSION_SETUP_DONE.get_or_init(|| {
         authz_fixture();
@@ -1139,10 +1130,15 @@ fn permission_setup() {
             );
         }
         // Swapped in after the create, which these payloads would fail: `lakehouse-reader-b`
-        // cannot list the namespace, and the role cannot be assumed.
+        // cannot list the namespace, and the role's STS endpoint is a closed port.
+        let unassumable_role = CatalogConnectionPassword {
+            aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-perm".to_string()),
+            aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
+            ..permission_password()
+        };
         for (conn, password) in [
             (CONN_UNINSPECTING, uninspecting_password()),
-            (CONN_UNMAPPABLE, unassumable_role_password()),
+            (CONN_UNMAPPABLE, unassumable_role),
         ] {
             sys.execute(&build_create_connection_sql(
                 conn,
@@ -1151,6 +1147,11 @@ fn permission_setup() {
             ));
         }
 
+        // Lets the denied user try to switch the check off through the virtual schema alone.
+        sys.execute(&format!(
+            "GRANT ALTER ON {VS_PERMISSION} TO {}",
+            DENIED_USER.0
+        ));
         // The view reader reaches the virtual schema only through the owner's view.
         for vs in [VS_PERMISSION, VS_PERMISSION_NO_JOIN, VS_UNINSPECTING] {
             for (user, _) in PERMISSION_USERS {
@@ -1527,11 +1528,6 @@ fn assert_events_listed_and_refused(phase: &str) {
 fn permission_check_lists_unreadable_tables_and_refuses_their_queries() {
     permission_setup();
     grant_only(DENIED_USER, &[select_table(TABLE_ALPHA)]);
-    exa_conn().execute(&format!(
-        "GRANT ALTER ON {VS_PERMISSION} TO {}",
-        DENIED_USER.0
-    ));
-    let _restore = RestoreVsPermission;
     let mut denied = connect_as(DENIED_USER);
 
     assert_events_listed_and_refused("after create");
@@ -1551,23 +1547,9 @@ fn permission_check_lists_unreadable_tables_and_refuses_their_queries() {
     assert_events_listed_and_refused("after SET");
     denied.execute(&format!("ALTER VIRTUAL SCHEMA {VS_PERMISSION} REFRESH"));
     assert_events_listed_and_refused("after refresh");
-}
-
-/// Takes back, even after a failed assertion, what the alter-only steps change on the shared
-/// `VS_PERMISSION`.
-struct RestoreVsPermission;
-
-impl Drop for RestoreVsPermission {
-    fn drop(&mut self) {
-        let mut sys = exa_conn();
-        sys.execute(&format!(
-            "ALTER VIRTUAL SCHEMA {VS_PERMISSION} SET PARALLELISM_FACTOR = null"
-        ));
-        sys.execute(&format!(
-            "REVOKE ALTER ON {VS_PERMISSION} FROM {}",
-            DENIED_USER.0
-        ));
-    }
+    exa_conn().execute(&format!(
+        "ALTER VIRTUAL SCHEMA {VS_PERMISSION} SET PARALLELISM_FACTOR = null"
+    ));
 }
 
 /// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked

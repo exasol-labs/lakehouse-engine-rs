@@ -17,7 +17,6 @@ pub mod scan;
 #[cfg(test)]
 #[path = "scan_surface_probe_tests.rs"]
 mod scan_surface_probe;
-mod suggestion;
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
