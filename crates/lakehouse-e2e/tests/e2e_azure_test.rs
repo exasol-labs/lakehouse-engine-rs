@@ -17,9 +17,9 @@ use common::e2e_harness::{
 };
 use common::exasol_ws::{ExaConn, error_text};
 use common::lakekeeper::{
-    self, AdlsWarehouseProfile, lakekeeper_adls_connection_password,
-    lakekeeper_connection_password, lakekeeper_create_adls_warehouse,
-    lakekeeper_warehouse_storage_profile,
+    self, AdlsWarehouseProfile, LAKEKEEPER_CATALOG_URI_INTERNAL,
+    lakekeeper_adls_connection_password, lakekeeper_connection_password,
+    lakekeeper_create_adls_warehouse, lakekeeper_warehouse_storage_profile,
 };
 use common::raw_parquet::encode_parquet;
 use common::seed::{
@@ -46,8 +46,6 @@ const CONN_STATIC: &str = "AZ_STATIC_CATALOG_CREDS";
 
 const VS_VENDED: &str = "AZ_VENDED_LAKEHOUSE";
 const CONN_VENDED: &str = "AZ_VENDED_CATALOG_CREDS";
-
-const LAKEKEEPER_CATALOG_URI_INTERNAL: &str = "http://lakekeeper:8181/catalog";
 
 static SETUP_DONE: OnceLock<()> = OnceLock::new();
 

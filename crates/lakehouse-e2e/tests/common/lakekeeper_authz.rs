@@ -16,6 +16,9 @@ use super::lakekeeper::{
     self, WAREHOUSE_AUTHZ, WarehouseProfile, http_client, keycloak_client_credentials_token,
     keycloak_client_credentials_token_for, management_base,
 };
+use super::opa_fixture::{
+    OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_NAMESPACE, OPA_TABLES, seed_opa_tables,
+};
 use super::seed::{
     E2E_DIM_TABLE, E2E_FACT_TABLE, E2E_NAMESPACE, E2E_TABLE, SeedCatalogAuth,
     seed_events_table_with_auth, seed_star_schema_with_auth,
@@ -66,7 +69,17 @@ pub const CHECKER: Principal = Principal {
     client_id: "lakehouse-checker",
     client_secret: "lakehouse-checker-secret",
 };
-const PRINCIPALS: [&Principal; 4] = [&OPERATOR, &READER_A, &READER_B, &CHECKER];
+/// The one Trino user of the OPA differential cases.
+pub const ANALYST: Principal = Principal {
+    client_id: "lakehouse-opa-analyst",
+    client_secret: "lakehouse-opa-analyst-secret",
+};
+/// The bridge's own identity, which sends the batch checks.
+pub const BRIDGE: Principal = Principal {
+    client_id: "lakehouse-opa-bridge",
+    client_secret: "lakehouse-opa-bridge-secret",
+};
+const PRINCIPALS: [&Principal; 6] = [&OPERATOR, &READER_A, &READER_B, &CHECKER, &ANALYST, &BRIDGE];
 
 /// A status and a body; a body that is not JSON (a 422 is plain text) is a JSON string.
 pub struct Exchange {
@@ -194,17 +207,21 @@ pub struct Grant {
 
 /// Every scope a fixture grant can reach a fixture table through, so reconciling them all
 /// leaves no stale inherited grant behind.
-const ALL_SCOPES: [Scope; 10] = [
+const ALL_SCOPES: [Scope; 14] = [
     Scope::Server,
     Scope::Project,
     Scope::Warehouse,
     Scope::Namespace(AUTHZ_NAMESPACE),
     Scope::Namespace(E2E_NAMESPACE),
+    Scope::Namespace(OPA_NAMESPACE),
     Scope::Table(TABLE_ALPHA),
     Scope::Table(TABLE_BETA),
     Scope::Table(E2E_TABLE),
     Scope::Table(E2E_FACT_TABLE),
     Scope::Table(E2E_DIM_TABLE),
+    Scope::Table(OPA_ALLOWED),
+    Scope::Table(OPA_DENIED),
+    Scope::Table(OPA_DENIED_COLUMN),
 ];
 
 pub struct AuthzFixture {
@@ -546,8 +563,9 @@ fn table_uuid(warehouse_id: &str, namespace: &str, table: &str) -> String {
         .to_string()
 }
 
-/// The permission-check tests scan these tables, so unlike the fixture tables they hold data.
-/// Seeding is idempotent, so the tables and their ids survive across runs.
+/// The permission-check tests and the OPA differential cases scan these tables, so unlike the
+/// fixture tables they hold data. Seeding is idempotent, so the tables and their ids survive
+/// across runs.
 fn ensure_seeded_data_tables(warehouse_id: &str) -> Vec<(&'static str, String)> {
     let auth = SeedCatalogAuth {
         token: Some(keycloak_client_credentials_token()),
@@ -557,12 +575,15 @@ fn ensure_seeded_data_tables(warehouse_id: &str) -> Vec<(&'static str, String)> 
     runtime()
         .block_on(async {
             seed_events_table_with_auth(&host, WAREHOUSE_AUTHZ, auth.clone()).await?;
-            seed_star_schema_with_auth(&host, WAREHOUSE_AUTHZ, auth).await
+            seed_star_schema_with_auth(&host, WAREHOUSE_AUTHZ, auth.clone()).await?;
+            seed_opa_tables(&host, auth).await
         })
         .unwrap_or_else(|e| panic!("seed the Lakekeeper warehouse '{WAREHOUSE_AUTHZ}': {e:#}"));
-    [E2E_TABLE, E2E_FACT_TABLE, E2E_DIM_TABLE]
-        .into_iter()
-        .map(|table| (table, table_uuid(warehouse_id, E2E_NAMESPACE, table)))
+    let e2e = [E2E_TABLE, E2E_FACT_TABLE, E2E_DIM_TABLE].map(|t| (E2E_NAMESPACE, t));
+    let opa = OPA_TABLES.map(|t| (OPA_NAMESPACE, t));
+    e2e.into_iter()
+        .chain(opa)
+        .map(|(namespace, table)| (table, table_uuid(warehouse_id, namespace, table)))
         .collect()
 }
 
@@ -586,6 +607,7 @@ pub fn provision_authz_fixture() -> AuthzFixture {
     let namespace_ids = BTreeMap::from([
         (AUTHZ_NAMESPACE, authz_namespace_id),
         (E2E_NAMESPACE, namespace_uuid(&warehouse_id, E2E_NAMESPACE)),
+        (OPA_NAMESPACE, namespace_uuid(&warehouse_id, OPA_NAMESPACE)),
     ]);
 
     let fixture = AuthzFixture {
@@ -603,6 +625,17 @@ pub fn provision_authz_fixture() -> AuthzFixture {
     fixture.set_user_assignments(MAPPED_ALLOWED, &[select(E2E_TABLE)]);
     fixture.set_user_assignments(MAPPED_DENIED, &[select(TABLE_ALPHA)]);
     fixture.set_user_assignments(MAPPED_UNKNOWN, &[]);
+    fixture.set_assignments(&ANALYST, &[select(OPA_ALLOWED), select(OPA_DENIED_COLUMN)]);
+    // The bridge resolves the warehouse id from `/catalog/v1/config`, which needs `describe`,
+    // and checks the Trino user's grants, which needs `can_read_assignments`.
+    let on_warehouse = |relation| Grant {
+        scope: Scope::Warehouse,
+        relation,
+    };
+    fixture.set_assignments(
+        &BRIDGE,
+        &[on_warehouse("describe"), on_warehouse("manage_grants")],
+    );
     fixture
 }
 

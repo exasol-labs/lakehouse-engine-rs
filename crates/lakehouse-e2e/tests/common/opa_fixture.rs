@@ -1,0 +1,123 @@
+//! The OPA differential fixture: three tables of one row shape in namespace `opa` of the
+//! `lakehouse_authz` warehouse, the analyst and bridge principals, and the virtual schema over them.
+//! `lakekeeper_authz` owns their grants, so one reconciliation covers the whole warehouse.
+#![cfg(feature = "lakekeeper-e2e")]
+
+use std::sync::{Arc, OnceLock};
+
+use anyhow::Result;
+use arrow::array::{Decimal128Array, Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+use serde_json::{Value, json};
+
+use super::e2e_harness::{VsProps, create_virtual_schema_with_password, exa_conn};
+use super::lakekeeper::{
+    LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, lakekeeper_connection_password,
+};
+use super::seed::{SeedCatalogAuth, build_seed_catalog_with_auth, create_and_append};
+
+pub const OPA_NAMESPACE: &str = "opa";
+pub const OPA_ALLOWED: &str = "allowed";
+pub const OPA_DENIED: &str = "denied";
+pub const OPA_DENIED_COLUMN: &str = "denied_column";
+pub const OPA_TABLES: [&str; 3] = [OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN];
+
+/// The bridge maps one Trino catalog to the warehouse of the same name.
+pub const TRINO_CATALOG: &str = WAREHOUSE_AUTHZ;
+pub const VS_OPA: &str = "LK_OPA_LAKEHOUSE";
+const CONN_OPA: &str = "LK_OPA_CATALOG_CREDS";
+
+pub const OPA_COLUMNS: [&str; 4] = ["id", "name", "amount", "secret"];
+
+/// Every table holds these rows, in Trino's JSON: a NULL in each nullable column.
+pub fn opa_rows() -> Vec<Vec<Value>> {
+    vec![
+        vec![json!(1), json!("alpha"), json!("10.50"), json!("s-1")],
+        vec![json!(2), json!("beta"), json!("-3.25"), Value::Null],
+        vec![json!(3), Value::Null, json!("1000.00"), json!("s-3")],
+        vec![json!(4), json!("delta"), Value::Null, json!("s-4")],
+    ]
+}
+
+fn opa_schema() -> Result<IcebergSchema> {
+    Ok(IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(
+                3,
+                "amount",
+                Type::Primitive(PrimitiveType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                }),
+            )
+            .into(),
+            NestedField::optional(4, "secret", Type::Primitive(PrimitiveType::String)).into(),
+        ])
+        .build()?)
+}
+
+fn opa_batch() -> Result<RecordBatch> {
+    let schema = ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("amount", DataType::Decimal128(10, 2), true),
+        Field::new("secret", DataType::Utf8, true),
+    ]);
+    Ok(RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                Some("beta"),
+                None,
+                Some("delta"),
+            ])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1050), Some(-325), Some(100_000), None])
+                    .with_precision_and_scale(10, 2)?,
+            ),
+            Arc::new(StringArray::from(vec![
+                Some("s-1"),
+                None,
+                Some("s-3"),
+                Some("s-4"),
+            ])),
+        ],
+    )?)
+}
+
+/// Idempotent through the shared seed path: a table that already holds its rows is kept.
+pub async fn seed_opa_tables(catalog_url: &str, auth: SeedCatalogAuth) -> Result<()> {
+    let catalog =
+        build_seed_catalog_with_auth(catalog_url, WAREHOUSE_AUTHZ, "lakehouse-e2e-opa", auth)
+            .await?;
+    for table in OPA_TABLES {
+        create_and_append(
+            &catalog,
+            OPA_NAMESPACE,
+            table,
+            opa_schema()?,
+            [opa_batch()?],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The operator's CONNECTION with static storage keys and no permission check.
+pub fn ensure_opa_virtual_schema() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        create_virtual_schema_with_password(
+            &mut exa_conn(),
+            &VsProps::new(VS_OPA, OPA_NAMESPACE).with_catalog_conn_name(CONN_OPA),
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            &lakekeeper_connection_password(WAREHOUSE_AUTHZ, false),
+        );
+    });
+}

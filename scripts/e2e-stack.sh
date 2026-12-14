@@ -81,7 +81,7 @@ start() {
       up spark-iceberg-fixtures
       ;;
     # iceberg-rest holds the source tables of `make test-lakekeeper-local`.
-    lakekeeper) lakekeeper_start seaweedfs iceberg-rest keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
+    lakekeeper) lakekeeper_start seaweedfs iceberg-rest keycloak lakekeeper-db openfga-db openfga lakekeeper opa trino proxy ;;
     azure) lakekeeper_start keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
     unity)
       up exasol script-output
@@ -135,7 +135,7 @@ wait_services() {
       up_wait exasol proxy
       await_exit spark-iceberg-fixtures
       ;;
-    lakekeeper) up_wait exasol seaweedfs iceberg-rest keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
+    lakekeeper) up_wait exasol seaweedfs iceberg-rest keycloak lakekeeper-db openfga-db openfga lakekeeper opa trino proxy ;;
     azure) up_wait exasol keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
     unity) up_wait exasol ;;
     glue) up_wait exasol proxy ;;
