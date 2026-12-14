@@ -153,7 +153,7 @@ fn create_suggests_the_nearest_known_property_name() {
     props.extend([
         ("NAMESPCE", "x"),
         ("PARALLELISM_FACTR", "x"),
-        ("PERMISSION_CHEK", "x"),
+        ("SESSION_TIME_ZON", "x"),
         ("MADE_UP_PROPERTY", "x"),
     ]);
     let msg = create_error(&mut conn, "PV_SUGGEST", &props);
@@ -161,7 +161,7 @@ fn create_suggests_the_nearest_known_property_name() {
     for entry in [
         "unknown property 'NAMESPCE' (did you mean 'NAMESPACE'?)",
         "unknown property 'PARALLELISM_FACTR' (did you mean 'PARALLELISM_FACTOR'?)",
-        "unknown property 'PERMISSION_CHEK' (did you mean 'PERMISSION_CHECK'?)",
+        "unknown property 'SESSION_TIME_ZON' (did you mean 'SESSION_TIME_ZONE'?)",
     ] {
         assert!(msg.contains(entry), "missing `{entry}`: {msg}");
     }
@@ -199,7 +199,6 @@ fn create_accepts_every_known_property_name() {
             ("METADATA_READ_CONCURRENCY", "4"),
             ("MERGE_SCHEMA", "false"),
             ("HIVE_PARTITIONING", "false"),
-            ("USER_MAPPING", "{{ user }}"),
             ("TABLE_INCLUDE", "*"),
             ("TABLE_EXCLUDE", "NO_SUCH_TABLE"),
             ("EXCLUDED_CAPABILITIES", "FN_PRED_LIKE, LIMIT_WITH_OFFSET"),

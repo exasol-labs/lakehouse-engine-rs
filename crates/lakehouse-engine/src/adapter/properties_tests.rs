@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-const ALL_NAMES: [&str; 23] = [
+const ALL_NAMES: [&str; 21] = [
     "CATALOG_KIND",
     "CATALOG_CONNECTION",
     "NAMESPACE",
@@ -19,8 +19,6 @@ const ALL_NAMES: [&str; 23] = [
     "MERGE_SCHEMA",
     "HIVE_PARTITIONING",
     "BINARY_AS_STRING",
-    "PERMISSION_CHECK",
-    "USER_MAPPING",
     "TABLE_INCLUDE",
     "TABLE_EXCLUDE",
     "EXCLUDED_CAPABILITIES",
@@ -87,19 +85,17 @@ fn every_known_name_passes() {
         ("MERGE_SCHEMA", "not-checked-here"),
         ("HIVE_PARTITIONING", "not-checked-here"),
         ("BINARY_AS_STRING", "true"),
-        ("PERMISSION_CHECK", "not-checked-here"),
-        ("USER_MAPPING", "not-checked-here"),
         ("TABLE_INCLUDE", "ORDERS*, ?_LOG"),
         ("TABLE_EXCLUDE", "TMP_*"),
         ("EXCLUDED_CAPABILITIES", "FN_PRED_LIKE, LIMIT"),
         ("SESSION_TIME_ZONE", "Asia/Tokyo"),
     ];
     let names: Vec<&str> = valid_values.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ALL_NAMES, "the fixture must cover the 23 names");
+    assert_eq!(names, ALL_NAMES, "the fixture must cover the 21 names");
     assert_eq!(
         PROPERTY_NAMES.into_iter().collect::<BTreeSet<&str>>(),
         ALL_NAMES.into_iter().collect::<BTreeSet<&str>>(),
-        "the adapter must accept exactly the 23 names of vs-properties/property-name-validation"
+        "the adapter must accept exactly the 21 names of vs-properties/property-name-validation"
     );
 
     strict(&props(&valid_values)).expect("every known name with a valid value passes");
@@ -120,7 +116,7 @@ fn unknown_names_get_the_nearest_known_name_within_two_edits() {
     for (typo, suggestion) in [
         ("NAMESPCE", "NAMESPACE"),
         ("PARALLELISM_FACTR", "PARALLELISM_FACTOR"),
-        ("PERMISSION_CHEK", "PERMISSION_CHECK"),
+        ("SESSION_TIME_ZON", "SESSION_TIME_ZONE"),
         ("CATALOG_CONECTION", "CATALOG_CONNECTION"),
         ("NAMSPCE", "NAMESPACE"),
     ] {
@@ -141,22 +137,6 @@ fn an_unknown_name_three_edits_from_every_known_name_gets_no_suggestion() {
 
     assert!(!msg.contains("did you mean"), "{msg}");
     assert!(msg.contains("unknown property 'MADE_UP_PROPERTY'"), "{msg}");
-}
-
-#[test]
-fn a_tie_between_two_names_suggests_the_alphabetically_first() {
-    assert_eq!(nearest_name("CBB", &["BBB", "ABB"]), Some("ABB"));
-    assert_eq!(nearest_name("CBB", &["ABB", "BBB"]), Some("ABB"));
-}
-
-#[test]
-fn a_closer_name_wins_over_an_alphabetically_earlier_one() {
-    assert_eq!(nearest_name("BBBB", &["BBBA", "ABBX"]), Some("BBBA"));
-}
-
-#[test]
-fn the_suggestion_compares_without_regard_to_case() {
-    assert_eq!(nearest_name("namespace", &["NAMESPACE"]), Some("NAMESPACE"));
 }
 
 #[test]
@@ -489,8 +469,6 @@ fn s3_max_connections_auto_and_zero_are_rejected() {
 fn values_the_owning_modules_check_are_not_checked_here() {
     strict(&props(&[
         ("CATALOG_KIND", "NOPE"),
-        ("PERMISSION_CHECK", "NOPE"),
-        ("USER_MAPPING", "{{"),
         ("MERGE_SCHEMA", "maybe"),
         ("HIVE_PARTITIONING", "maybe"),
         ("NAMESPACE", ""),

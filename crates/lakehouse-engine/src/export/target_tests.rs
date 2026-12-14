@@ -179,3 +179,18 @@ fn plain_http_is_refused_per_field_without_allow_http_and_accepted_with_it() {
             .unwrap_or_else(|error| panic!("{field} with ALLOW_HTTP: {error}"));
     }
 }
+
+#[test]
+fn a_connection_with_user_mapping_and_no_permission_check_is_read() {
+    let password = with(
+        static_keys(),
+        serde_json::json!({ "user_mapping": "{{ user" }),
+    );
+
+    read_connection(
+        &context("https://catalog.example.com", password),
+        CONNECTION,
+        false,
+    )
+    .expect("user_mapping alone is ignored");
+}

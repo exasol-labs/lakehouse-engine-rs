@@ -876,7 +876,7 @@ fn resolve_config_over(
         .build()
         .expect("build the request runtime");
     let props = VsProperties::parse(props, Check::Lenient)?;
-    resolve_connection_config(&ctx, &props, &rt)
+    resolve_connection_config(read_catalog_connection(&ctx, &props)?, &props, &rt)
 }
 
 #[test]

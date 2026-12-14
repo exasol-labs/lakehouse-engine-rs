@@ -81,7 +81,7 @@ The adapter authenticates to an Iceberg REST catalog once per statement and virt
 
 ### Scenario: The Lakekeeper permission check reuses the statement's one catalog session
 
-* *GIVEN* a single-table or an N-table join pushdown request under OAuth2 client-credentials catalog auth, on a virtual schema with `PERMISSION_CHECK = 'LAKEKEEPER'` whose Lakekeeper answer allows every table
+* *GIVEN* a single-table or an N-table join pushdown request under OAuth2 client-credentials catalog auth, on a virtual schema whose CONNECTION payload sets `permission_check` to `LAKEKEEPER` and whose Lakekeeper answer allows every table
 * *WHEN* the adapter checks permissions and resolves every table's file list
 * *THEN* the OAuth2 grant SHALL run at most once for the statement and the adapter SHALL send no `/v1/config` request, as with the check off
 * *AND* the batch-check SHALL carry the bearer token that the session holds at that moment, as the Background states

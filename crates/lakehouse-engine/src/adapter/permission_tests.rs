@@ -37,7 +37,7 @@ fn a_user_without_a_valid_principal_is_refused() {
         ("a b{{ user }}", "ALICE"),
     ] {
         let message = user_error(principal(template, user));
-        assert!(message.contains(USER_MAPPING), "{message}");
+        assert!(message.contains("'user_mapping'"), "{message}");
     }
 }
 
@@ -54,9 +54,10 @@ fn a_template_that_does_not_compile_is_rejected() {
     assert!(user_error(UserMapping::compile("{{ user ").map(drop)).contains("does not compile"));
 }
 
+/// Scenario: A CONNECTION without permission_check leaves every request unchanged and contacts no management API
 #[test]
-fn an_absent_permission_check_is_off_and_needs_no_user() {
-    let settings = PermissionSettings::parse(None, None).unwrap();
+fn an_absent_permission_check_is_off_and_compiles_nothing() {
+    let settings = PermissionSettings::parse(None, Some("{{ user ")).unwrap();
 
     let check = settings.check_for(|| panic!("an off check never reads the user"));
 

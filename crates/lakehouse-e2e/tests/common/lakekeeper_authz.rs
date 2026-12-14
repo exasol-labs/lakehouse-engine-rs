@@ -1,5 +1,5 @@
 //! Permission fixture for the Lakekeeper `lakekeeper-e2e` suite: OpenFGA-backed grants for
-//! the test principals and for the ids the permission check's `USER_MAPPING` derives,
+//! the test principals and for the ids the permission check's `user_mapping` derives,
 //! `batch-check` calls, and the fixture normalizer.
 //! Helpers panic, never skip, and never put a secret or token in a panic message.
 #![cfg(feature = "lakekeeper-e2e")]
@@ -26,7 +26,7 @@ pub const TABLE_ALPHA: &str = "authz_alpha";
 pub const TABLE_BETA: &str = "authz_beta";
 pub const TABLE_MISSING: &str = "authz_missing";
 
-/// The ids the permission-check test's `USER_MAPPING` derives from its three Exasol users.
+/// The ids the permission-check test's `user_mapping` derives from its three Exasol users.
 pub const MAPPED_ALLOWED: &str = "oidc~lk.allowed@lakehouse.test";
 pub const MAPPED_DENIED: &str = "oidc~lk.denied@lakehouse.test";
 pub const MAPPED_UNKNOWN: &str = "oidc~lk.unknown@lakehouse.test";

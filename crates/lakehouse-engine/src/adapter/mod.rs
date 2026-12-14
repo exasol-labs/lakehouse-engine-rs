@@ -27,9 +27,9 @@ use crate::adapter::capabilities::get_capabilities_response;
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::column_notes::{checked_note, declares_not_null};
 use crate::adapter::connection::ConnectionCreds;
-use crate::adapter::connection::{catalog_block, read_connection, storage_block};
+use crate::adapter::connection::{Resolved, catalog_block, read_connection, storage_block};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
-use crate::adapter::permission::PermissionCheck;
+use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::{Check, PROP_CATALOG_CONNECTION, PROP_NAMESPACE, VsProperties};
 use crate::adapter::pushdown::{
     AdapterRequest, ConnectionStorage, PushdownContext, ScanCatalog, ScanUdfs, StatementClock,
@@ -88,12 +88,11 @@ fn dispatch(ctx: &mut dyn UdfContext, request: &Json) -> Result<Json, UdfError> 
         Some("dropVirtualSchema") => Ok(json!({"type": "dropVirtualSchema"})),
         Some("pushdown") => {
             let props = VsProperties::parse(&get_properties(request), Check::Lenient)?;
-            // The user is mapped before the CONNECTION is read, so a refused user costs no request.
-            let check = props.permission.check_for(|| ctx.current_user())?;
             let tuning = Tuning::of(&props);
             let state = STATEMENT_STATES.get_or_build(virtual_schema_name(request)?, || {
                 build_virtual_schema_state(&*ctx, &props, stored_catalog_prefix(request))
             })?;
+            let check = state.permission().check_for(|| ctx.current_user())?;
             let udfs = ScanUdfs::in_schema(Some(&ctx.script_schema()));
             let cluster_nodes = cluster_nodes_from_context(ctx);
             let version = ExasolVersion::of(&ctx.database_version());
@@ -140,9 +139,12 @@ fn build_virtual_schema_state(
     props: &VsProperties,
     catalog_prefix: Option<String>,
 ) -> Result<VirtualSchemaState, UdfError> {
+    let resolved = read_catalog_connection(ctx, props)?;
+    // Mapped before the role is assumed, so a refused user costs no request.
+    resolved.permission.check_for(|| ctx.current_user())?;
     // Built before `resolve_connection_config`, which blocks on it to assume the role.
     let rt = build_runtime()?;
-    let config = resolve_connection_config(ctx, props, &rt)?;
+    let config = resolve_connection_config(resolved, props, &rt)?;
     let catalog = StatementCatalog::open(config, props, catalog_prefix)?;
     Ok(VirtualSchemaState::new(rt, catalog))
 }
@@ -158,6 +160,7 @@ pub struct ResolvedConnectionConfig {
     pub(crate) connection_name: String,
     pub(crate) sealed_storage_key: Option<SealedStorageKey>,
     pub(crate) metadata_read_concurrency: NonZeroUsize,
+    pub(crate) permission: PermissionSettings,
 }
 
 impl ResolvedConnectionConfig {
@@ -179,21 +182,32 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, UdfError> {
         .map_err(|e| UdfError::User(format!("failed to build tokio runtime: {e}")))
 }
 
-/// Both entry points call this, so neither reaches the catalog or storage before
-/// a named role is assumed; `rt` then assumes the role once per call.
-fn resolve_connection_config(
+/// The CONNECTION with its permission policy, checked against the catalog kind and URI before
+/// any request.
+fn read_catalog_connection(
     ctx: &dyn UdfContext,
     props: &VsProperties,
-    rt: &tokio::runtime::Runtime,
-) -> Result<ResolvedConnectionConfig, UdfError> {
-    let kind = props.catalog_kind;
-    props.permission.require_supported_kind(kind)?;
+) -> Result<Resolved, UdfError> {
     let connection_name = props
         .catalog_connection
         .as_deref()
         .ok_or_else(|| UdfError::User(format!("{PROP_CATALOG_CONNECTION} is required")))?;
-    let resolved = read_connection(ctx, Some(connection_name), kind)?;
-    props.permission.require_management_url(&resolved.uri)?;
+    let resolved = read_connection(ctx, Some(connection_name), props.catalog_kind)?;
+    resolved
+        .permission
+        .require_supported_kind(props.catalog_kind)?;
+    resolved.permission.require_management_url(&resolved.uri)?;
+    Ok(resolved)
+}
+
+/// Both entry points call this, so neither reaches the catalog or storage before
+/// a named role is assumed; `rt` then assumes the role once per call.
+fn resolve_connection_config(
+    resolved: Resolved,
+    props: &VsProperties,
+    rt: &tokio::runtime::Runtime,
+) -> Result<ResolvedConnectionConfig, UdfError> {
+    let kind = props.catalog_kind;
     let allow_http = props.checked.allow_http;
     // A scan finishes well within the session's lifetime, so it needs no renewing role source.
     let creds = rt
@@ -210,9 +224,10 @@ fn resolve_connection_config(
         creds,
         allow_http,
         catalog_kind: kind,
-        connection_name: connection_name.to_string(),
+        connection_name: resolved.name,
         sealed_storage_key: resolved.sealed_storage_key,
         metadata_read_concurrency: metadata_read_concurrency(&props.checked.tuning),
+        permission: resolved.permission,
     })
 }
 
@@ -226,10 +241,11 @@ fn handle_create_virtual_schema(
     } else {
         get_properties(request)
     };
-    // The permission settings are validated only: listing runs as the CONNECTION's identity.
     let props = VsProperties::parse(&raw_props, Check::Strict)?;
+    // The permission policy is validated only: listing runs as the CONNECTION's identity.
+    let resolved = read_catalog_connection(ctx, &props)?;
     let rt = build_runtime()?;
-    let config = resolve_connection_config(ctx, &props, &rt)?;
+    let config = resolve_connection_config(resolved, &props, &rt)?;
 
     // Optional under direct storage: the CONNECTION address alone denotes the storage subtree.
     let configured_ns: Vec<String> = match config.catalog_kind {

@@ -7,7 +7,9 @@ use super::iceberg_rest;
 use super::options::ALLOW_HTTP;
 use super::partition_by::PartitionField;
 use super::{EXPORT_SCRIPT_NAME, refusal};
-use crate::connection::{parse_creds, password_object, validate_shared_creds};
+use crate::connection::{
+    CHECK_FIELD, check_field_names, parse_creds, password_object, validate_shared_creds,
+};
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -97,7 +99,16 @@ pub(super) fn read_connection(
     let object = ctx
         .connection(name)
         .map_err(|cause| missing_access(ctx, name, cause))?;
-    let creds = parse_creds(&password_object(name, &object.password).map_err(refusal)?);
+    let json = password_object(name, &object.password).map_err(refusal)?;
+    check_field_names(name, &json).map_err(refusal)?;
+    // Refused whatever its value, because the export applies no permission check.
+    if json.get(CHECK_FIELD).is_some_and(|value| value != "") {
+        return Err(refusal(format_args!(
+            "CONNECTION '{name}' sets {CHECK_FIELD}, but the export does not apply the \
+             permission check"
+        )));
+    }
+    let creds = parse_creds(&json);
     check_connection(name, &creds)?;
     validate_shared_creds(name, &creds, &object.address).map_err(refusal)?;
     let connection = ExportConnection {

@@ -1,7 +1,8 @@
 //! Credential values never appear in an error message produced by this module.
 
 use crate::connection::{
-    parse_creds, password_object, supplied_azure_fields, supplied_s3_fields, validate_shared_creds,
+    CHECK_FIELD, MAPPING_FIELD, check_field_names, parse_creds, password_object, policy_field,
+    supplied_azure_fields, supplied_s3_fields, validate_shared_creds,
 };
 use crate::exasol::catalog_connection_name;
 use crate::scan::sealed::{
@@ -13,6 +14,7 @@ use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{StorageCreds, scheme_of};
 
 use super::catalog_kind::CatalogKind;
+use super::permission::PermissionSettings;
 
 pub const REQUIRED_KEY: &str = "warehouse";
 
@@ -20,8 +22,10 @@ pub use lakehouse_catalog::ConnectionCreds;
 
 #[derive(Debug)]
 pub struct Resolved {
+    pub(crate) name: String,
     pub uri: String,
     pub creds: ConnectionCreds,
+    pub(crate) permission: PermissionSettings,
     /// Present iff the password carries secret material — `Option` makes the gate structural.
     pub(crate) sealed_storage_key: Option<SealedStorageKey>,
 }
@@ -48,14 +52,22 @@ pub fn read_connection(
     }
 
     let json = password_object(name, &conn.password)?;
+    check_field_names(name, &json)?;
+    let permission = PermissionSettings::parse(
+        policy_field(name, &json, CHECK_FIELD)?,
+        policy_field(name, &json, MAPPING_FIELD)?,
+    )
+    .map_err(|error| UdfError::User(format!("CONNECTION '{name}': {error}")))?;
     let creds = parse_kind_creds(name, &json, kind)?;
     validate_kind_preconditions(name, &creds, kind, &uri)?;
     validate_shared_creds(name, &creds, &uri)?;
     let sealed_storage_key = connection_password_carries_key_material(&creds)
         .then(|| derive_sealed_storage_key(&conn.password));
     Ok(Resolved {
+        name: name.to_string(),
         uri,
         creds,
+        permission,
         sealed_storage_key,
     })
 }
