@@ -4,6 +4,7 @@ use crate::common::e2e_harness::*;
 use crate::common::exasol_ws::ExaConn;
 use crate::common::seed::{rest_replace_current_schema, seed_empty_table, set_comment_property};
 use crate::common::stack::iceberg_catalog_url;
+use crate::common::timestamp_precision::live_engine_version;
 use crate::fixtures::stack;
 use iceberg::spec::{NestedField, NestedFieldRef, PrimitiveType, Schema, StructType, Type};
 use serde_json::Value;
@@ -26,6 +27,16 @@ const LIMIT: usize = 2000;
 /// count than characters shows.
 fn at_limit_text() -> String {
     format!("😀{}", "a".repeat(LIMIT - 1))
+}
+
+/// Exasol 8 stores no table comment an adapter declares, while column comments work on
+/// every supported version.
+fn stored_table_comment(conn: &mut ExaConn, declared: impl Into<Value>) -> Value {
+    if live_engine_version(conn).starts_with("8.") {
+        Value::Null
+    } else {
+        declared.into()
+    }
 }
 
 fn long_field(id: i32, name: &str, doc: Option<&str>) -> NestedFieldRef {
@@ -121,7 +132,7 @@ fn iceberg_comment_property_and_field_docs_become_comments() {
     comments_vs();
     assert_eq!(
         table_comment(&mut exa_conn(), VS_NAME, "DOCUMENTED"),
-        TABLE_COMMENT
+        stored_table_comment(&mut exa_conn(), TABLE_COMMENT)
     );
     assert_eq!(
         column_comment(&mut exa_conn(), VS_NAME, "DOCUMENTED", "ID"),
@@ -169,7 +180,7 @@ fn description_over_limit_is_truncated() {
     );
     assert_eq!(
         table_comment(&mut exa_conn(), VS_NAME, "LONG_COMMENT"),
-        at_limit_text()
+        stored_table_comment(&mut exa_conn(), at_limit_text())
     );
 }
 
@@ -216,7 +227,7 @@ fn set_comment(table: &str, comment: Option<&str>) {
 fn assert_changing_comments(conn: &mut ExaConn, expected: Value, step: &str) {
     assert_eq!(
         table_comment(conn, REFRESH_VS, "CHANGING"),
-        expected,
+        stored_table_comment(conn, expected.clone()),
         "{step}: table comment"
     );
     assert_eq!(
@@ -263,7 +274,7 @@ fn refresh_replaces_and_clears_table_comment() {
     assert_changing_comments(&mut conn, Value::Null, "REFRESH TABLES");
     assert_eq!(
         table_comment(&mut conn, REFRESH_VS, "UNTOUCHED"),
-        "kept",
+        stored_table_comment(&mut conn, "kept"),
         "a partial refresh leaves an unrequested table's comment as it was"
     );
 }

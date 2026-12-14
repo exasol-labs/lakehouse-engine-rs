@@ -5,7 +5,7 @@ When a virtual schema is created, refreshed, or has its properties set, the adap
 ## Background
 
 * The Exasol Virtual Schema protocol accepts an optional `comment` string on each `tables[]` and `columns[]` entry of `schemaMetadata` in the `createVirtualSchema`, `refresh`, and `setProperties` responses. Exasol replaces the stored comments of each table a response returns, and a missing `comment` clears one. A partial refresh returns only the requested tables. `COMMENT ON` a virtual table or column is rejected, so the adapter is the only source.
-* Exasol rejects the whole response when a comment exceeds 2000 characters. The adapter holds that limit in one constant.
+* Exasol rejects the whole response when a comment exceeds 2000 characters. The adapter holds that limit in one constant. Exasol 8 stores no table comment an adapter declares, so on Exasol 8 every virtual table's comment is NULL wherever a scenario expects a table comment, while column comments hold as stated on every version.
 * The Iceberg table spec defines a column description: "Fields may have an optional comment or doc string.", serialized as the struct field's `doc`. It defines no table description. The `comment` table property is the convention Spark and Trino write, and Iceberg's Glue catalog copies it to the Glue table description.
 * The Delta protocol defines a table description (`metaData.description`, "User-provided description for this table") and no column description. The create path reads no Delta log, so a Delta table's descriptions come from Unity Catalog's `comment` fields.
 * Direct storage has no standard source of a description and declares no comment.

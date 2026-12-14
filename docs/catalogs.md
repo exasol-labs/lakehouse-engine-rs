@@ -849,6 +849,7 @@ WHERE COLUMN_SCHEMA = 'MY_LAKEHOUSE';
 - A nested column shows its own top-level description, not those of its members.
 - An empty or whitespace-only description shows no comment.
 - A NUL character in a description is removed, because Exasol drops the text after it.
+- Table comments need Exasol 2025.1 or later. Exasol 8 shows column comments only.
 - A description longer than 2000 characters, Exasol's limit, is cut to its first 2000 characters.
 - Comments change at `CREATE`, `REFRESH`, and `SET PROPERTIES`. `REFRESH TABLES` changes only the
   comments of the tables it names. `COMMENT ON` a virtual table or column is rejected.
