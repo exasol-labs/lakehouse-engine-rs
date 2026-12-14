@@ -1774,6 +1774,7 @@ fn discovery_scopes_to_first_level_directories_and_namespace_narrows_to_a_subtre
 }
 
 /// Scenario: An unparseable MERGE_SCHEMA or HIVE_PARTITIONING value is rejected, never defaulted
+/// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
 #[test]
 fn malformed_connections_are_rejected_at_create_virtual_schema() {
     setup();
@@ -1819,6 +1820,18 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
             },
         ),
         (
+            "REJECTS_LAKEKEEPER_POLICY",
+            BASE_DISCOVERY.to_string(),
+            CatalogConnectionPassword {
+                secret_key: s3_secret.to_string(),
+                extra_fields: serde_json::Map::from_iter([
+                    ("permission_check".to_string(), "LAKEKEEPER".into()),
+                    ("user_mapping".to_string(), "oidc~{{ user }}".into()),
+                ]),
+                ..direct_storage_password()
+            },
+        ),
+        (
             "REJECTS_AZURE_CREDS_ON_S3_SCHEME",
             "s3://warehouse/direct/".to_string(),
             CatalogConnectionPassword {
@@ -1859,6 +1872,12 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
             assert!(
                 msg.contains("storage base path") || msg.contains("address"),
                 "{label}: {msg}"
+            );
+        }
+        if label == "REJECTS_LAKEKEEPER_POLICY" {
+            assert_mentions(
+                &msg,
+                &["permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind"],
             );
         }
         if label == "REJECTS_AZURE_CREDS_ON_S3_SCHEME" {

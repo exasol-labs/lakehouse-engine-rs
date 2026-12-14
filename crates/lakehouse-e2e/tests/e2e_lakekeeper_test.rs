@@ -773,7 +773,7 @@ fn authz_fixture_provisioning_removes_a_stale_grant_on_the_scanned_tables_namesp
 }
 
 /// Proves only a direct client-credentials login. It does NOT prove that the id #415's
-/// `USER_MAPPING` template derives from an Exasol user matches an existing grant (#415).
+/// `user_mapping` template derives from an Exasol user matches an existing grant (#415).
 #[test]
 fn authz_direct_login_principal_id_is_idp_prefix_and_token_subject() {
     let fixture = authz_fixture();
@@ -1010,8 +1010,10 @@ type ExasolUser = (&'static str, &'static str);
 const VS_PERMISSION: &str = "LK_PERM_LAKEHOUSE";
 const VS_PERMISSION_NO_JOIN: &str = "LK_PERM_NO_JOIN";
 const VS_UNINSPECTING: &str = "LK_PERM_UNINSPECTING";
+const VS_UNMAPPABLE: &str = "LK_PERM_UNMAPPABLE";
 const CONN_PERMISSION: &str = "LK_PERM_CATALOG_CREDS";
 const CONN_UNINSPECTING: &str = "LK_PERM_UNINSPECTING_CREDS";
+const CONN_UNMAPPABLE: &str = "LK_PERM_UNMAPPABLE_CREDS";
 const VIEW_SCHEMA: &str = "LK_PERM_VIEWS";
 const ALLOWED_USER: ExasolUser = ("LK_PERM_ALLOWED", "LkPermAllowed2026x");
 const DENIED_USER: ExasolUser = ("LK_PERM_DENIED", "LkPermDenied2026x");
@@ -1041,20 +1043,30 @@ const PERMISSION_USERS: [ExasolUser; 12] = [
 ];
 const ROLE_NAME: &str = "lk-perm-readers";
 
-/// Three lines, a tab, and double quotes, so the test also proves that Exasol stores and
-/// passes the template byte for byte.
-const PERMISSION_USER_MAPPING: &str = "{% if user is startingwith(\"LK_PERM_\") %}\n\
+/// Three lines, a tab, and double quotes, which the CONNECTION payload carries as JSON escapes.
+const PERMISSION_TEMPLATE: &str = "{% if user is startingwith(\"LK_PERM_\") %}\n\
      \toidc~lk.{{ user[8:]|lower }}@lakehouse.test\n\
      {% endif %}";
 
 static PERMISSION_SETUP_DONE: OnceLock<()> = OnceLock::new();
 
-/// The Lakekeeper user id that `PERMISSION_USER_MAPPING` derives from the Exasol user.
+/// The Lakekeeper user id that `PERMISSION_TEMPLATE` derives from the Exasol user.
 fn mapped_principal((user, _): ExasolUser) -> String {
     format!(
         "oidc~lk.{}@lakehouse.test",
         user["LK_PERM_".len()..].to_lowercase()
     )
+}
+
+/// The operator's CONNECTION with the permission check on.
+fn permission_password() -> CatalogConnectionPassword {
+    CatalogConnectionPassword {
+        extra_fields: serde_json::Map::from_iter([
+            ("permission_check".to_string(), "LAKEKEEPER".into()),
+            ("user_mapping".to_string(), PERMISSION_TEMPLATE.into()),
+        ]),
+        ..lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
+    }
 }
 
 /// `lakehouse-reader-b` reads `/v1/config` but holds no grant management, so its batch-check
@@ -1063,7 +1075,16 @@ fn uninspecting_password() -> CatalogConnectionPassword {
     CatalogConnectionPassword {
         client_id: Some(READER_B.client_id.to_string()),
         client_secret: Some(READER_B.client_secret.to_string()),
-        ..lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
+        ..permission_password()
+    }
+}
+
+/// Names a role whose STS endpoint is a closed port, so any role assumption fails.
+fn unassumable_role_password() -> CatalogConnectionPassword {
+    CatalogConnectionPassword {
+        aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-perm".to_string()),
+        aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
+        ..permission_password()
     }
 }
 
@@ -1073,13 +1094,18 @@ fn permission_setup() {
         let mut sys = exa_conn();
 
         sys.execute(&format!("DROP SCHEMA IF EXISTS {VIEW_SCHEMA} CASCADE"));
-        for vs in [VS_PERMISSION, VS_PERMISSION_NO_JOIN, VS_UNINSPECTING] {
+        for vs in [
+            VS_PERMISSION,
+            VS_PERMISSION_NO_JOIN,
+            VS_UNINSPECTING,
+            VS_UNMAPPABLE,
+        ] {
             sys.execute(&format!("DROP VIRTUAL SCHEMA IF EXISTS {vs} CASCADE"));
         }
         for (user, _) in PERMISSION_USERS {
             sys.execute(&format!("DROP USER IF EXISTS {user} CASCADE"));
         }
-        for conn in [CONN_PERMISSION, CONN_UNINSPECTING] {
+        for conn in [CONN_PERMISSION, CONN_UNINSPECTING, CONN_UNMAPPABLE] {
             sys.execute(&format!("DROP CONNECTION IF EXISTS {conn}"));
         }
         for (user, password) in PERMISSION_USERS {
@@ -1091,7 +1117,7 @@ fn permission_setup() {
             VIEW_OWNER_USER.0
         ));
 
-        let operator = lakekeeper_connection_password(WAREHOUSE_AUTHZ, false);
+        let operator = permission_password();
         for (conn, props) in [
             (CONN_PERMISSION, VsProps::new(VS_PERMISSION, E2E_NAMESPACE)),
             (
@@ -1103,23 +1129,27 @@ fn permission_setup() {
                 CONN_UNINSPECTING,
                 VsProps::new(VS_UNINSPECTING, E2E_NAMESPACE),
             ),
+            (CONN_UNMAPPABLE, VsProps::new(VS_UNMAPPABLE, E2E_NAMESPACE)),
         ] {
             create_virtual_schema_with_password(
                 &mut sys,
-                &props
-                    .with_catalog_conn_name(conn)
-                    .with_property("PERMISSION_CHECK", "LAKEKEEPER")
-                    .with_property("USER_MAPPING", PERMISSION_USER_MAPPING),
+                &props.with_catalog_conn_name(conn),
                 LAKEKEEPER_CATALOG_URI_INTERNAL,
                 &operator,
             );
         }
-        // Swapped in after the create, because `lakehouse-reader-b` cannot list the namespace.
-        sys.execute(&build_create_connection_sql(
-            CONN_UNINSPECTING,
-            LAKEKEEPER_CATALOG_URI_INTERNAL,
-            &uninspecting_password(),
-        ));
+        // Swapped in after the create, which these payloads would fail: `lakehouse-reader-b`
+        // cannot list the namespace, and the role cannot be assumed.
+        for (conn, password) in [
+            (CONN_UNINSPECTING, uninspecting_password()),
+            (CONN_UNMAPPABLE, unassumable_role_password()),
+        ] {
+            sys.execute(&build_create_connection_sql(
+                conn,
+                LAKEKEEPER_CATALOG_URI_INTERNAL,
+                &password,
+            ));
+        }
 
         // The view reader reaches the virtual schema only through the owner's view.
         for vs in [VS_PERMISSION, VS_PERMISSION_NO_JOIN, VS_UNINSPECTING] {
@@ -1208,19 +1238,6 @@ fn qualified(table: &str) -> String {
 #[test]
 fn permission_check_grants_decide_each_mapped_users_query() {
     permission_setup();
-    let stored = exa_conn().query_columns(&format!(
-        "SELECT PROPERTY_VALUE FROM SYS.EXA_ALL_VIRTUAL_SCHEMA_PROPERTIES \
-         WHERE SCHEMA_NAME = '{VS_PERMISSION}' AND PROPERTY_NAME = 'USER_MAPPING'"
-    ));
-    assert_eq!(
-        stored
-            .first()
-            .and_then(|column| column.first())
-            .and_then(Value::as_str),
-        Some(PERMISSION_USER_MAPPING),
-        "Exasol must store the USER_MAPPING template byte for byte"
-    );
-
     assert_eq!(
         event_ids(ALLOWED_USER, VS_PERMISSION),
         all_event_ids(),
@@ -1251,6 +1268,22 @@ fn permission_check_refuses_when_the_connection_cannot_inspect_permissions() {
         );
     }
     assert_no_secret_or_token(&message);
+}
+
+/// Scenario: A user that user_mapping cannot map is refused before any request
+#[test]
+fn permission_check_refuses_an_unmappable_user_before_role_assumption() {
+    permission_setup();
+
+    // SYS falls outside the template's `LK_PERM_` branch, so it maps to an empty principal.
+    let sql = events_query(VS_UNMAPPABLE);
+    let message = error_text(&exa_conn().try_execute(&sql), &sql);
+
+    assert!(
+        message.contains("Exasol user 'SYS': 'user_mapping' cannot map it")
+            && message.contains("renders an empty principal"),
+        "the user must be refused before the role is assumed: {message}"
+    );
 }
 
 /// Scenario: A denied table refuses the whole query
@@ -1489,14 +1522,52 @@ fn assert_events_listed_and_refused(phase: &str) {
 }
 
 /// Scenario: A table that the user cannot read stays listed and is refused at query time
+/// Scenario: A user who can alter the virtual schema but not its CONNECTION cannot switch the check off
 #[test]
 fn permission_check_lists_unreadable_tables_and_refuses_their_queries() {
     permission_setup();
     grant_only(DENIED_USER, &[select_table(TABLE_ALPHA)]);
+    exa_conn().execute(&format!(
+        "GRANT ALTER ON {VS_PERMISSION} TO {}",
+        DENIED_USER.0
+    ));
+    let _restore = RestoreVsPermission;
+    let mut denied = connect_as(DENIED_USER);
 
     assert_events_listed_and_refused("after create");
-    exa_conn().execute(&format!("ALTER VIRTUAL SCHEMA {VS_PERMISSION} REFRESH"));
+    let alter_connection = format!(
+        "ALTER CONNECTION {CONN_PERMISSION} TO '{LAKEKEEPER_CATALOG_URI_INTERNAL}' \
+         IDENTIFIED BY '{{}}'"
+    );
+    let message = error_text(&denied.try_execute(&alter_connection), &alter_connection);
+    assert!(
+        message.contains("insufficient privileges for altering connection"),
+        "{message}"
+    );
+    assert_events_listed_and_refused("after ALTER CONNECTION");
+    denied.execute(&format!(
+        "ALTER VIRTUAL SCHEMA {VS_PERMISSION} SET PARALLELISM_FACTOR = '2'"
+    ));
+    assert_events_listed_and_refused("after SET");
+    denied.execute(&format!("ALTER VIRTUAL SCHEMA {VS_PERMISSION} REFRESH"));
     assert_events_listed_and_refused("after refresh");
+}
+
+/// Takes back, even after a failed assertion, what the alter-only steps change on the shared
+/// `VS_PERMISSION`.
+struct RestoreVsPermission;
+
+impl Drop for RestoreVsPermission {
+    fn drop(&mut self) {
+        let mut sys = exa_conn();
+        sys.execute(&format!(
+            "ALTER VIRTUAL SCHEMA {VS_PERMISSION} SET PARALLELISM_FACTOR = null"
+        ));
+        sys.execute(&format!(
+            "REVOKE ALTER ON {VS_PERMISSION} FROM {}",
+            DENIED_USER.0
+        ));
+    }
 }
 
 /// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked
@@ -1622,12 +1693,12 @@ fn create_proxy_virtual_schema() {
 
         create_virtual_schema_with_password(
             &mut sys,
-            &VsProps::new(VS_PROXY, E2E_NAMESPACE)
-                .proxied("LAKEKEEPER_PROXY_CREDS")
-                .with_property("PERMISSION_CHECK", "LAKEKEEPER")
-                .with_property("USER_MAPPING", PERMISSION_USER_MAPPING),
+            &VsProps::new(VS_PROXY, E2E_NAMESPACE).proxied("LAKEKEEPER_PROXY_CREDS"),
             &proxy_catalog_uri(),
-            &password,
+            &CatalogConnectionPassword {
+                extra_fields: permission_password().extra_fields,
+                ..password
+            },
         );
         sys.execute(&format!(
             "GRANT SELECT ON SCHEMA {VS_PROXY} TO {}",

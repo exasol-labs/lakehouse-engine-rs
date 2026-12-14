@@ -565,6 +565,9 @@ fn schema_scoped_grants_survive_a_reinstall_and_script_scoped_grants_do_not() {
 }
 
 /// Scenario: ALTER CONNECTION rotates the CONNECTION and keeps its grants
+/// Scenario: A CONNECTION payload with an unknown field is refused
+/// Scenario: Invalid permission fields are rejected before the catalog is contacted
+/// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
 #[test]
 fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
     let _serial = serial();
@@ -605,6 +608,60 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
     let msg = error_text(&reader_conn().try_execute(&query), &query);
     for secret in [password.secret_key.as_str(), WRONG_SECRET_KEY] {
         assert!(!msg.contains(secret), "secret leaked: {msg}");
+    }
+    let conn = ROTATED_CONN_NAME;
+    let refused_payloads = [
+        (
+            serde_json::json!({ "secret_kee": WRONG_SECRET_KEY }),
+            format!(
+                "CONNECTION '{conn}' password: unknown field 'secret_kee' (did you mean 'secret_key'?)"
+            ),
+        ),
+        (
+            serde_json::json!({ "permission_check": "OPA" }),
+            format!("CONNECTION '{conn}': unrecognized 'permission_check' value 'OPA'"),
+        ),
+        (
+            serde_json::json!({ "permission_check": true }),
+            format!("CONNECTION '{conn}' field 'permission_check' must be a JSON string"),
+        ),
+        (
+            serde_json::json!({
+                "permission_check": "LAKEKEEPER",
+                "user_mapping": "oidc~{{ user|lower @corp.net",
+            }),
+            format!("CONNECTION '{conn}': the 'user_mapping' template does not compile"),
+        ),
+        (
+            serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": "oidc~{{ user }}" }),
+            format!(
+                "the Lakekeeper permission check needs a catalog URI ending in '/catalog', got '{}'",
+                iceberg_catalog_url_internal()
+            ),
+        ),
+    ];
+    let refresh = format!("ALTER VIRTUAL SCHEMA {ROTATED_VS_NAME} REFRESH");
+    for (fields, refusal) in refused_payloads {
+        let Value::Object(extra_fields) = fields else {
+            unreachable!("each payload is a JSON object")
+        };
+        sys.execute(&alter_sql(&CatalogConnectionPassword {
+            extra_fields,
+            ..local_stack_connection_password()
+        }));
+        for (sql, msg) in [
+            (
+                &query,
+                error_text(&reader_conn().try_execute(&query), &query),
+            ),
+            (
+                &refresh,
+                error_text(&user_conn(OWNER_USER).try_execute(&refresh), &refresh),
+            ),
+        ] {
+            assert!(msg.contains(&refusal), "{sql}: {msg}");
+            assert!(!msg.contains(WRONG_SECRET_KEY), "secret leaked: {msg}");
+        }
     }
     sys.execute(&alter_sql(&password));
     assert_eq!(

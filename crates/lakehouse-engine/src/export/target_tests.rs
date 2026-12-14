@@ -68,6 +68,17 @@ fn a_connection_the_shared_checks_refuse_is_refused_naming_the_connection_and_th
             ],
         ),
         (
+            "an unknown field",
+            with(
+                static_keys(),
+                serde_json::json!({ "permision_check": SECRET }),
+            ),
+            vec![
+                "CONNECTION 'LAKEHOUSE_CATALOG_CREDS'",
+                "unknown field 'permision_check' (did you mean 'permission_check'?)",
+            ],
+        ),
+        (
             "a shared check: half an OAuth2 client",
             serde_json::json!({ "warehouse": "wh", "client_id": "id" }),
             vec!["CONNECTION 'LAKEHOUSE_CATALOG_CREDS'", "client_secret"],
@@ -87,6 +98,46 @@ fn a_connection_the_shared_checks_refuse_is_refused_naming_the_connection_and_th
             );
         }
         assert!(!message.contains(SECRET), "{case}: {message}");
+    }
+}
+
+#[test]
+fn a_connection_that_sets_permission_check_is_refused_whatever_its_value() {
+    for value in [
+        serde_json::json!("LAKEKEEPER"),
+        serde_json::json!("OPA"),
+        serde_json::json!(7),
+    ] {
+        let password = with(
+            static_keys(),
+            serde_json::json!({ "permission_check": value }),
+        );
+
+        let message = refusal_of("https://catalog.example.com", password, false);
+
+        assert!(
+            message.contains("CONNECTION 'LAKEHOUSE_CATALOG_CREDS' sets permission_check")
+                && message.contains("the export does not apply the permission check"),
+            "{value}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_connection_with_user_mapping_and_no_permission_check_is_read() {
+    for policy in [
+        serde_json::json!({ "user_mapping": 7 }),
+        serde_json::json!({ "permission_check": "", "user_mapping": "{{ user" }),
+    ] {
+        read_connection(
+            &context(
+                "https://catalog.example.com",
+                with(static_keys(), policy.clone()),
+            ),
+            CONNECTION,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("{policy}: {error}"));
     }
 }
 

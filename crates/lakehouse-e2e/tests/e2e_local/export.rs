@@ -39,6 +39,7 @@ const NO_ACCESS_EXPORTER: &str = "EXPORT_E2E_NO_ACCESS";
 static FAILING_SOURCE: LazyLock<String> = LazyLock::new(|| failing_source(SOURCE_TABLE));
 const INLINE_PASSWORD: &str = "ExportInlineSecret2026";
 const AZURE_ACCOUNT_KEY: &str = "ZXhwb3J0LWUyZS1henVyZS1rZXk=";
+const MISSPELLED_FIELD_VALUE: &str = "ExportMisspelledSecret2026";
 
 fn setup() {
     static DONE: OnceLock<()> = OnceLock::new();
@@ -440,11 +441,29 @@ fn export_plain_http_needs_allow_http() {
 
 /// Scenario: A CONNECTION the export does not support is refused before any data is read
 /// Scenario: A source column name the new table cannot hold is refused before any data is read
+/// Scenario: A CONNECTION payload with an unknown field is refused
+/// Scenario: A CONNECTION that sets permission_check is refused before any data is read
 #[test]
 fn export_refuses_unwritable_connections_and_column_names() {
     stack();
     setup();
     let mut sys = exa_conn();
+    // `warehouse` is misspelled, so a check that ran first would report it as missing.
+    let misspelled = CatalogConnectionPassword {
+        warehouse: String::new(),
+        extra_fields: serde_json::Map::from_iter([
+            ("Warehouse".to_string(), "s3://warehouse/".into()),
+            ("user_maping".to_string(), MISSPELLED_FIELD_VALUE.into()),
+        ]),
+        ..local_stack_connection_password()
+    };
+    let permission_checked = CatalogConnectionPassword {
+        extra_fields: serde_json::Map::from_iter([
+            ("permission_check".to_string(), "LAKEKEEPER".into()),
+            ("user_mapping".to_string(), "oidc~{{ user }}".into()),
+        ]),
+        ..local_stack_connection_password()
+    };
     let azure_role = CatalogConnectionPassword {
         aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/export-e2e".to_string()),
         ..azure_connection_password()
@@ -457,6 +476,8 @@ fn export_refuses_unwritable_connections_and_column_names() {
     for (name, password) in [
         ("EXPORT_E2E_AZURE_ROLE_CREDS", &azure_role),
         ("EXPORT_E2E_SIGV4_CREDS", &sigv4),
+        ("EXPORT_E2E_MISSPELLED_CREDS", &misspelled),
+        ("EXPORT_E2E_PERMISSION_CREDS", &permission_checked),
     ] {
         sys.execute(&build_create_connection_sql(name, &catalog, password));
     }
@@ -481,6 +502,25 @@ fn export_refuses_unwritable_connections_and_column_names() {
         "CREATE VIRTUAL SCHEMA",
     );
     assert!(vs_error.contains(role_refusal), "{vs_error}");
+    let unknown_fields = "CONNECTION 'EXPORT_E2E_MISSPELLED_CREDS' password: \
+                          unknown field 'Warehouse' (did you mean 'warehouse'?); \
+                          unknown field 'user_maping' (did you mean 'user_mapping'?)";
+    let vs_error = error_text(
+        &try_create_virtual_schema_with_password(
+            &mut sys,
+            &VsProps::new("EXPORT_E2E_MISSPELLED_VS", "ns")
+                .with_catalog_conn_name("EXPORT_E2E_MISSPELLED_CREDS"),
+            &catalog,
+            &misspelled,
+        ),
+        "CREATE VIRTUAL SCHEMA",
+    );
+    assert!(
+        vs_error.contains(unknown_fields) && !vs_error.contains(MISSPELLED_FIELD_VALUE),
+        "{vs_error}"
+    );
+    let permission_refusal = "CONNECTION 'EXPORT_E2E_PERMISSION_CREDS' sets permission_check, \
+                              but the export does not apply the permission check";
     let sigv4_refusal =
         "sets use_sigv4, but the export does not sign catalog requests with AWS SigV4";
     let repeated_name = new_table();
@@ -505,6 +545,21 @@ fn export_refuses_unwritable_connections_and_column_names() {
             through("EXPORT_E2E_SIGV4_CREDS", "SINGLE_COMMIT = 'true'"),
             sigv4_refusal,
         ),
+        (
+            "unknown fields",
+            through("EXPORT_E2E_MISSPELLED_CREDS", ""),
+            unknown_fields,
+        ),
+        (
+            "permission_check",
+            through("EXPORT_E2E_PERMISSION_CREDS", ""),
+            permission_refusal,
+        ),
+        (
+            "permission_check, SINGLE_COMMIT",
+            through("EXPORT_E2E_PERMISSION_CREDS", "SINGLE_COMMIT = 'true'"),
+            permission_refusal,
+        ),
         // Exasol refuses the repeated name itself, before the export hook runs.
         (
             "repeated column name",
@@ -523,10 +578,9 @@ fn export_refuses_unwritable_connections_and_column_names() {
     for (case, (sql, table), refusal) in cases {
         let error =
             assert_refused_before_reading(case, &mut sys, &sql, &[refusal], &connection_secrets());
-        assert!(
-            !error.contains(AZURE_ACCOUNT_KEY),
-            "{case}: the account key leaked: {error}"
-        );
+        for secret in [AZURE_ACCOUNT_KEY, MISSPELLED_FIELD_VALUE] {
+            assert!(!error.contains(secret), "{case}: {secret} leaked: {error}");
+        }
         assert!(!table_exists(&table), "{case}: {table} must not exist");
     }
 }

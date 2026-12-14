@@ -633,6 +633,9 @@ pub struct CatalogConnectionPassword {
     pub aws_external_id: Option<String>,
     /// STS endpoint override (e.g. the local SeaweedFS STS). Requires `aws_assume_role_arn`. Absent when not supplied.
     pub aws_sts_endpoint: Option<String>,
+    /// Written last and as given, so a test can set the permission policy, a field the engine
+    /// does not know, or a value of the wrong JSON type.
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl CatalogConnectionPassword {
@@ -697,6 +700,9 @@ impl CatalogConnectionPassword {
         }
         if let Some(sts_endpoint) = &self.aws_sts_endpoint {
             obj["aws_sts_endpoint"] = serde_json::Value::String(sts_endpoint.clone());
+        }
+        for (field, value) in &self.extra_fields {
+            obj[field] = value.clone();
         }
         obj.to_string().replace('\'', "''")
     }

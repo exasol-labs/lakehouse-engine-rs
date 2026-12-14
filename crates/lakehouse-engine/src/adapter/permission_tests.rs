@@ -9,11 +9,20 @@ fn user_error<T>(result: Result<T, UdfError>) -> String {
 }
 
 fn principal(template: &str, user: &str) -> Result<String, UdfError> {
-    UserMapping::compile(template)?.principal_for(user)
+    UserMapping::compile(template)
+        .map_err(UdfError::User)?
+        .principal_for(user)
+}
+
+fn policy(permission_check: Option<&str>, user_mapping: Option<&str>) -> PolicyFields {
+    PolicyFields {
+        permission_check: permission_check.map(str::to_string),
+        user_mapping: user_mapping.map(str::to_string),
+    }
 }
 
 fn checked(mapping: &str) -> PermissionSettings {
-    PermissionSettings::parse(Some("LAKEKEEPER"), Some(mapping)).expect("valid properties")
+    PermissionSettings::parse("C", policy(Some("LAKEKEEPER"), Some(mapping))).expect("valid fields")
 }
 
 #[test]
@@ -37,7 +46,7 @@ fn a_user_without_a_valid_principal_is_refused() {
         ("a b{{ user }}", "ALICE"),
     ] {
         let message = user_error(principal(template, user));
-        assert!(message.contains(USER_MAPPING), "{message}");
+        assert!(message.contains("'user_mapping'"), "{message}");
     }
 }
 
@@ -51,12 +60,20 @@ fn a_user_name_is_data_and_never_template_text() {
 
 #[test]
 fn a_template_that_does_not_compile_is_rejected() {
-    assert!(user_error(UserMapping::compile("{{ user ").map(drop)).contains("does not compile"));
+    let Err(message) = UserMapping::compile("oidc~\n{{ user ") else {
+        panic!("the template must not compile");
+    };
+
+    assert!(
+        message.contains("does not compile") && message.contains("(line 2)"),
+        "{message}"
+    );
 }
 
+/// Scenario: A CONNECTION without permission_check leaves every request unchanged and contacts no management API
 #[test]
-fn an_absent_permission_check_is_off_and_needs_no_user() {
-    let settings = PermissionSettings::parse(None, None).unwrap();
+fn an_absent_permission_check_is_off_and_compiles_nothing() {
+    let settings = PermissionSettings::parse("C", policy(None, Some("{{ user "))).unwrap();
 
     let check = settings.check_for(|| panic!("an off check never reads the user"));
 
@@ -64,13 +81,34 @@ fn an_absent_permission_check_is_off_and_needs_no_user() {
 }
 
 #[test]
-fn invalid_permission_properties_are_rejected() {
-    for (permission_check, user_mapping) in [
-        ("OPA", None),
-        ("LAKEKEEPER", None),
-        ("LAKEKEEPER", Some("{{ user ")),
+fn invalid_permission_fields_are_rejected_naming_the_connection() {
+    for (permission_check, user_mapping, expected) in [
+        (
+            "OPA",
+            None,
+            "unrecognized 'permission_check' value 'OPA'; set it to 'LAKEKEEPER', or leave it \
+             absent to turn the permission check off",
+        ),
+        (
+            "LAKEKEEPER",
+            None,
+            "permission_check = 'LAKEKEEPER' requires a 'user_mapping' template",
+        ),
+        (
+            "lakekeeper",
+            Some("oidc~\n{{ user|lower @corp.net"),
+            "the 'user_mapping' template does not compile",
+        ),
     ] {
-        assert!(PermissionSettings::parse(Some(permission_check), user_mapping).is_err());
+        let message = user_error(PermissionSettings::parse(
+            "C",
+            policy(Some(permission_check), user_mapping),
+        ));
+
+        assert!(
+            message.starts_with("CONNECTION 'C': ") && message.contains(expected),
+            "{message}"
+        );
     }
 }
 
@@ -83,10 +121,9 @@ fn the_check_needs_the_iceberg_rest_kind() {
             .require_supported_kind(CatalogKind::IcebergRest)
             .is_ok()
     );
-    assert!(
-        settings
-            .require_supported_kind(CatalogKind::UnityCatalogNative)
-            .is_err()
+    assert_eq!(
+        user_error(settings.require_supported_kind(CatalogKind::UnityCatalogNative)),
+        "permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind"
     );
 }
 

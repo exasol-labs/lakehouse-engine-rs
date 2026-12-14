@@ -1,9 +1,39 @@
-//! Reads an Exasol CONNECTION password into `ConnectionCreds` and runs the field checks that do
-//! not depend on the catalog kind, for the virtual schema adapter and the export alike.
-//! Credential values never appear in an error message produced by this module.
+//! Reads an Exasol CONNECTION password into `ConnectionCreds` and the permission policy, and runs
+//! the field checks that do not depend on the catalog kind, for the virtual schema adapter and the
+//! export alike. Credential values never appear in an error message produced by this module.
 
+use crate::suggestion::suggestion;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{ConnectionCreds, StorageCreds};
+
+pub(crate) const CHECK_FIELD: &str = "permission_check";
+pub(crate) const MAPPING_FIELD: &str = "user_mapping";
+
+/// Every field a CONNECTION password may hold, the same under every catalog kind and reader.
+const FIELD_NAMES: [&str; 22] = [
+    "warehouse",
+    "endpoint",
+    "region",
+    "access_key",
+    "secret_key",
+    "session_token",
+    "path_style",
+    "use_sigv4",
+    "use_vended_credentials",
+    "token",
+    "client_id",
+    "client_secret",
+    "oauth2_server_uri",
+    "scope",
+    "account_name",
+    "account_key",
+    "sas_token",
+    "aws_assume_role_arn",
+    "aws_external_id",
+    "aws_sts_endpoint",
+    CHECK_FIELD,
+    MAPPING_FIELD,
+];
 
 /// The password of CONNECTION `name` as a JSON object.
 pub(crate) fn password_object(name: &str, password: &str) -> Result<serde_json::Value, UdfError> {
@@ -17,6 +47,52 @@ pub(crate) fn password_object(name: &str, password: &str) -> Result<serde_json::
         return Err(not_an_object());
     }
     Ok(json)
+}
+
+/// Refuses every field name outside [`FIELD_NAMES`] in one error that names no value, because a
+/// misspelled field can hold a secret. Runs before every other field check, so a misspelling is
+/// reported instead of the missing field it causes.
+pub(crate) fn check_field_names(name: &str, json: &serde_json::Value) -> Result<(), UdfError> {
+    let unknown: Vec<String> = json
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(field, _)| field.as_str())
+        .filter(|field| !FIELD_NAMES.contains(field))
+        .map(|field| format!("unknown field '{field}'{}", suggestion(field, &FIELD_NAMES)))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(UdfError::User(format!(
+        "CONNECTION '{name}' password: {}",
+        unknown.join("; ")
+    )))
+}
+
+/// The permission policy fields, unparsed; an empty string reads as absent.
+#[derive(Debug, Default)]
+pub(crate) struct PolicyFields {
+    pub(crate) permission_check: Option<String>,
+    pub(crate) user_mapping: Option<String>,
+}
+
+/// Refuses a policy value that is not a JSON string, so a policy is never dropped silently.
+pub(crate) fn policy_fields(
+    name: &str,
+    json: &serde_json::Value,
+) -> Result<PolicyFields, UdfError> {
+    let text = |field: &str| match json.get(field) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone()).filter(|v| !v.is_empty())),
+        Some(_) => Err(UdfError::User(format!(
+            "CONNECTION '{name}' field '{field}' must be a JSON string"
+        ))),
+    };
+    Ok(PolicyFields {
+        permission_check: text(CHECK_FIELD)?,
+        user_mapping: text(MAPPING_FIELD)?,
+    })
 }
 
 pub(crate) fn parse_creds(json: &serde_json::Value) -> ConnectionCreds {
