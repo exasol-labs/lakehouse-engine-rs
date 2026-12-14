@@ -4337,3 +4337,23 @@ fn a_connection_without_credentials_reads_a_public_bucket_unsigned() {
         "the rows must come from the scan UDF: {pushed}"
     );
 }
+
+/// Scenario: A blank or absent description declares no comment
+#[test]
+fn direct_storage_declares_no_comment() {
+    setup();
+    let counts = exa_conn().query_columns(&format!(
+        "SELECT (SELECT COUNT(*) FROM SYS.EXA_ALL_TABLES WHERE TABLE_SCHEMA = '{VS_DIRECT}'), \
+                (SELECT COUNT(*) FROM SYS.EXA_ALL_TABLES WHERE TABLE_SCHEMA = '{VS_DIRECT}' \
+                   AND TABLE_COMMENT IS NOT NULL), \
+                (SELECT COUNT(*) FROM SYS.EXA_ALL_COLUMNS WHERE COLUMN_SCHEMA = '{VS_DIRECT}' \
+                   AND COLUMN_COMMENT IS NOT NULL)"
+    ));
+    assert_ne!(
+        counts[0][0],
+        serde_json::json!(0),
+        "the fixture must list tables"
+    );
+    assert_eq!(counts[1][0], serde_json::json!(0), "no table comment");
+    assert_eq!(counts[2][0], serde_json::json!(0), "no column comment");
+}

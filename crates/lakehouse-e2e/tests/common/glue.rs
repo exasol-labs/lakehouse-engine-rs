@@ -24,7 +24,7 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
 use aws_sdk_glue::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_glue::error::ProvideErrorMetadata;
-use aws_sdk_glue::types::builders::TableInputBuilder;
+use aws_sdk_glue::types::builders::{ColumnBuilder, TableInputBuilder};
 use aws_sdk_glue::types::{
     Column, DatabaseInput, PartitionInput, SerDeInfo, StorageDescriptor, TableInput,
 };
@@ -465,6 +465,13 @@ pub fn page_padding_views() -> Vec<String> {
 
 /// Glue's own copy of the Iceberg columns: the listing must ignore it for `metadata.json`.
 pub const STALE_GLUE_COLUMN: &str = "stale_glue_column";
+pub const ICEBERG_ORDERS_COMMENT: &str = "Orders, from the Iceberg comment property";
+pub const ORDER_ID_DOC: &str = "Order id";
+/// `iceberg_orders`' Glue description, which its comment never shows.
+pub const GLUE_ONLY_DESCRIPTION: &str = "Glue-side description";
+pub const PARTITIONED_DESCRIPTION: &str = "Partitioned Parquet rows";
+pub const PARTITIONED_ID_COMMENT: &str = "Row id";
+pub const P_INT_COMMENT: &str = "Integer partition";
 
 pub struct Order {
     pub order_id: i64,
@@ -942,9 +949,18 @@ pub async fn register_broken_iceberg_table(run: &GlueRun) -> Result<()> {
 }
 
 fn hive_column(name: &str, hive_type: &str) -> Result<Column> {
-    Column::builder()
-        .name(name)
-        .r#type(hive_type)
+    hive_column_builder(name, hive_type)
+        .build()
+        .with_context(|| format!("describe Glue column {name}"))
+}
+
+fn hive_column_builder(name: &str, hive_type: &str) -> ColumnBuilder {
+    Column::builder().name(name).r#type(hive_type)
+}
+
+fn commented_hive_column(name: &str, hive_type: &str, comment: &str) -> Result<Column> {
+    hive_column_builder(name, hive_type)
+        .comment(comment)
         .build()
         .with_context(|| format!("describe Glue column {name}"))
 }
@@ -993,19 +1009,30 @@ fn parquet_table(
     columns: Vec<Column>,
     partition_keys: Vec<Column>,
 ) -> Result<TableInput> {
+    parquet_table_builder(name, location, columns, partition_keys)
+        .build()
+        .with_context(|| format!("describe Glue table {name}"))
+}
+
+fn parquet_table_builder(
+    name: &str,
+    location: &str,
+    columns: Vec<Column>,
+    partition_keys: Vec<Column>,
+) -> TableInputBuilder {
     external_table(name, location, columns, parquet_formats())
         .parameters("EXTERNAL", "TRUE")
         .parameters("classification", "parquet")
         .set_partition_keys(Some(partition_keys))
-        .build()
-        .with_context(|| format!("describe Glue table {name}"))
 }
 
 fn orders_schema() -> Result<IcebergSchema> {
     IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
-            NestedField::required(1, "order_id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::required(1, "order_id", Type::Primitive(PrimitiveType::Long))
+                .with_doc(ORDER_ID_DOC)
+                .into(),
             NestedField::optional(2, "customer", Type::Primitive(PrimitiveType::String)).into(),
             NestedField::optional(
                 3,
@@ -1079,7 +1106,10 @@ async fn register_iceberg_orders(writer: &FixtureWriter<'_>) -> Result<()> {
                 .name(ICEBERG_ORDERS.to_string())
                 .location(location.clone())
                 .schema(orders_schema()?)
-                .properties(HashMap::new())
+                .properties(HashMap::from([(
+                    "comment".to_string(),
+                    ICEBERG_ORDERS_COMMENT.to_string(),
+                )]))
                 .build(),
         )
         .await
@@ -1105,6 +1135,7 @@ async fn register_iceberg_orders(writer: &FixtureWriter<'_>) -> Result<()> {
     let input = TableInput::builder()
         .name(ICEBERG_ORDERS)
         .table_type(EXTERNAL_TABLE)
+        .description(GLUE_ONLY_DESCRIPTION)
         .parameters("table_type", "ICEBERG")
         .parameters("metadata_location", metadata_location)
         .storage_descriptor(
@@ -1228,17 +1259,28 @@ async fn register_partitioned(writer: &FixtureWriter<'_>) -> Result<()> {
     let marker_key = format!("{}{SUCCESS_MARKER}", PARTITIONS[0].place.relative_key());
     let partition_keys = PARTITION_KEYS
         .iter()
-        .map(|(name, hive_type)| hive_column(name, hive_type))
+        .map(|(name, hive_type)| match *name {
+            "p_int" => commented_hive_column(name, hive_type, P_INT_COMMENT),
+            _ => hive_column(name, hive_type),
+        })
         .collect::<Result<Vec<_>>>()?;
     try_join!(
         data_files,
         writer.put_object(&marker_key, bytes::Bytes::new()),
-        writer.create_table(parquet_table(
-            PARTITIONED,
-            &run.table_location(PARTITIONED),
-            vec![hive_column("id", "bigint")?, hive_column("v", "string")?],
-            partition_keys,
-        )?),
+        writer.create_table(
+            parquet_table_builder(
+                PARTITIONED,
+                &run.table_location(PARTITIONED),
+                vec![
+                    commented_hive_column("id", "bigint", PARTITIONED_ID_COMMENT)?,
+                    hive_column("v", "string")?,
+                ],
+                partition_keys,
+            )
+            .description(PARTITIONED_DESCRIPTION)
+            .build()
+            .with_context(|| format!("describe Glue table {PARTITIONED}"))?
+        ),
     )?;
 
     let inputs = PARTITIONS

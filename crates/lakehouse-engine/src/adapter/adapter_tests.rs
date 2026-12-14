@@ -1246,3 +1246,30 @@ fn validation_and_sealing_key_read_the_stated_credentials() {
         stub.heads()
     );
 }
+
+#[test]
+fn declared_comment_drops_blank_and_truncates_by_characters() {
+    // U+1F600 is one character but two UTF-16 units: Exasol counts it as one.
+    let at_limit = format!("😀{}", "a".repeat(MAX_COMMENT_CHARS - 1));
+    let over_limit = format!("{at_limit}b");
+    // Exasol drops the text after a NUL, so a NUL is removed and counts toward no limit.
+    let at_limit_with_nul = format!("\0{at_limit}");
+    let cases: [(Option<&str>, Option<&str>); 9] = [
+        (None, None),
+        (Some(""), None),
+        (Some(" \t\n"), None),
+        (Some(" kept "), Some(" kept ")),
+        (Some(&at_limit), Some(&at_limit)),
+        (Some(&over_limit), Some(&at_limit)),
+        (Some("left\0right"), Some("leftright")),
+        (Some("\0 \0"), None),
+        (Some(&at_limit_with_nul), Some(&at_limit)),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            declared_comment(source).as_deref(),
+            expected,
+            "source {source:?}"
+        );
+    }
+}

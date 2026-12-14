@@ -97,6 +97,7 @@ impl DirectStorageCatalogClient {
             metadata_location: None,
             columns: resolve_columns(&directory),
             properties: Default::default(),
+            comment: None,
         }))
     }
 }
@@ -184,6 +185,7 @@ fn resolve_columns(directory: &ParquetDirectory) -> Vec<CatalogColumn> {
                 name: field.name().clone(),
                 source_type: ColumnSourceType::Parquet(arrow_type_to_tag(&declared)),
                 declaration: Some(declaration.encode()),
+                comment: None,
             }
         })
         .collect()

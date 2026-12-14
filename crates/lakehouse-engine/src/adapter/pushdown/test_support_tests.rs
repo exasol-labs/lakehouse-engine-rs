@@ -885,6 +885,7 @@ pub(crate) const EXASOL_TYPE_SPELLINGS: [ExasolType; 17] = [
 /// A base for `..` struct update: the unpartitioned, columnless table `db.t` at `location`.
 pub(crate) fn catalog_table(format: TableFormat, location: &str) -> CatalogTable {
     CatalogTable {
+        comment: None,
         ident: CatalogTableIdent {
             namespace: vec!["db".to_string()],
             name: "t".to_string(),

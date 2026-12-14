@@ -415,24 +415,35 @@ fn planned_table(
     route: Route,
 ) -> Result<CatalogTable, UdfError> {
     let descriptor = table.storage_descriptor();
-    let (format, metadata_location, columns, partition_keys): (_, _, &[Column], &[Column]) =
-        match route {
-            Route::Iceberg { metadata_location } => {
-                (TableFormat::Iceberg, Some(metadata_location), &[], &[])
-            }
-            Route::Parquet => (
-                TableFormat::Parquet,
-                None,
-                descriptor.map_or(&[], |descriptor| descriptor.columns()),
-                table.partition_keys(),
-            ),
-            Route::Skip(detail) => {
-                return Err(UdfError::User(format!(
-                    "Glue table '{}' cannot be planned: {detail}",
-                    catalog_identifier_string(&ident)
-                )));
-            }
-        };
+    // An Iceberg table's comment is its metadata's `comment` property, never the Glue description.
+    let (format, metadata_location, columns, partition_keys, comment): (
+        _,
+        _,
+        &[Column],
+        &[Column],
+        _,
+    ) = match route {
+        Route::Iceberg { metadata_location } => (
+            TableFormat::Iceberg,
+            Some(metadata_location),
+            &[],
+            &[],
+            None,
+        ),
+        Route::Parquet => (
+            TableFormat::Parquet,
+            None,
+            descriptor.map_or(&[], |descriptor| descriptor.columns()),
+            table.partition_keys(),
+            table.description().map(str::to_string),
+        ),
+        Route::Skip(detail) => {
+            return Err(UdfError::User(format!(
+                "Glue table '{}' cannot be planned: {detail}",
+                catalog_identifier_string(&ident)
+            )));
+        }
+    };
     Ok(CatalogTable {
         ident,
         table_type: CatalogTableType::Table,
@@ -449,8 +460,9 @@ fn planned_table(
         columns: columns
             .iter()
             .chain(partition_keys)
-            .map(|column| {
-                CatalogColumn::new(
+            .map(|column| CatalogColumn {
+                comment: column.comment().map(str::to_string),
+                ..CatalogColumn::new(
                     column.name(),
                     ColumnSourceType::Glue {
                         hive_type: column.r#type().unwrap_or_default().to_string(),
@@ -460,6 +472,7 @@ fn planned_table(
             .collect(),
         metadata_location,
         properties: BTreeMap::new(),
+        comment,
     })
 }
 

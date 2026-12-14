@@ -1607,3 +1607,32 @@ fn join_in_process(
     rows.sort();
     rows
 }
+
+/// The comment Exasol shows for a virtual table; `Value::Null` when it has none.
+pub fn table_comment(conn: &mut ExaConn, vs_name: &str, table: &str) -> serde_json::Value {
+    let rows = conn.query_columns(&format!(
+        "SELECT TABLE_COMMENT FROM SYS.EXA_ALL_TABLES \
+         WHERE TABLE_SCHEMA = '{vs_name}' AND TABLE_NAME = '{table}'"
+    ));
+    assert_eq!(rows[0].len(), 1, "expected one table {vs_name}.{table}");
+    rows[0][0].clone()
+}
+
+/// The comment Exasol shows for a virtual column; `Value::Null` when it has none.
+pub fn column_comment(
+    conn: &mut ExaConn,
+    vs_name: &str,
+    table: &str,
+    column: &str,
+) -> serde_json::Value {
+    let rows = conn.query_columns(&format!(
+        "SELECT COLUMN_COMMENT FROM SYS.EXA_ALL_COLUMNS WHERE COLUMN_SCHEMA = '{vs_name}' \
+         AND COLUMN_TABLE = '{table}' AND COLUMN_NAME = '{column}'"
+    ));
+    assert_eq!(
+        rows[0].len(),
+        1,
+        "expected one column {vs_name}.{table}.{column}"
+    );
+    rows[0][0].clone()
+}

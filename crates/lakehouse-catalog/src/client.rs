@@ -65,6 +65,8 @@ pub struct CatalogColumn {
     /// OPAQUE: an engine-side client's own encoded declaration of this column. This crate never
     /// reads, parses, or builds it, and every client it declares leaves it `None`.
     pub declaration: Option<String>,
+    /// The source's description of the column, verbatim; the engine decides what Exasol shows.
+    pub comment: Option<String>,
 }
 
 impl CatalogColumn {
@@ -74,6 +76,7 @@ impl CatalogColumn {
             name: name.into(),
             source_type,
             declaration: None,
+            comment: None,
         }
     }
 }
@@ -98,6 +101,8 @@ pub struct CatalogTable {
     /// The table-level properties the catalog reported, verbatim and never interpreted here;
     /// empty when it reports none.
     pub properties: BTreeMap<String, String>,
+    /// The source's description of the table, verbatim; the engine decides what Exasol shows.
+    pub comment: Option<String>,
 }
 
 /// One catalog-registered partition. Its values come from the catalog, never from its
@@ -377,8 +382,9 @@ pub(crate) fn iceberg_catalog_table(
         .as_struct()
         .fields()
         .iter()
-        .map(|field| {
-            CatalogColumn::new(field.name.clone(), ColumnSourceType::Iceberg(field.clone()))
+        .map(|field| CatalogColumn {
+            comment: field.doc.clone(),
+            ..CatalogColumn::new(field.name.clone(), ColumnSourceType::Iceberg(field.clone()))
         })
         .collect();
 
@@ -392,6 +398,9 @@ pub(crate) fn iceberg_catalog_table(
         columns,
         metadata_location,
         properties: BTreeMap::new(),
+        // The Iceberg spec defines no table description; `comment` is the property Spark and
+        // Trino write, and Iceberg's Glue catalog copies to the Glue description.
+        comment: metadata.properties().get("comment").cloned(),
     }
 }
 

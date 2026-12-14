@@ -7,13 +7,13 @@ mod common;
 use common::e2e_harness::{
     SCAN_SCRIPT_NAME, VARCHAR_JSON, VsProps, assert_binary_columns_match_native_copy,
     assert_decimal_orders_numerically, assert_hex_literal_compares_bytes, assert_query_fails,
-    assert_text_columns, assert_type_matrix, column_adapter_notes, column_nullability,
-    create_proxied_schema_and_scripts, create_schema_and_scripts,
+    assert_text_columns, assert_type_matrix, column_adapter_notes, column_comment,
+    column_nullability, create_proxied_schema_and_scripts, create_schema_and_scripts,
     create_virtual_schema_with_password, declared_types, enumerated_table_names, error_text,
     exa_conn, exa_conn_redacting, explain_virtual_sql, has_broadcast_join_block,
     has_two_scan_wrapper, identifier_note, install_slc, int_column, isolated_pushdown_statement,
     note_of, pairs, parse_int, parse_numeric, partition_positions, pushdown_statements,
-    query_error, reads, refuses, text_column, upload_so, value_to_string,
+    query_error, reads, refuses, table_comment, text_column, upload_so, value_to_string,
 };
 use common::exasol_ws::ExaConn;
 use common::pruning_cases::{
@@ -395,9 +395,23 @@ fn register_unity_table_with_properties(table: &UnityTable, extra: &[(&str, &str
         properties[*key] = json!(value);
     }
 
+    let (catalog_name, schema_name) = split_unity_namespace(namespace);
+    replace_unity_table(
+        namespace,
+        name,
+        json!({
+            "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
+            "table_type": "EXTERNAL", "data_source_format": format,
+            "storage_location": location, "columns": columns,
+            "properties": properties
+        }),
+    );
+}
+
+/// Registers `body` as `namespace.name`, replacing an earlier registration.
+fn replace_unity_table(namespace: &str, name: &str, body: Json) {
     let base = format!("{}/api/2.1/unity-catalog", unity_catalog_url());
     let client = reqwest::blocking::Client::new();
-    let (catalog_name, schema_name) = split_unity_namespace(namespace);
     ensure_unity_schema(&client, &base, namespace, None);
 
     let delete = client
@@ -412,12 +426,7 @@ fn register_unity_table_with_properties(table: &UnityTable, extra: &[(&str, &str
 
     let response = client
         .post(format!("{base}/tables"))
-        .json(&json!({
-            "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
-            "table_type": "EXTERNAL", "data_source_format": format,
-            "storage_location": location, "columns": columns,
-            "properties": properties
-        }))
+        .json(&body)
         .send()
         .unwrap_or_else(|e| panic!("POST {name}: {e}"));
     let status = response.status();
@@ -3515,4 +3524,71 @@ fn unity_join_logs_ndv_from_table_properties() {
         ]
     );
     conn.execute(&format!("DROP VIRTUAL SCHEMA {VS} CASCADE"));
+}
+
+const COMMENTS_NAMESPACE: &str = "unity.e2e_comments";
+const COMMENTS_VS: &str = "UNITY_COMMENTS_VS";
+
+/// Registers `name` with a table comment and a comment on `id` only. The create path reads
+/// neither the Delta log nor a data file, so the location holds nothing.
+fn register_commented_table(name: &str, format: &str) {
+    let (catalog_name, schema_name) = split_unity_namespace(COMMENTS_NAMESPACE);
+    let column = |position: usize, column: &str, comment: Option<&str>| {
+        let mut entry = json!({
+            "name": column, "type_text": "bigint", "type_name": "LONG",
+            "type_json": json!({"name": column, "type": "long", "nullable": true, "metadata": {}})
+                .to_string(),
+            "position": position, "nullable": true
+        });
+        if let Some(comment) = comment {
+            entry["comment"] = json!(comment);
+        }
+        entry
+    };
+    replace_unity_table(
+        COMMENTS_NAMESPACE,
+        name,
+        json!({
+            "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
+            "table_type": "EXTERNAL", "data_source_format": format,
+            "storage_location": format!("s3://warehouse/unity_comments/{name}"),
+            "comment": format!("{format} table comment"),
+            "columns": [column(0, "id", Some("Row id")), column(1, "plain", None)]
+        }),
+    );
+}
+
+/// Scenario: A Unity Catalog table reports its comment and its columns' comments
+#[test]
+fn unity_tables_report_comments() {
+    setup();
+    register_commented_table("commented_delta", "DELTA");
+    register_commented_table("commented_parquet", "PARQUET");
+    let mut conn = exa_conn();
+    create_virtual_schema_with_password(
+        &mut conn,
+        &VsProps::new(COMMENTS_VS, COMMENTS_NAMESPACE)
+            .with_catalog_kind("UNITY_CATALOG")
+            .with_catalog_conn_name(CONN_NAME),
+        UNITY_CATALOG_URI_INTERNAL,
+        &local_stack_connection_password(),
+    );
+    for (table, format) in [
+        ("COMMENTED_DELTA", "DELTA"),
+        ("COMMENTED_PARQUET", "PARQUET"),
+    ] {
+        assert_eq!(
+            table_comment(&mut conn, COMMENTS_VS, table),
+            format!("{format} table comment"),
+            "{format} table: the comment comes from Unity Catalog's table comment"
+        );
+        assert_eq!(
+            column_comment(&mut conn, COMMENTS_VS, table, "ID"),
+            "Row id"
+        );
+        assert_eq!(
+            column_comment(&mut conn, COMMENTS_VS, table, "PLAIN"),
+            serde_json::Value::Null
+        );
+    }
 }
