@@ -633,8 +633,7 @@ pub struct CatalogConnectionPassword {
     pub aws_external_id: Option<String>,
     /// STS endpoint override (e.g. the local SeaweedFS STS). Requires `aws_assume_role_arn`. Absent when not supplied.
     pub aws_sts_endpoint: Option<String>,
-    /// Written last and as given, so a test can set the permission policy, a field the engine
-    /// does not know, or a value of the wrong JSON type.
+    /// Written last and as given; set it through [`Self::with_field`].
     pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -651,6 +650,19 @@ impl CatalogConnectionPassword {
             oauth2_server_uri: self.oauth2_server_uri.as_deref().map(via_proxy),
             ..self
         }
+    }
+
+    /// The same CONNECTION with `name` written as given, even a name or JSON type the engine
+    /// refuses.
+    pub fn with_field(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.extra_fields.insert(name.to_string(), value.into());
+        self
+    }
+
+    /// The same CONNECTION with the Lakekeeper permission check on, mapping through `template`.
+    pub fn with_permission_check(self, template: &str) -> Self {
+        self.with_field("permission_check", "LAKEKEEPER")
+            .with_field("user_mapping", template)
     }
 
     /// Single quotes are escaped as `''` for SQL embedding.

@@ -611,27 +611,21 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
     }
     let refused_payloads = [
         (
-            serde_json::json!({ "secret_kee": WRONG_SECRET_KEY }),
+            password.clone().with_field("secret_kee", WRONG_SECRET_KEY),
             "CONNECTION 'CREDEXP_ROTATED_CONN' password: unknown field 'secret_kee' (did you mean 'secret_key'?)",
         ),
         (
-            serde_json::json!({ "permission_check": true }),
+            password.clone().with_field("permission_check", true),
             "CONNECTION 'CREDEXP_ROTATED_CONN' field 'permission_check' must be a JSON string",
         ),
         (
-            serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": "{{ user }}" }),
+            password.clone().with_permission_check("{{ user }}"),
             "the Lakekeeper permission check needs a catalog URI ending in '/catalog'",
         ),
     ];
     let refresh = format!("ALTER VIRTUAL SCHEMA {ROTATED_VS_NAME} REFRESH");
-    for (fields, refusal) in refused_payloads {
-        let Value::Object(extra_fields) = fields else {
-            unreachable!("each payload is a JSON object")
-        };
-        sys.execute(&alter_sql(&CatalogConnectionPassword {
-            extra_fields,
-            ..local_stack_connection_password()
-        }));
+    for (refused, refusal) in refused_payloads {
+        sys.execute(&alter_sql(&refused));
         for (sql, msg) in [
             (
                 &query,

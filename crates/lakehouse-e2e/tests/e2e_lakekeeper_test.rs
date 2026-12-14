@@ -1060,13 +1060,8 @@ fn mapped_principal((user, _): ExasolUser) -> String {
 
 /// The operator's CONNECTION with the permission check on.
 fn permission_password() -> CatalogConnectionPassword {
-    CatalogConnectionPassword {
-        extra_fields: serde_json::Map::from_iter([
-            ("permission_check".to_string(), "LAKEKEEPER".into()),
-            ("user_mapping".to_string(), PERMISSION_TEMPLATE.into()),
-        ]),
-        ..lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
-    }
+    lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
+        .with_permission_check(PERMISSION_TEMPLATE)
 }
 
 /// `lakehouse-reader-b` reads `/v1/config` but holds no grant management, so its batch-check
@@ -1677,10 +1672,7 @@ fn create_proxy_virtual_schema() {
             &mut sys,
             &VsProps::new(VS_PROXY, E2E_NAMESPACE).proxied("LAKEKEEPER_PROXY_CREDS"),
             &proxy_catalog_uri(),
-            &CatalogConnectionPassword {
-                extra_fields: permission_password().extra_fields,
-                ..password
-            },
+            &password.with_permission_check(PERMISSION_TEMPLATE),
         );
         sys.execute(&format!(
             "GRANT SELECT ON SCHEMA {VS_PROXY} TO {}",

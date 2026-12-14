@@ -450,16 +450,11 @@ fn export_refuses_unwritable_connections_and_column_names() {
     // `warehouse` is misspelled, so a check that ran first would report it as missing.
     let misspelled = CatalogConnectionPassword {
         warehouse: String::new(),
-        extra_fields: serde_json::Map::from_iter([("Warehouse".into(), "s3://warehouse/".into())]),
         ..local_stack_connection_password()
-    };
-    let permission_checked = CatalogConnectionPassword {
-        extra_fields: serde_json::Map::from_iter([
-            ("permission_check".to_string(), "LAKEKEEPER".into()),
-            ("user_mapping".to_string(), "oidc~{{ user }}".into()),
-        ]),
-        ..local_stack_connection_password()
-    };
+    }
+    .with_field("Warehouse", "s3://warehouse/");
+    let permission_checked =
+        local_stack_connection_password().with_permission_check("oidc~{{ user }}");
     let azure_role = CatalogConnectionPassword {
         aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/export-e2e".to_string()),
         ..azure_connection_password()
