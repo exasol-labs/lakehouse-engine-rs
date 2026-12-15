@@ -8,6 +8,7 @@ struct FixedCatalogClient;
 impl FixedCatalogClient {
     fn iceberg_table(namespace: Vec<String>) -> CatalogTable {
         CatalogTable {
+            comment: None,
             ident: CatalogTableIdent {
                 namespace,
                 name: "orders".to_string(),
@@ -31,6 +32,7 @@ impl FixedCatalogClient {
 
     fn unity_delta_table(namespace: Vec<String>) -> CatalogTable {
         CatalogTable {
+            comment: None,
             ident: CatalogTableIdent {
                 namespace,
                 name: "payments".to_string(),
@@ -503,6 +505,7 @@ async fn rest_listing_projects_the_loaded_metadata_into_the_neutral_table() {
         .expect("load_listed_tables failed");
 
     let expected = CatalogTable {
+        comment: None,
         ident,
         table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/orders".to_string()),

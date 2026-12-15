@@ -832,6 +832,34 @@ SELECT TABLE_NAME, ADAPTER_NOTES FROM SYS.EXA_ALL_VIRTUAL_TABLES WHERE TABLE_SCH
 
 Iceberg REST, Unity Catalog, and Glue record the dot-joined namespace and table name, for example `{"name":"sales.orders"}`. Direct storage records the original-cased directory name alone. A pushdown reads the identifier from this note, so a table without one fails with an error that names the table and `ALTER VIRTUAL SCHEMA ... REFRESH`.
 
+## Table and column comments
+
+The adapter passes each source table's and column's description to Exasol as its comment. Read
+them with:
+
+```sql
+SELECT TABLE_NAME, TABLE_COMMENT FROM SYS.EXA_ALL_TABLES WHERE TABLE_SCHEMA = 'MY_LAKEHOUSE';
+SELECT COLUMN_TABLE, COLUMN_NAME, COLUMN_COMMENT FROM SYS.EXA_ALL_COLUMNS
+WHERE COLUMN_SCHEMA = 'MY_LAKEHOUSE';
+```
+
+| Catalog kind | Table comment | Column comment |
+|---|---|---|
+| Iceberg (REST or Glue) | the `comment` table property | the top-level field's `doc` |
+| Unity Catalog (Delta and Parquet) | the table's `comment` | the column's `comment` |
+| Glue Hive Parquet | the table's `Description` | the column's or partition key's `Comment` |
+| Direct storage | none | none |
+
+- A nested column shows its own top-level description, not those of its members.
+- A NUL character in a description is removed, because Exasol drops the text after it.
+- Table comments need Exasol 2025.1 or later. Exasol 8 shows column comments only.
+- A description longer than 2000 characters, Exasol's limit, is cut to its first 2000 characters.
+- Comments change at `CREATE`, `REFRESH`, and `SET PROPERTIES`. `REFRESH TABLES` changes only the
+  comments of the tables it names. `COMMENT ON` a virtual table or column is rejected.
+- Comments are listing metadata, visible to every user who can see the virtual schema.
+  A CONNECTION that sets `"permission_check": "LAKEKEEPER"` does not hide the comments of a table the
+  user has no grant for.
+
 ## Catalog request timeouts and retries
 
 Every request to an Iceberg REST catalog, a Lakekeeper management API, a Unity Catalog, or an OAuth2 token endpoint stops waiting on a catalog that stays silent for 10 seconds. A catalog that hangs therefore fails `CREATE VIRTUAL SCHEMA`, `REFRESH`, `SET PROPERTIES`, or a query within 30 seconds, retries included. It no longer blocks the statement. An answer that keeps arriving is read to its end, however long the transfer takes. The Glue Iceberg REST endpoint is an Iceberg REST catalog and gets the same limits. No virtual schema property changes them.

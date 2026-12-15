@@ -523,6 +523,10 @@ fn refresh_writes_an_identifier_note_on_every_returned_table() {
             ("EU__EVENTS", json!({"name": "ns.eu.Events"})),
         ]
     );
+    assert!(
+        returned.iter().all(|table| table.get("comment").is_none()),
+        "a table without a description declares no comment"
+    );
     let schema_notes: Json =
         serde_json::from_str(response["schemaMetadata"]["adapterNotes"].as_str().unwrap()).unwrap();
     assert_eq!(schema_notes["OTHER_KEY"], "keep-me");
@@ -684,7 +688,7 @@ fn a_flatten_collision_among_listed_tables_fails_the_listing() {
 fn iceberg_listing_is_behavior_identical_behind_the_trait() {
     use crate::adapter::pushdown::test_support::{iceberg_column, named_table};
     use iceberg::spec::{NestedField, PrimitiveType, Type};
-    use lakehouse_catalog::{CatalogTable, TableFormat};
+    use lakehouse_catalog::{CatalogColumn, CatalogTable, TableFormat};
 
     let configured_ns = vec!["prod".to_string(), "finance".to_string()];
     let order_id = NestedField::required(1, "order_id", Type::Primitive(PrimitiveType::Long));
@@ -692,12 +696,16 @@ fn iceberg_listing_is_behavior_identical_behind_the_trait() {
     let listing = CatalogListing {
         tables: vec![CatalogTable {
             storage_location: Some("s3://warehouse/orders".to_string()),
+            comment: Some("Online orders".to_string()),
             ..named_table(
                 &["prod", "finance", "eu"],
                 "orders",
                 TableFormat::Iceberg,
                 vec![
-                    iceberg_column(&order_id.into()),
+                    CatalogColumn {
+                        comment: Some("Order id".to_string()),
+                        ..iceberg_column(&order_id.into())
+                    },
                     iceberg_column(&strasse.into()),
                 ],
             )
@@ -717,6 +725,7 @@ fn iceberg_listing_is_behavior_identical_behind_the_trait() {
 
     assert_eq!(tables_json.len(), 1);
     assert_eq!(tables_json[0]["name"], "EU__ORDERS");
+    assert_eq!(tables_json[0]["comment"], "Online orders");
 
     let columns = tables_json[0]["columns"].as_array().unwrap();
     assert_eq!(columns[0]["name"], "ORDER_ID");
@@ -724,7 +733,12 @@ fn iceberg_listing_is_behavior_identical_behind_the_trait() {
         columns[0]["dataType"],
         json!({"type": "decimal", "precision": 20, "scale": 0})
     );
+    assert_eq!(columns[0]["comment"], "Order id");
     assert_eq!(columns[1]["name"], "STRASSE");
+    assert!(
+        columns[1].get("comment").is_none(),
+        "a column without a description declares no comment"
+    );
     assert_eq!(
         columns[1]["dataType"],
         json!({"type": "varchar", "size": 2000000})
@@ -1245,4 +1259,27 @@ fn validation_and_sealing_key_read_the_stated_credentials() {
         "a rejected CONNECTION must send no STS request: {:?}",
         stub.heads()
     );
+}
+
+#[test]
+fn declared_comment_removes_nul_and_truncates_by_characters() {
+    // U+1F600 is one character but two UTF-16 units: Exasol counts it as one.
+    let at_limit = format!("😀{}", "a".repeat(MAX_COMMENT_CHARS - 1));
+    let over_limit = format!("{at_limit}b");
+    // Exasol drops the text after a NUL, so a NUL is removed and counts toward no limit.
+    let at_limit_with_nul = format!("\0{at_limit}");
+    let cases: [(Option<&str>, Option<&str>); 5] = [
+        (None, None),
+        (Some(&at_limit), Some(&at_limit)),
+        (Some(&over_limit), Some(&at_limit)),
+        (Some("left\0right"), Some("leftright")),
+        (Some(&at_limit_with_nul), Some(&at_limit)),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            declared_comment(source).as_deref(),
+            expected,
+            "source {source:?}"
+        );
+    }
 }

@@ -136,6 +136,7 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
         type_json: Some("{\"type\":\"integer\"}".into()),
     };
     let column = CatalogColumn {
+        comment: None,
         name: "c".into(),
         source_type: unity_source.clone(),
         declaration: Some("{\"sourceType\":{}}".into()),
@@ -162,6 +163,7 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
         ("owner".to_string(), "Data Team".to_string()),
     ]);
     let table = CatalogTable {
+        comment: None,
         ident: ident.clone(),
         table_type: CatalogTableType::Table,
         storage_location: None,
@@ -244,6 +246,7 @@ fn added_neutral_variants_are_reachable_from_outside_the_crate() {
     assert_ne!(TableFormat::Parquet, TableFormat::Delta);
 
     let column = CatalogColumn {
+        comment: None,
         declaration: None,
         name: "c".into(),
         source_type: ColumnSourceType::Parquet("int64".into()),
@@ -259,6 +262,7 @@ fn added_neutral_variants_are_reachable_from_outside_the_crate() {
     };
     let listing = CatalogListing {
         tables: vec![CatalogTable {
+            comment: None,
             ident: ident.clone(),
             table_type: CatalogTableType::Table,
             storage_location: None,
@@ -404,6 +408,7 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
         name: "orders".into(),
     };
     let table = CatalogTable {
+        comment: None,
         ident: ident.clone(),
         table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/orders".into()),
@@ -411,6 +416,7 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
         vended_credential_key: None,
         partition_columns: vec!["p_int".to_string()],
         columns: vec![CatalogColumn {
+            comment: None,
             declaration: None,
             name: "payload".into(),
             source_type: ColumnSourceType::Glue {

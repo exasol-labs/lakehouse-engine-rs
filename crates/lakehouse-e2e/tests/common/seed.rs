@@ -4711,3 +4711,31 @@ pub async fn seed_clock_probe(catalog_url: &str, warehouse: &str) -> Result<()> 
     }
     Ok(())
 }
+
+/// Sets the table's `comment` property, or removes it for `None`, in one commit.
+pub async fn set_comment_property(
+    catalog_url: &str,
+    warehouse: &str,
+    namespace: &str,
+    table_name: &str,
+    comment: Option<&str>,
+) -> Result<()> {
+    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-comment").await?;
+    let ident = TableIdent::new(
+        NamespaceIdent::new(namespace.to_string()),
+        table_name.to_string(),
+    );
+    let table = catalog.load_table(&ident).await.context("load table")?;
+    let tx = Transaction::new(&table);
+    let action = match comment {
+        Some(value) => tx
+            .update_table_properties()
+            .set("comment".to_string(), value.to_string()),
+        None => tx.update_table_properties().remove("comment".to_string()),
+    };
+    let tx = action.apply(tx).context("apply properties update")?;
+    tx.commit(&catalog)
+        .await
+        .with_context(|| format!("commit the comment of {namespace}.{table_name}"))?;
+    Ok(())
+}

@@ -360,16 +360,20 @@ fn neutral_table(ident: CatalogTableIdent, info: TableInfo, format: TableFormat)
         columns: info.columns.into_iter().map(neutral_column).collect(),
         metadata_location: None,
         properties: info.properties.unwrap_or_default(),
+        comment: info.comment,
     }
 }
 
 fn neutral_column(column: ColumnInfo) -> CatalogColumn {
-    CatalogColumn::new(
-        column.name,
-        ColumnSourceType::Unity {
-            type_json: column.type_json,
-        },
-    )
+    CatalogColumn {
+        comment: column.comment,
+        ..CatalogColumn::new(
+            column.name,
+            ColumnSourceType::Unity {
+                type_json: column.type_json,
+            },
+        )
+    }
 }
 
 /// Databricks reports a shallow clone under its own `table_type`; it is a Delta base table whose
@@ -501,6 +505,8 @@ struct TableInfo {
     columns: Vec<ColumnInfo>,
     #[serde(default)]
     properties: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    comment: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -510,6 +516,8 @@ struct ColumnInfo {
     type_json: Option<String>,
     #[serde(default)]
     partition_index: Option<u32>,
+    #[serde(default)]
+    comment: Option<String>,
 }
 
 #[cfg(test)]
