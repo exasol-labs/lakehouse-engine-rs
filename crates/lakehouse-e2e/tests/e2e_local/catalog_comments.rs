@@ -2,10 +2,14 @@
 
 use crate::common::e2e_harness::*;
 use crate::common::exasol_ws::ExaConn;
-use crate::common::seed::{rest_replace_current_schema, seed_empty_table, set_comment_property};
+use crate::common::seed::{
+    build_seed_catalog, create_and_append_files_with_properties, rest_replace_current_schema,
+    set_comment_property,
+};
 use crate::common::stack::iceberg_catalog_url;
 use crate::common::timestamp_precision::live_engine_version;
 use crate::fixtures::stack;
+use arrow::record_batch::RecordBatch;
 use iceberg::spec::{NestedField, NestedFieldRef, PrimitiveType, Schema, StructType, Type};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -61,16 +65,27 @@ fn comment_property(value: Option<&str>) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+/// A rerun starts clean: `create_and_append_files_with_properties` drops a table that holds no
+/// data, so the table is recreated with the given schema and properties on every call.
 fn seed(namespace: &str, table: &str, fields: Vec<NestedFieldRef>, comment: Option<&str>) {
     runtime()
-        .block_on(seed_empty_table(
-            &iceberg_catalog_url(),
-            "s3://warehouse/",
-            namespace,
-            table,
-            schema(fields),
-            comment_property(comment),
-        ))
+        .block_on(async {
+            let catalog = build_seed_catalog(
+                &iceberg_catalog_url(),
+                "s3://warehouse/",
+                "lakehouse-e2e-seed-comments",
+            )
+            .await?;
+            create_and_append_files_with_properties(
+                &catalog,
+                namespace,
+                table,
+                schema(fields),
+                comment_property(comment),
+                Vec::<Vec<RecordBatch>>::new(),
+            )
+            .await
+        })
         .unwrap_or_else(|e| panic!("seed {namespace}.{table}: {e:?}"));
 }
 
@@ -90,8 +105,6 @@ fn comments_vs() {
             vec![
                 long_field(1, "id", Some(ID_DOC)),
                 long_field(2, "plain", None),
-                long_field(3, "empty_doc", Some("")),
-                long_field(4, "blank_doc", Some(" \t ")),
                 long_field(5, "long_doc", Some(&over_limit)),
                 long_field(6, "nul_doc", Some("left\u{0}right")),
                 info.into(),
@@ -103,18 +116,6 @@ fn comments_vs() {
             "undocumented",
             vec![long_field(1, "id", None)],
             None,
-        );
-        seed(
-            NAMESPACE,
-            "empty_comment",
-            vec![long_field(1, "id", None)],
-            Some(""),
-        );
-        seed(
-            NAMESPACE,
-            "blank_comment",
-            vec![long_field(1, "id", None)],
-            Some("  \t "),
         );
         seed(
             NAMESPACE,
@@ -149,25 +150,18 @@ fn iceberg_comment_property_and_field_docs_become_comments() {
     );
 }
 
-/// Scenario: A blank or absent description declares no comment
+/// Scenario: An absent description declares no comment
 #[test]
-fn blank_or_absent_description_declares_no_comment() {
+fn absent_description_declares_no_comment() {
     comments_vs();
-    // Exasol stores an empty comment as NULL by itself; the whitespace rows prove the drop.
-    for table in ["UNDOCUMENTED", "EMPTY_COMMENT", "BLANK_COMMENT"] {
-        assert_eq!(
-            table_comment(&mut exa_conn(), VS_NAME, table),
-            Value::Null,
-            "table {table}"
-        );
-    }
-    for column in ["PLAIN", "EMPTY_DOC", "BLANK_DOC"] {
-        assert_eq!(
-            column_comment(&mut exa_conn(), VS_NAME, "DOCUMENTED", column),
-            Value::Null,
-            "column {column}"
-        );
-    }
+    assert_eq!(
+        table_comment(&mut exa_conn(), VS_NAME, "UNDOCUMENTED"),
+        Value::Null
+    );
+    assert_eq!(
+        column_comment(&mut exa_conn(), VS_NAME, "DOCUMENTED", "PLAIN"),
+        Value::Null
+    );
 }
 
 /// Scenario: A description over the comment limit is truncated

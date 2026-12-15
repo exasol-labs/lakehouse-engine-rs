@@ -527,11 +527,14 @@ fn build_listing_virtual_tables(
 /// Unicode scalar values, so a 4-byte character counts once.
 const MAX_COMMENT_CHARS: usize = 2000;
 
-/// Exasol stores a whitespace-only comment verbatim, so a blank description declares none, and
-/// it silently drops the text after a NUL, so every NUL is removed first.
+/// Exasol silently drops the text after a NUL, so every NUL is removed before the cut.
 fn declared_comment(source: Option<&str>) -> Option<String> {
-    let text: String = source?.chars().filter(|&c| c != '\0').collect();
-    (!text.trim().is_empty()).then(|| text.chars().take(MAX_COMMENT_CHARS).collect())
+    source.map(|text| {
+        text.chars()
+            .filter(|&c| c != '\0')
+            .take(MAX_COMMENT_CHARS)
+            .collect()
+    })
 }
 
 fn resolve_pushdown_identifier(request: &AdapterRequest) -> Result<String, UdfError> {

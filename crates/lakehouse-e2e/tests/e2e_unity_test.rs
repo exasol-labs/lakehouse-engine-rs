@@ -361,6 +361,11 @@ fn register_unity_table(table: &UnityTable) {
 
 /// [`register_unity_table`] with `extra` added to the table's `properties`.
 fn register_unity_table_with_properties(table: &UnityTable, extra: &[(&str, &str)]) {
+    replace_unity_table(table.namespace, table.name, unity_table_body(table, extra));
+}
+
+/// The `POST /tables` body that registers `table`, with `extra` added to its `properties`.
+fn unity_table_body(table: &UnityTable, extra: &[(&str, &str)]) -> Json {
     let UnityTable {
         namespace,
         name,
@@ -396,16 +401,12 @@ fn register_unity_table_with_properties(table: &UnityTable, extra: &[(&str, &str
     }
 
     let (catalog_name, schema_name) = split_unity_namespace(namespace);
-    replace_unity_table(
-        namespace,
-        name,
-        json!({
-            "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
-            "table_type": "EXTERNAL", "data_source_format": format,
-            "storage_location": location, "columns": columns,
-            "properties": properties
-        }),
-    );
+    json!({
+        "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
+        "table_type": "EXTERNAL", "data_source_format": format,
+        "storage_location": location, "columns": columns,
+        "properties": properties
+    })
 }
 
 /// Registers `body` as `namespace.name`, replacing an earlier registration.
@@ -3532,30 +3533,25 @@ const COMMENTS_VS: &str = "UNITY_COMMENTS_VS";
 /// Registers `name` with a table comment and a comment on `id` only. The create path reads
 /// neither the Delta log nor a data file, so the location holds nothing.
 fn register_commented_table(name: &str, format: &str) {
-    let (catalog_name, schema_name) = split_unity_namespace(COMMENTS_NAMESPACE);
-    let column = |position: usize, column: &str, comment: Option<&str>| {
-        let mut entry = json!({
-            "name": column, "type_text": "bigint", "type_name": "LONG",
-            "type_json": json!({"name": column, "type": "long", "nullable": true, "metadata": {}})
-                .to_string(),
-            "position": position, "nullable": true
-        });
-        if let Some(comment) = comment {
-            entry["comment"] = json!(comment);
-        }
-        entry
-    };
-    replace_unity_table(
-        COMMENTS_NAMESPACE,
-        name,
-        json!({
-            "name": name, "catalog_name": catalog_name, "schema_name": schema_name,
-            "table_type": "EXTERNAL", "data_source_format": format,
-            "storage_location": format!("s3://warehouse/unity_comments/{name}"),
-            "comment": format!("{format} table comment"),
-            "columns": [column(0, "id", Some("Row id")), column(1, "plain", None)]
-        }),
+    let location = format!("s3://warehouse/unity_comments/{name}");
+    let mut body = unity_table_body(
+        &UnityTable {
+            namespace: COMMENTS_NAMESPACE,
+            name,
+            format,
+            location: &location,
+            columns: &[
+                ("id", json!("long"), "LONG"),
+                ("plain", json!("long"), "LONG"),
+            ],
+            partitions: &[],
+            name_mapped: false,
+        },
+        &[],
     );
+    body["comment"] = json!(format!("{format} table comment"));
+    body["columns"][0]["comment"] = json!("Row id");
+    replace_unity_table(COMMENTS_NAMESPACE, name, body);
 }
 
 /// Scenario: A Unity Catalog table reports its comment and its columns' comments

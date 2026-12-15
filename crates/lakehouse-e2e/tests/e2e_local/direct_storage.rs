@@ -4337,7 +4337,7 @@ fn a_connection_without_credentials_reads_a_public_bucket_unsigned() {
     );
 }
 
-/// Scenario: A blank or absent description declares no comment
+/// Scenario: An absent description declares no comment
 #[test]
 fn direct_storage_declares_no_comment() {
     setup();

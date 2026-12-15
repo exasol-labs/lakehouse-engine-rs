@@ -4712,30 +4712,6 @@ pub async fn seed_clock_probe(catalog_url: &str, warehouse: &str) -> Result<()> 
     Ok(())
 }
 
-/// Recreates the table empty on every call, because `empty_table_to_fill` drops a table that
-/// holds no data, so its schema and properties always take the given values.
-pub async fn seed_empty_table(
-    catalog_url: &str,
-    warehouse: &str,
-    namespace: &str,
-    table_name: &str,
-    iceberg_schema: IcebergSchema,
-    properties: HashMap<String, String>,
-) -> Result<()> {
-    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-empty").await?;
-    create_and_append_files_with_properties(
-        &catalog,
-        namespace,
-        table_name,
-        iceberg_schema,
-        properties,
-        Vec::<Vec<RecordBatch>>::new(),
-    )
-    .await
-    .with_context(|| format!("seed empty table {namespace}.{table_name}"))?;
-    Ok(())
-}
-
 /// Sets the table's `comment` property, or removes it for `None`, in one commit.
 pub async fn set_comment_property(
     catalog_url: &str,

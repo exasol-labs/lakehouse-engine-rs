@@ -35,9 +35,9 @@ When a virtual schema is created, refreshed, or has its properties set, the adap
 * *THEN* the virtual table's comment SHALL be the Glue table `Description`
 * *AND* the data column's and the partition column's comments SHALL be their Glue `Comment`, and the other column SHALL have no comment
 
-### Scenario: A blank or absent description declares no comment
+### Scenario: An absent description declares no comment
 
-* *GIVEN* a table or column whose source description is absent, empty, or whitespace only, and a direct-storage table
+* *GIVEN* a table or column whose source description is absent, and a direct-storage table
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the adapter SHALL send no `comment` for that table or column, so its Exasol comment is NULL
 * *AND* every direct-storage table and column SHALL have no comment
@@ -55,7 +55,7 @@ When a virtual schema is created, refreshed, or has its properties set, the adap
 * *GIVEN* an Iceberg table whose column description is `left`, a NUL character, then `right`
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the column's comment SHALL be `leftright`, because Exasol silently drops the text after a NUL
-* *AND* the adapter SHALL remove every NUL character before it applies the blank rule and the comment limit
+* *AND* the adapter SHALL remove every NUL character before it applies the comment limit
 
 ### Scenario: REFRESH replaces and clears comments
 
