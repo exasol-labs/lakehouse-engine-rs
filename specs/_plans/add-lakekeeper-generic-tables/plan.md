@@ -49,7 +49,8 @@ A virtual schema over a Lakekeeper catalog with `GENERIC_TABLES = 'TRUE'` expose
 | Delta declaration | CREATE opens the current Delta snapshot and builds a neutral `CatalogTable` whose columns carry each log `StructField` as `ColumnSourceType::Unity { type_json }`, `properties` the log's `configuration`, and `partition_columns` the log's `partitionColumns`, so `catalog_declaration::declare` handles it unchanged |
 | Identifier note | `table_identity` encodes and reads the `generic` member; `read_identifier` returns the name with the optional generic format |
 | Scan load interface | `ScanCatalog::load_for_scan` and `ScanCatalog::authorize` take each table identifier with its note's optional generic format instead of a bare `&str`; the plain `IcebergRestCatalogClient` refuses a generic identifier with the refresh hint, and the Lakekeeper client routes it to the generic-table load |
-| Generic API base | The Lakekeeper generic-table base URL shares the `/catalog` suffix rule of `lakekeeper_management_url` in one function |
+| Generic API base | The Lakekeeper generic-table base URL shares the `/catalog` suffix rule of `lakekeeper_management_url` in one function; the permission check's error text for a URI without `/catalog` stays unchanged |
+| No regression | With `GENERIC_TABLES` absent or `FALSE`, the catalog-kind match builds the same clients as today, and every request, response, batch-check body, and pushdown SQL stays byte-identical. The `DeltaTable::open` storage seam keeps the Unity catalog-managed commit lookup and property distinct counts unchanged, and the `ScanCatalog` signature change passes no generic format for the Unity, Glue, and direct-storage kinds |
 | Permission check | `lakekeeper_batch_check` takes each identifier with its kind and emits a `generic-table` operation for generic tables |
 
 ## Dependencies
@@ -92,6 +93,7 @@ A virtual schema over a Lakekeeper catalog with `GENERIC_TABLES = 'TRUE'` expose
 - `generic_tables_on_a_catalog_without_the_api_fails` runs against the local stack's plain Iceberg REST catalog, which serves no `/lakekeeper/v1/` path.
 - Unit tests (sibling `_tests.rs` files): the generic-table list and load answer parsing and pagination in `lakehouse-catalog/src/lakekeeper_tests.rs`, the `generic-table` batch-check body in the same file, the note encode and read round trip in `adapter/table_identity_tests.rs`, and the format admission (case, skip reasons) in `adapter/lakekeeper_generic_tests.rs`.
 - `crates/lakehouse-e2e/tests/e2e_lakekeeper_test.rs` declares the new `generic_tables` module.
+- Regression guards: the existing Unity Catalog suite covers the `DeltaTable::open` refactor (catalog-managed tables, deletion vectors, column mapping), the existing Lakekeeper permission-check tests cover the unchanged `table` batch-check body, and the local suite covers Iceberg REST and direct storage under the new `ScanCatalog` signature. The Glue and Azure suites need cloud accounts. Their kinds change only in that signature, which the unit tests of `adapter/pushdown/scan_catalog_tests.rs` cover.
 
 ### Manual Testing
 
@@ -112,5 +114,6 @@ A virtual schema over a Lakekeeper catalog with `GENERIC_TABLES = 'TRUE'` expose
 | Test | `cargo test --workspace --lib` | 0 failures |
 | Test (E2E) | `make e2e-up test-e2e` | 0 failures |
 | Test (Lakekeeper E2E) | `make lakekeeper-up test-e2e-lakekeeper` | 0 failures |
+| Test (Unity E2E, regression) | `make unity-up test-e2e-unity` | 0 failures |
 | Lint | `make lint` | 0 errors/warnings |
 | Format | `make fmt-check` | No changes |
