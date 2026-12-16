@@ -48,4 +48,4 @@
 * *WHEN* a user queries one of its virtual tables, or drops it
 * *THEN* the `pushdown` request SHALL ignore the unknown name, plan with the default of the invalid tuning value, and the query SHALL return the table's rows
 * *AND* `DROP VIRTUAL SCHEMA ... CASCADE` SHALL succeed
-* *AND* the adapter MUST NOT run this feature's name check or tuning-value check on a `pushdown`, `getCapabilities`, or `dropVirtualSchema` request, and the value checks that `vs-adapter/catalog-kind-selection` and `direct-storage/direct-storage-properties` run on pushdown stay unchanged
+* *AND* the adapter MUST NOT run this feature's name check or tuning-value check on a `pushdown`, `getCapabilities`, or `dropVirtualSchema` request, and the value checks that `catalog/catalog-kind-selection` and `direct-storage/direct-storage-properties` run on pushdown stay unchanged

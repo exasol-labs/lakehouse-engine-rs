@@ -23,9 +23,10 @@ Resolves a table's identity and current file state before any SQL is built. The 
 * *GIVEN* a virtual schema created over a namespace containing multiple Iceberg tables, each virtual table carrying the identifier note recorded at create or refresh time
 * *AND* a `pushdown` request whose `involvedTables[0].name` is the Exasol (uppercased, `__`-flattened) name of one of those tables
 * *WHEN* Exasol sends the `pushdown` request
-* *THEN* the adapter SHALL read the Iceberg identifier from the `name` member of the involved table's identifier note, `involvedTables[0].adapterNotes`, ignore any other member, and never list the catalog or derive the identifier from the virtual table name
+* *THEN* the adapter SHALL read the Iceberg identifier from the `name` member of the involved table's identifier note, `involvedTables[0].adapterNotes`, read its `generic` member when present, ignore any other member, and never list the catalog or derive the identifier from the virtual table name
 * *AND* the adapter SHALL resolve the data-file list and build the scan-driving SQL for exactly that one Iceberg table, loading it from the catalog under that identifier
-* *AND* an involved table without a readable identifier note (absent, not a JSON object, or without a string `name`) SHALL fail the request with an error that names the virtual table and `ALTER VIRTUAL SCHEMA ... REFRESH`, never scanning a different or stale table
+* *AND* a note that carries a `generic` member SHALL be planned only under the `LAKEKEEPER` catalog kind, per `catalog/lakekeeper-generic-tables`; under every other kind the request SHALL fail with that feature's refresh hint, and the adapter MUST NOT plan it as an Iceberg table
+* *AND* an involved table without a readable identifier note (absent, not a JSON object, without a string `name`, or with a `generic` member that is not the string `delta` or `parquet`) SHALL fail the request with an error that names the virtual table and `ALTER VIRTUAL SCHEMA ... REFRESH`, never scanning a different or stale table
 
 ### Scenario: Pushdown resolves the file list once and builds a scan-driving query
 
