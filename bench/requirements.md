@@ -78,7 +78,7 @@ An opt-in, ephemeral Lakekeeper Iceberg REST catalog in the AWS benchmark enviro
 - No credential appears in the argv of any process the script spawns, including `curl`, `jq`, and `aws`, because `/proc/<pid>/cmdline` is world-readable. Credentials reach `curl` through a file descriptor. A credential-bearing request body reads the credential from `jq`'s environment (`env.LK_TARGET_SECRET_ACCESS_KEY`, `env.LK_TARGET_ACCESS_KEY_ID`), never from `--arg`. Non-credential values may use `--arg`.
 - Every request body is built with `jq -n` and typed argument flags, never by string interpolation or a heredoc. `set -x` appears nowhere in the script.
 - A response body kept for classification goes to a file under a `mktemp -d` directory removed by an `EXIT` trap, and no error path prints it. An error message names the endpoint, the table or warehouse, and the HTTP status only. No success path echoes a credential.
-- The offline stubbed-PATH harness records the argv of every stubbed command and asserts that no secret appears in any of them. It also asserts each emitted request body's exact structure against the Lakekeeper v0.13.1 shapes. The local Docker verification sends every body to a real Lakekeeper 0.13.1.
+- The offline stubbed-PATH harness records the argv of every stubbed command and asserts that no secret appears in any of them. It also asserts each emitted request body's exact structure against the Lakekeeper v0.15.3 shapes. The local Docker verification sends every body to a real Lakekeeper 0.15.3.
 
 ### Bootstrap and warehouse
 
@@ -95,10 +95,10 @@ An opt-in, ephemeral Lakekeeper Iceberg REST catalog in the AWS benchmark enviro
 - The script derives the warehouse bucket and key prefix so that every table's metadata location and recorded root are strict sublocations of `s3://<bucket>/<key-prefix>`, shortening a prefix equal to a table root to its parent, because Lakekeeper rejects a location equal to the warehouse base. It fails naming the tables when two tables sit in different buckets, and fails naming the bucket when the derived prefix would be empty.
 - The script creates the target namespace before registering, treating already-exists as success, and fails naming the namespace when it is one Lakekeeper reserves (`system`, `examples`, `information_schema`).
 - For each table, the script sends one register-table request (`POST {catalog-base}/v1/{prefix}/namespaces/{namespace}/register`) with the metadata location verbatim, the source name byte-identical, and `overwrite` set explicitly to `false`. It writes, copies, or rewrites no metadata, manifest, or data file.
-- An already-registered table counts as success. The script confirms every fresh `2xx` and every unidentified `409` with a `loadTable` read-back of the metadata location, and treats a mismatch as a distinct failure, because Lakekeeper 0.13.1 answers a location conflict and an already-registered re-run with the same `409` body. Response-text matching may be logged and is never the sole basis for the outcome.
+- An already-registered table counts as success. The script confirms every fresh `2xx` and every unidentified `409` with a `loadTable` read-back of the metadata location, and treats a mismatch as a distinct failure, because Lakekeeper 0.15.3 answers a location conflict and an already-registered re-run with a `409` of the same error type. Response-text matching may be logged and is never the sole basis for the outcome.
 - The script prints a per-table summary of registered, already-present, and failed tables, and exits non-zero when any table failed.
 - `--source-only` runs enumeration and normalization, prints each triple, and exits. It sends no target request and writes nothing, and exits non-zero naming a table without `metadata_location`. Any other argument is rejected.
-- The TPC-H `part`/`partsupp` location shape registers without error on Lakekeeper 0.13.1. The local verification registers that pair in both orders as a regression test.
+- The TPC-H `part`/`partsupp` location shape registers without error on Lakekeeper 0.15.3. The local verification registers that pair in both orders as a regression test.
 
 ### Bench secrets
 

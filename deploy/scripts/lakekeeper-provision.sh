@@ -238,7 +238,7 @@ if [ "$SOURCE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# One week. Required by Lakekeeper v0.13.1's soft-delete profile (no serde default).
+# One week. Required by Lakekeeper v0.15.3's soft-delete profile (no serde default).
 SOFT_DELETE_EXPIRATION_SECONDS=604800
 
 # The caller's catalog host fixes the vantage (public vs private IP); only the management path
@@ -367,7 +367,7 @@ bootstrap_server() {
   exit 1
 }
 
-# Lakekeeper 0.13.1 reports a duplicate warehouse as a 400 storage-profile overlap, not a 409.
+# Lakekeeper 0.15.3 reports a duplicate warehouse as a 400 storage-profile overlap, not a 409.
 # An overlap is not proof of an identical warehouse, so confirm_warehouse_storage_profile follows.
 create_warehouse() {
   local token="$1" status
@@ -424,7 +424,7 @@ confirm_warehouse_storage_profile() {
 }
 
 # Sets rather than prints WAREHOUSE_PREFIX so its fatal paths terminate the script.
-# Lakekeeper 0.13.1 publishes `prefix` in `defaults`, not `overrides`.
+# Lakekeeper 0.15.3 publishes `prefix` in `defaults`, not `overrides`.
 WAREHOUSE_PREFIX=""
 resolve_warehouse_prefix() {
   local token="$1" status config_uri
@@ -462,9 +462,8 @@ create_namespace() {
 
 CONFIRMED_OUTCOME="confirmed"
 
-# The read-back decides the outcome because Lakekeeper 0.13.1 returns a byte-identical 409 for a
-# real registration gap and an ordinary re-run. A different pointer reads back 2xx with the stale
-# location; a location held under another table name reads back 404 (never created).
+# Lakekeeper 0.15.3 answers a stale pointer and an ordinary re-run with the same 409 message, so the
+# read-back decides: a stale pointer reads back 2xx with the old location, a taken location 404.
 confirm_registered_metadata_location() {
   local namespaces_uri="$1" token="$2" name="$3" submitted="$4" status returned
   status="$(curl_bearer_status "$token" --request GET \

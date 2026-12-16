@@ -431,7 +431,7 @@ test_rendered_userdata_declares_both_issuer_uris_and_ssm_sourced_admin_password(
   local TPL_OIDC_AUDIENCE="lakekeeper"
   local TPL_POSTGRES_IMAGE="postgres:17"
   local TPL_KEYCLOAK_IMAGE="quay.io/keycloak/keycloak:26.0.7"
-  local TPL_LAKEKEEPER_IMAGE="quay.io/lakekeeper/catalog:v0.13.1"
+  local TPL_LAKEKEEPER_IMAGE="quay.io/lakekeeper/catalog:v0.15.3"
   export STUB_PRIVATE_IPV4="10.0.5.20"
   export STUB_PUBLIC_IPV4="34.201.1.2"
 

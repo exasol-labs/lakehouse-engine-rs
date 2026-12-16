@@ -7,7 +7,7 @@
 # Source tables live in the iceberg-rest fixture, not Lakekeeper: Lakekeeper rejects overlapping
 # warehouse key prefixes (400 CreateWarehouseStorageProfileOverlap), and on AWS the data exists
 # before any warehouse. Source tables are dropped (never purged) before registering, because
-# Lakekeeper 0.13.1 reports location and name conflicts with the same 409 body.
+# Lakekeeper 0.15.3 reports location and name conflicts with the same 409 error type.
 #
 # Nothing is cleaned up; `make lakekeeper-down` clears it.
 
@@ -273,7 +273,7 @@ test_bootstrap_and_warehouse_creation_are_idempotent() {
     "$out" "Summary: 0 registered, 3 already present, 0 failed"
 }
 
-# Registers must answer 2xx: on 0.13.1 a rejected location is a 409 indistinguishable from an
+# Registers must answer 2xx: on 0.15.3 a rejected location is a 409 of the same error type as an
 # already-present name, so accepting 409 would make the check unfalsifiable.
 register_pair_by_reference() {
   local label="$1" first="$2" second="$3"
@@ -324,8 +324,8 @@ test_register_table_by_reference_preserves_metadata_location() {
   register_pair_by_reference collide_rev partsupp part
 }
 
-# Lakekeeper 0.13.1 answers both rejections below with the same 409 AlreadyExistsException body,
-# so only the read-back can tell them from an ordinary re-run. Both cases must fail the run.
+# Lakekeeper 0.15.3 answers both rejections below with a 409 AlreadyExistsException, like an
+# ordinary re-run, so the read-back tells them apart. Both cases must fail the run.
 
 # Sets TARGET_BASE rather than printing it, since its assertions also write to stdout.
 TARGET_BASE=""
@@ -377,7 +377,7 @@ test_register_rejects_a_target_table_holding_a_different_metadata_location() {
   fi
 }
 
-# Register answers the same 409; the read-back answers 404 (the table was never created).
+# Register answers 409 with another message; the read-back answers 404 (the table was never created).
 test_register_rejects_a_location_already_held_by_another_table() {
   echo "test_register_rejects_a_location_already_held_by_another_table"
   refresh_token
