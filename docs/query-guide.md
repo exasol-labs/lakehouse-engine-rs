@@ -295,7 +295,8 @@ An aggregate that appears only in `ORDER BY`, as in
 
 ### Select a calculated group key, or cast it
 
-`GROUP BY YEAR(d)` runs in the engine when `YEAR(d)` is also in the select list. Other calculated
+`GROUP BY YEAR(d)` runs in the engine when `YEAR(d)` is also in the select list. `GROUP BY d + 1`,
+a date plus or minus a number of days, always does. Other calculated
 keys, such as `GROUP BY qty * 2`, need a `CAST` to a fixed type. See
 [Aggregation](capabilities.md#aggregation).
 

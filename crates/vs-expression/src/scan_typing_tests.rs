@@ -38,6 +38,10 @@ fn render(expr: &Json) -> Result<String, UdfError> {
         .map(|fragment| fragment.sql)
 }
 
+fn inferred(expr: &Json) -> Inferred {
+    ScanTyping::new(&columns(), ExasolVersion::Exasol2025).infer_type(&ast(expr))
+}
+
 /// Exasol converts these by the session's NLS settings: a date or non-integer number at a text
 /// position, or text compared with a date or number.
 #[test]
@@ -2512,4 +2516,84 @@ fn a_filter_over_a_bare_double_column_keeps_the_bare_column() {
         render(&is_null(f())).unwrap(),
         r#"(("F" IS NULL) OR isnan("F"))"#
     );
+}
+
+#[test]
+fn a_day_count_added_to_a_date_renders_as_add_days() {
+    let ts = r#"CAST("TS" AS TIMESTAMP(6))"#;
+    let d = r#"CAST("D" AS DATE)"#;
+    let flag = r#"(CASE "B" WHEN TRUE THEN 1 WHEN FALSE THEN 0 END)"#;
+    for (name, arguments, expected) in [
+        ("ADD", [col("TS"), num_lit(1)], format!("{ts}, 1")),
+        ("ADD", [num_lit(1), col("TS")], format!("{ts}, 1")),
+        ("SUB", [col("TS"), num_lit(1)], format!("{ts}, (0 - (1))")),
+        ("SUB", [col("TS"), num_lit(-1)], format!("{ts}, (0 - (-1))")),
+        ("ADD", [col("D"), col("I")], format!(r#"{d}, "I""#)),
+        ("ADD", [col("D"), null_lit()], format!("{d}, NULL")),
+        ("ADD", [col("B"), col("D")], format!("{d}, {flag}")),
+        ("SUB", [col("D"), col("B")], format!("{d}, (0 - ({flag}))")),
+        (
+            "ADD",
+            [col("D"), scalar_fn("SUB", [col("D"), col("D")])],
+            format!(r#"{d}, ("D" - "D")"#),
+        ),
+    ] {
+        assert_eq!(
+            render(&scalar_fn(name, arguments)).unwrap(),
+            format!("vs_add_days({expected})")
+        );
+    }
+}
+
+#[test]
+fn a_date_plus_a_day_count_keeps_the_type_of_the_date() {
+    for expr in [
+        scalar_fn("ADD", [col("D"), num_lit(1)]),
+        scalar_fn("ADD", [num_lit(1), col("D")]),
+        scalar_fn("SUB", [col("D"), col("B")]),
+        scalar_fn("ADD", [col("D"), null_lit()]),
+    ] {
+        assert_eq!(inferred(&expr), DATE, "{expr}");
+    }
+    let shifted = scalar_fn("SUB", [col("TS"), num_lit(1)]);
+    assert_eq!(inferred(&shifted), inferred(&col("TS")));
+    assert!(inferred(&scalar_fn("SUB", [col("D"), col("D")])).is_integer());
+}
+
+#[test]
+fn plus_and_minus_over_numbers_unknowns_and_two_dates_stay_infix() {
+    for (name, arguments, expected) in [
+        ("ADD", [col("I"), num_lit(1)], r#"("I" + 1)"#),
+        ("SUB", [col("D"), col("D")], r#"("D" - "D")"#),
+        ("ADD", [col("UNKNOWN"), num_lit(1)], r#"("UNKNOWN" + 1)"#),
+    ] {
+        assert_eq!(render(&scalar_fn(name, arguments)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn plus_and_minus_the_scan_cannot_match_decline() {
+    for (name, arguments) in [
+        ("SUB", [col("TS"), col("TS")]),
+        ("SUB", [col("TS"), col("D")]),
+        ("SUB", [num_lit(1), col("D")]),
+        ("ADD", [col("D"), col("D")]),
+        ("ADD", [col("D"), col("S")]),
+        ("ADD", [col("D"), col("UNKNOWN")]),
+        ("ADD", [col("LTZ"), num_lit(1)]),
+        (
+            "ADD",
+            [col("D"), lit("literal_exactnumeric", "10000000001")],
+        ),
+        (
+            "ADD",
+            [lit("literal_exactnumeric", "10000000001"), col("D")],
+        ),
+        ("ADD", [col("B"), num_lit(1)]),
+        ("SUB", [num_lit(5), col("B")]),
+        ("ADD", [col("B"), col("UNKNOWN")]),
+    ] {
+        let expr = scalar_fn(name, arguments);
+        assert!(render(&expr).is_err(), "{expr} must decline");
+    }
 }

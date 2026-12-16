@@ -790,6 +790,7 @@ fn iceberg_timestamp_literal_prunes_at_its_columns_unit() {
 }
 
 /// Scenario: The four functions over a TIMESTAMP keep its fractional seconds in the scan
+/// Scenario: A day count added to or subtracted from a date runs in the scan as ADD_DAYS
 /// Scenario: A timestamp filter compares at full precision
 #[test]
 fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
@@ -818,6 +819,14 @@ fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
             format!("SELECT ID FROM {{T}} WHERE {function}(TS_NS, 1) = TIMESTAMP '{result}'"),
         ]
     })
+    .chain(
+        ["TS_NS + ID", "0.5 + TS_NS", "TS_NS - 1.25", "TS_NS - -1"]
+            .map(|expression| format!("SELECT ID, {expression} FROM {{T}}")),
+    )
+    .chain([format!(
+        "SELECT ID FROM {{T}} WHERE TS_NS + 1 = TIMESTAMP '{}'",
+        (first + chrono::Duration::days(1)).format("%Y-%m-%d %H:%M:%S%.9f")
+    )])
     .collect();
     let failures = case_failures(&queries, exa_conn, |conn, query| {
         native_copy_mismatch(
@@ -848,10 +857,14 @@ fn a_nanosecond_date_addition_outside_the_arrow_range_fails_in_the_scan() {
     let qualified = qualified_probe();
     create_native_copy(&mut conn, &qualified, "TS, TSTZ, TS_NS");
 
-    // docs/semantic-differences.md lists both, and native Exasol returns rows for each.
+    // docs/semantic-differences.md lists them, and native Exasol returns rows for each.
     let cases = [
         (
             "SELECT ID, ADD_DAYS(TS_NS, 100000) FROM {T}",
+            "lies after 2262-04-11 23:47:16.854775807",
+        ),
+        (
+            "SELECT ID, TS_NS + 100000 FROM {T}",
             "lies after 2262-04-11 23:47:16.854775807",
         ),
         (
