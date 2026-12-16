@@ -40,4 +40,4 @@
 - [D14] The `LAKEKEEPER` kind checks the `/catalog` URI suffix on every request before any catalog request, because its generic-table API address is derived from it.
 - [D11] The CONNECTION's identity needs `select` (`read_data`) on each exposed generic table, or its namespace or warehouse, because Lakekeeper vends a generic table's credentials only to a caller with data permissions; the docs state it.
 - [D15] A generic table the CONNECTION's identity can describe but not read (Lakekeeper answers its load with no credentials) fails CREATE, REFRESH, and SET PROPERTIES like any other missing credential, because a partial schema would hide the missing grant; TABLE_EXCLUDE hides such a table.
-- [D16] A multi-level namespace is encoded in the generic-table path as the Iceberg REST client encodes it, joined by the 0x1F unit separator, because Lakekeeper parses both APIs' namespace parameters the same way.
+- [D16] A multi-level namespace is encoded in the generic-table path as the Iceberg REST client encodes it, joined by the 0x1F unit separator, an unverified assumption that the child-namespace case of the listing test proves.
