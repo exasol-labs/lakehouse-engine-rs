@@ -12,6 +12,7 @@ use tokio::sync::OnceCell;
 use crate::adapter::permission::PermissionSettings;
 use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{LoadedTable, ScanCatalog};
+use crate::adapter::table_identity::TableIdentifier;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
 
 #[cfg(test)]
@@ -124,13 +125,13 @@ impl StatementCatalog {
         self.admitted_tables().contains(table_identifier)
     }
 
-    /// The `identifiers` that no permission check of the statement admitted yet, in their order.
-    pub(crate) fn unchecked<'i>(&self, identifiers: &[&'i str]) -> Vec<&'i str> {
+    /// The `tables` that no permission check of the statement admitted yet, in their order.
+    pub(crate) fn unchecked<'i>(&self, tables: &[&'i TableIdentifier]) -> Vec<&'i TableIdentifier> {
         let admitted = self.admitted_tables();
-        identifiers
+        tables
             .iter()
             .copied()
-            .filter(|identifier| !admitted.contains(*identifier))
+            .filter(|table| !admitted.contains(&table.name))
             .collect()
     }
 
@@ -146,17 +147,18 @@ impl StatementCatalog {
     /// shares that load. A failed load keeps nothing, so the next caller loads again.
     pub(crate) async fn loaded_table(
         &self,
-        table_identifier: &str,
+        table: &TableIdentifier,
     ) -> Result<Arc<dyn LoadedTable>, UdfError> {
+        // Keyed by name alone: generic and Iceberg tables share one identifier space.
         let cell = Arc::clone(
             self.loaded
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .entry(table_identifier.to_string())
+                .entry(table.name.clone())
                 .or_default(),
         );
         let connection = self.connection.connection_storage();
-        cell.get_or_try_init(|| self.client.load_for_scan(table_identifier, connection))
+        cell.get_or_try_init(|| self.client.load_for_scan(table, connection))
             .await
             .map(Arc::clone)
     }

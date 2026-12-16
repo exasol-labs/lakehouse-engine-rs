@@ -11,6 +11,8 @@
 mod common;
 #[path = "e2e_lakekeeper/export_write.rs"]
 mod export_write;
+#[path = "e2e_lakekeeper/generic_tables.rs"]
+mod generic_tables;
 
 use common::e2e_harness::{
     ADAPTER_SCRIPT_NAME, SCAN_SCRIPT_NAME, SCHEMA_NAME, VsProps, assert_decimal_orders_numerically,

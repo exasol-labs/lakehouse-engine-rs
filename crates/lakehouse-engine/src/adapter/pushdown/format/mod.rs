@@ -35,6 +35,7 @@ mod unity_table_storage;
 
 pub(super) use catalog_parquet_table::CatalogParquetTable;
 pub(super) use delta_table::DeltaTable;
+pub(crate) use delta_table::{DeltaDeclaration, declare_from_storage};
 pub(super) use iceberg::IcebergTable;
 pub(super) use parquet_directory_table::ParquetDirectoryTable;
 pub(super) use unity_table_storage::UnityTableStorage;

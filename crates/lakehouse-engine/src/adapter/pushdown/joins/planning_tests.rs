@@ -150,7 +150,12 @@ fn four_table_inner_join_is_unified_join() {
 fn leg_identifiers(join: &DetectedJoin) -> Vec<(&str, &str)> {
     join.tables
         .iter()
-        .map(|leaf| (leaf.table_name.as_str(), leaf.table_identifier.as_str()))
+        .map(|leaf| {
+            (
+                leaf.table_name.as_str(),
+                leaf.table_identifier.name.as_str(),
+            )
+        })
         .collect()
 }
 

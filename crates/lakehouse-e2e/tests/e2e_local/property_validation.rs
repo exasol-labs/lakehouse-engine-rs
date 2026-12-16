@@ -443,7 +443,7 @@ fn misspelled_required_property_reports_the_misspelling() {
     props.push(("CATALOG_KIND", "NOPE"));
     let msg = create_error(&mut conn, "PV_BAD_KIND", &props);
     assert!(
-        msg.contains("unrecognized 'CATALOG_KIND' value 'NOPE'"),
+        msg.contains("unrecognized 'CATALOG_KIND' value 'NOPE'") && msg.contains("'LAKEKEEPER'"),
         "{msg}"
     );
     assert!(
@@ -730,4 +730,54 @@ fn stray_persisted_properties_block_refresh_but_not_queries() {
     persist_stray_properties(&mut conn);
     conn.execute(&format!("DROP VIRTUAL SCHEMA {STRAY_VS} CASCADE"));
     assert_eq!(schema_count(&mut conn, STRAY_VS), 0);
+}
+
+/// Scenario: A catalog without the generic-table API fails the request
+#[test]
+fn lakekeeper_kind_needs_a_catalog_uri_ending_in_catalog() {
+    lakehouse_vs();
+    let mut conn = exa_conn();
+
+    let mut props = base_props();
+    props.push(("CATALOG_KIND", "LAKEKEEPER"));
+    let msg = create_error(&mut conn, "PV_LAKEKEEPER_URI", &props);
+    assert!(
+        msg.contains("the LAKEKEEPER catalog kind needs a catalog URI ending in '/catalog'"),
+        "{msg}"
+    );
+}
+
+/// Scenario: An unparseable MERGE_SCHEMA or HIVE_PARTITIONING value is rejected, never defaulted
+#[test]
+fn merge_schema_is_checked_under_the_lakekeeper_kind() {
+    const CONN: &str = "PV_LAKEKEEPER_CONN";
+    lakehouse_vs();
+    let mut conn = exa_conn();
+    // A `/catalog` URI passes the CONNECTION check, so the property check is what fails.
+    conn.execute(&crate::common::stack::build_create_connection_sql(
+        CONN,
+        "http://iceberg-rest:8181/catalog",
+        &crate::common::stack::local_stack_connection_password(),
+    ));
+
+    for (property, value) in [
+        ("MERGE_SCHEMA", "maybe"),
+        ("HIVE_PARTITIONING", "sometimes"),
+    ] {
+        let msg = create_error(
+            &mut conn,
+            "PV_LAKEKEEPER_MERGE",
+            &[
+                ("CATALOG_CONNECTION", CONN),
+                ("ALLOW_HTTP", "true"),
+                ("NAMESPACE", E2E_NAMESPACE),
+                ("CATALOG_KIND", "LAKEKEEPER"),
+                (property, value),
+            ],
+        );
+        assert!(
+            msg.contains(property) && msg.contains(value),
+            "{property}: {msg}"
+        );
+    }
 }

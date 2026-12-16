@@ -66,6 +66,11 @@ pub(super) fn management_base() -> String {
     format!("http://localhost:{}/management/v1", lakekeeper_port())
 }
 
+/// [`management_base`] for a suite's own modules.
+pub fn management_base_url() -> String {
+    management_base()
+}
+
 pub fn http_client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .timeout(REQUEST_TIMEOUT)

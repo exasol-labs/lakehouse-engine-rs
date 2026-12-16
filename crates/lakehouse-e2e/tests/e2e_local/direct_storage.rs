@@ -1831,7 +1831,9 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
                 ..direct_storage_password()
             }
             .with_permission_check("oidc~{{ user }}"),
-            &["permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind"],
+            &[
+                "permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind",
+            ],
         ),
         (
             "REJECTS_AZURE_CREDS_ON_S3_SCHEME",

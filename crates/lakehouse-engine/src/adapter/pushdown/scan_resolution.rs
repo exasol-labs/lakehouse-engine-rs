@@ -9,7 +9,18 @@ use super::context::PushdownContext;
 use super::support::{ColumnTypes, InvolvedColumns};
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
+use crate::adapter::table_identity::TableIdentifier;
 use crate::scan::spec::LogicalField;
+use lakehouse_catalog::CheckedTable;
+
+/// A generic note under another kind is never planned as an Iceberg table of the same name.
+fn generic_note_outside_lakekeeper(table_identifier: &str) -> UdfError {
+    UdfError::User(format!(
+        "pushdown: table '{table_identifier}' is a Lakekeeper generic table, and the catalog kind \
+         is no longer LAKEKEEPER; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's \
+         tables under the current kind"
+    ))
+}
 
 #[cfg(test)]
 #[path = "scan_resolution_tests.rs"]
@@ -35,15 +46,22 @@ impl<'a> TableScanResolver<'a> {
     pub(super) async fn for_request(
         statement: &'a StatementCatalog,
         permission: &'a PermissionCheck,
-        table_identifiers: &[&str],
+        tables: &[&TableIdentifier],
         context: &'a PushdownContext<'a>,
     ) -> Result<Self, UdfError> {
         let client = statement.client();
-        for identifier in table_identifiers {
-            client.check_identifier(identifier)?;
+        for table in tables {
+            client.check_identifier(&table.name)?;
+            if table.generic.is_some() && !client.reads_generic_tables() {
+                return Err(generic_note_outside_lakekeeper(&table.name));
+            }
         }
         if let PermissionCheck::Enforced(gate) = permission {
-            let unchecked = statement.unchecked(table_identifiers);
+            let unchecked: Vec<CheckedTable<'_>> = statement
+                .unchecked(tables)
+                .into_iter()
+                .map(TableIdentifier::checked)
+                .collect();
             if !unchecked.is_empty() {
                 let creds = &statement.connection().creds;
                 statement.admit(client.authorize(gate, &unchecked, creds).await?);
@@ -64,11 +82,11 @@ impl<'a> TableScanResolver<'a> {
     /// point has both the request types and the binary layouts.
     pub(super) async fn resolve(
         &self,
-        table_identifier: &str,
+        table: &TableIdentifier,
         filter: Option<&Expr>,
         involved: &InvolvedColumns<'_>,
     ) -> Result<(ResolvedScan, ColumnTypes), UdfError> {
-        self.require_admitted(table_identifier)?;
+        self.require_admitted(&table.name)?;
         let declared = involved.notes.declared_schema()?;
         let column_types = ColumnTypes::of(
             involved,
@@ -78,7 +96,7 @@ impl<'a> TableScanResolver<'a> {
         );
         // Retyped so every reader prunes binary comparisons on the raw bytes.
         let filter = filter.map(|filter| with_binary_literals(filter.clone(), &column_types));
-        let loaded = self.statement.loaded_table(table_identifier).await?;
+        let loaded = self.statement.loaded_table(table).await?;
         let scan = ResolvedScan::resolve(loaded.as_ref(), declared, filter.as_ref()).await?;
         Ok((scan, column_types))
     }
@@ -87,7 +105,7 @@ impl<'a> TableScanResolver<'a> {
     /// resolved. A name its declaration lacks has none, and no name asks the table nothing.
     pub(super) async fn distinct_counts(
         &self,
-        table_identifier: &str,
+        table: &TableIdentifier,
         scan: &ResolvedScan,
         columns: &BTreeSet<String>,
     ) -> Result<Vec<Option<u64>>, UdfError> {
@@ -103,7 +121,7 @@ impl<'a> TableScanResolver<'a> {
         if asked.is_empty() {
             return Ok(vec![None; columns.len()]);
         }
-        let loaded = self.statement.loaded_table(table_identifier).await?;
+        let loaded = self.statement.loaded_table(table).await?;
         let mut answered = loaded.distinct_counts(&asked).await?.into_iter();
         Ok(fields
             .iter()

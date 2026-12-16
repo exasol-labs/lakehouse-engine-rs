@@ -32,6 +32,29 @@ pub(crate) async fn list_namespace_tables(
     creds: &ConnectionCreds,
     concurrency: NonZeroUsize,
 ) -> Result<Vec<TableIdent>, UdfError> {
+    walk_namespaces(
+        session,
+        configured_ns,
+        creds,
+        concurrency,
+        |ns| async move { list_tables(session, &ns, creds).await },
+    )
+    .await
+}
+
+/// Lists `list` of the configured namespace and of every descendant namespace that the table
+/// enumeration descends into, so a second listing of the same namespaces costs no second walk.
+pub(crate) async fn walk_namespaces<T, F, Fut>(
+    session: &CatalogSession,
+    configured_ns: &[String],
+    creds: &ConnectionCreds,
+    concurrency: NonZeroUsize,
+    list: F,
+) -> Result<Vec<T>, UdfError>
+where
+    F: Fn(NamespaceIdent) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, UdfError>>,
+{
     let root = NamespaceIdent::from_vec(configured_ns.to_vec()).map_err(|e| {
         UdfError::User(format!(
             "invalid namespace '{}': {}",
@@ -40,34 +63,32 @@ pub(crate) async fn list_namespace_tables(
         ))
     })?;
     let descend = !matches!(session.auth(), CatalogAuth::Sigv4 { .. });
+    let list = &list;
 
-    let mut tables = Vec::new();
+    let mut found = Vec::new();
     let mut level = vec![root];
     while !level.is_empty() {
-        let listed: Vec<(Vec<TableIdent>, Vec<NamespaceIdent>)> = futures::stream::iter(level)
+        let listed: Vec<(Vec<T>, Vec<NamespaceIdent>)> = futures::stream::iter(level)
             .map(|ns| async move {
                 if descend {
-                    futures::try_join!(
-                        list_tables(session, &ns, creds),
-                        list_child_namespaces(session, &ns, creds)
-                    )
+                    futures::try_join!(list(ns.clone()), list_child_namespaces(session, &ns, creds))
                 } else {
-                    Ok((list_tables(session, &ns, creds).await?, Vec::new()))
+                    Ok((list(ns).await?, Vec::new()))
                 }
             })
             .buffered(concurrency.get())
             .try_collect()
             .await?;
         level = Vec::new();
-        for (found, children) in listed {
-            tables.extend(found);
+        for (items, children) in listed {
+            found.extend(items);
             level.extend(children);
         }
     }
-    Ok(tables)
+    Ok(found)
 }
 
-async fn list_tables(
+pub(crate) async fn list_tables(
     session: &CatalogSession,
     ns: &NamespaceIdent,
     creds: &ConnectionCreds,
@@ -107,7 +128,7 @@ fn direct_children(parent: &NamespaceIdent, listed: Vec<NamespaceIdent>) -> Vec<
         .collect()
 }
 
-async fn list_pages<P: DeserializeOwned, T>(
+pub(crate) async fn list_pages<P: DeserializeOwned, T>(
     session: &CatalogSession,
     url: &str,
     query: &[(&str, &str)],

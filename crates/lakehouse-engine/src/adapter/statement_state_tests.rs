@@ -1,6 +1,7 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::pushdown::test_support::{sample_storage, statement_over};
+use crate::adapter::table_identity::TableIdentifier;
 
 fn built(value: u32) -> impl FnOnce() -> Result<u32, String> {
     move || Ok(value)
@@ -17,8 +18,15 @@ fn only_identifiers_that_no_check_admitted_stay_unchecked() {
     statement.admit(vec!["db.checked".into(), "db.also_checked".into()]);
 
     assert_eq!(
-        statement.unchecked(&["db.new", "db.checked", "db.other_new", "db.also_checked"]),
-        ["db.new", "db.other_new"]
+        statement.unchecked(
+            &["db.new", "db.checked", "db.other_new", "db.also_checked"]
+                .map(TableIdentifier::iceberg)
+                .each_ref()
+        ),
+        [
+            &TableIdentifier::iceberg("db.new"),
+            &TableIdentifier::iceberg("db.other_new")
+        ]
     );
     assert!(statement.is_admitted("db.checked"));
     assert!(!statement.is_admitted("db.new"));

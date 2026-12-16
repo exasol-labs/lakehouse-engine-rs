@@ -98,8 +98,28 @@ pub fn resolve_vended_storage(
     allow_http: bool,
     address: &StaticStoreAddress,
 ) -> Result<StorageBackend, UdfError> {
+    resolve_vended_storage_in(
+        &result.config,
+        result.storage_credentials.as_deref(),
+        anchor,
+        allow_http,
+        address,
+    )
+}
+
+/// [`resolve_vended_storage`] over a credential source of any answer that carries the Iceberg
+/// REST `config` and `storage-credentials` fields, such as a Lakekeeper generic-table load.
+pub(crate) fn resolve_vended_storage_in(
+    config: &HashMap<String, String>,
+    storage_credentials: Option<&[StorageCredential]>,
+    anchor: &str,
+    allow_http: bool,
+    address: &StaticStoreAddress,
+) -> Result<StorageBackend, UdfError> {
     let scheme = scheme_of(anchor);
-    let vended = vended_credential_config(result, anchor);
+    let vended = storage_credentials
+        .and_then(|credentials| covering_credential(credentials, anchor))
+        .unwrap_or(config);
     match classify_vended_scheme(&scheme) {
         Some(VendedBackendKind::S3) => s3_backend(
             iceberg_vended_s3(vended, anchor)?,

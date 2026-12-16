@@ -5,6 +5,7 @@ use super::shard_paths::relativize_shards_to_root;
 use super::*;
 use crate::adapter::column_notes::TableNotes;
 use crate::adapter::properties::{Check, VsProperties};
+use crate::adapter::table_identity::TableIdentifier;
 use crate::adapter::table_identity::encode_identifier_note;
 use crate::adapter::tuning::Tuning;
 use crate::adapter::{ResolvedConnectionConfig, get_properties};
@@ -603,7 +604,7 @@ pub(crate) fn request_sides(
         .iter()
         .map(|leaf| joins::ResolvedJoinSide {
             table_name: leaf.table_name.clone(),
-            table_identifier: leaf.table_identifier.clone(),
+            table_identifier: leaf.table_identifier.name.clone(),
             scan: ResolvedScan {
                 table_root: String::new(),
                 files: Vec::new(),
@@ -1459,10 +1460,7 @@ pub(crate) async fn pushdown_over(
     let connection = resolved_connection(kind, catalog_uri, storage, unauthenticated_creds());
     let props = VsProperties::parse(&get_properties(request), Check::Lenient)?;
     let statement = StatementCatalog::open(connection, &props, None)?;
-    let catalog = CatalogProps {
-        warehouse: "wh".into(),
-        table: table.into(),
-    };
+    let table = TableIdentifier::iceberg(table);
     let base = test_context();
     let context = PushdownContext {
         connection: statement.connection(),
@@ -1483,7 +1481,7 @@ pub(crate) async fn pushdown_over(
         &AdapterRequest::parse(request)?,
         &statement,
         &PermissionCheck::Off,
-        &catalog,
+        &table,
         &context,
     )
     .await

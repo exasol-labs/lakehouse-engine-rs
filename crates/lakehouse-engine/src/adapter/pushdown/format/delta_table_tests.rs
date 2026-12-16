@@ -1,5 +1,7 @@
 use crate::adapter::pushdown::test_support::connection_storage;
 use delta_kernel::schema::DataType as DeltaType;
+use object_store::memory::InMemory;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::Value as Json;
 
 use super::super::ResolvedScan;
@@ -222,4 +224,174 @@ fn a_declared_field_binds_to_the_snapshot_field_holding_its_physical_name() {
         snapshot_field(&rename_swapped, &declared("col-dropped")).is_none(),
         "a key the snapshot lacks binds no field"
     );
+}
+
+/// A store holding the vendored Delta table `name` under `s3://bucket/t/`.
+pub(crate) async fn vendored_delta_store(name: &str) -> Arc<dyn ObjectStore> {
+    let fixture = format!(
+        "{}/../../scripts/unity/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let fixture = fixture.as_str();
+    let store = InMemory::new();
+    let mut pending = vec![std::path::PathBuf::from(fixture)];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the fixture is vendored") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path
+                .strip_prefix(fixture)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let key = object_store::path::Path::parse(format!("t/{relative}")).unwrap();
+            store
+                .put(&key, PutPayload::from(std::fs::read(&path).unwrap()))
+                .await
+                .unwrap();
+        }
+    }
+    Arc::new(store)
+}
+
+/// Scenario: A Delta table returns the rows of its current version
+#[tokio::test]
+async fn a_delta_table_outside_unity_opens_from_its_storage_alone() {
+    let store = vendored_delta_store("basic_partitioned").await;
+
+    let table = DeltaTable::open_in_storage("s3://bucket/t/", sample_storage(), store)
+        .await
+        .expect("the log opens without a catalog");
+
+    let planned = table
+        .prune(
+            &DeclaredSchema {
+                table: "T".into(),
+                logical_schema: vec![
+                    nullable_field("letter", "utf8"),
+                    nullable_field("number", "int64"),
+                ],
+                partition_columns: vec!["letter".into()],
+                refused_columns: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("every active file is planned");
+    assert_eq!(planned.table_root, "s3://bucket/t/");
+    assert!(!planned.files.is_empty());
+    let field = nullable_field("letter", "utf8");
+    assert_eq!(table.distinct_counts(&[&field]).await.unwrap(), [None]);
+}
+
+#[tokio::test]
+async fn a_location_without_a_delta_log_names_the_root_and_is_no_catalog_fallback() {
+    let message = DeltaTable::open_in_storage(
+        "s3://bucket/missing/",
+        sample_storage(),
+        Arc::new(InMemory::new()),
+    )
+    .await
+    .err()
+    .expect("no log, no table")
+    .to_string();
+
+    assert!(message.contains("s3://bucket/missing/"), "{message}");
+}
+
+fn generic_ident() -> CatalogTableIdent {
+    CatalogTableIdent {
+        namespace: vec!["ns".into()],
+        name: "gt".into(),
+    }
+}
+
+async fn declared_notes(fixture: &str) -> (CatalogTable, Vec<Json>) {
+    let DeltaDeclaration::Declared(declared) = declare_from_storage(
+        "s3://bucket/t/",
+        &sample_storage(),
+        vendored_delta_store(fixture).await,
+        generic_ident(),
+        Some("sales".into()),
+    )
+    .await
+    .expect("the vendored log opens") else {
+        panic!("the kernel reads the vendored log");
+    };
+    let notes = crate::adapter::pushdown::format::declare_columns(&declared)
+        .into_iter()
+        .map(|note| serde_json::from_str(&note.expect("every column is declared")).unwrap())
+        .collect();
+    (*declared, notes)
+}
+
+/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+#[tokio::test]
+async fn a_location_without_a_log_is_a_kernel_refusal_and_an_unreachable_store_an_error() {
+    let refused = declare_from_storage(
+        "s3://bucket/missing/",
+        &sample_storage(),
+        Arc::new(InMemory::new()),
+        generic_ident(),
+        None,
+    )
+    .await
+    .expect("a missing log is the log's own state");
+    let DeltaDeclaration::Refused(reason) = refused else {
+        panic!("a location without a log is refused");
+    };
+    assert!(reason.contains("s3://bucket/missing/"), "{reason}");
+
+    let storage = closed_port_storage();
+    let store = crate::scan::build_table_root_store(
+        &storage,
+        DELTA_TABLE_ROOT,
+        4,
+        &storage.secret_values(),
+    )
+    .unwrap();
+    let error = declare_from_storage(DELTA_TABLE_ROOT, &storage, store, generic_ident(), None)
+        .await
+        .err()
+        .expect("a store that cannot be reached fails CREATE");
+    let message = error.to_string();
+    assert!(message.contains(DELTA_TABLE_ROOT), "{message}");
+    assert!(!message.contains(SENTINEL_SECRET_KEY), "{message}");
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[tokio::test]
+async fn a_delta_snapshot_declares_its_columns_partitions_and_comment() {
+    let (declared, notes) = declared_notes("basic_partitioned").await;
+
+    assert_eq!(declared.format, TableFormat::Delta);
+    assert_eq!(declared.storage_location.as_deref(), Some("s3://bucket/t/"));
+    assert_eq!(declared.comment.as_deref(), Some("sales"));
+    assert_eq!(declared.partition_columns, ["letter"]);
+    let names: Vec<&str> = declared.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["letter", "number", "a_float"]);
+    let letter = &notes[0];
+    assert_eq!(letter["partition"], 0, "{letter}");
+    assert!(notes[1].get("partition").is_none(), "{}", notes[1]);
+    assert!(declared.columns.iter().all(|c| c.comment.is_none()));
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[tokio::test]
+async fn a_name_mapped_delta_snapshot_binds_each_column_to_its_physical_name() {
+    let (_, notes) = declared_notes("cdf-column-mapping-name-mode").await;
+
+    assert!(!notes.is_empty());
+    for note in &notes {
+        assert!(
+            note["sourceType"]["physical_name"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("col-")),
+            "a name-mapped column must carry its physical name: {note}"
+        );
+    }
 }

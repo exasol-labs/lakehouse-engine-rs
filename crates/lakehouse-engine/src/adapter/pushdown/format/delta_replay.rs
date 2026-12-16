@@ -57,6 +57,9 @@ pub(super) enum OpenError {
     /// The log and the catalog commits given, or their absence, disagree on whether the table
     /// is catalog-managed.
     CatalogMismatch(UdfError),
+    /// The kernel refused the log it read, such as a protocol it does not support or a location
+    /// without a log, as opposed to a storage read that failed.
+    Refused(UdfError),
     Failed(UdfError),
 }
 
@@ -69,8 +72,21 @@ impl From<UdfError> for OpenError {
 impl From<OpenError> for UdfError {
     fn from(error: OpenError) -> Self {
         match error {
-            OpenError::CatalogMismatch(error) | OpenError::Failed(error) => error,
+            OpenError::CatalogMismatch(error)
+            | OpenError::Refused(error)
+            | OpenError::Failed(error) => error,
         }
+    }
+}
+
+/// A read the store could not complete. A missing object is the log's own state, not a fault.
+fn is_storage_failure(error: &delta_kernel::KernelError) -> bool {
+    use delta_kernel::KernelError;
+    match error {
+        KernelError::Backtraced { source, .. } => is_storage_failure(source),
+        KernelError::ObjectStore(store) => !matches!(store, object_store::Error::NotFound { .. }),
+        KernelError::IOError(_) | KernelError::Reqwest(_) => true,
+        _ => false,
     }
 }
 
@@ -78,6 +94,23 @@ impl DeltaSnapshot {
     /// The protocol gate runs here, so a `DeltaSnapshot`'s existence proves its protocol was
     /// checked. `catalog` pins a catalog-managed table to its ratified version and commits.
     pub(super) fn open(
+        store: Arc<dyn ObjectStore>,
+        table_root: &str,
+        catalog: Option<CatalogCommits>,
+    ) -> Result<Self, OpenError> {
+        let opened = Self::open_ungated(store, table_root, catalog)?;
+        let protocol = opened.snapshot.table_configuration().protocol();
+        ensure_readable(protocol.reader_features().unwrap_or_default()).map_err(|refusal| {
+            UdfError::User(format!(
+                "cannot read Delta table root '{table_root}': {refusal}"
+            ))
+        })?;
+        Ok(opened)
+    }
+
+    /// The snapshot without the reader-feature gate, for a declaration that must not depend on
+    /// it: a gated table is still declared, and its queries fail at pushdown.
+    pub(super) fn open_ungated(
         store: Arc<dyn ObjectStore>,
         table_root: &str,
         catalog: Option<CatalogCommits>,
@@ -107,13 +140,8 @@ impl DeltaSnapshot {
             delta_kernel::KernelError::MaxCatalogVersion(_) => {
                 OpenError::CatalogMismatch(failed(&cause))
             }
-            cause => OpenError::Failed(failed(&cause)),
-        })?;
-        let protocol = snapshot.table_configuration().protocol();
-        ensure_readable(protocol.reader_features().unwrap_or_default()).map_err(|refusal| {
-            UdfError::User(format!(
-                "cannot read Delta table root '{table_root}': {refusal}"
-            ))
+            cause if is_storage_failure(&cause) => OpenError::Failed(failed(&cause)),
+            cause => OpenError::Refused(failed(&cause)),
         })?;
         Ok(Self { engine, snapshot })
     }

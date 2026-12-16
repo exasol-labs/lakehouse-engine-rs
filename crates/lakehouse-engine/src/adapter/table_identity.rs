@@ -5,28 +5,90 @@
 use crate::adapter::pushdown::AdapterRequest;
 use crate::adapter::tables::catalog_identifier_string;
 use exasol_udf_sdk::error::UdfError;
-use lakehouse_catalog::CatalogTableIdent;
+use lakehouse_catalog::{CatalogTableIdent, CheckedTable};
 use serde_json::{Value as Json, json};
 
 const NOTE_NAME: &str = "name";
+const NOTE_GENERIC: &str = "generic";
+
+/// The format of a Lakekeeper generic table, as its identifier note records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenericFormat {
+    Delta,
+    Parquet,
+}
+
+impl GenericFormat {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Delta => "delta",
+            Self::Parquet => "parquet",
+        }
+    }
+
+    /// The catalog's `format` string, compared without regard to case.
+    pub(crate) fn of_catalog(format: &str) -> Option<Self> {
+        [Self::Delta, Self::Parquet]
+            .into_iter()
+            .find(|known| known.as_str().eq_ignore_ascii_case(format))
+    }
+}
+
+/// A virtual table's catalog identifier, with the format of a generic table. `None` is an
+/// Iceberg table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableIdentifier {
+    pub(crate) name: String,
+    pub(crate) generic: Option<GenericFormat>,
+}
+
+impl TableIdentifier {
+    pub(crate) fn checked(&self) -> CheckedTable<'_> {
+        match self.generic {
+            None => CheckedTable::Iceberg(&self.name),
+            Some(_) => CheckedTable::Generic(&self.name),
+        }
+    }
+}
 
 /// The note the listing attaches to the virtual table of `ident`.
 pub fn encode_identifier_note(ident: &CatalogTableIdent) -> String {
     json!({ NOTE_NAME: catalog_identifier_string(ident) }).to_string()
 }
 
-/// The catalog identifier in the note of the involved table named `table_name`. Any note member
-/// other than `name` is ignored. A table without a readable note fails rather than scan a
-/// different or stale table, and the error names the refresh that writes the note.
+/// The note the listing attaches to the virtual table of a generic table.
+pub(crate) fn encode_generic_identifier_note(
+    ident: &CatalogTableIdent,
+    format: GenericFormat,
+) -> String {
+    json!({ NOTE_NAME: catalog_identifier_string(ident), NOTE_GENERIC: format.as_str() })
+        .to_string()
+}
+
+/// The catalog identifier in the note of the involved table named `table_name`. Members other
+/// than `name` and `generic` are ignored. A table without a readable note, or with a `generic`
+/// value the listing never writes, fails rather than scan a different or stale table, and the
+/// error names the refresh that writes the note.
 pub(crate) fn read_identifier(
     request: &AdapterRequest,
     table_name: &str,
-) -> Result<String, UdfError> {
+) -> Result<TableIdentifier, UdfError> {
     request
         .involved_table(table_name)
         .and_then(|table| table.adapter_notes.as_deref())
         .and_then(|note| serde_json::from_str::<Json>(note).ok())
-        .and_then(|note| note.get(NOTE_NAME)?.as_str().map(str::to_string))
+        .and_then(|note| {
+            let name = note.get(NOTE_NAME)?.as_str()?.to_string();
+            let generic = match note.get(NOTE_GENERIC) {
+                None => None,
+                Some(value) => Some(
+                    [GenericFormat::Delta, GenericFormat::Parquet]
+                        .into_iter()
+                        .find(|known| value.as_str() == Some(known.as_str()))?,
+                ),
+            };
+            Some(TableIdentifier { name, generic })
+        })
         .ok_or_else(|| {
             UdfError::User(format!(
                 "pushdown: virtual table '{table_name}' has no readable identifier note; \

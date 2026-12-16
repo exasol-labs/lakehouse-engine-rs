@@ -46,6 +46,8 @@ pub mod int96_fixtures;
 pub mod lakekeeper;
 #[cfg(feature = "lakekeeper-e2e")]
 pub mod lakekeeper_authz;
+#[cfg(feature = "lakekeeper-e2e")]
+pub mod lakekeeper_generic;
 #[cfg(feature = "exasol-e2e")]
 pub mod name_mapping_fixtures;
 #[cfg(feature = "exasol-e2e")]
