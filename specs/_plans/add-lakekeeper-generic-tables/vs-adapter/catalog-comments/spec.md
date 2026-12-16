@@ -17,7 +17,7 @@ When a virtual schema is created, refreshed, or has its properties set, the adap
 <!-- DELTA:NEW -->
 ### Scenario: A Lakekeeper generic table reports its doc as its comment
 
-* *GIVEN* a virtual schema with `GENERIC_TABLES = 'TRUE'` over a Delta generic table whose Lakekeeper `doc` is set and whose Delta log sets `metaData.description` to another text, and a Parquet generic table without a `doc`
+* *GIVEN* a Lakekeeper virtual schema over a Delta generic table whose Lakekeeper `doc` is set and whose Delta log sets `metaData.description` to another text, and a Parquet generic table without a `doc`
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the Delta generic table's comment SHALL be its `doc`, and MUST NOT be its `metaData.description`
 * *AND* the Parquet generic table SHALL have no comment
