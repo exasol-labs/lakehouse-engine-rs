@@ -6,6 +6,7 @@ use exasol_udf_sdk::error::UdfError;
 use serde::{Deserialize, Serialize};
 
 use crate::scan::spec::LogicalField;
+use vs_expression::InvolvedTable;
 
 /// Exasol persists at most this many characters of one column's `adapterNotes` and rejects the
 /// statement above it (sqlCode 04000). The limit counts characters, not bytes.
@@ -75,7 +76,18 @@ pub struct TableNotes<'r> {
     pub columns: Vec<(&'r str, Option<&'r str>)>,
 }
 
-impl TableNotes<'_> {
+impl<'r> TableNotes<'r> {
+    pub(crate) fn of(table: &'r InvolvedTable) -> Self {
+        Self {
+            table: &table.name,
+            columns: table
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.adapter_notes.as_deref()))
+                .collect(),
+        }
+    }
+
     /// The one parse every format plans from. A column without a readable note fails the call: no
     /// fallback derives its shape from the source.
     pub fn declared_schema(&self) -> Result<DeclaredSchema, UdfError> {

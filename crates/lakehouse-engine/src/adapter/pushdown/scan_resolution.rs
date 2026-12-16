@@ -3,82 +3,23 @@ use std::collections::BTreeSet;
 use exasol_udf_sdk::error::UdfError;
 use vs_expression::Expr;
 
+use super::ResolvedScan;
 use super::binary_filter::with_binary_literals;
 use super::context::PushdownContext;
-use super::support::{ColumnTypes, InvolvedColumns, involved_columns};
-use super::{AdapterRequest, ResolvedScan};
-use crate::adapter::column_notes::TableNotes;
-use crate::adapter::permission::PermissionCheck;
+use super::support::{ColumnTypes, InvolvedColumns};
 use crate::adapter::statement_state::StatementCatalog;
-use crate::adapter::table_identity::read_identifier;
 use crate::scan::spec::LogicalField;
-
-#[cfg(test)]
-#[path = "scan_resolution_tests.rs"]
-mod tests;
-
-/// Runs once per request, right after it is parsed and before it is planned. Every involved table's
-/// identifier passes its kind's rule before any catalog request, so a malformed one surfaces its
-/// own error instead of a transport error.
-///
-/// With an enforced `permission`, one check then covers the involved tables that no earlier request
-/// of the statement checked. [`TableScanResolver::resolve`] refuses a table this did not admit.
-pub(crate) async fn admit_tables(
-    request: &AdapterRequest,
-    statement: &StatementCatalog,
-    permission: &PermissionCheck,
-) -> Result<(), UdfError> {
-    let tables = request
-        .involved_tables()
-        .iter()
-        .map(|table| {
-            let identifier = read_identifier(request, &table.name)?;
-            Ok((identifier, involved_columns(Some(table)).notes))
-        })
-        .collect::<Result<Vec<_>, UdfError>>()?;
-    let client = statement.client();
-    for (identifier, _) in &tables {
-        client.check_identifier(identifier)?;
-    }
-    let PermissionCheck::Enforced(gate) = permission else {
-        return Ok(());
-    };
-    let identifiers: Vec<&str> = tables.iter().map(|(table, _)| table.as_str()).collect();
-    let new = statement.unchecked(&identifiers);
-    let unchecked: Vec<(&str, &TableNotes)> = tables
-        .iter()
-        .map(|(table, notes)| (table.as_str(), notes))
-        .filter(|(table, _)| new.contains(table))
-        .collect();
-    if !unchecked.is_empty() {
-        let creds = &statement.connection().creds;
-        statement.admit(client.authorize(gate, &unchecked, creds).await?);
-    }
-    Ok(())
-}
 
 /// One request's tables, resolved through its statement's catalog, so every request of the
 /// statement shares one catalog session and every reference to a table shares one load.
-///
-/// Every shape loads tables through [`Self::resolve`], which refuses a table that no permission
-/// check admitted, so a shape added later cannot read an unchecked table.
 pub(super) struct TableScanResolver<'a> {
     statement: &'a StatementCatalog,
-    permission: &'a PermissionCheck,
     context: &'a PushdownContext<'a>,
 }
 
 impl<'a> TableScanResolver<'a> {
-    pub(super) fn new(
-        statement: &'a StatementCatalog,
-        permission: &'a PermissionCheck,
-        context: &'a PushdownContext<'a>,
-    ) -> Self {
-        Self {
-            statement,
-            permission,
-            context,
-        }
+    pub(super) fn new(statement: &'a StatementCatalog, context: &'a PushdownContext<'a>) -> Self {
+        Self { statement, context }
     }
 
     /// `table_identifier` is the original-cased identifier from the involved table's identifier
@@ -93,7 +34,6 @@ impl<'a> TableScanResolver<'a> {
         filter: Option<&Expr>,
         involved: &InvolvedColumns<'_>,
     ) -> Result<(ResolvedScan, ColumnTypes), UdfError> {
-        self.require_admitted(table_identifier)?;
         let declared = involved.notes.declared_schema()?;
         let column_types = ColumnTypes::of(
             involved,
@@ -134,16 +74,5 @@ impl<'a> TableScanResolver<'a> {
             .iter()
             .map(|field| field.and_then(|_| answered.next().flatten()))
             .collect())
-    }
-
-    fn require_admitted(&self, table_identifier: &str) -> Result<(), UdfError> {
-        match self.permission {
-            PermissionCheck::Off => Ok(()),
-            PermissionCheck::Enforced(_) if self.statement.is_admitted(table_identifier) => Ok(()),
-            PermissionCheck::Enforced(_) => Err(UdfError::User(format!(
-                "pushdown: the permission check did not cover table \
-                 '{table_identifier}', so the adapter does not read it"
-            ))),
-        }
     }
 }

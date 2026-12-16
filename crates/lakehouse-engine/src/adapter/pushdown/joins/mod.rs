@@ -1,4 +1,3 @@
-use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
@@ -142,7 +141,6 @@ pub(super) async fn plan_join(
     pushdown: &PushdownRequest,
     join: &DetectedJoin,
     statement: &StatementCatalog,
-    permission: &PermissionCheck,
     context: &PushdownContext<'_>,
 ) -> Result<Json, UdfError> {
     // Legs are indexed positionally, not by tableName, which a self-join's occurrences share.
@@ -173,7 +171,7 @@ pub(super) async fn plan_join(
         None => (pushdown, join),
     };
     let filter = pushdown.filter();
-    let resolver = TableScanResolver::new(statement, permission, context);
+    let resolver = TableScanResolver::new(statement, context);
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
         .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();

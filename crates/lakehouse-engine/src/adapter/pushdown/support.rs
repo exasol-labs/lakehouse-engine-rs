@@ -347,22 +347,13 @@ pub(super) fn involved_columns(table: Option<&InvolvedTable>) -> InvolvedColumns
     let Some(table) = table else {
         return InvolvedColumns::default();
     };
-    let (types, columns) = table
-        .columns
-        .iter()
-        .map(|column| {
-            (
-                (column.name.to_uppercase(), column.data_type),
-                (column.name.as_str(), column.adapter_notes.as_deref()),
-            )
-        })
-        .unzip();
     InvolvedColumns {
-        types,
-        notes: TableNotes {
-            table: &table.name,
-            columns,
-        },
+        types: table
+            .columns
+            .iter()
+            .map(|column| (column.name.to_uppercase(), column.data_type))
+            .collect(),
+        notes: TableNotes::of(table),
     }
 }
 

@@ -261,10 +261,10 @@ impl PermissionGate {
     pub(crate) async fn authorize(
         &self,
         session: &CatalogSession,
-        tables: &[(&str, &TableNotes<'_>)],
+        tables: &[(String, TableNotes<'_>)],
         creds: &ConnectionCreds,
     ) -> Result<(), UdfError> {
-        let identifiers: Vec<&str> = tables.iter().map(|(table, _)| *table).collect();
+        let identifiers: Vec<&str> = tables.iter().map(|(table, _)| table.as_str()).collect();
         let principal = &self.principal;
         match &self.policy {
             PolicySource::Lakekeeper => {
@@ -292,7 +292,7 @@ impl PermissionGate {
                 };
                 let opa_tables = tables
                     .iter()
-                    .map(|&(table, notes)| {
+                    .map(|(table, notes)| {
                         Ok(OpaTable {
                             table,
                             columns: notes.source_names()?,

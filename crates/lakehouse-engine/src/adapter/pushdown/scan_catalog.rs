@@ -39,7 +39,7 @@ pub(crate) trait ScanCatalog: CatalogClient {
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _tables: &'a [(&'a str, &'a TableNotes<'a>)],
+        _tables: &'a [(String, TableNotes<'a>)],
         _creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -61,12 +61,12 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        tables: &'a [(&'a str, &'a TableNotes<'a>)],
+        tables: &'a [(String, TableNotes<'a>)],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async move {
             gate.authorize(self.session().await?, tables, creds).await?;
-            Ok(tables.iter().map(|(table, _)| table.to_string()).collect())
+            Ok(tables.iter().map(|(table, _)| table.clone()).collect())
         })
     }
 
