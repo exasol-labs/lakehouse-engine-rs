@@ -89,6 +89,7 @@ LH_REST_PORT       ?= $(call lh_port,18181)
 LH_KEYCLOAK_PORT   ?= $(call lh_port,28080)
 LH_LAKEKEEPER_PORT ?= $(call lh_port,28181)
 LH_UNITY_PORT      ?= $(call lh_port,18080)
+LH_OPA_PORT        ?= $(call lh_port,28191)
 LH_SUBNET_PREFIX   ?= 10.$(shell echo $$((84 + $(LH_STACK_SLOT))))
 ifneq ($(LH_STACK_SLOT),0)
 LH_NETWORK           ?= lakehouse-engine-$(LH_STACK_SLOT)
@@ -104,6 +105,7 @@ export LH_REST_PORT
 export LH_KEYCLOAK_PORT
 export LH_LAKEKEEPER_PORT
 export LH_UNITY_PORT
+export LH_OPA_PORT
 export LH_SUBNET_PREFIX
 
 # No test-e2e* target starts its stack, so CI can compile the suite between

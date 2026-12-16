@@ -13,6 +13,8 @@ mod common;
 mod export_write;
 #[path = "e2e_lakekeeper/generic_tables.rs"]
 mod generic_tables;
+#[path = "e2e_lakekeeper/opa.rs"]
+mod opa;
 
 use common::e2e_harness::{
     ADAPTER_SCRIPT_NAME, SCAN_SCRIPT_NAME, SCHEMA_NAME, VsProps, assert_decimal_orders_numerically,
@@ -24,8 +26,8 @@ use common::e2e_harness::{
 };
 use common::exasol_ws::ExaConn;
 use common::lakekeeper::{
-    self, WAREHOUSE_AUTHZ, WAREHOUSE_STATIC, WAREHOUSE_VENDED, WarehouseProfile,
-    lakekeeper_connection_password,
+    self, LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, WAREHOUSE_STATIC, WAREHOUSE_VENDED,
+    WarehouseProfile, lakekeeper_connection_password,
 };
 use common::lakekeeper_authz::{
     AuthzFixture, CHECK_ID, CHECKER, Grant, MAPPED_DENIED, OPERATOR, Principal, READER_A, READER_B,
@@ -57,8 +59,6 @@ const VS_STATIC: &str = "LK_STATIC_LAKEHOUSE";
 const VS_VENDED: &str = "LK_VENDED_LAKEHOUSE";
 const CONN_STATIC: &str = "LK_STATIC_CATALOG_CREDS";
 const CONN_VENDED: &str = "LK_VENDED_CATALOG_CREDS";
-
-const LAKEKEEPER_CATALOG_URI_INTERNAL: &str = "http://lakekeeper:8181/catalog";
 
 fn vs_static_table() -> String {
     format!("{VS_STATIC}.{}", E2E_TABLE.to_uppercase())

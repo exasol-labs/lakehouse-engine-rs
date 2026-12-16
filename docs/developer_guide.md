@@ -44,10 +44,34 @@ set explicitly wins over the default:
 | `LH_REST_PORT` | `18181` | `18181 + 100·N` | Iceberg REST |
 | `LH_KEYCLOAK_PORT` | `28080` | `28080 + 100·N` | Keycloak (Lakekeeper overlay) |
 | `LH_LAKEKEEPER_PORT` | `28181` | `28181 + 100·N` | Lakekeeper (Lakekeeper overlay) |
+| `LH_OPA_PORT` | `28191` | `28191 + 100·N` | OPA (Lakekeeper overlay) |
 | `LH_UNITY_PORT` | `18080` | `18080 + 100·N` | Unity Catalog (Unity overlay) |
 | `COMPOSE_PROJECT_NAME` | the checkout's directory name | `lakehouse-engine-N` | Compose project, and so container and volume names |
 | `LH_NETWORK` | `lakehouse-engine` | `lakehouse-engine-N` | Docker network name |
 | `LH_SUBNET_PREFIX` | `10.84` | `10.(84+N)` | First two octets of the network's `/16` and of every fixed service IP |
+
+## OPA
+
+`make lakekeeper-up` also starts OPA with the vendored Lakekeeper OPA bridge
+(`scripts/opa/PROVENANCE.md`) and the custom rules in `scripts/opa/lakehouse/`.
+
+- **Policy**: `/v1/data/lakehouse/allow` allows what the bridge allows at `/v1/data/trino/allow`,
+  except reading the column `secret` of `lakehouse_authz.opa.denied_column`. A request has the shape
+  of Trino's OPA access-control request.
+- **Users**: the request's user is the `sub` claim of a Keycloak token, and the bridge checks the
+  grants of the Lakekeeper principal `oidc~<sub>`. The analyst client `lakehouse-opa-analyst` may
+  read `opa.allowed` and `opa.denied_column`.
+
+The analyst's grants exist once the Lakekeeper suite has provisioned its fixture. A decision for the
+analyst, with `<sub>` the `sub` of a `lakehouse-opa-analyst` token:
+
+```sh
+curl -s http://localhost:28191/v1/data/lakehouse/allow -d '{"input": {
+  "context": {"identity": {"user": "<sub>", "groups": []}},
+  "action": {"operation": "SelectFromColumns", "resource": {"table": {
+    "catalogName": "lakehouse_authz", "schemaName": "opa", "tableName": "denied_column",
+    "columns": ["secret"]}}}}}'
+```
 
 ## Two stacks side by side
 

@@ -162,6 +162,37 @@ services:
       lakehouse:
         ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.32
 
+  # The Lakekeeper OPA bridge (scripts/opa/PROVENANCE.md) plus the custom rules in scripts/opa/lakehouse.
+  # The debug variant carries the busybox wget the healthcheck needs.
+  opa:
+    image: "${LH_OPA_IMAGE:-openpolicyagent/opa:1.10.1-debug}"
+    command: ["run", "--server", "--disable-telemetry", "--addr", ":8181", "/policies"]
+    volumes:
+      - ./scripts/opa:/policies:ro
+    environment:
+      - LAKEKEEPER_URL=http://lakekeeper:8181
+      - LAKEKEEPER_TOKEN_ENDPOINT=http://keycloak:8080/realms/iceberg/protocol/openid-connect/token
+      - LAKEKEEPER_CLIENT_ID=lakehouse-opa-bridge
+      - LAKEKEEPER_CLIENT_SECRET=lakehouse-opa-bridge-secret
+      # The bridge defaults to scope `lakekeeper`, which the realm does not define.
+      - LAKEKEEPER_SCOPE=catalog
+      - TRINO_LAKEKEEPER_CATALOG_NAME=lakehouse_authz
+      - LAKEKEEPER_LAKEKEEPER_WAREHOUSE=lakehouse_authz
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8181/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 2s
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    ports:
+      - "${LH_OPA_PORT:-28191}:8181"
+    networks:
+      lakehouse:
+        ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.35
+
   proxy:
     extra_hosts:
       - "keycloak-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.30"

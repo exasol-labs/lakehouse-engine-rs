@@ -50,6 +50,8 @@ pub mod lakekeeper_authz;
 pub mod lakekeeper_generic;
 #[cfg(feature = "exasol-e2e")]
 pub mod name_mapping_fixtures;
+#[cfg(feature = "lakekeeper-e2e")]
+pub mod opa_fixture;
 #[cfg(feature = "exasol-e2e")]
 pub mod pos_delete_fixtures;
 #[cfg(any(feature = "exasol-e2e", feature = "unity-e2e"))]
