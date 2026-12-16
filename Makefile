@@ -263,8 +263,6 @@ lint-install:
 	  && shellcheck -s bash deploy/scripts/install.sh deploy/scripts/tests/install.test.sh \
 	  || echo "shellcheck not installed locally — skipping (CI enforces it)"
 
-# Not wired into CI: unlike install.sh (fetched off main by users' curl|bash
-# one-liner), these deploy/ scripts have no such exposure.
 lint-lakekeeper-scripts:
 	@if command -v shellcheck >/dev/null 2>&1; then \
 	  shellcheck -s bash deploy/scripts/lakekeeper-provision.sh deploy/scripts/lakekeeper-up.sh \
