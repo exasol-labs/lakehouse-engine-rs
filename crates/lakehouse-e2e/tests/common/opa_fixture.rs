@@ -1,5 +1,5 @@
-//! The OPA differential fixture: three tables of one row shape in namespace `opa` of the
-//! `lakehouse_authz` warehouse, the analyst and bridge principals, and the virtual schema over them.
+//! The OPA fixture: three tables of one row shape in namespace `opa` of the `lakehouse_authz`
+//! warehouse, and the virtual schema over them.
 //! `lakekeeper_authz` owns their grants, so one reconciliation covers the whole warehouse.
 #![cfg(feature = "lakekeeper-e2e")]
 
@@ -23,20 +23,18 @@ pub const OPA_DENIED: &str = "denied";
 pub const OPA_DENIED_COLUMN: &str = "denied_column";
 pub const OPA_TABLES: [&str; 3] = [OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN];
 
-/// The bridge maps one Trino catalog to the warehouse of the same name.
-pub const TRINO_CATALOG: &str = WAREHOUSE_AUTHZ;
 pub const VS_OPA: &str = "LK_OPA_LAKEHOUSE";
 const CONN_OPA: &str = "LK_OPA_CATALOG_CREDS";
 
 pub const OPA_COLUMNS: [&str; 4] = ["id", "name", "amount", "secret"];
 
-/// Every table holds these rows, in Trino's JSON: a NULL in each nullable column.
+/// Every table holds these rows, in Exasol's JSON: a NULL in each nullable column.
 pub fn opa_rows() -> Vec<Vec<Value>> {
     vec![
-        vec![json!(1), json!("alpha"), json!("10.50"), json!("s-1")],
-        vec![json!(2), json!("beta"), json!("-3.25"), Value::Null],
-        vec![json!(3), Value::Null, json!("1000.00"), json!("s-3")],
-        vec![json!(4), json!("delta"), Value::Null, json!("s-4")],
+        vec![json!("1"), json!("alpha"), json!("10.5"), json!("s-1")],
+        vec![json!("2"), json!("beta"), json!("-3.25"), Value::Null],
+        vec![json!("3"), Value::Null, json!("1000"), json!("s-3")],
+        vec![json!("4"), json!("delta"), Value::Null, json!("s-4")],
     ]
 }
 

@@ -44,40 +44,34 @@ set explicitly wins over the default:
 | `LH_REST_PORT` | `18181` | `18181 + 100·N` | Iceberg REST |
 | `LH_KEYCLOAK_PORT` | `28080` | `28080 + 100·N` | Keycloak (Lakekeeper overlay) |
 | `LH_LAKEKEEPER_PORT` | `28181` | `28181 + 100·N` | Lakekeeper (Lakekeeper overlay) |
-| `LH_TRINO_PORT` | `28090` | `28090 + 100·N` | Trino (Lakekeeper overlay) |
 | `LH_OPA_PORT` | `28191` | `28191 + 100·N` | OPA (Lakekeeper overlay) |
 | `LH_UNITY_PORT` | `18080` | `18080 + 100·N` | Unity Catalog (Unity overlay) |
 | `COMPOSE_PROJECT_NAME` | the checkout's directory name | `lakehouse-engine-N` | Compose project, and so container and volume names |
 | `LH_NETWORK` | `lakehouse-engine` | `lakehouse-engine-N` | Docker network name |
 | `LH_SUBNET_PREFIX` | `10.84` | `10.(84+N)` | First two octets of the network's `/16` and of every fixed service IP |
 
-## Trino and OPA reference
+## OPA
 
-`make lakekeeper-up` also starts Trino with OPA access control. The Lakekeeper suite runs the same
-query through Trino and through the engine and compares the access decision, the columns, and the
-rows.
+`make lakekeeper-up` also starts OPA with the vendored Lakekeeper OPA bridge
+(`scripts/opa/PROVENANCE.md`) and the custom rules in `scripts/opa/lakehouse/`.
 
-- **Catalog**: Trino's one catalog, `lakehouse_authz`, reads the Lakekeeper warehouse of the same
-  name as the operator client, with SeaweedFS's static keys.
-- **Policies**: Trino asks OPA at `/v1/data/lakehouse/allow`, the custom rules in
-  `scripts/opa/lakehouse/`. They allow what the vendored Lakekeeper OPA bridge allows at
-  `/v1/data/trino/allow`, except reading the column `secret` of `lakehouse_authz.opa.denied_column`.
-  `scripts/opa/PROVENANCE.md` names the bridge's source.
-- **Users**: the Trino user is the `sub` claim of the caller's Keycloak token, and the bridge checks
-  the grants of the Lakekeeper principal `oidc~<sub>`.
-- **Querying as the analyst**: Trino authenticates a bearer token only over a secure connection, so
-  a client on the plain HTTP port sends `X-Forwarded-Proto: https`, and rewrites the `https://` of
-  each `nextUri` to `http://`:
+- **Policy**: `/v1/data/lakehouse/allow` allows what the bridge allows at `/v1/data/trino/allow`,
+  except reading the column `secret` of `lakehouse_authz.opa.denied_column`. A request has the shape
+  of Trino's OPA access-control request.
+- **Users**: the request's user is the `sub` claim of a Keycloak token, and the bridge checks the
+  grants of the Lakekeeper principal `oidc~<sub>`. The analyst client `lakehouse-opa-analyst` may
+  read `opa.allowed` and `opa.denied_column`.
+
+The analyst's grants exist once the Lakekeeper suite has provisioned its fixture. A decision for the
+analyst, with `<sub>` the `sub` of a `lakehouse-opa-analyst` token:
 
 ```sh
-TOKEN=$(curl -s http://localhost:28080/realms/iceberg/protocol/openid-connect/token \
-  -d grant_type=client_credentials -d client_id=lakehouse-opa-analyst \
-  -d client_secret=lakehouse-opa-analyst-secret | jq -r .access_token)
-curl -s -H "Authorization: Bearer $TOKEN" -H 'X-Forwarded-Proto: https' \
-  http://localhost:28090/v1/statement -d 'SELECT count(*) FROM lakehouse_authz.opa.allowed'
+curl -s http://localhost:28191/v1/data/lakehouse/allow -d '{"input": {
+  "context": {"identity": {"user": "<sub>", "groups": []}},
+  "action": {"operation": "SelectFromColumns", "resource": {"table": {
+    "catalogName": "lakehouse_authz", "schemaName": "opa", "tableName": "denied_column",
+    "columns": ["secret"]}}}}}'
 ```
-
-The analyst's grants exist once the Lakekeeper suite has provisioned its fixture.
 
 ## Two stacks side by side
 

@@ -1,5 +1,5 @@
-# Trino's policy URI. Allows what the Lakekeeper bridge allows, except reading the one denied
-# column. The bridge ORs its allow rules, so the deny needs this wrapper above it.
+# Served at /v1/data/lakehouse/allow. Allows what the Lakekeeper bridge allows, except reading
+# the one denied column. The bridge ORs its allow rules, so the deny needs this wrapper above it.
 # The rule denies reads only: `secret` stays listed in column metadata.
 package lakehouse
 

@@ -162,7 +162,7 @@ services:
       lakehouse:
         ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.32
 
-  # The Lakekeeper OPA bridge (scripts/opa/PROVENANCE.md) plus the custom rules Trino calls.
+  # The Lakekeeper OPA bridge (scripts/opa/PROVENANCE.md) plus the custom rules in scripts/opa/lakehouse.
   # The debug variant carries the busybox wget the healthcheck needs.
   opa:
     image: "${LH_OPA_IMAGE:-openpolicyagent/opa:1.10.1-debug}"
@@ -192,24 +192,6 @@ services:
     networks:
       lakehouse:
         ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.35
-
-  # The reference engine of the OPA differential cases. The image's own healthcheck probes /v1/info.
-  trino:
-    image: "${LH_TRINO_IMAGE:-trinodb/trino:476}"
-    volumes:
-      - ./scripts/trino/etc:/etc/trino:ro
-    depends_on:
-      lakekeeper:
-        condition: service_healthy
-      keycloak:
-        condition: service_healthy
-      opa:
-        condition: service_healthy
-    ports:
-      - "${LH_TRINO_PORT:-28090}:8080"
-    networks:
-      lakehouse:
-        ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.36
 
   proxy:
     extra_hosts:

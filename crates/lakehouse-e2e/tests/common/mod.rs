@@ -15,8 +15,6 @@
 pub mod azure;
 #[cfg(any(feature = "azure-e2e", feature = "glue-e2e"))]
 pub mod cloud_fixture;
-#[cfg(feature = "lakekeeper-e2e")]
-pub mod differential;
 #[cfg(any(
     feature = "exasol-e2e",
     feature = "lakekeeper-e2e",
@@ -89,7 +87,5 @@ pub mod table_state;
 pub mod table_statistics_fixtures;
 #[cfg(any(feature = "exasol-e2e", feature = "unity-e2e", feature = "glue-e2e"))]
 pub mod timestamp_precision;
-#[cfg(feature = "lakekeeper-e2e")]
-pub mod trino;
 #[cfg(feature = "exasol-e2e")]
 pub mod type_promotion_fixtures;

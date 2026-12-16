@@ -810,7 +810,7 @@
     {
       "clientId": "lakehouse-opa-bridge",
       "name": "lakehouse-opa-bridge",
-      "description": "The Lakekeeper OPA bridge's own identity: it sends batch-check requests for the Trino user, which needs describe (to resolve the warehouse id) and manage_grants on the lakehouse_authz warehouse. Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
+      "description": "The Lakekeeper OPA bridge's own identity: it sends batch-check requests for the user an OPA request names, which needs describe (to resolve the warehouse id) and manage_grants on the lakehouse_authz warehouse. Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,
@@ -860,7 +860,7 @@
     {
       "clientId": "lakehouse-opa-analyst",
       "name": "lakehouse-opa-analyst",
-      "description": "The one Trino user of the OPA differential cases; Trino takes its user from the token sub, which the bridge maps to oidc~<sub>. Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
+      "description": "The user of the OPA policy's requests: a request names the token sub, which the bridge maps to oidc~<sub>. Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,

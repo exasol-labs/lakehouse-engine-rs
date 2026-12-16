@@ -69,7 +69,7 @@ pub const CHECKER: Principal = Principal {
     client_id: "lakehouse-checker",
     client_secret: "lakehouse-checker-secret",
 };
-/// The one Trino user of the OPA differential cases.
+/// The user whose grants the OPA policy checks.
 pub const ANALYST: Principal = Principal {
     client_id: "lakehouse-opa-analyst",
     client_secret: "lakehouse-opa-analyst-secret",
@@ -563,7 +563,7 @@ fn table_uuid(warehouse_id: &str, namespace: &str, table: &str) -> String {
         .to_string()
 }
 
-/// The permission-check tests and the OPA differential cases scan these tables, so unlike the
+/// The permission-check tests and the OPA tests scan these tables, so unlike the
 /// fixture tables they hold data. Seeding is idempotent, so the tables and their ids survive
 /// across runs.
 fn ensure_seeded_data_tables(warehouse_id: &str) -> Vec<(&'static str, String)> {
@@ -627,7 +627,7 @@ pub fn provision_authz_fixture() -> AuthzFixture {
     fixture.set_user_assignments(MAPPED_UNKNOWN, &[]);
     fixture.set_assignments(&ANALYST, &[select(OPA_ALLOWED), select(OPA_DENIED_COLUMN)]);
     // The bridge resolves the warehouse id from `/catalog/v1/config`, which needs `describe`,
-    // and checks the Trino user's grants, which needs `can_read_assignments`.
+    // and checks the analyst's grants, which needs `can_read_assignments`.
     let on_warehouse = |relation| Grant {
         scope: Scope::Warehouse,
         relation,

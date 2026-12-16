@@ -27,7 +27,7 @@ pub const WAREHOUSE_STATIC: &str = "lakehouse_static";
 pub const WAREHOUSE_VENDED: &str = "lakehouse_vended";
 pub const WAREHOUSE_AUTHZ: &str = "lakehouse_authz";
 
-/// The catalog URI the adapter, the scan UDF, Trino, and OPA reach through Docker's DNS.
+/// The catalog URI the adapter, the scan UDF, and OPA reach through Docker's DNS.
 pub const LAKEKEEPER_CATALOG_URI_INTERNAL: &str = "http://lakekeeper:8181/catalog";
 
 /// Keycloak realm import can be slow on a cold stack.
