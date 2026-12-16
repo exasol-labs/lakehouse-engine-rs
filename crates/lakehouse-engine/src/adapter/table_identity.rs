@@ -9,9 +9,11 @@ use lakehouse_catalog::{CatalogTableIdent, CheckedTable};
 use serde_json::{Value as Json, json};
 
 const NOTE_NAME: &str = "name";
-const NOTE_GENERIC: &str = "generic";
+const NOTE_FORMAT: &str = "format";
+/// The note `format` that loads through the Iceberg REST `loadTable`, as an absent one does.
+const ICEBERG_FORMAT: &str = "iceberg";
 
-/// The format of a Lakekeeper generic table, as its identifier note records it.
+/// A readable format of a Lakekeeper generic table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GenericFormat {
     Delta,
@@ -34,26 +36,22 @@ impl GenericFormat {
             .into_iter()
             .find(|known| known.as_str().eq_ignore_ascii_case(format))
     }
-
-    /// The note spells the format exactly as `as_str` writes it.
-    fn of_note(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|known| known.as_str() == value)
-    }
 }
 
-/// A virtual table's catalog identifier, with the format of a generic table. `None` is an
-/// Iceberg table.
+/// A virtual table's catalog identifier, and whether a note `format` other than Iceberg sends
+/// its load to Lakekeeper's generic-table endpoint. The load's own format picks the reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TableIdentifier {
     pub(crate) name: String,
-    pub(crate) generic: Option<GenericFormat>,
+    pub(crate) generic: bool,
 }
 
 impl TableIdentifier {
     pub(crate) fn checked(&self) -> CheckedTable<'_> {
-        match self.generic {
-            None => CheckedTable::Iceberg(&self.name),
-            Some(_) => CheckedTable::Generic(&self.name),
+        if self.generic {
+            CheckedTable::Generic(&self.name)
+        } else {
+            CheckedTable::Iceberg(&self.name)
         }
     }
 }
@@ -68,14 +66,13 @@ pub(crate) fn encode_generic_identifier_note(
     ident: &CatalogTableIdent,
     format: GenericFormat,
 ) -> String {
-    json!({ NOTE_NAME: catalog_identifier_string(ident), NOTE_GENERIC: format.as_str() })
-        .to_string()
+    json!({ NOTE_NAME: catalog_identifier_string(ident), NOTE_FORMAT: format.as_str() }).to_string()
 }
 
 /// The catalog identifier in the note of the involved table named `table_name`. Members other
-/// than `name` and `generic` are ignored. A table without a readable note, or with a `generic`
-/// value the listing never writes, fails rather than scan a different or stale table, and the
-/// error names the refresh that writes the note.
+/// than `name` and `format` are ignored. A table without a readable note, or with a `format`
+/// that is not a string, fails rather than scan a different or stale table, and the error names
+/// the refresh that writes the note.
 pub(crate) fn read_identifier(
     request: &AdapterRequest,
     table_name: &str,
@@ -86,9 +83,9 @@ pub(crate) fn read_identifier(
         .and_then(|note| serde_json::from_str::<Json>(note).ok())
         .and_then(|note| {
             let name = note.get(NOTE_NAME)?.as_str()?.to_string();
-            let generic = match note.get(NOTE_GENERIC) {
-                None => None,
-                Some(value) => Some(value.as_str().and_then(GenericFormat::of_note)?),
+            let generic = match note.get(NOTE_FORMAT) {
+                None => false,
+                Some(value) => !value.as_str()?.eq_ignore_ascii_case(ICEBERG_FORMAT),
             };
             Some(TableIdentifier { name, generic })
         })

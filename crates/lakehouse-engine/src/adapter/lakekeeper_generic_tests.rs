@@ -1,4 +1,9 @@
 use super::*;
+use crate::adapter::pushdown::test_support::{
+    UNREACHABLE_CATALOG, sample_storage, vendored_delta_store,
+};
+use crate::adapter::tests::parquet_fixture::{in_memory_store, nullable, parquet_bytes};
+use arrow::datatypes::DataType;
 use lakehouse_catalog::exported_test_support::spawn_server;
 
 const PREFIX: &str = "wh-id";
@@ -140,7 +145,7 @@ async fn without_vending_every_generic_table_is_skipped_unloaded() {
     );
 }
 
-/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
 async fn a_load_answered_500_fails_the_listing_naming_the_table() {
     let (uri, _) = lakekeeper(
@@ -191,31 +196,154 @@ async fn a_storage_read_that_fails_names_the_table_and_location_without_the_cred
     assert!(!message.contains(VENDED_SECRET), "{message}");
 }
 
-/// Scenario: A generic table is read only with the credential Lakekeeper vends for it
-#[tokio::test]
-async fn a_load_that_vends_no_covering_credential_fails_and_never_uses_static_keys() {
-    let (uri, _) = lakekeeper(
-        r#"[{"namespace":["ns"],"name":"sales","format":"parquet"}]"#,
-        |_| {
-            (
-                200,
-                r#"{"table":{"name":"sales","format":"parquet","base-location":"s3://bucket/sales"},
-                    "config":{},
-                    "storage-credentials":[{"prefix":"s3://other/","config":{
-                        "s3.access-key-id":"AK","s3.secret-access-key":"S"}}]}"#
-                    .into(),
-            )
-        },
+/// A load answer for `sales` at `base_location` that vends a credential for `prefix` only.
+fn sales_load(base_location: &str, prefix: &str) -> String {
+    format!(
+        r#"{{"table":{{"name":"sales","format":"parquet","base-location":"{base_location}"}},
+            "config":{{}},
+            "storage-credentials":[{{"prefix":"{prefix}","config":{{
+                "s3.access-key-id":"AK","s3.secret-access-key":"{VENDED_SECRET}"}}}}]}}"#
     )
+}
+
+const SALES: &str = r#"[{"namespace":["ns"],"name":"sales","format":"parquet"}]"#;
+
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+#[tokio::test]
+async fn a_load_that_vends_no_covering_credential_is_skipped_and_never_uses_static_keys() {
+    let (uri, _) = lakekeeper(SALES, |_| {
+        (200, sales_load("s3://bucket/sales", "s3://other/"))
+    })
     .await;
 
-    let message = listed(&client(&uri, true))
+    let listing = listed(&client(&uri, true))
         .await
-        .expect_err("no covering credential, no read")
-        .to_string();
+        .expect("a table without a usable credential is skipped");
 
+    assert!(listing.tables.is_empty());
+    let reasons = reasons(&listing);
+    assert_eq!(reasons.len(), 1);
     assert!(
-        message.contains("ns.sales") && message.contains("s3://bucket/sales"),
-        "{message}"
+        reasons[0].1.contains("s3://bucket/sales") && !reasons[0].1.contains(VENDED_SECRET),
+        "{reasons:?}"
     );
+}
+
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+#[tokio::test]
+async fn an_empty_base_location_is_skipped() {
+    let (uri, _) = lakekeeper(SALES, |_| (200, sales_load(" ", "s3://bucket/"))).await;
+
+    let listing = listed(&client(&uri, true)).await.expect("skipped");
+
+    assert_eq!(
+        reasons(&listing),
+        [("sales".into(), "its base-location is empty".into())]
+    );
+}
+
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+#[tokio::test]
+async fn a_load_the_catalog_refuses_with_403_is_skipped() {
+    let (uri, _) = lakekeeper(SALES, |_| {
+        (403, r#"{"error":{"code":403,"type":"Forbidden"}}"#.into())
+    })
+    .await;
+
+    let listing = listed(&client(&uri, true)).await.expect("skipped");
+
+    let reasons = reasons(&listing);
+    assert_eq!(reasons.len(), 1);
+    assert!(
+        reasons[0].1.contains("ns.sales") && reasons[0].1.contains("403"),
+        "{reasons:?}"
+    );
+}
+
+fn sales_ident() -> CatalogTableIdent {
+    CatalogTableIdent {
+        namespace: vec!["ns".into()],
+        name: "sales".into(),
+    }
+}
+
+fn storage_at(table_root: &str) -> GenericStorage {
+    GenericStorage {
+        table_root: table_root.into(),
+        backend: sample_storage(),
+    }
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[tokio::test]
+async fn a_delta_generic_table_is_declared_from_its_log_with_its_doc() {
+    let admission = client(UNREACHABLE_CATALOG, true)
+        .declare_files(
+            GenericFormat::Delta,
+            sales_ident(),
+            Some("daily sales".into()),
+            &storage_at("s3://bucket/t/"),
+            vendored_delta_store("basic_partitioned").await,
+        )
+        .await
+        .expect("the vendored log declares");
+
+    let TableAdmission::Admitted(table) = admission else {
+        panic!("a readable log is admitted");
+    };
+    assert_eq!(table.format, lakehouse_catalog::TableFormat::Delta);
+    assert_eq!(table.comment.as_deref(), Some("daily sales"));
+    assert!(!table.columns.is_empty());
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[tokio::test]
+async fn a_parquet_generic_table_is_declared_from_its_footers_with_its_doc() {
+    let data = parquet_bytes(vec![nullable("id", DataType::Int64)], 1);
+    let store = in_memory_store(&[("t/region=eu/part-0.parquet", &data)]).await;
+
+    let admission = client(UNREACHABLE_CATALOG, true)
+        .declare_files(
+            GenericFormat::Parquet,
+            sales_ident(),
+            Some("daily sales".into()),
+            &storage_at("s3://bucket/t"),
+            store,
+        )
+        .await
+        .expect("the footer declares");
+
+    let TableAdmission::Admitted(table) = admission else {
+        panic!("a directory with a data file is admitted");
+    };
+    assert_eq!(table.comment.as_deref(), Some("daily sales"));
+    let names: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "region"]);
+}
+
+/// Scenario: A generic table the adapter cannot read is skipped with its reason
+#[tokio::test]
+async fn a_parquet_generic_table_without_a_data_file_is_skipped() {
+    let admission = client(UNREACHABLE_CATALOG, true)
+        .declare_files(
+            GenericFormat::Parquet,
+            sales_ident(),
+            None,
+            &storage_at("s3://bucket/t"),
+            in_memory_store(&[]).await,
+        )
+        .await
+        .expect("an empty directory is no failure");
+
+    let TableAdmission::Skipped(skipped) = admission else {
+        panic!("an empty directory is skipped");
+    };
+    assert_eq!(skipped.reason, SkipReason::NoDataFile);
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[test]
+fn the_client_reports_the_iceberg_session_prefix() {
+    let client = client(UNREACHABLE_CATALOG, true);
+    assert_eq!(client.catalog_prefix(), client.iceberg().catalog_prefix());
 }

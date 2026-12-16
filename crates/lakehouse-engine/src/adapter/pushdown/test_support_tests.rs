@@ -2076,3 +2076,39 @@ pub(crate) fn dispatch_base(table: ResolvedScan) -> CommonScanSpec {
         .common_spec(&table)
         .expect("the test CONNECTION names its storage")
 }
+
+/// A store holding the vendored Delta table `name` under `s3://bucket/t/`.
+pub(crate) async fn vendored_delta_store(name: &str) -> Arc<dyn object_store::ObjectStore> {
+    let fixture = format!(
+        "{}/../../scripts/unity/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let fixture = fixture.as_str();
+    use object_store::ObjectStoreExt;
+    let store = object_store::memory::InMemory::new();
+    let mut pending = vec![std::path::PathBuf::from(fixture)];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the fixture is vendored") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path
+                .strip_prefix(fixture)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let key = object_store::path::Path::parse(format!("t/{relative}")).unwrap();
+            store
+                .put(
+                    &key,
+                    object_store::PutPayload::from(std::fs::read(&path).unwrap()),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    Arc::new(store)
+}

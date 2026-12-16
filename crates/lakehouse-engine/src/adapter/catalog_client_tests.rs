@@ -268,3 +268,38 @@ fn build_listing_virtual_tables_reports_not_null_only_for_non_nullable_unrefused
         ]
     );
 }
+
+/// Scenario: CATALOG_KIND naming Lakekeeper resolves the Lakekeeper kind
+#[test]
+fn the_lakekeeper_kind_builds_its_client_and_checks_the_directory_properties() {
+    let creds = ConnectionCreds {
+        warehouse: "wh".into(),
+        use_vended_credentials: true,
+        ..ConnectionCreds::default()
+    };
+    let construct = |props: Json| {
+        let storage = connection::storage_block(&creds, false);
+        construct_catalog_client(
+            &resolved_connection(
+                CatalogKind::Lakekeeper,
+                "http://lakekeeper:8181/catalog",
+                storage,
+                creds.clone(),
+            ),
+            &VsProperties::parse(&props, Check::Lenient).expect("the properties parse"),
+            Some("wh-id".into()),
+        )
+    };
+
+    let client = construct(json!({})).expect("the Lakekeeper kind builds its client");
+    assert!(client.reads_generic_tables());
+
+    let err = construct(json!({"MERGE_SCHEMA": "maybe"}))
+        .err()
+        .expect("an unparseable MERGE_SCHEMA fails construction")
+        .to_string();
+    assert!(
+        err.contains("MERGE_SCHEMA") && err.contains("maybe"),
+        "{err}"
+    );
+}

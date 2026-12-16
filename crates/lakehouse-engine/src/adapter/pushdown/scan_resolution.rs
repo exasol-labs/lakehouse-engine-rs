@@ -52,7 +52,7 @@ impl<'a> TableScanResolver<'a> {
         let client = statement.client();
         for table in tables {
             client.check_identifier(&table.name)?;
-            if table.generic.is_some() && !client.reads_generic_tables() {
+            if table.generic && !client.reads_generic_tables() {
                 return Err(generic_note_outside_lakekeeper(&table.name));
             }
         }

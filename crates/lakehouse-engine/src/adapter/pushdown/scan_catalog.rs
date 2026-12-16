@@ -16,11 +16,14 @@ use super::format::{
 };
 use super::{ConnectionStorage, LoadedTable};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
-use crate::adapter::lakekeeper_generic::{LakekeeperCatalogClient, generic_storage};
+use crate::adapter::lakekeeper_generic::{
+    GenericStorage, LakekeeperCatalogClient, generic_storage,
+};
 use crate::adapter::permission::PermissionGate;
 use crate::adapter::table_identity::{GenericFormat, TableIdentifier};
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::ObjectLocation;
+use object_store::ObjectStore;
 
 #[cfg(test)]
 #[path = "scan_catalog_tests.rs"]
@@ -127,19 +130,19 @@ impl ScanCatalog for LakekeeperCatalogClient {
         table: &'a TableIdentifier,
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
-        match table.generic {
-            None => self.iceberg().load_for_scan(table, connection),
-            Some(noted) => Box::pin(open_generic_table(self, &table.name, noted, connection)),
+        if table.generic {
+            Box::pin(open_generic_table(self, &table.name, connection))
+        } else {
+            self.iceberg().load_for_scan(table, connection)
         }
     }
 }
 
-/// Loads the generic table again, so a table dropped or recreated with another format since
-/// CREATE is refused with the refresh hint instead of being planned from a stale note.
+/// Loads the generic table again and plans it by the format that load reports, so a table
+/// dropped since CREATE, or recreated in a format the adapter cannot read, gets the refresh hint.
 async fn open_generic_table(
     client: &LakekeeperCatalogClient,
     table_identifier: &str,
-    noted: GenericFormat,
     connection: ConnectionStorage<'_>,
 ) -> Result<Arc<dyn LoadedTable>, UdfError> {
     let (namespace, name) = parse_table_ident(table_identifier)?;
@@ -151,6 +154,7 @@ async fn open_generic_table(
     let session = Box::pin(client.iceberg().session()).await?;
     let loaded = match Box::pin(load_generic_table(session, &ident, connection.creds)).await? {
         GenericTableLoad::Loaded(loaded) => loaded,
+        GenericTableLoad::Denied(message) => return Err(UdfError::User(message)),
         GenericTableLoad::NotFound => {
             return Err(stale_generic_note(
                 table_identifier,
@@ -158,16 +162,15 @@ async fn open_generic_table(
             ));
         }
     };
-    if GenericFormat::of_catalog(&loaded.format) != Some(noted) {
+    let Some(format) = GenericFormat::of_catalog(&loaded.format) else {
         return Err(stale_generic_note(
             table_identifier,
             &format!(
-                "the format its load reports, '{}', differs from the recorded format '{}'",
-                loaded.format,
-                noted.as_str()
+                "its load reports the format '{}', which the adapter cannot read",
+                loaded.format
             ),
         ));
-    }
+    };
     let storage = Box::pin(generic_storage(
         table_identifier,
         &loaded,
@@ -175,17 +178,23 @@ async fn open_generic_table(
         connection.allow_http,
     ))
     .await?;
-    Ok(match noted {
+    let store = storage.store_for(format, client.metadata_read_concurrency())?;
+    open_generic_files(format, &storage, store).await
+}
+
+/// Opens a generic table of `format` from its files in `store`.
+async fn open_generic_files(
+    format: GenericFormat,
+    storage: &GenericStorage,
+    store: Arc<dyn ObjectStore>,
+) -> Result<Arc<dyn LoadedTable>, UdfError> {
+    Ok(match format {
         GenericFormat::Delta => Arc::new(
-            DeltaTable::open_in_storage(
-                &storage.table_root,
-                storage.backend.clone(),
-                storage.root_store()?,
-            )
-            .await?,
+            DeltaTable::open_in_storage(&storage.table_root, storage.backend.clone(), store)
+                .await?,
         ),
         GenericFormat::Parquet => {
-            let (location, store) = storage.directory_store(client.metadata_read_concurrency())?;
+            let location = ObjectLocation::from_raw(&storage.table_root)?;
             Arc::new(ParquetDirectoryTable::open(&store, &location, &storage.backend).await?)
         }
     })

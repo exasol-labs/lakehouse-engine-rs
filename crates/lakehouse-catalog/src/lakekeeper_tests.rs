@@ -518,7 +518,7 @@ async fn a_generic_table_load_asks_for_vended_credentials_and_reads_them_for_its
     );
 }
 
-/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
 async fn a_generic_table_answered_404_is_not_found() {
     let (session, creds, _) = generic_catalog(|_| (404, r#"{"error":{"code":404}}"#.into())).await;
@@ -530,7 +530,26 @@ async fn a_generic_table_answered_404_is_not_found() {
     assert!(matches!(load, GenericTableLoad::NotFound));
 }
 
-/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+#[tokio::test]
+async fn a_generic_table_answered_403_is_denied_naming_the_table() {
+    let (session, creds, _) =
+        generic_catalog(|_| (403, r#"{"error":{"code":403,"type":"Forbidden"}}"#.into())).await;
+
+    let load = load_generic_table(&session, &ident(&["ns"], "locked"), &creds)
+        .await
+        .unwrap();
+
+    let GenericTableLoad::Denied(message) = load else {
+        panic!("a 403 is a refusal of this table: {load:?}");
+    };
+    assert!(
+        message.contains("ns.locked") && message.contains("403") && !message.contains("tok"),
+        "{message}"
+    );
+}
+
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
 async fn a_generic_table_load_answered_500_fails_naming_the_table() {
     let (session, creds, _) = generic_catalog(|_| (500, "boom".into())).await;

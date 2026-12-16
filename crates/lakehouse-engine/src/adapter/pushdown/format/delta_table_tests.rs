@@ -1,7 +1,7 @@
-use crate::adapter::pushdown::test_support::connection_storage;
+use crate::adapter::pushdown::test_support::{connection_storage, vendored_delta_store};
 use delta_kernel::schema::DataType as DeltaType;
 use object_store::memory::InMemory;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, PutPayload};
 use serde_json::Value as Json;
 
 use super::super::ResolvedScan;
@@ -226,38 +226,6 @@ fn a_declared_field_binds_to_the_snapshot_field_holding_its_physical_name() {
     );
 }
 
-/// A store holding the vendored Delta table `name` under `s3://bucket/t/`.
-pub(crate) async fn vendored_delta_store(name: &str) -> Arc<dyn ObjectStore> {
-    let fixture = format!(
-        "{}/../../scripts/unity/fixtures/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let fixture = fixture.as_str();
-    let store = InMemory::new();
-    let mut pending = vec![std::path::PathBuf::from(fixture)];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).expect("the fixture is vendored") {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let relative = path
-                .strip_prefix(fixture)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string();
-            let key = object_store::path::Path::parse(format!("t/{relative}")).unwrap();
-            store
-                .put(&key, PutPayload::from(std::fs::read(&path).unwrap()))
-                .await
-                .unwrap();
-        }
-    }
-    Arc::new(store)
-}
-
 /// Scenario: A Delta table returns the rows of its current version
 #[tokio::test]
 async fn a_delta_table_outside_unity_opens_from_its_storage_alone() {
@@ -329,7 +297,7 @@ async fn declared_notes(fixture: &str) -> (CatalogTable, Vec<Json>) {
     (*declared, notes)
 }
 
-/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
 async fn a_location_without_a_log_is_a_kernel_refusal_and_an_unreachable_store_an_error() {
     let refused = declare_from_storage(
@@ -474,7 +442,7 @@ impl ObjectStore for CheckpointRefusingStore {
     }
 }
 
-/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
 async fn a_checkpoint_the_store_refuses_fails_the_declaration() {
     let store = Arc::new(CheckpointRefusingStore(

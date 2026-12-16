@@ -84,7 +84,8 @@ impl LakekeeperCatalogClient {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Vending is checked first, so a CONNECTION without it loads no generic table at all.
+    /// Vending is checked first, so a CONNECTION without it loads no generic table at all. A
+    /// fault of this table alone skips it; a failing catalog or storage fails the request.
     async fn admit_generic(
         &self,
         ident: CatalogTableIdent,
@@ -99,6 +100,7 @@ impl LakekeeperCatalogClient {
         let session = Box::pin(self.iceberg.session()).await?;
         let table = match Box::pin(load_generic_table(session, &ident, &self.creds)).await? {
             GenericTableLoad::NotFound => return Ok(skipped(ident, NOT_LOADABLE.to_string())),
+            GenericTableLoad::Denied(detail) => return Ok(skipped(ident, detail)),
             GenericTableLoad::Loaded(table) => table,
         };
         // The load is authoritative: the format may have changed since the listing.
@@ -106,24 +108,43 @@ impl LakekeeperCatalogClient {
             return Ok(skipped(ident, unreadable_format(Some(&table.format))));
         };
         let name = catalog_identifier_string(&ident);
-        let storage =
-            Box::pin(generic_storage(&name, &table, &self.creds, self.allow_http)).await?;
+        let backend = match vended_backend(&table, &self.creds, self.allow_http) {
+            Ok(backend) => backend,
+            Err(UdfError::User(detail)) => return Ok(skipped(ident, detail)),
+            Err(error) => return Err(error),
+        };
+        let storage = Box::pin(placed_storage(&name, &table, backend)).await?;
         let secrets = storage.backend.secret_values();
         let named =
             |error: UdfError| generic_table_error(&name, &table.base_location, error, &secrets);
+        let store = storage
+            .store_for(format, self.metadata_read_concurrency)
+            .map_err(named)?;
+        Box::pin(self.declare_files(format, ident, table.doc.clone(), &storage, store))
+            .await
+            .map_err(named)
+    }
+
+    /// The columns of a generic table of `format`, read from its files in `store`.
+    pub(crate) async fn declare_files(
+        &self,
+        format: GenericFormat,
+        ident: CatalogTableIdent,
+        doc: Option<String>,
+        storage: &GenericStorage,
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<TableAdmission, UdfError> {
         match format {
             GenericFormat::Delta => {
-                let store = storage.root_store().map_err(named)?;
                 // Boxed: the nested log-read future otherwise exceeds clippy's layout query depth.
                 let declaration = Box::pin(declare_from_storage(
                     &storage.table_root,
                     &storage.backend,
                     store,
                     ident.clone(),
-                    table.doc.clone(),
+                    doc,
                 ))
-                .await
-                .map_err(named)?;
+                .await?;
                 Ok(match declaration {
                     DeltaDeclaration::Declared(declared) => TableAdmission::Admitted(*declared),
                     DeltaDeclaration::Refused(reason) => {
@@ -132,9 +153,7 @@ impl LakekeeperCatalogClient {
                 })
             }
             GenericFormat::Parquet => {
-                let (location, store) = storage
-                    .directory_store(self.metadata_read_concurrency)
-                    .map_err(named)?;
+                let location = ObjectLocation::from_raw(&storage.table_root)?;
                 let admission = Box::pin(admit_directory(
                     &store,
                     &location,
@@ -142,11 +161,10 @@ impl LakekeeperCatalogClient {
                     self.metadata_read_concurrency,
                     ident,
                 ))
-                .await
-                .map_err(named)?;
+                .await?;
                 Ok(match admission {
                     TableAdmission::Admitted(mut declared) => {
-                        declared.comment = table.doc.clone();
+                        declared.comment = doc;
                         TableAdmission::Admitted(declared)
                     }
                     skipped => skipped,
@@ -157,29 +175,31 @@ impl LakekeeperCatalogClient {
 }
 
 impl GenericStorage {
-    /// A Delta log reader's store: rooted at the table, bounded by connections.
-    pub(crate) fn root_store(&self) -> Result<Arc<dyn ObjectStore>, UdfError> {
-        build_table_root_store(
-            &self.backend,
-            &self.table_root,
-            DEFAULT_S3_MAX_CONNECTIONS,
-            &self.backend.secret_values(),
-        )
-    }
-
-    /// A directory listing's store, admitting `concurrency` footer reads at a time.
-    pub(crate) fn directory_store(
+    /// A Delta log reader's store is bounded by connections, a directory listing's store
+    /// admits `concurrency` footer reads at a time.
+    pub(crate) fn store_for(
         &self,
+        format: GenericFormat,
         concurrency: NonZeroUsize,
-    ) -> Result<(ObjectLocation, Arc<dyn ObjectStore>), UdfError> {
-        let location = ObjectLocation::from_raw(&self.table_root)?;
-        let store = build_admission_limited_store(
-            &self.backend,
-            location.store_root(),
-            concurrency,
-            &self.backend.secret_values(),
-        )?;
-        Ok((location, store))
+    ) -> Result<Arc<dyn ObjectStore>, UdfError> {
+        let secrets = self.backend.secret_values();
+        match format {
+            GenericFormat::Delta => build_table_root_store(
+                &self.backend,
+                &self.table_root,
+                DEFAULT_S3_MAX_CONNECTIONS,
+                &secrets,
+            ),
+            GenericFormat::Parquet => {
+                let location = ObjectLocation::from_raw(&self.table_root)?;
+                build_admission_limited_store(
+                    &self.backend,
+                    location.store_root(),
+                    concurrency,
+                    &secrets,
+                )
+            }
+        }
     }
 }
 
@@ -191,17 +211,34 @@ pub(crate) async fn generic_storage(
     creds: &ConnectionCreds,
     allow_http: bool,
 ) -> Result<GenericStorage, UdfError> {
-    let location = table.base_location.trim();
-    if location.is_empty() {
-        return Err(UdfError::User(format!(
-            "generic table '{name}' has an empty base-location, so the adapter cannot read it"
-        )));
+    let backend = vended_backend(table, creds, allow_http)
+        .map_err(|error| generic_table_error(name, &table.base_location, error, &[]))?;
+    placed_storage(name, table, backend).await
+}
+
+/// The table's own credential and location, before any storage request: a failure here is a
+/// fault of this table alone.
+fn vended_backend(
+    table: &LoadedGenericTable,
+    creds: &ConnectionCreds,
+    allow_http: bool,
+) -> Result<StorageBackend, UdfError> {
+    if table.base_location.trim().is_empty() {
+        return Err(UdfError::User("its base-location is empty".into()));
     }
-    let named = |error: UdfError| generic_table_error(name, location, error, &[]);
-    let backend = table
-        .vended_storage(allow_http, &StaticStoreAddress::from(creds))
-        .map_err(named)?;
-    let backend = with_bucket_region(backend, location).await.map_err(named)?;
+    table.vended_storage(allow_http, &StaticStoreAddress::from(creds))
+}
+
+/// Places the bucket's region, which may ask the storage.
+async fn placed_storage(
+    name: &str,
+    table: &LoadedGenericTable,
+    backend: StorageBackend,
+) -> Result<GenericStorage, UdfError> {
+    let location = table.base_location.trim();
+    let backend = with_bucket_region(backend, location)
+        .await
+        .map_err(|error| generic_table_error(name, location, error, &[]))?;
     Ok(GenericStorage {
         table_root: location.to_string(),
         backend,

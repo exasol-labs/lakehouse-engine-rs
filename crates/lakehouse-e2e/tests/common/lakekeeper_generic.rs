@@ -135,6 +135,18 @@ fn vendored_fixture(fixture: &str) -> PathBuf {
 
 /// Copies the vendored Delta table `fixture` under `base_location`, file by file.
 pub fn upload_vendored_delta(fixture: &str, base_location: &str) {
+    upload_vendored(fixture, base_location, |_| true);
+}
+
+/// Uploads only the data files of the vendored Delta fixture, without its log, so they read as
+/// a Hive-partitioned Parquet directory.
+pub fn upload_vendored_data_files(fixture: &str, base_location: &str) {
+    upload_vendored(fixture, base_location, |relative| {
+        !relative.starts_with("_delta_log")
+    });
+}
+
+fn upload_vendored(fixture: &str, base_location: &str, keep: impl Fn(&str) -> bool) {
     let root = vendored_fixture(fixture);
     let mut pending = vec![root.clone()];
     while let Some(dir) = pending.pop() {
@@ -145,6 +157,9 @@ pub fn upload_vendored_delta(fixture: &str, base_location: &str) {
                 continue;
             }
             let relative = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            if !keep(relative) {
+                continue;
+            }
             let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
             put_fixture_object(&format!("{base_location}/{relative}"), Bytes::from(bytes));
         }

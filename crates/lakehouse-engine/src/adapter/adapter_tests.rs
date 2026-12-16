@@ -1324,11 +1324,11 @@ fn only_the_lakekeeper_kind_writes_a_generic_note_and_only_for_delta_and_parquet
 
     assert_eq!(
         note(CatalogKind::Lakekeeper, TableFormat::Delta),
-        json!({"name": "ns.t", "generic": "delta"})
+        json!({"name": "ns.t", "format": "delta"})
     );
     assert_eq!(
         note(CatalogKind::Lakekeeper, TableFormat::Parquet),
-        json!({"name": "ns.t", "generic": "parquet"})
+        json!({"name": "ns.t", "format": "parquet"})
     );
     assert_eq!(
         note(CatalogKind::Lakekeeper, TableFormat::Iceberg),

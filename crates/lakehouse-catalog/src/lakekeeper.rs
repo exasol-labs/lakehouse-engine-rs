@@ -327,11 +327,13 @@ impl LoadedGenericTable {
     }
 }
 
-/// A 404 is its own outcome, because a table dropped after the listing is skipped, not fatal.
+/// A 404 and a 403 are their own outcomes, because the listing skips such a table instead of
+/// failing; `Denied` carries the redacted refusal.
 #[derive(Debug)]
 pub enum GenericTableLoad {
     Loaded(LoadedGenericTable),
     NotFound,
+    Denied(String),
 }
 
 #[derive(Deserialize)]
@@ -463,6 +465,9 @@ pub async fn load_generic_table(
             storage_credentials: answer.storage_credentials,
         })),
         Err(error) if error.is_not_found() => Ok(GenericTableLoad::NotFound),
+        Err(error) if error.is_forbidden() => Ok(GenericTableLoad::Denied(format!(
+            "failed to load generic table '{named}': {error}"
+        ))),
         Err(error) => Err(UdfError::User(format!(
             "failed to load generic table '{named}': {error}"
         ))),

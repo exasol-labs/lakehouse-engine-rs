@@ -15,7 +15,8 @@ use super::common::lakekeeper::{
 use super::common::lakekeeper_authz::warehouse_id_by_name;
 use super::common::lakekeeper_generic::{
     drop_generic_table, ensure_namespace, register_generic_table, register_generic_table_at,
-    upload_vendored_delta, vendored_file, write_object_under, write_parquet_under,
+    upload_vendored_data_files, upload_vendored_delta, vendored_file, write_object_under,
+    write_parquet_under,
 };
 use super::common::raw_parquet::delete_fixture_object;
 use super::common::seed::{E2E_DIM_TABLE, E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
@@ -268,12 +269,12 @@ fn generic_tables_are_listed_with_columns_from_their_files() {
     for (table, note) in [
         (
             "CHILD__DV",
-            r#"{"generic":"delta","name":"gt_listing.child.dv"}"#,
+            r#"{"format":"delta","name":"gt_listing.child.dv"}"#,
         ),
-        ("HIVE", r#"{"generic":"parquet","name":"gt_listing.hive"}"#),
+        ("HIVE", r#"{"format":"parquet","name":"gt_listing.hive"}"#),
         (
             "PARTITIONED",
-            r#"{"generic":"delta","name":"gt_listing.partitioned"}"#,
+            r#"{"format":"delta","name":"gt_listing.partitioned"}"#,
         ),
     ] {
         assert!(
@@ -341,9 +342,9 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
     );
 }
 
-/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[test]
-fn generic_table_create_failures_fail_the_request() {
+fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
     create_proxy_virtual_schema();
     let mut conn = exa_conn();
     // `scripts/proxy/filter` answers 403 to this table's load and to every storage request
@@ -351,6 +352,7 @@ fn generic_table_create_failures_fail_the_request() {
     let load_ns = ["gt_fail_load"];
     ensure_namespace(WAREHOUSE_VENDED, &load_ns);
     delta_generic(&load_ns, "forbidden", "basic_partitioned", None);
+    delta_generic(&load_ns, "readable", "basic_partitioned", None);
     let storage_ns = ["gt_fail_storage"];
     ensure_namespace(WAREHOUSE_VENDED, &storage_ns);
     let root = register_generic_table_at(
@@ -361,33 +363,41 @@ fn generic_table_create_failures_fail_the_request() {
         "s3://warehouse/lakehouse_vended/gt_fail_storage_root",
     );
     upload_vendored_delta("basic_partitioned", &root);
+    let props = |vs, namespace| {
+        VsProps::new(vs, namespace)
+            .proxied("GT_PROXY_CREDS")
+            .with_catalog_kind("LAKEKEEPER")
+    };
 
-    for (vs, namespace, expected) in [
-        (
-            "GT_FAIL_LOAD",
-            "gt_fail_load",
-            ["gt_fail_load.forbidden", "403"],
-        ),
-        (
-            "GT_FAIL_STORAGE",
-            "gt_fail_storage",
-            ["gt_fail_storage.unreachable", "gt_fail_storage_root"],
-        ),
-    ] {
-        let resp = try_create_virtual_schema_with_password(
-            &mut conn,
-            &VsProps::new(vs, namespace)
-                .proxied("GT_PROXY_CREDS")
-                .with_catalog_kind("LAKEKEEPER"),
-            &proxy_catalog_uri(),
-            &vended().via_proxy(),
-        );
-        let message = error_text(&resp, &format!("CREATE VIRTUAL SCHEMA {vs}"));
-        for part in expected {
-            assert!(message.contains(part), "{vs}: must name {part}: {message}");
-        }
-        assert!(!message.contains("eyJ"), "{vs}: leaks a token: {message}");
+    create_virtual_schema_with_password(
+        &mut conn,
+        &props("GT_FAIL_LOAD", "gt_fail_load"),
+        &proxy_catalog_uri(),
+        &vended().via_proxy(),
+    );
+    assert_eq!(
+        enumerated_table_names(&mut conn, "GT_FAIL_LOAD"),
+        ["READABLE"]
+    );
+    let skipped = skipped_entries(&mut conn, "GT_FAIL_LOAD");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0].0, "gt_fail_load.forbidden");
+    assert!(
+        skipped[0].1.contains("403") && !skipped[0].1.contains("eyJ"),
+        "{skipped:?}"
+    );
+
+    let resp = try_create_virtual_schema_with_password(
+        &mut conn,
+        &props("GT_FAIL_STORAGE", "gt_fail_storage"),
+        &proxy_catalog_uri(),
+        &vended().via_proxy(),
+    );
+    let message = error_text(&resp, "CREATE VIRTUAL SCHEMA GT_FAIL_STORAGE");
+    for part in ["gt_fail_storage.unreachable", "gt_fail_storage_root"] {
+        assert!(message.contains(part), "must name {part}: {message}");
     }
+    assert!(!message.contains("eyJ"), "leaks a token: {message}");
 }
 
 /// Scenario: A Delta generic table returns the rows of its current version under every pushdown shape
@@ -552,20 +562,26 @@ fn stale_generic_note_is_refused_with_refresh_hint() {
     let mut conn = exa_conn();
     let ns = ["gt_stale"];
     ensure_namespace(WAREHOUSE_VENDED, &ns);
-    drop_generic_table(WAREHOUSE_VENDED, &ns, "dropped");
-    drop_generic_table(WAREHOUSE_VENDED, &ns, "reformatted");
-    delta_generic(&ns, "dropped", "basic_partitioned", None);
-    delta_generic(&ns, "reformatted", "basic_partitioned", None);
+    for table in ["dropped", "reformatted", "relanced"] {
+        drop_generic_table(WAREHOUSE_VENDED, &ns, table);
+        delta_generic(&ns, table, "basic_partitioned", None);
+    }
     create_lakekeeper_vs(&mut conn, "GT_STALE", "gt_stale");
+    let count = "SELECT COUNT(*) FROM GT_STALE.REFORMATTED";
+    let as_delta = sorted_rows(&mut conn, count);
 
-    drop_generic_table(WAREHOUSE_VENDED, &ns, "dropped");
-    drop_generic_table(WAREHOUSE_VENDED, &ns, "reformatted");
+    for table in ["dropped", "reformatted", "relanced"] {
+        drop_generic_table(WAREHOUSE_VENDED, &ns, table);
+    }
     let base = register_generic_table(WAREHOUSE_VENDED, &ns, "reformatted", "parquet", None);
-    write_parquet_under(&base, "part-0.parquet", &id_name_batch(&[1], &["one"]));
+    upload_vendored_data_files("basic_partitioned", &base);
+    register_generic_table(WAREHOUSE_VENDED, &ns, "relanced", "lance", None);
 
+    // The load's format picks the reader: the same data files, recreated as Parquet, still read.
+    assert_eq!(sorted_rows(&mut conn, count), as_delta);
     for (table, cause) in [
         ("DROPPED", "no longer has the generic table"),
-        ("REFORMATTED", "parquet"),
+        ("RELANCED", "'lance'"),
     ] {
         let sql = format!("SELECT * FROM GT_STALE.{table}");
         let message = error_text(&conn.try_execute(&sql), &sql);

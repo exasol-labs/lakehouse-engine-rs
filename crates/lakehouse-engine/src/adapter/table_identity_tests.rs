@@ -6,7 +6,7 @@ impl TableIdentifier {
     pub(crate) fn iceberg(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            generic: None,
+            generic: false,
         }
     }
 }
@@ -86,33 +86,44 @@ fn the_entry_is_chosen_by_name_not_by_position() {
 
 /// Scenario: Pushdown derives the scanned Iceberg table from the involved virtual table
 #[test]
-fn generic_member_is_read_and_malformed_values_are_refused() {
+fn a_note_format_other_than_iceberg_loads_a_generic_table() {
     let ident = CatalogTableIdent {
         namespace: vec!["ns".into()],
         name: "sales".into(),
     };
-    for format in [GenericFormat::Delta, GenericFormat::Parquet] {
-        let note = encode_generic_identifier_note(&ident, format);
-        let request = request_with_note("SALES", Json::String(note));
-        assert_eq!(
-            read_identifier(&request, "SALES").unwrap(),
-            TableIdentifier {
-                name: "ns.sales".into(),
-                generic: Some(format),
-            }
-        );
-    }
     assert_eq!(
         encode_generic_identifier_note(&ident, GenericFormat::Delta),
-        r#"{"generic":"delta","name":"ns.sales"}"#
+        r#"{"format":"delta","name":"ns.sales"}"#
     );
     assert_eq!(encode_identifier_note(&ident), r#"{"name":"ns.sales"}"#);
+    for (note, generic) in [
+        (json!({"name": "ns.sales", "format": "delta"}), true),
+        (json!({"name": "ns.sales", "format": "parquet"}), true),
+        (json!({"name": "ns.sales", "format": "lance"}), true),
+        (json!({"name": "ns.sales", "format": "ICEBERG"}), false),
+        (json!({"name": "ns.sales"}), false),
+    ] {
+        let request = request_with_note("SALES", Json::String(note.to_string()));
+        let read = read_identifier(&request, "SALES").unwrap();
+        assert_eq!(
+            read,
+            TableIdentifier {
+                name: "ns.sales".into(),
+                generic,
+            },
+            "{note}"
+        );
+        let expected = if generic {
+            CheckedTable::Generic("ns.sales")
+        } else {
+            CheckedTable::Iceberg("ns.sales")
+        };
+        assert_eq!(read.checked(), expected);
+    }
 
     for malformed in [
-        json!({"name": "ns.sales", "generic": 1}),
-        json!({"name": "ns.sales", "generic": "lance"}),
-        json!({"name": "ns.sales", "generic": "DELTA"}),
-        json!({"name": "ns.sales", "generic": null}),
+        json!({"name": "ns.sales", "format": 1}),
+        json!({"name": "ns.sales", "format": null}),
     ] {
         let request = request_with_note("SALES", Json::String(malformed.to_string()));
         let message = user_message(read_identifier(&request, "SALES").unwrap_err());

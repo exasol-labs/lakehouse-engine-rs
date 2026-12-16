@@ -4,7 +4,7 @@ use super::super::test_support::{
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::permission::PermissionSettings;
-use crate::adapter::table_identity::{GenericFormat, TableIdentifier};
+use crate::adapter::table_identity::TableIdentifier;
 
 fn lakekeeper_check() -> PermissionCheck {
     PermissionSettings::parse(Some("LAKEKEEPER"), Some("oidc~{{ user }}"))
@@ -106,7 +106,7 @@ async fn a_generic_note_under_a_kind_without_generic_tables_is_refused_before_an
         let statement = statement_over(kind, address, endpoint_storage(UNREACHABLE_CATALOG));
         let generic = TableIdentifier {
             name: "ns.sales".into(),
-            generic: Some(GenericFormat::Delta),
+            generic: true,
         };
         let generic = if kind == CatalogKind::DirectStorage {
             TableIdentifier {
