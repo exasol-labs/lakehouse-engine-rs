@@ -14,7 +14,7 @@ locals {
   # Must match docker-compose.lakekeeper.yml's defaults.
   postgres_image   = "postgres:17"
   keycloak_image   = "quay.io/keycloak/keycloak:26.0.7"
-  lakekeeper_image = "quay.io/lakekeeper/catalog:v0.13.1"
+  lakekeeper_image = "quay.io/lakekeeper/catalog:v0.15.3"
 
   warehouse_name = "${local.prefix}-warehouse"
 
