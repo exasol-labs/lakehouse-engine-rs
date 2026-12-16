@@ -1,9 +1,11 @@
 use super::super::test_support::{
-    UNREACHABLE_CATALOG, endpoint_storage, statement_over, test_context,
+    UNREACHABLE_CATALOG, adapter_request, endpoint_storage, involved_table_json, statement_over,
+    test_context, with_identifier_notes,
 };
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::permission::{PermissionSettings, PolicyFields};
+use crate::types::exasol_type::ExasolType;
 
 fn lakekeeper_check() -> PermissionCheck {
     let fields = PolicyFields {
@@ -46,18 +48,20 @@ async fn a_malformed_identifier_anywhere_in_the_request_is_refused_by_its_kinds_
             rules[2],
         ),
     ] {
-        let no_columns = InvolvedColumns::default();
         let statement = statement_over(kind, address, endpoint_storage(UNREACHABLE_CATALOG));
+        let id = [("ID", ExasolType::decimal(18, 0))];
+        let request = with_identifier_notes(
+            serde_json::json!({
+                "involvedTables": [involved_table_json("A", &id), involved_table_json("B", &id)],
+                "pushdownRequest": {"selectListDataTypes": []},
+            }),
+            &[("A", identifiers[0]), ("B", identifiers[1])],
+        );
 
-        let err = TableScanResolver::for_request(
-            &statement,
-            &lakekeeper_check(),
-            &identifiers.map(|identifier| (identifier, &no_columns)),
-            &test_context(),
-        )
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("{kind:?}: a malformed identifier on any leg must be refused"));
+        let err = admit_tables(&adapter_request(&request), &statement, &lakekeeper_check())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{kind:?}: a malformed identifier must be refused"));
 
         let message = err.to_string();
         assert!(
@@ -83,14 +87,10 @@ async fn an_enforced_check_reads_no_table_that_no_check_admitted() {
     );
     let check = lakekeeper_check();
     let context = test_context();
-    let no_columns = InvolvedColumns::default();
-    let tables = [("events", &no_columns)];
-    let resolver = TableScanResolver::for_request(&statement, &check, &tables, &context)
-        .await
-        .expect("a kind that runs no check admits nothing and fails nothing");
+    let resolver = TableScanResolver::new(&statement, &check, &context);
 
     let err = resolver
-        .resolve("events", None, &no_columns)
+        .resolve("events", None, &InvolvedColumns::default())
         .await
         .expect_err("a table no check admitted must not be read");
 

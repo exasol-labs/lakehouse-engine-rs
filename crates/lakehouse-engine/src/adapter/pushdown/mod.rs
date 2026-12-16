@@ -54,6 +54,7 @@ pub(crate) use scan_catalog::ScanCatalog;
 
 mod scan_resolution;
 use scan_resolution::TableScanResolver;
+pub(crate) use scan_resolution::admit_tables;
 
 mod refused_columns;
 use refused_columns::ensure_no_refused_column_referenced;
@@ -133,13 +134,7 @@ pub(crate) async fn handle_pushdown(
     // a bare LIMIT never precedes an ordering the adapter did not render (decision [4]).
     let has_order_by = !pushdown.order_by().is_empty();
 
-    let resolver = TableScanResolver::for_request(
-        statement,
-        permission,
-        &[(&catalog.table, &involved)],
-        context,
-    )
-    .await?;
+    let resolver = TableScanResolver::new(statement, permission, context);
     let (resolved, col_types) = resolver
         .resolve(&catalog.table, pushdown.filter(), &involved)
         .await?;

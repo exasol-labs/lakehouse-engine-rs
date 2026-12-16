@@ -33,7 +33,7 @@ use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::{Check, PROP_CATALOG_CONNECTION, PROP_NAMESPACE, VsProperties};
 use crate::adapter::pushdown::{
     AdapterRequest, ConnectionStorage, PushdownContext, ScanCatalog, ScanUdfs, StatementClock,
-    declare_columns, handle_pushdown, statement_instant,
+    admit_tables, declare_columns, handle_pushdown, statement_instant,
 };
 use crate::adapter::scoped_refresh::{RequestedTables, ScopedRefresh};
 use crate::adapter::skipped_tables::{SkippedTables, insert_skipped_tables, skip_kind_and_reason};
@@ -351,9 +351,12 @@ async fn handle_pushdown_request(
     let iceberg_identifier = resolve_pushdown_identifier(&request)?;
     let catalog = catalog_block(&config.creds, &iceberg_identifier);
 
-    handle_pushdown(&request, statement, permission, &catalog, context)
-        .await
-        .map_err(|e| redact_error(&config.storage, e))
+    async {
+        admit_tables(&request, statement, permission).await?;
+        handle_pushdown(&request, statement, permission, &catalog, context).await
+    }
+    .await
+    .map_err(|e| redact_error(&config.storage, e))
 }
 
 /// `schemaMetadataInfo.properties` wins on conflict.

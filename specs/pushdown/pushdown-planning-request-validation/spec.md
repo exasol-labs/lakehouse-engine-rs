@@ -5,7 +5,7 @@ The adapter rejects a `pushdown` request whose types or columns Exasol does not 
 ## Background
 
 * The Background of `pushdown/pushdown-planning` applies: Exasol validates the pushed query's result positionally, and the `selectList` takes one of three forms.
-* The adapter fails a malformed request before any catalog request.
+* The adapter fails a malformed request before any catalog request. While the CONNECTION payload sets `permission_check`, the permission check of `access-control/lakekeeper-permission-check` or `access-control/opa-permission-check` runs before the columns are checked, so a user who may not read a table gets its refusal first.
 
 ## Scenarios
 
@@ -24,7 +24,7 @@ The adapter rejects a `pushdown` request whose types or columns Exasol does not 
 
 * *GIVEN* a `pushdown` request with a `column` node, in any clause, that binds no single table of the query, or whose table's `involvedTables` entry does not declare it
 * *WHEN* the adapter plans the pushdown
-* *THEN* the adapter SHALL fail the query before any catalog request, with an error that names the column
+* *THEN* the adapter SHALL fail the query before any catalog request other than the permission check's, with an error that names the column
 * *AND* a `column` node SHALL bind a table by its `tableName`, and by its `tableAlias` when that table occurs several times, so a node with no `tableName`, a `tableName` the query does not read, or a `tableAlias` that names no occurrence binds none
 * *AND* this state SHALL be unreachable for a request Exasol sends, because Exasol stamps a table of the query on every `column` node, single-table requests included, and declares every column a query reads in `involvedTables`
 
