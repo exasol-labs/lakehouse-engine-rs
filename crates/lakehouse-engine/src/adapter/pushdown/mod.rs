@@ -24,13 +24,12 @@ use request::Clause;
 pub use request::PushdownRequest;
 
 mod support;
+pub(crate) use support::involved_columns;
 pub use support::{
     AggregateMergeInputs, ColumnTypes, FanOut, ProjectedColumn, ScanTranslator,
     build_fan_out_inner, build_scan_driving_sql, shard_count,
 };
-use support::{
-    Emitted, RowProjection, involved_columns, project_columns, projection_items, pushdown_response,
-};
+use support::{Emitted, RowProjection, project_columns, projection_items, pushdown_response};
 
 mod clock;
 pub(crate) use clock::{StatementClock, statement_instant};

@@ -6,7 +6,6 @@ use exasol_udf_sdk::error::UdfError;
 use serde::{Deserialize, Serialize};
 
 use crate::scan::spec::LogicalField;
-use vs_expression::InvolvedTable;
 
 /// Exasol persists at most this many characters of one column's `adapterNotes` and rejects the
 /// statement above it (sqlCode 04000). The limit counts characters, not bytes.
@@ -76,18 +75,7 @@ pub struct TableNotes<'r> {
     pub columns: Vec<(&'r str, Option<&'r str>)>,
 }
 
-impl<'r> TableNotes<'r> {
-    pub(crate) fn of(table: &'r InvolvedTable) -> Self {
-        Self {
-            table: &table.name,
-            columns: table
-                .columns
-                .iter()
-                .map(|column| (column.name.as_str(), column.adapter_notes.as_deref()))
-                .collect(),
-        }
-    }
-
+impl TableNotes<'_> {
     /// The one parse every format plans from. A column without a readable note fails the call: no
     /// fallback derives its shape from the source.
     pub fn declared_schema(&self) -> Result<DeclaredSchema, UdfError> {
@@ -95,7 +83,11 @@ impl<'r> TableNotes<'r> {
         let mut refused_columns = Vec::new();
         let mut partitions: Vec<(usize, String)> = Vec::new();
         for &(column, note) in &self.columns {
-            let declaration = self.declaration(column, note)?;
+            let declaration: ColumnDeclaration = match note {
+                None => return Err(self.unreadable(column, "the column carries no note")),
+                Some(note) => serde_json::from_str(note)
+                    .map_err(|error| self.unreadable(column, &error.to_string()))?,
+            };
             let field = declaration.source_type;
             if let Some(position) = declaration.partition {
                 partitions.push((position, field.name.clone()));
@@ -117,19 +109,6 @@ impl<'r> TableNotes<'r> {
         };
         declared.ensure_scannable()?;
         Ok(declared)
-    }
-
-    /// The source name of every declared column in declaration order, a refused one included.
-    pub fn source_names(&self) -> Result<Vec<String>, UdfError> {
-        self.columns
-            .iter()
-            .map(|&(column, note)| Ok(self.declaration(column, note)?.source_type.name))
-            .collect()
-    }
-
-    fn declaration(&self, column: &str, note: Option<&str>) -> Result<ColumnDeclaration, UdfError> {
-        let note = note.ok_or_else(|| self.unreadable(column, "the column carries no note"))?;
-        serde_json::from_str(note).map_err(|error| self.unreadable(column, &error.to_string()))
     }
 
     fn unreadable(&self, column: &str, cause: &str) -> UdfError {

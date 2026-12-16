@@ -249,6 +249,15 @@ fn describe(error: &minijinja::Error) -> String {
     text
 }
 
+/// Every column, a refused one included, by its source name: lower-casing the upper-cased name
+/// Exasol holds does not always give it back.
+fn source_columns(notes: &TableNotes<'_>) -> Result<Vec<String>, UdfError> {
+    let declared = notes.declared_schema()?;
+    let readable = declared.logical_schema.into_iter().map(|field| field.name);
+    let refused = declared.refused_columns.into_iter();
+    Ok(readable.chain(refused.map(|c| c.column_name)).collect())
+}
+
 /// One request's Exasol user, the id that `user_mapping` maps it to, and who decides for it.
 pub(crate) struct PermissionGate {
     user: String,
@@ -295,7 +304,7 @@ impl PermissionGate {
                     .map(|(table, notes)| {
                         Ok(OpaTable {
                             table,
-                            columns: notes.source_names()?,
+                            columns: source_columns(notes)?,
                         })
                     })
                     .collect::<Result<Vec<_>, UdfError>>()?;

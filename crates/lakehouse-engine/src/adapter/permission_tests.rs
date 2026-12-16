@@ -1,4 +1,6 @@
 use super::*;
+use crate::adapter::column_notes::ColumnDeclaration;
+use crate::adapter::pushdown::test_support::nullable_field;
 
 fn user_error<T>(result: Result<T, UdfError>) -> String {
     match result {
@@ -233,4 +235,23 @@ fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
             assert!(message.contains(part), "needs {part}: {message}");
         }
     }
+}
+
+#[test]
+fn opa_is_asked_about_every_column_by_its_source_name() {
+    let note = |name: &str, refused: Option<&str>| {
+        ColumnDeclaration {
+            source_type: nullable_field(name, "utf8"),
+            partition: None,
+            refused: refused.map(str::to_string),
+        }
+        .encode()
+    };
+    let (street, shape) = (note("Straße", None), note("Shape", Some("not read")));
+    let notes = TableNotes {
+        table: "SALES",
+        columns: vec![("SHAPE", Some(&shape)), ("STRASSE", Some(&street))],
+    };
+
+    assert_eq!(source_columns(&notes).unwrap(), ["Straße", "Shape"]);
 }

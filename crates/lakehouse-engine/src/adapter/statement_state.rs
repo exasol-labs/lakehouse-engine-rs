@@ -9,10 +9,9 @@ use exasol_udf_sdk::error::UdfError;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
-use crate::adapter::column_notes::TableNotes;
 use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::VsProperties;
-use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
+use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog, involved_columns};
 use crate::adapter::table_identity::read_identifier;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
 
@@ -131,7 +130,7 @@ impl StatementCatalog {
             let identifier = read_identifier(request, &table.name)?;
             self.client.check_identifier(&identifier)?;
             if !self.admitted_tables().contains(&identifier) {
-                unchecked.push((identifier, TableNotes::of(table)));
+                unchecked.push((identifier, involved_columns(Some(table)).notes));
             }
         }
         if let PermissionCheck::Enforced(gate) = check

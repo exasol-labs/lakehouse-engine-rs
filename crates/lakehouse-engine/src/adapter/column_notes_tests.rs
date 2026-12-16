@@ -1,7 +1,7 @@
 use super::*;
 use crate::adapter::pushdown::test_support::{assert_mentions, nullable_field, user_message};
 
-fn table_notes<'n>(columns: &'n [(&'n str, Option<String>)]) -> TableNotes<'n> {
+fn declared_schema(columns: Vec<(&str, Option<String>)>) -> Result<DeclaredSchema, UdfError> {
     TableNotes {
         table: "SALES",
         columns: columns
@@ -9,10 +9,7 @@ fn table_notes<'n>(columns: &'n [(&'n str, Option<String>)]) -> TableNotes<'n> {
             .map(|(name, note)| (*name, note.as_deref()))
             .collect(),
     }
-}
-
-fn declared_schema(columns: Vec<(&str, Option<String>)>) -> Result<DeclaredSchema, UdfError> {
-    table_notes(&columns).declared_schema()
+    .declared_schema()
 }
 
 /// The encoded note of the `utf8` column `name`, at `partition` and refused for `refused`.
@@ -50,23 +47,6 @@ fn partition_columns_are_ordered_by_their_recorded_position_not_by_column_order(
         .map(|field| field.name.as_str())
         .collect();
     assert_eq!(logical, vec!["region", "id", "year"]);
-}
-
-#[test]
-fn source_names_keep_the_source_spelling_and_every_refused_column() {
-    let mut columns = vec![
-        ("ID", note("Id", None, None)),
-        ("SHAPE", note("Shape", None, Some("geometry is not read"))),
-        ("REGION", note("Region", Some(0), None)),
-    ];
-    assert_eq!(
-        table_notes(&columns).source_names().unwrap(),
-        ["Id", "Shape", "Region"]
-    );
-
-    columns.push(("AMOUNT", None));
-    let message = user_message(table_notes(&columns).source_names().unwrap_err());
-    assert_mentions(&message, &["SALES", "AMOUNT", "missing or unreadable"]);
 }
 
 /// Scenario: A column without a readable note fails the pushdown naming the fix
