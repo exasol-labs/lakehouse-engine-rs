@@ -19,6 +19,8 @@ pub(crate) enum GenericFormat {
 }
 
 impl GenericFormat {
+    const ALL: [Self; 2] = [Self::Delta, Self::Parquet];
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Delta => "delta",
@@ -28,9 +30,14 @@ impl GenericFormat {
 
     /// The catalog's `format` string, compared without regard to case.
     pub(crate) fn of_catalog(format: &str) -> Option<Self> {
-        [Self::Delta, Self::Parquet]
+        Self::ALL
             .into_iter()
             .find(|known| known.as_str().eq_ignore_ascii_case(format))
+    }
+
+    /// The note spells the format exactly as `as_str` writes it.
+    fn of_note(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|known| known.as_str() == value)
     }
 }
 
@@ -81,11 +88,7 @@ pub(crate) fn read_identifier(
             let name = note.get(NOTE_NAME)?.as_str()?.to_string();
             let generic = match note.get(NOTE_GENERIC) {
                 None => None,
-                Some(value) => Some(
-                    [GenericFormat::Delta, GenericFormat::Parquet]
-                        .into_iter()
-                        .find(|known| value.as_str() == Some(known.as_str()))?,
-                ),
+                Some(value) => Some(value.as_str().and_then(GenericFormat::of_note)?),
             };
             Some(TableIdentifier { name, generic })
         })

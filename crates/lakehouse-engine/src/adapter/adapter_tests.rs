@@ -805,6 +805,14 @@ fn skipped_tables_are_recorded_with_reasons_for_every_kind() {
                 detail: "projection.enabled=true".to_string(),
             },
         ),
+        skipped_entry(
+            "lance_t",
+            SkipReason::GenericTable {
+                detail: "generic table format 'lance' is not readable; readable formats are \
+                         delta and parquet"
+                    .to_string(),
+            },
+        ),
     ];
 
     let parsed = parsed_notes(&json!({"type": "createVirtualSchema"}), &skipped);
@@ -824,6 +832,11 @@ fn skipped_tables_are_recorded_with_reasons_for_every_kind() {
             "InputFormat=org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
         ),
         ("sales.projected", "Glue table", "projection.enabled=true"),
+        (
+            "sales.lance_t",
+            "generic table",
+            "generic table format 'lance' is not readable; readable formats are delta and parquet",
+        ),
     ];
     assert_eq!(recorded.len(), expected.len());
     for ((table, kind, reason), (entry, source)) in

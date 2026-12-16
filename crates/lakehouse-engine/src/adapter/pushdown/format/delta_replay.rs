@@ -86,8 +86,23 @@ fn is_storage_failure(error: &delta_kernel::KernelError) -> bool {
         KernelError::Backtraced { source, .. } => is_storage_failure(source),
         KernelError::ObjectStore(store) => !matches!(store, object_store::Error::NotFound { .. }),
         KernelError::IOError(_) | KernelError::Reqwest(_) => true,
-        _ => false,
+        // The Parquet reader of a checkpoint wraps a failed read in an Arrow or Parquet error.
+        other => wraps_storage_failure(other),
     }
+}
+
+fn wraps_storage_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if let Some(store) = error.downcast_ref::<object_store::Error>() {
+            return !matches!(store, object_store::Error::NotFound { .. });
+        }
+        if error.is::<std::io::Error>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 impl DeltaSnapshot {

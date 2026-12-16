@@ -10,14 +10,14 @@ use super::common::e2e_harness::{
 use super::common::exasol_ws::ExaConn;
 use super::common::lakekeeper::{
     WAREHOUSE_VENDED, http_client, keycloak_client_credentials_token,
-    lakekeeper_connection_password, management_base_url,
+    lakekeeper_connection_password, management_base,
 };
 use super::common::lakekeeper_authz::warehouse_id_by_name;
 use super::common::lakekeeper_generic::{
     drop_generic_table, ensure_namespace, register_generic_table, register_generic_table_at,
     upload_vendored_delta, vendored_file, write_object_under, write_parquet_under,
 };
-use super::common::raw_parquet::delete_fixture_prefix;
+use super::common::raw_parquet::delete_fixture_object;
 use super::common::seed::{E2E_DIM_TABLE, E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
 use super::common::stack::CatalogConnectionPassword;
 use super::{
@@ -519,7 +519,7 @@ fn generic_tables_read_only_with_vended_credentials() {
     );
     assert_eq!(
         enumerated_table_names(&mut conn, "GT_VENDING_STATIC"),
-        [events.clone()]
+        std::slice::from_ref(&events)
     );
     let skipped = skipped_entries(&mut conn, "GT_VENDING_STATIC");
     assert!(
@@ -592,15 +592,21 @@ fn scoped_refresh_loads_only_the_requested_generic_table() {
     delta_generic(&ns, "alpha", "basic_partitioned", None);
     let second = delta_generic(&ns, "beta", "table-with-dv-small", None);
     let broken = format!("{second}/_delta_log/00000000000000000099.json");
-    delete_fixture_prefix(&broken);
+    delete_fixture_object(&broken);
     create_lakekeeper_vs(&mut conn, "GT_SCOPED", "gt_scoped");
+    let skipped = skipped_entries(&mut conn, "GT_SCOPED");
+    assert!(
+        skipped.is_empty(),
+        "both tables read at CREATE: {skipped:?}"
+    );
 
     // A gap in the beta table's log makes it unreadable, so loading it would drop it.
     write_object_under(&second, "_delta_log/00000000000000000099.json", "{}");
     conn.execute("ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES ALPHA");
     let mut tables = enumerated_table_names(&mut conn, "GT_SCOPED");
     tables.sort();
-    assert_eq!(tables, ["ALPHA", "BETA"]);
+    let skipped = skipped_entries(&mut conn, "GT_SCOPED");
+    assert_eq!(tables, ["ALPHA", "BETA"], "skipped: {skipped:?}");
     assert_eq!(
         conn.query_scalar_i64("SELECT COUNT(*) FROM GT_SCOPED.ALPHA"),
         6
@@ -608,7 +614,7 @@ fn scoped_refresh_loads_only_the_requested_generic_table() {
 
     conn.execute("ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES BETA");
     assert_eq!(enumerated_table_names(&mut conn, "GT_SCOPED"), ["ALPHA"]);
-    delete_fixture_prefix(&broken);
+    delete_fixture_object(&broken);
 }
 
 /// Scenario: A Lakekeeper generic table reports its doc as its comment
@@ -671,7 +677,7 @@ fn permission_check_covers_generic_tables() {
 fn grant_warehouse_select(user_id: &str) {
     let url = format!(
         "{}/permissions/warehouse/{}/assignments",
-        management_base_url(),
+        management_base(),
         warehouse_id_by_name(WAREHOUSE_VENDED)
     );
     let resp = http_client()

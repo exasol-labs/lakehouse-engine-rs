@@ -4,9 +4,10 @@
 
 # Catalogs
 
-The adapter reaches a catalog through one of four catalog kinds, selected by the VS property `CATALOG_KIND`:
+The adapter reaches a catalog through one of five catalog kinds, selected by the VS property `CATALOG_KIND`:
 
 - An **Iceberg REST catalog** for Iceberg tables. This is the default. Select it by leaving `CATALOG_KIND` absent. The literal `'ICEBERG_REST'` is not a recognized value.
+- A **Lakekeeper catalog** (`CATALOG_KIND = 'LAKEKEEPER'`) for Iceberg tables plus Lakekeeper's Delta and Parquet generic tables. See [Lakekeeper generic tables](#lakekeeper-generic-tables-catalog_kind--lakekeeper).
 - A **native Unity Catalog** (`CATALOG_KIND = 'UNITY_CATALOG'`) for Delta and Parquet tables.
 - The **AWS Glue Data Catalog** (`CATALOG_KIND = 'GLUE'`) for Iceberg and Hive Parquet tables.
 - **Direct storage** (`CATALOG_KIND = 'DIRECT_STORAGE'`) for raw Parquet files with no catalog.
@@ -337,6 +338,7 @@ USING LHVS.LAKEHOUSE_ADAPTER WITH
 
 - **Catalog URI.** `TO` must end in `/catalog`. The adapter reaches the generic-table API at the same address with `/catalog` replaced by `/lakekeeper`. Any other URI fails with `the LAKEKEEPER catalog kind needs a catalog URI ending in '/catalog'`.
 - **Vended credentials only.** Generic tables are read with the credential Lakekeeper vends for each table. Without `"use_vended_credentials": true`, every generic table is skipped with `generic tables need use_vended_credentials in the CONNECTION`, and the Iceberg tables still read.
+- **Grant.** The CONNECTION's identity needs `select` on each generic table it exposes, or on the table's namespace or warehouse. Lakekeeper vends a generic table's credentials only to a caller that can read its data. Without the grant, `CREATE`, `REFRESH`, and `SET PROPERTIES` fail and name the table. Hide such a table with `TABLE_EXCLUDE`.
 - **Formats.** A `delta` generic table is read as a Delta table at its base location, with its columns and partition columns from the Delta log, and a `parquet` generic table as a Parquet directory, with `MERGE_SCHEMA` and `HIVE_PARTITIONING` applied as under [direct storage](#direct-storage-raw-parquet-no-catalog). The format is matched without regard to case. Any other format is skipped with `generic table format '<format>' is not readable; readable formats are delta and parquet`.
 - **Comment.** A generic table's `doc` becomes the virtual table's comment.
 - **Skipped and failed tables.** A Delta table whose log cannot be read, or a Parquet directory with no data file, is listed in [SKIPPED_TABLES](#reading-skipped_tables). A storage failure, or a base location no vended credential covers, fails the `CREATE` or `REFRESH` with an error that names the table and its location.

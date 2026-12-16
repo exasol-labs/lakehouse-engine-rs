@@ -395,3 +395,105 @@ async fn a_name_mapped_delta_snapshot_binds_each_column_to_its_physical_name() {
         );
     }
 }
+
+/// Answers `PermissionDenied` to every read of a checkpoint file, as a vended credential that
+/// does not cover it would.
+#[derive(Debug)]
+struct CheckpointRefusingStore(Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for CheckpointRefusingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CheckpointRefusingStore({})", self.0)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CheckpointRefusingStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().contains(".checkpoint.") {
+            return Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "403 Forbidden".into(),
+            });
+        }
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.0.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Scenario: A generic table that disappears is skipped and any other failure to read it fails the request
+#[tokio::test]
+async fn a_checkpoint_the_store_refuses_fails_the_declaration() {
+    let store = Arc::new(CheckpointRefusingStore(
+        vendored_delta_store("multi-part-stats").await,
+    ));
+    let declared = declare_from_storage(
+        "s3://bucket/t/",
+        &sample_storage(),
+        store,
+        generic_ident(),
+        None,
+    )
+    .await;
+    assert!(
+        declared.is_err(),
+        "a checkpoint the store refuses is a storage failure, not a refusal: {:?}",
+        declared.map(|d| match d {
+            DeltaDeclaration::Declared(_) => "declared".to_string(),
+            DeltaDeclaration::Refused(reason) => reason,
+        })
+    );
+}

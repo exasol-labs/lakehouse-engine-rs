@@ -433,6 +433,40 @@ async fn a_failed_generic_listing_names_the_url_and_the_api_without_the_token() 
     assert!(!message.contains("tok-secret"), "{message}");
 }
 
+/// Scenario: A catalog without the generic-table API fails the request
+#[tokio::test]
+async fn generic_listing_needs_a_prefix() {
+    let (uri, requests) = crate::test_support::spawn_server("application/json", |request| {
+        if request.starts_with("GET /catalog/v1/config") {
+            (200, r#"{"defaults":{}}"#.into())
+        } else if request.contains("parent=") {
+            (200, r#"{"namespaces":[]}"#.into())
+        } else {
+            (200, r#"{"identifiers":[]}"#.into())
+        }
+    })
+    .await;
+    let creds = crate::test_support::base_creds();
+    let session = CatalogSession::resolve(&format!("{uri}/catalog"), "wh", None, &creds)
+        .await
+        .unwrap();
+
+    let message = list_lakekeeper_tables(&session, &["ns".into()], &creds, NonZeroUsize::MIN)
+        .await
+        .expect_err("a catalog with no warehouse prefix fails the listing")
+        .to_string();
+
+    assert!(message.contains("names no warehouse prefix"), "{message}");
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.contains("/lakekeeper/v1/")),
+        "no generic-table request is sent without a prefix"
+    );
+}
+
 /// Scenario: A generic table is read only with the credential Lakekeeper vends for it
 #[tokio::test]
 async fn a_generic_table_load_asks_for_vended_credentials_and_reads_them_for_its_location() {
