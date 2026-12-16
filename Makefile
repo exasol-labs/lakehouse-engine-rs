@@ -265,15 +265,6 @@ lint-install:
 	  && shellcheck -s bash deploy/scripts/install.sh deploy/scripts/tests/install.test.sh \
 	  || echo "shellcheck not installed locally — skipping (CI enforces it)"
 
-# Not wired into CI: unlike install.sh (fetched off main by users' curl|bash
-# one-liner), these deploy/ scripts have no such exposure.
-test-lakekeeper-scripts:
-	bash deploy/scripts/tests/lakekeeper.test.sh
-
-# FAILS (not skips) when the stack is down. Requires: make lakekeeper-up
-test-lakekeeper-local:
-	bash deploy/scripts/tests/lakekeeper-local.test.sh
-
 lint-lakekeeper-scripts:
 	@if command -v shellcheck >/dev/null 2>&1; then \
 	  shellcheck -s bash deploy/scripts/lakekeeper-provision.sh deploy/scripts/lakekeeper-up.sh \
@@ -291,5 +282,5 @@ bench: cross-udf-build
 test-e2e-unity: cross-udf-build
 	cargo test --workspace --features lakehouse-e2e/unity-e2e --test e2e_unity_test $(E2E_CARGO_FLAGS) -- --test-threads=1
 
-.PHONY: cross-udf-build test test-e2e test-e2e-lakekeeper test-e2e-azure test-e2e-glue install-slc print-slc-version bucketfs-upload-so fmt fmt-check lint coverage bench test-install lint-install test-e2e-unity test-lakekeeper-scripts test-lakekeeper-local lint-lakekeeper-scripts \
+.PHONY: cross-udf-build test test-e2e test-e2e-lakekeeper test-e2e-azure test-e2e-glue install-slc print-slc-version bucketfs-upload-so fmt fmt-check lint coverage bench test-install lint-install test-e2e-unity lint-lakekeeper-scripts \
 	$(E2E_STACK_TARGETS)

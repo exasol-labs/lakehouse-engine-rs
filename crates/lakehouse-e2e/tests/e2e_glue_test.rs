@@ -8,18 +8,21 @@ use common::e2e_harness::{
     SYS_PASSWORD, VARCHAR_JSON, VsProps, assert_binary_columns_match_native_copy,
     assert_binary_values_refused, assert_decimal_orders_numerically,
     assert_hex_literal_compares_bytes, assert_notes_well_formed, assert_text_columns,
-    assert_type_matrix, column_adapter_notes, create_proxied_schema_and_scripts,
+    assert_type_matrix, column_adapter_notes, column_comment, create_proxied_schema_and_scripts,
     create_schema_and_scripts, declared_types, error_text, exa_conn, exa_conn_redacting,
     explain_virtual_sql, identifier_note, install_slc, int_column, note_of, pairs, parse_int,
     partition_positions, pushdown_statements, query_error, reads, refuses, runtime,
-    skipped_entries, try_create_virtual_schema_with_password, upload_so, value_to_string,
+    skipped_entries, table_comment, try_create_virtual_schema_with_password, upload_so,
+    value_to_string,
 };
 use common::exasol_ws::ExaConn;
 use common::glue::{
-    ACCESS_KEY_ID_VAR, ALL_TYPES, BINARY_VALUES, BROKEN_ICEBERG, FixturePartition, GlueEnv,
-    GlueRun, ICEBERG_ORDERS, ORC_INPUT_FORMAT, ORC_TABLE, ORDERS, PARTITIONED, PARTITIONS,
-    PartitionedRow, ROUTED_TABLES, SECRET_ACCESS_KEY_VAR, SKIPPED_TABLES, STALE_GLUE_COLUMN,
-    SUCCESS_MARKER, glue_assume_role_connection_password, glue_base_identity_connection_password,
+    ACCESS_KEY_ID_VAR, ALL_TYPES, BINARY_VALUES, BROKEN_ICEBERG, FixturePartition,
+    GLUE_ONLY_DESCRIPTION, GlueEnv, GlueRun, ICEBERG_ORDERS, ICEBERG_ORDERS_COMMENT,
+    ORC_INPUT_FORMAT, ORC_TABLE, ORDER_ID_DOC, ORDERS, P_INT_COMMENT, PARTITIONED,
+    PARTITIONED_DESCRIPTION, PARTITIONED_ID_COMMENT, PARTITIONS, PartitionedRow, ROUTED_TABLES,
+    SECRET_ACCESS_KEY_VAR, SKIPPED_TABLES, STALE_GLUE_COLUMN, SUCCESS_MARKER,
+    glue_assume_role_connection_password, glue_base_identity_connection_password,
     glue_connection_password, glue_iceberg_rest_connection_password, metadata_only_keys,
     page_padding_views, partitioned_rows, register_broken_iceberg_table, register_fixture_set,
     register_probe_table,
@@ -220,12 +223,13 @@ type FixtureCheck = fn(&GlueRun, &mut ExaConn);
 #[test]
 fn glue_checks_pass_against_one_provisioned_fixture() {
     let run = provision();
-    let checks: [(&str, FixtureCheck); 15] = [
+    let checks: [(&str, FixtureCheck); 16] = [
         (
             "listing",
             check_listing_includes_routed_tables_and_records_every_skip,
         ),
         ("column notes", check_glue_columns_persist_source_notes),
+        ("comments", check_glue_tables_report_comments),
         (
             "pushdown rows",
             check_queries_return_expected_rows_through_pushdown,
@@ -566,6 +570,34 @@ fn check_glue_columns_persist_source_notes(run: &GlueRun, conn: &mut ExaConn) {
     for notes in [&notes, &parquet] {
         assert_notes_well_formed(notes, run.env().secret_access_key());
     }
+}
+
+/// Scenario: A Glue Parquet table reports its description and column comments
+/// Scenario: An Iceberg table reports its comment property and field docs as comments
+fn check_glue_tables_report_comments(_run: &GlueRun, conn: &mut ExaConn) {
+    let partitioned = PARTITIONED.to_uppercase();
+    assert_eq!(
+        table_comment(conn, VS, &partitioned),
+        PARTITIONED_DESCRIPTION
+    );
+    assert_eq!(
+        column_comment(conn, VS, &partitioned, "ID"),
+        PARTITIONED_ID_COMMENT
+    );
+    assert_eq!(
+        column_comment(conn, VS, &partitioned, "P_INT"),
+        P_INT_COMMENT
+    );
+    assert_eq!(column_comment(conn, VS, &partitioned, "V"), Value::Null);
+
+    let orders = ICEBERG_ORDERS.to_uppercase();
+    assert_eq!(
+        table_comment(conn, VS, &orders),
+        ICEBERG_ORDERS_COMMENT,
+        "an Iceberg table's comment comes from its metadata, never {GLUE_ONLY_DESCRIPTION:?}"
+    );
+    assert_eq!(column_comment(conn, VS, &orders, "ORDER_ID"), ORDER_ID_DOC);
+    assert_eq!(column_comment(conn, VS, &orders, "CUSTOMER"), Value::Null);
 }
 
 /// Scenario: Each kept partition's location is listed and its files carry the partition's Glue values

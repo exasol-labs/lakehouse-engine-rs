@@ -433,6 +433,10 @@ fn planned_table(
                 )));
             }
         };
+    // An Iceberg table's comment is its metadata's `comment` property, never the Glue description.
+    let comment = matches!(format, TableFormat::Parquet)
+        .then(|| table.description().map(str::to_string))
+        .flatten();
     Ok(CatalogTable {
         ident,
         table_type: CatalogTableType::Table,
@@ -449,8 +453,9 @@ fn planned_table(
         columns: columns
             .iter()
             .chain(partition_keys)
-            .map(|column| {
-                CatalogColumn::new(
+            .map(|column| CatalogColumn {
+                comment: column.comment().map(str::to_string),
+                ..CatalogColumn::new(
                     column.name(),
                     ColumnSourceType::Glue {
                         hive_type: column.r#type().unwrap_or_default().to_string(),
@@ -460,6 +465,7 @@ fn planned_table(
             .collect(),
         metadata_location,
         properties: BTreeMap::new(),
+        comment,
     })
 }
 

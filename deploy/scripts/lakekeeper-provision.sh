@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Credentials never appear on any process's argv: they travel via environment variables or a
-# curl/jq stdin config. Shell tracing must never be enabled in this file (it would print them);
-# the option is deliberately not named here because a source scan asserts its absence.
+# curl/jq stdin config. Shell tracing must never be enabled in this file (it would print them).
 set -euo pipefail
 
 usage() {
@@ -25,25 +24,8 @@ require_var() {
   fi
 }
 
-LK_SOURCE_KIND="${LK_SOURCE_KIND:-glue}"
-
-case "$LK_SOURCE_KIND" in
-  glue)
-    require_var LK_SOURCE_REGION
-    require_var LK_SOURCE_DATABASE
-    ;;
-  rest)
-    require_var LK_SOURCE_CATALOG_URI
-    require_var LK_SOURCE_TOKEN_URI
-    require_var LK_SOURCE_CLIENT_ID
-    require_var LK_SOURCE_CLIENT_SECRET
-    require_var LK_SOURCE_NAMESPACE
-    ;;
-  *)
-    echo "FATAL: LK_SOURCE_KIND must be 'glue' or 'rest', got '$LK_SOURCE_KIND'" >&2
-    exit 1
-    ;;
-esac
+require_var LK_SOURCE_REGION
+require_var LK_SOURCE_DATABASE
 
 if [ "$SOURCE_ONLY" -eq 0 ]; then
   require_var LK_TARGET_CATALOG_URI
@@ -73,14 +55,6 @@ oauth2_token() {
 data = "grant_type=client_credentials"
 data = "client_id=$client_id"
 data = "client_secret=$client_secret"
-CURLCFG
-}
-
-# Token goes via --config on stdin; the passed-through args must carry no credential.
-curl_bearer() {
-  local token="$1"; shift
-  curl -sf --config - "$@" <<CURLCFG
-header = "Authorization: Bearer $token"
 CURLCFG
 }
 
@@ -150,9 +124,8 @@ derive_bucket_and_prefix() {
   printf '%s\t%s\n' "$bucket" "$common"
 }
 
-# Both producers emit a JSON array of {name, metadata_location, table_location}.
-
-fetch_source_triples_glue() {
+# Prints a JSON array of {name, metadata_location, table_location}.
+fetch_source_triples() {
   local tables_json
   tables_json="$(aws glue get-tables --region "$LK_SOURCE_REGION" \
     --database-name "$LK_SOURCE_DATABASE" \
@@ -182,52 +155,7 @@ fetch_source_triples_glue() {
   printf '%s\n' "$triples"
 }
 
-fetch_source_triples_rest() {
-  local token
-  token="$(oauth2_token "$LK_SOURCE_TOKEN_URI" "$LK_SOURCE_CLIENT_ID" "$LK_SOURCE_CLIENT_SECRET")"
-  if [ -z "$token" ]; then
-    echo "FATAL: no access token returned by $LK_SOURCE_TOKEN_URI" >&2
-    exit 1
-  fi
-
-  local base="$LK_SOURCE_CATALOG_URI/v1"
-  if [ -n "${LK_SOURCE_WAREHOUSE:-}" ]; then
-    local prefix
-    prefix="$(curl_bearer "$token" "$base/config?warehouse=$(urlencode "$LK_SOURCE_WAREHOUSE")" \
-      | jq -r '.overrides.prefix // .defaults.prefix // empty')"
-    [ -n "$prefix" ] && base="$base/$prefix"
-  fi
-
-  local table_names
-  table_names="$(curl_bearer "$token" "$base/namespaces/$LK_SOURCE_NAMESPACE/tables" \
-    | jq -r '.identifiers[].name')"
-  if [ -z "$table_names" ]; then
-    echo "FATAL: source namespace '$LK_SOURCE_NAMESPACE' has no tables" >&2
-    exit 1
-  fi
-
-  local triples="[]" name load metadata_location table_location
-  while IFS= read -r name; do
-    load="$(curl_bearer "$token" "$base/namespaces/$LK_SOURCE_NAMESPACE/tables/$name")"
-    metadata_location="$(jq -r '."metadata-location" // empty' <<<"$load")"
-    table_location="$(jq -r '.metadata.location // empty' <<<"$load")"
-    if [ -z "$metadata_location" ] || [ -z "$table_location" ]; then
-      echo "FATAL: loadTable response for '$name' carries no metadata-location/location" >&2
-      exit 1
-    fi
-    triples="$(jq --arg name "$name" --arg metadata_location "$metadata_location" \
-      --arg table_location "$table_location" \
-      '. + [{name: $name, metadata_location: $metadata_location, table_location: $table_location}]' \
-      <<<"$triples")"
-  done <<<"$table_names"
-
-  printf '%s\n' "$triples"
-}
-
-case "$LK_SOURCE_KIND" in
-  glue) SOURCE_TRIPLES="$(fetch_source_triples_glue)" ;;
-  rest) SOURCE_TRIPLES="$(fetch_source_triples_rest)" ;;
-esac
+SOURCE_TRIPLES="$(fetch_source_triples)"
 
 IFS=$'\t' read -r SOURCE_BUCKET SOURCE_KEY_PREFIX < <(derive_bucket_and_prefix "$SOURCE_TRIPLES")
 
@@ -238,7 +166,7 @@ if [ "$SOURCE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# One week. Required by Lakekeeper v0.13.1's soft-delete profile (no serde default).
+# One week. Required by Lakekeeper's soft-delete profile (no serde default).
 SOFT_DELETE_EXPIRATION_SECONDS=604800
 
 # The caller's catalog host fixes the vantage (public vs private IP); only the management path
@@ -367,7 +295,7 @@ bootstrap_server() {
   exit 1
 }
 
-# Lakekeeper 0.13.1 reports a duplicate warehouse as a 400 storage-profile overlap, not a 409.
+# Lakekeeper reports a duplicate warehouse as a 400 storage-profile overlap, not a 409.
 # An overlap is not proof of an identical warehouse, so confirm_warehouse_storage_profile follows.
 create_warehouse() {
   local token="$1" status
@@ -424,7 +352,7 @@ confirm_warehouse_storage_profile() {
 }
 
 # Sets rather than prints WAREHOUSE_PREFIX so its fatal paths terminate the script.
-# Lakekeeper 0.13.1 publishes `prefix` in `defaults`, not `overrides`.
+# Lakekeeper publishes `prefix` in `defaults`, not `overrides`.
 WAREHOUSE_PREFIX=""
 resolve_warehouse_prefix() {
   local token="$1" status config_uri
@@ -462,9 +390,8 @@ create_namespace() {
 
 CONFIRMED_OUTCOME="confirmed"
 
-# The read-back decides the outcome because Lakekeeper 0.13.1 returns a byte-identical 409 for a
-# real registration gap and an ordinary re-run. A different pointer reads back 2xx with the stale
-# location; a location held under another table name reads back 404 (never created).
+# A 409 can be an ordinary re-run, a stale pointer, or a taken location, so the read-back decides:
+# a stale pointer reads back 2xx with the old location, a taken location 404.
 confirm_registered_metadata_location() {
   local namespaces_uri="$1" token="$2" name="$3" submitted="$4" status returned
   status="$(curl_bearer_status "$token" --request GET \
