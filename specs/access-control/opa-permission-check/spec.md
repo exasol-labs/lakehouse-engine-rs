@@ -6,7 +6,7 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 
 * `permission_check`, `opa_policy_uri`, `opa_trino_catalog`, and `user_mapping` are fields of the CONNECTION payload (`connection/connection-credentials`). `OPA_TRINO` matches in any letter case. An empty field counts as absent.
 * `opa_policy_uri` is the address of one OPA decision, such as `https://opa.internal:8181/v1/data/trino/allow`. `opa_trino_catalog` is the Trino catalog name that the policy knows the warehouse by, and defaults to the CONNECTION's `warehouse`.
-* `user_mapping` follows the template rules of `vs-adapter/lakekeeper-permission-check`. Its output is the Trino user name, so it carries no `oidc~` prefix: the Lakekeeper OPA bridge adds that prefix itself.
+* `user_mapping` follows the template rules of `access-control/lakekeeper-permission-check`. Its output is the Trino user name, so it carries no `oidc~` prefix: the Lakekeeper OPA bridge adds that prefix itself.
 * OPA answers HTTP 200 with `{"result": true}` or `{"result": false}`, and HTTP 200 with `{}` when the address names no decision.
 * Creating, refreshing, and altering a virtual schema validate the fields and ask OPA nothing, so the table listing shows tables that a querying user may not read.
 
