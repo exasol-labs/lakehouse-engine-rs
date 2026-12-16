@@ -351,9 +351,12 @@ async fn handle_pushdown_request(
     let iceberg_identifier = resolve_pushdown_identifier(&request)?;
     let catalog = catalog_block(&config.creds, &iceberg_identifier);
 
-    handle_pushdown(&request, statement, permission, &catalog, context)
-        .await
-        .map_err(|e| redact_error(&config.storage, e))
+    async {
+        statement.admit(&request, permission).await?;
+        handle_pushdown(&request, statement, &catalog, context).await
+    }
+    .await
+    .map_err(|e| redact_error(&config.storage, e))
 }
 
 /// `schemaMetadataInfo.properties` wins on conflict.
