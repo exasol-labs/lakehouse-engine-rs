@@ -7,7 +7,7 @@
 # Source tables live in the iceberg-rest fixture, not Lakekeeper: Lakekeeper rejects overlapping
 # warehouse key prefixes (400 CreateWarehouseStorageProfileOverlap), and on AWS the data exists
 # before any warehouse. Source tables are dropped (never purged) before registering, because
-# Lakekeeper 0.15.3 reports location and name conflicts with the same 409 error type.
+# Lakekeeper reports location and name conflicts with the same 409 error type.
 #
 # Nothing is cleaned up; `make lakekeeper-down` clears it.
 
@@ -273,7 +273,7 @@ test_bootstrap_and_warehouse_creation_are_idempotent() {
     "$out" "Summary: 0 registered, 3 already present, 0 failed"
 }
 
-# Registers must answer 2xx: on 0.15.3 a rejected location is a 409 of the same error type as an
+# Registers must answer 2xx: a rejected location is a 409 of the same error type as an
 # already-present name, so accepting 409 would make the check unfalsifiable.
 register_pair_by_reference() {
   local label="$1" first="$2" second="$3"
@@ -324,7 +324,7 @@ test_register_table_by_reference_preserves_metadata_location() {
   register_pair_by_reference collide_rev partsupp part
 }
 
-# Lakekeeper 0.15.3 answers both rejections below with a 409 AlreadyExistsException, like an
+# Lakekeeper answers both rejections below with a 409 AlreadyExistsException, like an
 # ordinary re-run, so the read-back tells them apart. Both cases must fail the run.
 
 # Sets TARGET_BASE rather than printing it, since its assertions also write to stdout.
