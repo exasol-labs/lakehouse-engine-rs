@@ -8,12 +8,45 @@ fn user_error<T>(result: Result<T, UdfError>) -> String {
     }
 }
 
-fn principal(template: &str, user: &str) -> Result<String, UdfError> {
-    UserMapping::compile(template)?.principal_for(user)
+fn principal(template: &str, user: &str) -> Result<String, String> {
+    UserMapping::compile(template).unwrap().principal_for(user)
 }
 
-fn checked(mapping: &str) -> PermissionSettings {
-    PermissionSettings::parse(Some("LAKEKEEPER"), Some(mapping)).expect("valid properties")
+const OPA_URI: &str = "http://opa:8181/v1/data/trino/allow";
+
+fn lakekeeper(mapping: &str) -> PolicyFields<'_> {
+    PolicyFields {
+        permission_check: Some("LAKEKEEPER"),
+        user_mapping: Some(mapping),
+        ..PolicyFields::default()
+    }
+}
+
+fn opa(mapping: &str) -> PolicyFields<'_> {
+    PolicyFields {
+        permission_check: Some("OPA_TRINO"),
+        opa_policy_uri: Some(OPA_URI),
+        ..lakekeeper(mapping)
+    }
+}
+
+fn parsed(fields: PolicyFields<'_>) -> PermissionSettings {
+    PermissionSettings::parse(fields).expect("valid fields")
+}
+
+fn bearer() -> ConnectionCreds {
+    ConnectionCreds {
+        token: Some("tok".into()),
+        ..ConnectionCreds::default()
+    }
+}
+
+fn gate(fields: PolicyFields<'_>) -> PermissionGate {
+    let Ok(PermissionCheck::Enforced(gate)) = parsed(fields).check_for(|| Some("ALICE".into()))
+    else {
+        panic!("the check must be enforced");
+    };
+    gate
 }
 
 #[test]
@@ -36,8 +69,16 @@ fn a_user_without_a_valid_principal_is_refused() {
         ("{{ '' }}", "ALICE"),
         ("a b{{ user }}", "ALICE"),
     ] {
-        let message = user_error(principal(template, user));
-        assert!(message.contains("'user_mapping'"), "{message}");
+        assert!(principal(template, user).is_err(), "{template}");
+        for (fields, identity) in [
+            (lakekeeper(template), "a Lakekeeper principal"),
+            (opa(template), "a Trino user"),
+        ] {
+            let message = user_error(parsed(fields).check_for(|| Some(user.into())));
+            for part in [user, "'user_mapping' cannot map it", identity] {
+                assert!(message.contains(part), "needs {part}: {message}");
+            }
+        }
     }
 }
 
@@ -57,7 +98,11 @@ fn a_template_that_does_not_compile_is_rejected() {
 /// Scenario: A CONNECTION without permission_check leaves every request unchanged and contacts no management API
 #[test]
 fn an_absent_permission_check_is_off_and_compiles_nothing() {
-    let settings = PermissionSettings::parse(None, Some("{{ user ")).unwrap();
+    let settings = parsed(PolicyFields {
+        permission_check: None,
+        opa_policy_uri: Some("not a url"),
+        ..lakekeeper("{{ user ")
+    });
 
     let check = settings.check_for(|| panic!("an off check never reads the user"));
 
@@ -65,56 +110,104 @@ fn an_absent_permission_check_is_off_and_compiles_nothing() {
 }
 
 #[test]
-fn invalid_permission_properties_are_rejected() {
-    for (permission_check, user_mapping) in [
-        ("OPA", None),
-        ("LAKEKEEPER", None),
-        ("LAKEKEEPER", Some("{{ user ")),
+fn the_mode_matches_in_any_letter_case_and_lakekeeper_ignores_the_opa_fields() {
+    let lakekeeper = PolicyFields {
+        permission_check: Some("lakeKeeper"),
+        opa_policy_uri: Some("not a url"),
+        ..lakekeeper("{{ user }}")
+    };
+    let opa = PolicyFields {
+        permission_check: Some("opa_Trino"),
+        ..opa("{{ user }}")
+    };
+
+    assert_eq!(gate(lakekeeper).policy.mode(), LAKEKEEPER);
+    assert_eq!(gate(opa).policy.mode(), OPA_TRINO);
+}
+
+#[test]
+fn invalid_permission_fields_are_rejected_naming_the_field() {
+    let unrecognized = PolicyFields {
+        permission_check: Some("OPA"),
+        ..lakekeeper("{{ user }}")
+    };
+    let without_mapping = |fields| PolicyFields {
+        user_mapping: None,
+        ..fields
+    };
+    let at = |opa_policy_uri| PolicyFields {
+        opa_policy_uri,
+        ..opa("{{ user }}")
+    };
+    for (fields, parts) in [
+        (
+            unrecognized,
+            &["'OPA'", "'LAKEKEEPER'", "'OPA_TRINO'", "absent"][..],
+        ),
+        (without_mapping(lakekeeper("")), &["'user_mapping'"]),
+        (without_mapping(opa("")), &["'user_mapping'", "Trino user"]),
+        (lakekeeper("{{ user "), &["'user_mapping'", "line 1"]),
+        (opa("{{ user "), &["'user_mapping'", "line 1"]),
+        (at(None), &["'opa_policy_uri'"]),
+        (at(Some("opa:8181/allow")), &["'opa_policy_uri'"]),
     ] {
-        assert!(PermissionSettings::parse(Some(permission_check), user_mapping).is_err());
+        let message = user_error(PermissionSettings::parse(fields));
+        for part in parts {
+            assert!(message.contains(part), "needs {part}: {message}");
+        }
     }
 }
 
 #[test]
-fn the_check_needs_the_iceberg_rest_kind() {
-    let settings = checked("{{ user }}");
+fn each_mode_needs_the_iceberg_rest_kind() {
+    for (fields, refusal) in [
+        (
+            lakekeeper("{{ user }}"),
+            "permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind",
+        ),
+        (
+            opa("{{ user }}"),
+            "permission_check = 'OPA_TRINO' requires the Iceberg REST catalog kind",
+        ),
+    ] {
+        let settings = parsed(fields);
+        let under = |kind| settings.require_connection(kind, "http://lk/catalog", &bearer());
 
-    assert!(
-        settings
-            .require_supported_kind(CatalogKind::IcebergRest)
-            .is_ok()
-    );
-    assert!(
-        settings
-            .require_supported_kind(CatalogKind::UnityCatalogNative)
-            .is_err()
-    );
+        under(CatalogKind::IcebergRest).unwrap();
+        assert_eq!(user_error(under(CatalogKind::UnityCatalogNative)), refusal);
+    }
 }
 
 #[test]
-fn the_check_needs_a_catalog_uri_ending_in_catalog() {
-    let settings = checked("{{ user }}");
+fn lakekeeper_needs_a_catalog_uri_and_opa_needs_a_bearer() {
+    let needs = |fields, uri, creds: &ConnectionCreds| {
+        parsed(fields).require_connection(CatalogKind::IcebergRest, uri, creds)
+    };
+    let none = ConnectionCreds::default();
 
-    assert!(settings.require_management_url("http://lk/catalog").is_ok());
-    assert!(settings.require_management_url("http://lk/api").is_err());
+    needs(lakekeeper("{{ user }}"), "http://lk/catalog", &none).unwrap();
+    needs(opa("{{ user }}"), "http://rest/api", &bearer()).unwrap();
+    assert!(needs(lakekeeper("{{ user }}"), "http://lk/api", &bearer()).is_err());
+    let message = user_error(needs(opa("{{ user }}"), "http://lk/catalog", &none));
+    assert!(
+        message.contains("'token'") && message.contains("'client_id'"),
+        "{message}"
+    );
 }
 
 #[test]
 fn an_absent_current_user_is_refused() {
-    let settings = checked("{{ user }}");
+    for fields in [lakekeeper("{{ user }}"), opa("{{ user }}")] {
+        let settings = parsed(fields);
 
-    assert!(settings.check_for(|| None).is_err());
-    assert!(settings.check_for(|| Some(String::new())).is_err());
+        assert!(settings.check_for(|| None).is_err());
+        assert!(settings.check_for(|| Some(String::new())).is_err());
+    }
 }
 
 /// Scenario: A denied table refuses the whole query
 #[test]
 fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
-    let Ok(PermissionCheck::Enforced(gate)) =
-        checked("oidc~{{ user }}").check_for(|| Some("ALICE".into()))
-    else {
-        panic!("the check must be enforced");
-    };
     let decisions = [
         TableReadDecision {
             table: "a.t".into(),
@@ -126,11 +219,18 @@ fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
         },
     ];
 
-    let message = user_error(gate.verdict(&["a.t", "b.u", "b.u", "c.v"], &decisions));
+    for (fields, identity) in [
+        (
+            lakekeeper("lk~{{ user }}"),
+            "the Lakekeeper principal 'lk~ALICE'",
+        ),
+        (opa("lk~{{ user }}"), "the Trino user 'lk~ALICE'"),
+    ] {
+        let verdict = gate(fields).verdict(&["a.t", "b.u", "b.u", "c.v"], &decisions, "Why.");
+        let message = user_error(verdict);
 
-    assert!(
-        message.contains("'ALICE'") && message.contains("'oidc~ALICE'"),
-        "{message}"
-    );
-    assert!(message.contains("b.u, c.v"), "{message}");
+        for part in ["'ALICE'", identity, "may not read b.u, c.v. Why."] {
+            assert!(message.contains(part), "needs {part}: {message}");
+        }
+    }
 }

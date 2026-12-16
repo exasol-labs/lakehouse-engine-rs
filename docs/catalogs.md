@@ -72,8 +72,10 @@ The catalog URI goes in the `TO` clause of the CONNECTION. Every credential fiel
 | `client_secret` | no; rejected under `GLUE` | OAuth2 client secret. Must appear together with `client_id` |
 | `oauth2_server_uri` | no; rejected under `GLUE` | OAuth2 token endpoint override |
 | `scope` | no; rejected under `GLUE` | OAuth2 scope string |
-| `permission_check` | no | `LAKEKEEPER`, any letter case, turns on the [Lakekeeper permission check](security.md#lakekeeper-permission-check) |
-| `user_mapping` | with `permission_check` | The template that maps the querying Exasol user to a Lakekeeper principal; see [user_mapping](security.md#user_mapping) |
+| `permission_check` | no | `LAKEKEEPER` turns on the [Lakekeeper permission check](security.md#lakekeeper-permission-check), and `OPA_TRINO` the [OPA permission check](security.md#opa-permission-check), in any letter case |
+| `user_mapping` | with `permission_check` | The template that maps the querying Exasol user to a Lakekeeper principal or a Trino user; see [user_mapping](security.md#user_mapping) |
+| `opa_policy_uri` | with `permission_check` set to `OPA_TRINO`; otherwise ignored | The address of the OPA decision that Trino uses, an absolute `http` or `https` URL without user information |
+| `opa_trino_catalog` | no, default `warehouse` | The Trino catalog name that the OPA policy knows the warehouse by. A wrong name can allow every table; see [OPA setup](security.md#opa-setup) |
 
 The field names are a closed set, the same under every catalog kind. The adapter and the export refuse a CONNECTION whose password holds any other field name, with one error that names each unknown field and, for a close misspelling, the nearest known name: `unknown field 'Warehouse' (did you mean 'warehouse'?)`. Field names are case-sensitive. The error names no field value.
 
@@ -269,7 +271,7 @@ If the catalog or its storage uses plain HTTP, add `ALLOW_HTTP = 'true'`. If not
 - **Base path.** Lakekeeper serves its REST API under the `/catalog` base path, so `TO` must include it, for example `http://lakekeeper:8181/catalog`. The adapter negotiates this base path automatically from the `GET /v1/config?warehouse=` response of the catalog. No other configuration is necessary.
 - **Warehouse is a name, not a path.** Lakekeeper supports many warehouses. `warehouse` is the warehouse **name** that you register with the management API of Lakekeeper, for example `lakehouse_static`. It is not an `s3://` location. The `warehouse` field of Glue uses the same shape with an account id.
 
-A virtual schema over Lakekeeper can also refuse queries per Exasol user through the CONNECTION field `"permission_check": "LAKEKEEPER"`. See [Lakekeeper permission check](security.md#lakekeeper-permission-check) for setup and its limits.
+A virtual schema over Lakekeeper can also refuse queries per Exasol user through the CONNECTION field `"permission_check": "LAKEKEEPER"`. See [Lakekeeper permission check](security.md#lakekeeper-permission-check) for setup and its limits. A deployment whose access policy lives in OPA, such as Trino with the Lakekeeper OPA bridge, uses `"permission_check": "OPA_TRINO"` instead. See [OPA permission check](security.md#opa-permission-check).
 
 The adapter supports both credential modes below. They differ only in the Lakekeeper warehouse and the CONNECTION fields that you use.
 
@@ -857,12 +859,12 @@ WHERE COLUMN_SCHEMA = 'MY_LAKEHOUSE';
 - Comments change at `CREATE`, `REFRESH`, and `SET PROPERTIES`. `REFRESH TABLES` changes only the
   comments of the tables it names. `COMMENT ON` a virtual table or column is rejected.
 - Comments are listing metadata, visible to every user who can see the virtual schema.
-  A CONNECTION that sets `"permission_check": "LAKEKEEPER"` does not hide the comments of a table the
-  user has no grant for.
+  A CONNECTION that sets `permission_check` does not hide the comments of a table the user may not
+  read.
 
 ## Catalog request timeouts and retries
 
-Every request to an Iceberg REST catalog, a Lakekeeper management API, a Unity Catalog, or an OAuth2 token endpoint stops waiting on a catalog that stays silent for 10 seconds. A catalog that hangs therefore fails `CREATE VIRTUAL SCHEMA`, `REFRESH`, `SET PROPERTIES`, or a query within 30 seconds, retries included. It no longer blocks the statement. An answer that keeps arriving is read to its end, however long the transfer takes. The Glue Iceberg REST endpoint is an Iceberg REST catalog and gets the same limits. No virtual schema property changes them.
+Every request to an Iceberg REST catalog, a Lakekeeper management API, an OPA server, a Unity Catalog, or an OAuth2 token endpoint stops waiting on a catalog that stays silent for 10 seconds. A catalog that hangs therefore fails `CREATE VIRTUAL SCHEMA`, `REFRESH`, `SET PROPERTIES`, or a query within 30 seconds, retries included. It no longer blocks the statement. An answer that keeps arriving is read to its end, however long the transfer takes. The Glue Iceberg REST endpoint is an Iceberg REST catalog and gets the same limits. No virtual schema property changes them.
 
 | Limit | Value |
 |---|---|

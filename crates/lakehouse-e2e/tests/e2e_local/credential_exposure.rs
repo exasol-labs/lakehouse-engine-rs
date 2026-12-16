@@ -568,6 +568,7 @@ fn schema_scoped_grants_survive_a_reinstall_and_script_scoped_grants_do_not() {
 /// Scenario: A CONNECTION payload with an unknown field is refused
 /// Scenario: Invalid permission fields are rejected before the catalog is contacted
 /// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
+/// Scenario: Unusable OPA fields are rejected before any request
 #[test]
 fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
     let _serial = serial();
@@ -609,6 +610,13 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
     for secret in [password.secret_key.as_str(), WRONG_SECRET_KEY] {
         assert!(!msg.contains(secret), "secret leaked: {msg}");
     }
+    let opa_uri = "http://opa.invalid/v1/data/trino/allow";
+    let bearer = CatalogConnectionPassword {
+        token: Some(WRONG_SECRET_KEY.to_string()),
+        ..password.clone()
+    };
+    let opa = bearer.clone().with_opa_check("{{ user }}", opa_uri);
+    let user_information = format!("http://svc:{WRONG_SECRET_KEY}@opa.invalid/allow");
     let refused_payloads = [
         (
             password.clone().with_field("secret_kee", WRONG_SECRET_KEY),
@@ -621,6 +629,45 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
         (
             password.clone().with_permission_check("{{ user }}"),
             "the Lakekeeper permission check needs a catalog URI ending in '/catalog'",
+        ),
+        (
+            opa.clone().with_field("permission_check", "OPA"),
+            "unrecognized 'permission_check' value 'OPA'; set it to 'LAKEKEEPER' or 'OPA_TRINO', \
+             or leave it absent",
+        ),
+        (
+            opa.clone().with_field("opa_policy_uri", ""),
+            "permission_check = 'OPA_TRINO' requires 'opa_policy_uri'",
+        ),
+        (
+            opa.clone()
+                .with_field("opa_policy_uri", "opa.invalid/allow"),
+            "field 'opa_policy_uri' must be an absolute http or https URL",
+        ),
+        (
+            opa.clone().with_field("opa_policy_uri", user_information),
+            "field 'opa_policy_uri' must be an absolute http or https URL without user information",
+        ),
+        (
+            opa.clone().with_field("opa_policy_uri", 1),
+            "field 'opa_policy_uri' must be a JSON string",
+        ),
+        (
+            opa.clone().with_field("opa_trino_catalog", true),
+            "field 'opa_trino_catalog' must be a JSON string",
+        ),
+        (
+            opa.clone().with_field("user_mapping", ""),
+            "permission_check = 'OPA_TRINO' requires a 'user_mapping' template",
+        ),
+        (
+            opa.clone().with_field("user_mapping", "{{ user"),
+            "the 'user_mapping' template does not compile",
+        ),
+        (
+            password.clone().with_opa_check("{{ user }}", opa_uri),
+            "permission_check = 'OPA_TRINO' requires a 'token', or a 'client_id' and \
+             'client_secret' pair",
         ),
     ];
     let refresh = format!("ALTER VIRTUAL SCHEMA {ROTATED_VS_NAME} REFRESH");
@@ -637,6 +684,10 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
             ),
         ] {
             assert!(msg.contains(refusal), "{sql}: {msg}");
+            assert!(
+                msg.contains(&format!("CONNECTION '{ROTATED_CONN_NAME}'")),
+                "{sql}: {msg}"
+            );
             assert!(!msg.contains(WRONG_SECRET_KEY), "secret leaked: {msg}");
         }
     }

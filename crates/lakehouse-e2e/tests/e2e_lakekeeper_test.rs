@@ -1088,15 +1088,9 @@ fn permission_setup() {
         ] {
             sys.execute(&format!("DROP VIRTUAL SCHEMA IF EXISTS {vs} CASCADE"));
         }
-        for (user, _) in PERMISSION_USERS {
-            sys.execute(&format!("DROP USER IF EXISTS {user} CASCADE"));
-        }
+        recreate_users(&mut sys, &PERMISSION_USERS);
         for conn in [CONN_PERMISSION, CONN_UNINSPECTING, CONN_UNMAPPABLE] {
             sys.execute(&format!("DROP CONNECTION IF EXISTS {conn}"));
-        }
-        for (user, password) in PERMISSION_USERS {
-            sys.execute(&format!("CREATE USER {user} IDENTIFIED BY \"{password}\""));
-            sys.execute(&format!("GRANT CREATE SESSION TO {user}"));
         }
         sys.execute(&format!(
             "GRANT CREATE SCHEMA, CREATE VIEW TO {}",
@@ -1156,6 +1150,14 @@ fn permission_setup() {
             }
         }
     });
+}
+
+fn recreate_users(sys: &mut ExaConn, users: &[ExasolUser]) {
+    for (user, password) in users {
+        sys.execute(&format!("DROP USER IF EXISTS {user} CASCADE"));
+        sys.execute(&format!("CREATE USER {user} IDENTIFIED BY \"{password}\""));
+        sys.execute(&format!("GRANT CREATE SESSION TO {user}"));
+    }
 }
 
 fn connect_as((user, password): ExasolUser) -> ExaConn {

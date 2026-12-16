@@ -15,6 +15,7 @@ use super::format::{
     UnityTableStorage,
 };
 use super::{ConnectionStorage, LoadedTable};
+use crate::adapter::column_notes::TableNotes;
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::permission::PermissionGate;
 use crate::adapter::tables::catalog_identifier_string;
@@ -32,12 +33,13 @@ pub(crate) trait ScanCatalog: CatalogClient {
     /// before any session or store is contacted.
     fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError>;
 
-    /// Batch-checks `identifiers` under `gate` and returns those it admits. A kind that runs no
-    /// check admits none, so a gated request under it reads no table.
+    /// Checks `tables`, each identifier with its column notes, under `gate` and returns the
+    /// identifiers it admits. A kind that runs no check admits none, so a gated request under it
+    /// reads no table.
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _identifiers: &'a [&'a str],
+        _tables: &'a [(&'a str, &'a TableNotes<'a>)],
         _creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -59,13 +61,12 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        identifiers: &'a [&'a str],
+        tables: &'a [(&'a str, &'a TableNotes<'a>)],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async move {
-            gate.authorize(self.session().await?, identifiers, creds)
-                .await?;
-            Ok(identifiers.iter().map(ToString::to_string).collect())
+            gate.authorize(self.session().await?, tables, creds).await?;
+            Ok(tables.iter().map(|(table, _)| table.to_string()).collect())
         })
     }
 

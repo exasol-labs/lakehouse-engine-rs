@@ -27,23 +27,30 @@ pub(super) struct TableScanResolver<'a> {
 }
 
 impl<'a> TableScanResolver<'a> {
-    /// Every `table_identifiers` entry passes its kind's identifier rule before any catalog
-    /// request, so a malformed identifier surfaces its own error instead of a transport error.
+    /// `tables` pairs each identifier with the table's columns as the request declares them. Every
+    /// identifier passes its kind's rule before any catalog request, so a malformed one surfaces
+    /// its own error instead of a transport error.
     ///
-    /// With an enforced `permission`, one batch-check covers the identifiers that no earlier
-    /// request of the statement checked, before any of them is loaded.
+    /// With an enforced `permission`, one check covers the tables that no earlier request of the
+    /// statement checked, before any of them is loaded.
     pub(super) async fn for_request(
         statement: &'a StatementCatalog,
         permission: &'a PermissionCheck,
-        table_identifiers: &[&str],
+        tables: &[(&str, &InvolvedColumns<'_>)],
         context: &'a PushdownContext<'a>,
     ) -> Result<Self, UdfError> {
         let client = statement.client();
-        for identifier in table_identifiers {
+        let identifiers: Vec<&str> = tables.iter().map(|(identifier, _)| *identifier).collect();
+        for identifier in &identifiers {
             client.check_identifier(identifier)?;
         }
         if let PermissionCheck::Enforced(gate) = permission {
-            let unchecked = statement.unchecked(table_identifiers);
+            let new = statement.unchecked(&identifiers);
+            let unchecked: Vec<_> = tables
+                .iter()
+                .filter(|(identifier, _)| new.contains(identifier))
+                .map(|(identifier, involved)| (*identifier, &involved.notes))
+                .collect();
             if !unchecked.is_empty() {
                 let creds = &statement.connection().creds;
                 statement.admit(client.authorize(gate, &unchecked, creds).await?);
@@ -116,7 +123,7 @@ impl<'a> TableScanResolver<'a> {
             PermissionCheck::Off => Ok(()),
             PermissionCheck::Enforced(_) if self.statement.is_admitted(table_identifier) => Ok(()),
             PermissionCheck::Enforced(_) => Err(UdfError::User(format!(
-                "pushdown: the Lakekeeper permission check did not cover table \
+                "pushdown: the permission check did not cover table \
                  '{table_identifier}', so the adapter does not read it"
             ))),
         }

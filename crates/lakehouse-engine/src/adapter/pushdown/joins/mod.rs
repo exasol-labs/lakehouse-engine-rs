@@ -175,13 +175,13 @@ pub(super) async fn plan_join(
     let filter = pushdown.filter();
     // Built once for every leg, so every leg's identifier passes its rule before any catalog
     // request.
-    let identifiers: Vec<&str> = join
+    let tables: Vec<(&str, &InvolvedColumns)> = join
         .tables
         .iter()
         .map(|leaf| leaf.table_identifier.as_str())
+        .zip(&involved)
         .collect();
-    let resolver =
-        TableScanResolver::for_request(statement, permission, &identifiers, context).await?;
+    let resolver = TableScanResolver::for_request(statement, permission, &tables, context).await?;
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
         .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();

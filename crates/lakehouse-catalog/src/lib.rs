@@ -14,6 +14,7 @@ mod iceberg_io;
 mod lakekeeper;
 mod namespace;
 mod object_storage;
+mod opa;
 mod redaction;
 mod session;
 mod sigv4;
@@ -50,6 +51,7 @@ pub use iceberg_io::read_iceberg_metadata_file;
 pub use lakekeeper::{TableReadDecision, lakekeeper_batch_check, lakekeeper_management_url};
 pub use namespace::parse_table_ident;
 pub use object_storage::{StoreFor, object_file_io, root_of};
+pub use opa::{OpaReadCheck, OpaReadDecisions, OpaTable, check_opa_policy_uri, opa_read_decisions};
 pub use redaction::{redact_credentials, redact_error_text, redact_secret_values};
 pub use session::{
     CatalogResponse, CatalogSendError, CatalogSession, load_table_any_auth, namespace_tables_path,

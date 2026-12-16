@@ -197,3 +197,4 @@ services:
     extra_hosts:
       - "keycloak-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.30"
       - "lakekeeper-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.32"
+      - "opa-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.35"

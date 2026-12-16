@@ -1,5 +1,5 @@
-//! The OPA fixture: three tables of one row shape in namespace `opa` of the `lakehouse_authz`
-//! warehouse, and the virtual schema over them.
+//! The OPA fixture: four tables of one row shape in namespace `opa` of the `lakehouse_authz`
+//! warehouse, and the virtual schema over them that checks no permission.
 //! `lakekeeper_authz` owns their grants, so one reconciliation covers the whole warehouse.
 #![cfg(feature = "lakekeeper-e2e")]
 
@@ -21,10 +21,15 @@ pub const OPA_NAMESPACE: &str = "opa";
 pub const OPA_ALLOWED: &str = "allowed";
 pub const OPA_DENIED: &str = "denied";
 pub const OPA_DENIED_COLUMN: &str = "denied_column";
-pub const OPA_TABLES: [&str; 3] = [OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN];
+/// The policy names this table and its column `Secret` in lower case.
+pub const OPA_DENIED_MIXED: &str = "Denied_Mixed";
+pub const OPA_TABLES: [&str; 4] = [OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED];
 
 pub const VS_OPA: &str = "LK_OPA_LAKEHOUSE";
-const CONN_OPA: &str = "LK_OPA_CATALOG_CREDS";
+pub const CONN_OPA: &str = "LK_OPA_CATALOG_CREDS";
+
+/// The decision of `scripts/opa/lakehouse/policy.rego`, as the adapter reaches it.
+pub const OPA_POLICY_URI_INTERNAL: &str = "http://opa:8181/v1/data/lakehouse/allow";
 
 pub const OPA_COLUMNS: [&str; 4] = ["id", "name", "amount", "secret"];
 
@@ -38,7 +43,15 @@ pub fn opa_rows() -> Vec<Vec<Value>> {
     ]
 }
 
-fn opa_schema() -> Result<IcebergSchema> {
+fn secret_column(table: &str) -> &'static str {
+    if table == OPA_DENIED_MIXED {
+        "Secret"
+    } else {
+        "secret"
+    }
+}
+
+fn opa_schema(table: &str) -> Result<IcebergSchema> {
     Ok(IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -53,17 +66,22 @@ fn opa_schema() -> Result<IcebergSchema> {
                 }),
             )
             .into(),
-            NestedField::optional(4, "secret", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(
+                4,
+                secret_column(table),
+                Type::Primitive(PrimitiveType::String),
+            )
+            .into(),
         ])
         .build()?)
 }
 
-fn opa_batch() -> Result<RecordBatch> {
+fn opa_batch(table: &str) -> Result<RecordBatch> {
     let schema = ArrowSchema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, true),
         Field::new("amount", DataType::Decimal128(10, 2), true),
-        Field::new("secret", DataType::Utf8, true),
+        Field::new(secret_column(table), DataType::Utf8, true),
     ]);
     Ok(RecordBatch::try_new(
         Arc::new(schema),
@@ -99,15 +117,16 @@ pub async fn seed_opa_tables(catalog_url: &str, auth: SeedCatalogAuth) -> Result
             &catalog,
             OPA_NAMESPACE,
             table,
-            opa_schema()?,
-            [opa_batch()?],
+            opa_schema(table)?,
+            [opa_batch(table)?],
         )
         .await?;
     }
     Ok(())
 }
 
-/// The operator's CONNECTION with static storage keys and no permission check.
+/// The operator's CONNECTION with static storage keys and no permission check. Its OPA address is a
+/// closed port and holds user information, so a request that contacts or validates it fails.
 pub fn ensure_opa_virtual_schema() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
@@ -115,7 +134,9 @@ pub fn ensure_opa_virtual_schema() {
             &mut exa_conn(),
             &VsProps::new(VS_OPA, OPA_NAMESPACE).with_catalog_conn_name(CONN_OPA),
             LAKEKEEPER_CATALOG_URI_INTERNAL,
-            &lakekeeper_connection_password(WAREHOUSE_AUTHZ, false),
+            &lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
+                .with_field("opa_policy_uri", "http://user@127.0.0.1:1/allow")
+                .with_field("opa_trino_catalog", "unused"),
         );
     });
 }

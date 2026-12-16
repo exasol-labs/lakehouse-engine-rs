@@ -83,11 +83,7 @@ impl TableNotes<'_> {
         let mut refused_columns = Vec::new();
         let mut partitions: Vec<(usize, String)> = Vec::new();
         for &(column, note) in &self.columns {
-            let declaration: ColumnDeclaration = match note {
-                None => return Err(self.unreadable(column, "the column carries no note")),
-                Some(note) => serde_json::from_str(note)
-                    .map_err(|error| self.unreadable(column, &error.to_string()))?,
-            };
+            let declaration = self.declaration(column, note)?;
             let field = declaration.source_type;
             if let Some(position) = declaration.partition {
                 partitions.push((position, field.name.clone()));
@@ -109,6 +105,19 @@ impl TableNotes<'_> {
         };
         declared.ensure_scannable()?;
         Ok(declared)
+    }
+
+    /// The source name of every declared column in declaration order, a refused one included.
+    pub fn source_names(&self) -> Result<Vec<String>, UdfError> {
+        self.columns
+            .iter()
+            .map(|&(column, note)| Ok(self.declaration(column, note)?.source_type.name))
+            .collect()
+    }
+
+    fn declaration(&self, column: &str, note: Option<&str>) -> Result<ColumnDeclaration, UdfError> {
+        let note = note.ok_or_else(|| self.unreadable(column, "the column carries no note"))?;
+        serde_json::from_str(note).map_err(|error| self.unreadable(column, &error.to_string()))
     }
 
     fn unreadable(&self, column: &str, cause: &str) -> UdfError {

@@ -8,9 +8,11 @@ use lakehouse_catalog::{ConnectionCreds, StorageCreds};
 
 pub(crate) const CHECK_FIELD: &str = "permission_check";
 pub(crate) const MAPPING_FIELD: &str = "user_mapping";
+pub(crate) const OPA_URI_FIELD: &str = "opa_policy_uri";
+pub(crate) const OPA_CATALOG_FIELD: &str = "opa_trino_catalog";
 
 /// Every field a CONNECTION password may hold, the same under every catalog kind and reader.
-const FIELD_NAMES: [&str; 22] = [
+const FIELD_NAMES: [&str; 24] = [
     "warehouse",
     "endpoint",
     "region",
@@ -33,6 +35,8 @@ const FIELD_NAMES: [&str; 22] = [
     "aws_sts_endpoint",
     CHECK_FIELD,
     MAPPING_FIELD,
+    OPA_URI_FIELD,
+    OPA_CATALOG_FIELD,
 ];
 
 /// The password of CONNECTION `name` as a JSON object.

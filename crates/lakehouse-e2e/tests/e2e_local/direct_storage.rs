@@ -1775,6 +1775,7 @@ fn discovery_scopes_to_first_level_directories_and_namespace_narrows_to_a_subtre
 
 /// Scenario: An unparseable MERGE_SCHEMA or HIVE_PARTITIONING value is rejected, never defaulted
 /// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
+/// Scenario: Unusable OPA fields are rejected before any request
 #[test]
 fn malformed_connections_are_rejected_at_create_virtual_schema() {
     setup();
@@ -1834,6 +1835,19 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
             &["permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind"],
         ),
         (
+            "REJECTS_OPA_POLICY",
+            BASE_DISCOVERY.to_string(),
+            CatalogConnectionPassword {
+                secret_key: s3_secret.to_string(),
+                ..direct_storage_password()
+            }
+            .with_opa_check("{{ user }}", "http://opa.invalid/v1/data/trino/allow"),
+            &[
+                "CONNECTION 'REJECTS_OPA_POLICY_CREDS'",
+                "permission_check = 'OPA_TRINO' requires the Iceberg REST catalog kind",
+            ],
+        ),
+        (
             "REJECTS_AZURE_CREDS_ON_S3_SCHEME",
             "s3://warehouse/direct/".to_string(),
             CatalogConnectionPassword {
@@ -1845,8 +1859,8 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
         ),
     ];
 
-    for (index, (label, address, password, mentions)) in cases.into_iter().enumerate() {
-        let conn_name = format!("DIRECT_STORAGE_BAD_CREDS_{index}");
+    for (label, address, password, mentions) in cases {
+        let conn_name = format!("{label}_CREDS");
         let resp = try_create_virtual_schema_with_password(
             &mut conn,
             &direct_vs(label, &conn_name),

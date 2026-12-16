@@ -17,7 +17,8 @@ use super::lakekeeper::{
     keycloak_client_credentials_token_for, management_base,
 };
 use super::opa_fixture::{
-    OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_NAMESPACE, OPA_TABLES, seed_opa_tables,
+    OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_NAMESPACE, OPA_TABLES,
+    seed_opa_tables,
 };
 use super::seed::{
     E2E_DIM_TABLE, E2E_FACT_TABLE, E2E_NAMESPACE, E2E_TABLE, SeedCatalogAuth,
@@ -207,7 +208,7 @@ pub struct Grant {
 
 /// Every scope a fixture grant can reach a fixture table through, so reconciling them all
 /// leaves no stale inherited grant behind.
-const ALL_SCOPES: [Scope; 14] = [
+const ALL_SCOPES: [Scope; 15] = [
     Scope::Server,
     Scope::Project,
     Scope::Warehouse,
@@ -222,6 +223,7 @@ const ALL_SCOPES: [Scope; 14] = [
     Scope::Table(OPA_ALLOWED),
     Scope::Table(OPA_DENIED),
     Scope::Table(OPA_DENIED_COLUMN),
+    Scope::Table(OPA_DENIED_MIXED),
 ];
 
 pub struct AuthzFixture {
@@ -621,7 +623,12 @@ pub fn provision_authz_fixture() -> AuthzFixture {
         relation: "select",
     };
     fixture.set_assignments(&READER_A, &[select(TABLE_ALPHA)]);
-    fixture.set_assignments(&READER_B, &[select(TABLE_BETA)]);
+    // The OPA tests' CONNECTION logs in as this reader, which manages no grant.
+    let reads_opa = Grant {
+        scope: Scope::Namespace(OPA_NAMESPACE),
+        relation: "select",
+    };
+    fixture.set_assignments(&READER_B, &[select(TABLE_BETA), reads_opa]);
     fixture.set_user_assignments(MAPPED_ALLOWED, &[select(E2E_TABLE)]);
     fixture.set_user_assignments(MAPPED_DENIED, &[select(TABLE_ALPHA)]);
     fixture.set_user_assignments(MAPPED_UNKNOWN, &[]);
@@ -639,7 +646,7 @@ pub fn provision_authz_fixture() -> AuthzFixture {
     fixture
 }
 
-/// Idempotent; leaves each reader with exactly one table select in the fixture's scopes.
+/// Idempotent; leaves each reader with exactly one table select in the `authz` namespace.
 pub fn ensure_authz_fixture() -> &'static AuthzFixture {
     static FIXTURE: OnceLock<AuthzFixture> = OnceLock::new();
     FIXTURE.get_or_init(provision_authz_fixture)

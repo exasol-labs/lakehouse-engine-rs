@@ -1,15 +1,147 @@
-//! The OPA fixture tables through the engine. Their virtual schema's CONNECTION has no permission
-//! check, so a query reads the seeded rows whatever the OPA policy decides for it.
+//! The OPA permission check against the stack's OPA, whose policy wraps the Lakekeeper bridge, and
+//! the OPA fixture tables through a virtual schema that checks nothing.
+
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
-use super::setup;
-use crate::common::e2e_harness::exa_conn;
-use crate::common::lakekeeper_authz::ensure_authz_fixture;
-use crate::common::opa_fixture::{
-    OPA_ALLOWED, OPA_COLUMNS, OPA_DENIED, OPA_DENIED_COLUMN, VS_OPA, ensure_opa_virtual_schema,
-    opa_rows,
+use super::{
+    ExasolUser, assert_no_secret_or_token, connect_as, create_proxy_virtual_schema,
+    proxy_catalog_uri, recreate_users, select_table, setup, sorted_rows, token_post,
 };
+use crate::common::e2e_harness::{
+    VsProps, create_virtual_schema_with_password, error_text, exa_conn, explain_virtual_sql,
+};
+use crate::common::lakekeeper::{
+    LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, lakekeeper_connection_password,
+};
+use crate::common::lakekeeper_authz::{
+    CHECK_ID, Grant, READER_B, batch_check, ensure_authz_fixture,
+};
+use crate::common::opa_fixture::{
+    CONN_OPA, OPA_ALLOWED, OPA_COLUMNS, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED,
+    OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema, opa_rows,
+};
+use crate::common::stack::{
+    self, CatalogConnectionPassword, assert_resolves_only_through_proxy,
+    build_create_connection_sql, url_host, via_proxy,
+};
+
+const VS_CHECKED: &str = "LK_OPA_CHECKED";
+const CONN_CHECKED: &str = "LK_OPA_CHECKED_CREDS";
+/// Each test swaps its own payload into this CONNECTION.
+const VS_SWAPPED: &str = "LK_OPA_SWAPPED";
+const CONN_SWAPPED: &str = "LK_OPA_SWAPPED_CREDS";
+const VS_OPA_PROXY: &str = "LK_OPA_PROXY";
+const VIEW_SCHEMA: &str = "LK_OPA_VIEWS";
+
+/// Reads `allowed`, and holds grants on the two tables whose secret column the policy denies.
+const READER: ExasolUser = ("LK_OPA_READER", "LkOpaReader2026x");
+/// Holds grants on `allowed` and `denied`, which the policy alone does not deny.
+const WIDE_READER: ExasolUser = ("LK_OPA_WIDE_READER", "LkOpaWideReader2026x");
+/// [`WIDE_READER`]'s grants, under the one Trino user that the policy denies the catalog.
+const CATALOG_DENIED: ExasolUser = ("LK_OPA_CATALOG_DENIED", "LkOpaCatalogDenied2026x");
+/// One test revokes this user's grant.
+const REVOKED: ExasolUser = ("LK_OPA_REVOKED", "LkOpaRevoked2026x");
+/// Holds no grant and reaches the virtual schema only through `READER`'s view.
+const VIEW_READER: ExasolUser = ("LK_OPA_VIEW_READER", "LkOpaViewReader2026x");
+const USERS: [ExasolUser; 5] = [READER, WIDE_READER, CATALOG_DENIED, REVOKED, VIEW_READER];
+
+/// The output carries no `oidc~`, because the bridge adds it.
+const TEMPLATE: &str = "{% if user is startingwith(\"LK_OPA_\") %}\
+     lk.{{ user[3:]|lower }}@lakehouse.test{% endif %}";
+
+fn trino_user((user, _): ExasolUser) -> String {
+    format!("lk.{}@lakehouse.test", user["LK_".len()..].to_lowercase())
+}
+
+fn opa_table(table: &str) -> String {
+    format!("{OPA_NAMESPACE}.{table}")
+}
+
+fn virtual_table(vs: &str, table: &str) -> String {
+    format!("{vs}.{}", table.to_uppercase())
+}
+
+/// The CONNECTION logs in as a reader that manages no grant, which the Lakekeeper check needs.
+fn checked_password(policy_uri: &str) -> CatalogConnectionPassword {
+    CatalogConnectionPassword {
+        client_id: Some(READER_B.client_id.to_string()),
+        client_secret: Some(READER_B.client_secret.to_string()),
+        ..lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
+    }
+    .with_opa_check(TEMPLATE, policy_uri)
+}
+
+fn grant_only(user: ExasolUser, grants: &[Grant]) {
+    let principal = format!("oidc~{}", trino_user(user));
+    ensure_authz_fixture().set_user_assignments(&principal, grants);
+}
+
+fn opa_setup() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        setup();
+        ensure_authz_fixture();
+        ensure_opa_virtual_schema();
+        let mut sys = exa_conn();
+        sys.execute(&format!("DROP SCHEMA IF EXISTS {VIEW_SCHEMA} CASCADE"));
+        recreate_users(&mut sys, &USERS);
+        sys.execute(&format!("GRANT CREATE SCHEMA, CREATE VIEW TO {}", READER.0));
+        for (vs, conn) in [(VS_CHECKED, CONN_CHECKED), (VS_SWAPPED, CONN_SWAPPED)] {
+            create_virtual_schema_with_password(
+                &mut sys,
+                &VsProps::new(vs, OPA_NAMESPACE).with_catalog_conn_name(conn),
+                LAKEKEEPER_CATALOG_URI_INTERNAL,
+                &checked_password(OPA_POLICY_URI_INTERNAL),
+            );
+            for (user, _) in USERS.into_iter().filter(|user| *user != VIEW_READER) {
+                sys.execute(&format!("GRANT SELECT ON SCHEMA {vs} TO {user}"));
+            }
+        }
+
+        let wide = [select_table(OPA_ALLOWED), select_table(OPA_DENIED)];
+        grant_only(
+            READER,
+            &[
+                select_table(OPA_ALLOWED),
+                select_table(OPA_DENIED_COLUMN),
+                select_table(OPA_DENIED_MIXED),
+            ],
+        );
+        grant_only(WIDE_READER, &wide);
+        grant_only(CATALOG_DENIED, &wide);
+        grant_only(VIEW_READER, &[]);
+    });
+}
+
+fn swap_connection(password: &CatalogConnectionPassword) {
+    exa_conn().execute(&build_create_connection_sql(
+        CONN_SWAPPED,
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        password,
+    ));
+}
+
+/// Runs `sql` as `user`, which the check must refuse for each table in `denied` and no other.
+fn assert_refused(user: ExasolUser, sql: &str, denied: &[&str]) -> String {
+    let message = error_text(
+        &connect_as(user).try_execute(sql),
+        &format!("{}: {sql}", user.0),
+    );
+    let tables: Vec<String> = denied.iter().map(|table| opa_table(table)).collect();
+    for part in [
+        "the OPA permission check refuses the query",
+        &format!("Exasol user '{}'", user.0),
+        &format!("the Trino user '{}'", trino_user(user)),
+        &format!("may not read {}. ", tables.join(", ")),
+        "One denied column denies the whole table, even when the query does not read that column",
+    ] {
+        assert!(message.contains(part), "{sql}: needs {part:?}: {message}");
+    }
+    assert_no_secret_or_token(&message);
+    message
+}
 
 /// The seeded rows of `columns`, column by column, in id order.
 fn seeded(columns: &[&str]) -> Vec<Vec<Value>> {
@@ -25,57 +157,285 @@ fn seeded(columns: &[&str]) -> Vec<Vec<Value>> {
         .collect()
 }
 
-struct Case {
-    table: &'static str,
-    columns: &'static [&'static str],
-    /// The analyst's decision from the OPA policy, which this CONNECTION does not consult.
-    policy_allows: bool,
+fn select(columns: &[&str], vs: &str, table: &str) -> String {
+    format!(
+        "SELECT {} FROM {} ORDER BY id",
+        columns.join(", "),
+        virtual_table(vs, table)
+    )
 }
 
+/// Scenario: OPA fields without OPA_TRINO have no effect
 #[test]
 fn opa_fixture_tables_read_in_full_without_a_permission_check() {
-    setup();
-    ensure_authz_fixture();
-    ensure_opa_virtual_schema();
-    let cases = [
-        Case {
-            table: OPA_ALLOWED,
-            columns: &OPA_COLUMNS,
-            policy_allows: true,
-        },
-        Case {
-            table: OPA_DENIED,
-            columns: &OPA_COLUMNS,
-            policy_allows: false,
-        },
-        Case {
-            table: OPA_DENIED_COLUMN,
-            columns: &["id", "name", "amount"],
-            policy_allows: true,
-        },
-        Case {
-            table: OPA_DENIED_COLUMN,
-            columns: &["id", "secret"],
-            policy_allows: false,
-        },
+    opa_setup();
+    let mut conn = exa_conn();
+
+    for table in [OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED] {
+        let sql = select(&OPA_COLUMNS, VS_OPA, table);
+        assert_eq!(conn.query_columns(&sql), seeded(&OPA_COLUMNS), "{sql}");
+    }
+}
+
+/// Scenario: The OPA policy decides a live Exasol user's query
+/// Scenario: A denial by OPA refuses the whole query
+#[test]
+fn the_opa_policy_decides_each_fixture_tables_query() {
+    opa_setup();
+    let fixture = ensure_authz_fixture();
+    let inspects = batch_check(
+        &READER_B.token(),
+        &[fixture.read_check_at(
+            CHECK_ID,
+            &format!("oidc~{}", trino_user(REVOKED)),
+            OPA_NAMESPACE,
+            OPA_ALLOWED,
+        )],
+    );
+    assert_eq!(
+        inspects.error_type(),
+        Some("CannotInspectPermissions"),
+        "the CONNECTION's identity must hold no grant that includes can_read_assignments"
+    );
+    grant_only(
+        REVOKED,
+        &[select_table(OPA_ALLOWED), select_table(OPA_DENIED_COLUMN)],
+    );
+    let allowed = select(&OPA_COLUMNS, VS_CHECKED, OPA_ALLOWED);
+
+    assert_eq!(
+        connect_as(REVOKED).query_columns(&allowed),
+        seeded(&OPA_COLUMNS)
+    );
+    for (columns, table) in [
+        (&OPA_COLUMNS[..], OPA_DENIED),
+        (&["id", "secret"], OPA_DENIED_COLUMN),
+        (&["id", "name"], OPA_DENIED_COLUMN),
+    ] {
+        assert_refused(REVOKED, &select(columns, VS_CHECKED, table), &[table]);
+    }
+
+    grant_only(REVOKED, &[select_table(OPA_DENIED_COLUMN)]);
+
+    assert_refused(REVOKED, &allowed, &[OPA_ALLOWED]);
+}
+
+/// Scenario: The adapter sends Trino's authorization input for reading a table
+#[test]
+fn opa_check_applies_a_lower_case_rule_to_a_mixed_case_table() {
+    opa_setup();
+
+    // The reader holds a grant on the table, so only the policy's lower-case rule refuses it.
+    assert_refused(
+        READER,
+        &select(&["id"], VS_CHECKED, OPA_DENIED_MIXED),
+        &[OPA_DENIED_MIXED],
+    );
+}
+
+/// Scenario: The adapter sends Trino's authorization input for reading a table
+#[test]
+fn opa_check_sends_the_configured_trino_catalog_name() {
+    opa_setup();
+    swap_connection(
+        &checked_password(OPA_POLICY_URI_INTERNAL).with_field("opa_trino_catalog", "Lake_Prod"),
+    );
+
+    // The reader may read the table, so only a catalog name that the bridge does not manage
+    // refuses it.
+    let message = assert_refused(
+        READER,
+        &select(&["id"], VS_SWAPPED, OPA_ALLOWED),
+        &[OPA_ALLOWED],
+    );
+
+    assert!(
+        message.contains("denies AccessCatalog")
+            && message.contains("the Trino catalog 'Lake_Prod'"),
+        "{message}"
+    );
+}
+
+/// Scenario: A denial by OPA refuses the whole query
+#[test]
+fn opa_check_refuses_a_join_with_a_denied_table_and_a_denied_catalog() {
+    opa_setup();
+    let join = |left: &str, right: &str| {
+        format!(
+            "SELECT a.id, b.name FROM {} a JOIN {} b ON a.id = b.id",
+            virtual_table(VS_CHECKED, left),
+            virtual_table(VS_CHECKED, right)
+        )
+    };
+
+    for (left, right) in [(OPA_ALLOWED, OPA_DENIED), (OPA_DENIED, OPA_ALLOWED)] {
+        let message = assert_refused(READER, &join(left, right), &[OPA_DENIED]);
+        assert!(!message.contains(&opa_table(OPA_ALLOWED)), "{message}");
+        assert!(message.contains("denies SelectFromColumns"), "{message}");
+
+        let message = assert_refused(CATALOG_DENIED, &join(left, right), &[left, right]);
+        assert!(
+            message.contains("denies AccessCatalog")
+                && message.contains("the Trino catalog 'lakehouse_authz'"),
+            "{message}"
+        );
+    }
+}
+
+/// Scenario: OPA decides every table before the statement first reads it
+#[test]
+fn opa_check_decides_every_query_shape() {
+    opa_setup();
+    let shapes = [
+        "SELECT id, name FROM {denied} WHERE id > 1",
+        "SELECT COUNT(*), SUM(amount) FROM {denied}",
+        "SELECT name, COUNT(*) FROM {denied} GROUP BY name",
+        "SELECT COUNT(DISTINCT name) FROM {denied}",
+        "SELECT id, name FROM {denied} ORDER BY name DESC, id LIMIT 2",
+        "SELECT COUNT(DISTINCT name), COUNT(DISTINCT secret) FROM {denied}",
+        "SELECT a.id, b.name FROM {allowed} a JOIN {denied} b ON a.id = b.id",
+        "SELECT a.id, b.name FROM {denied} a JOIN {denied} b ON a.id = b.id",
     ];
 
-    let mut conn = exa_conn();
-    for case in cases {
-        let sql = format!(
-            "SELECT {} FROM {VS_OPA}.{} ORDER BY id",
-            case.columns.join(", "),
-            case.table.to_uppercase()
-        );
+    for shape in shapes {
+        let over = |vs: &str| {
+            shape
+                .replace("{allowed}", &virtual_table(vs, OPA_ALLOWED))
+                .replace("{denied}", &virtual_table(vs, OPA_DENIED))
+        };
+        let (checked, unchecked) = (over(VS_CHECKED), over(VS_OPA));
+        let mut reader = connect_as(WIDE_READER);
+
         assert_eq!(
-            conn.query_columns(&sql),
-            seeded(case.columns),
-            "{sql} (the policy {} it)",
-            if case.policy_allows {
-                "allows"
-            } else {
-                "denies"
-            }
+            explain_virtual_sql(&mut reader, &checked)
+                .replace(CONN_CHECKED, CONN_OPA)
+                .replace(VS_CHECKED, VS_OPA),
+            explain_virtual_sql(&mut exa_conn(), &unchecked),
+            "{shape}: the check leaves the pushdown SQL unchanged"
+        );
+        let expected = sorted_rows(&mut exa_conn(), &unchecked);
+        assert!(!expected.is_empty(), "{shape}");
+        assert_eq!(sorted_rows(&mut reader, &checked), expected, "{shape}");
+        assert_refused(READER, &checked, &[OPA_DENIED]);
+    }
+}
+
+/// Scenario: An OPA request without a boolean decision refuses the query
+#[test]
+fn opa_check_refuses_without_a_boolean_decision() {
+    opa_setup();
+    let package = OPA_POLICY_URI_INTERNAL
+        .strip_suffix("/allow")
+        .expect("the decision is the package's rule `allow`");
+    let undefined = format!("{package}/nope");
+    let closed = format!("{}/v1/data/allow", stack::closed_proxy_url_internal());
+    let sql = select(&["id"], VS_SWAPPED, OPA_ALLOWED);
+
+    for (policy_uri, parts) in [
+        (
+            undefined.as_str(),
+            &["HTTP 200", "names no decision", "{}"][..],
+        ),
+        (
+            package,
+            &["HTTP 200", "not a JSON boolean", "\"allow\":true"],
+        ),
+        (&closed, &["could not be completed"]),
+    ] {
+        swap_connection(&checked_password(policy_uri));
+
+        let message = error_text(&connect_as(READER).try_execute(&sql), policy_uri);
+
+        let named = format!("opa_policy_uri '{policy_uri}'");
+        for part in parts.iter().copied().chain([named.as_str()]) {
+            assert!(message.contains(part), "needs {part:?}: {message}");
+        }
+        assert_no_secret_or_token(&message);
+    }
+}
+
+/// Scenario: A user that user_mapping cannot map to a Trino user is refused before any request
+#[test]
+fn opa_check_refuses_an_unmappable_user_before_any_request() {
+    opa_setup();
+    // The role's STS endpoint is a closed port, so any earlier request shows an STS error.
+    swap_connection(&CatalogConnectionPassword {
+        aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-opa".to_string()),
+        aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
+        ..checked_password(&format!("{}/allow", stack::closed_proxy_url_internal()))
+    });
+
+    // SYS falls outside the template's `LK_OPA_` branch, so it maps to an empty name.
+    let sql = select(&["id"], VS_SWAPPED, OPA_ALLOWED);
+    let message = error_text(&exa_conn().try_execute(&sql), &sql);
+
+    assert!(
+        message.contains("Exasol user 'SYS': 'user_mapping' cannot map it to a Trino user"),
+        "{message}"
+    );
+}
+
+/// Scenario: The OPA policy decides a live Exasol user's query
+#[test]
+fn opa_check_sees_the_user_who_queries_a_view_not_its_owner() {
+    opa_setup();
+    let view = format!("{VIEW_SCHEMA}.ALLOWED_V");
+    let mut owner = connect_as(READER);
+    owner.execute(&format!("CREATE SCHEMA {VIEW_SCHEMA}"));
+    owner.execute(&format!(
+        "CREATE VIEW {view} AS SELECT id FROM {}",
+        virtual_table(VS_CHECKED, OPA_ALLOWED)
+    ));
+    owner.execute(&format!("GRANT SELECT ON {view} TO {}", VIEW_READER.0));
+    let query = format!("SELECT id FROM {view} ORDER BY id");
+
+    assert_eq!(owner.query_columns(&query), seeded(&["id"]));
+    assert_refused(VIEW_READER, &query, &[OPA_ALLOWED]);
+}
+
+/// Scenario: OPA decides every table before the statement first reads it
+#[test]
+fn an_opa_checked_statement_asks_once_per_new_table() {
+    opa_setup();
+    create_proxy_virtual_schema();
+    let policy_uri = via_proxy(OPA_POLICY_URI_INTERNAL);
+    assert_resolves_only_through_proxy(url_host(&policy_uri));
+    let mut sys = exa_conn();
+    create_virtual_schema_with_password(
+        &mut sys,
+        &VsProps::new(VS_OPA_PROXY, OPA_NAMESPACE).proxied("LK_OPA_PROXY_CREDS"),
+        &proxy_catalog_uri(),
+        &checked_password(&policy_uri).via_proxy(),
+    );
+    sys.execute(&format!(
+        "GRANT SELECT ON SCHEMA {VS_OPA_PROXY} TO {}",
+        WIDE_READER.0
+    ));
+    let allowed = virtual_table(VS_OPA_PROXY, OPA_ALLOWED);
+    let further = format!("SELECT 1 FROM {}", virtual_table(VS_OPA_PROXY, OPA_DENIED));
+    // Each branch filters its own rows, so every branch is a pushdown of its own.
+    let first = format!("SELECT 1 FROM {allowed} WHERE ID <= 1");
+    let again = format!("SELECT 1 FROM {allowed} WHERE ID > 2");
+
+    for (branches, expected_rows, expected_decisions) in [
+        (vec![&first, &again], 3, 2),
+        (vec![&first, &further, &again], 7, 4),
+    ] {
+        let branches: Vec<&str> = branches.into_iter().map(String::as_str).collect();
+        let sql = branches.join(" UNION ALL ");
+        let mut rows = 0;
+
+        let counts =
+            stack::count_proxy_requests([&token_post(), &format!("POST {policy_uri}")], || {
+                rows = connect_as(WIDE_READER).query_row_count(&sql)
+            });
+
+        assert_eq!(rows, expected_rows, "{sql}");
+        assert_eq!(
+            counts,
+            [1, expected_decisions],
+            "{sql}: one token POST, and one AccessCatalog and one SelectFromColumns POST for each \
+             table that no earlier pushdown checked"
         );
     }
 }

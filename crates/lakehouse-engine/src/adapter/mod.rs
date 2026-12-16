@@ -182,8 +182,8 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, UdfError> {
         .map_err(|e| UdfError::User(format!("failed to build tokio runtime: {e}")))
 }
 
-/// The CONNECTION with its permission policy, checked against the catalog kind and URI before
-/// any request.
+/// The CONNECTION with its permission policy, checked against the catalog kind, the URI, and the
+/// credentials before any request.
 fn read_catalog_connection(
     ctx: &dyn UdfContext,
     props: &VsProperties,
@@ -195,8 +195,8 @@ fn read_catalog_connection(
     let resolved = read_connection(ctx, Some(connection_name), props.catalog_kind)?;
     resolved
         .permission
-        .require_supported_kind(props.catalog_kind)?;
-    resolved.permission.require_management_url(&resolved.uri)?;
+        .require_connection(props.catalog_kind, &resolved.uri, &resolved.creds)
+        .map_err(|error| UdfError::User(format!("CONNECTION '{}': {error}", resolved.name)))?;
     Ok(resolved)
 }
 

@@ -133,9 +133,13 @@ pub(crate) async fn handle_pushdown(
     // a bare LIMIT never precedes an ordering the adapter did not render (decision [4]).
     let has_order_by = !pushdown.order_by().is_empty();
 
-    let resolver =
-        TableScanResolver::for_request(statement, permission, &[catalog.table.as_str()], context)
-            .await?;
+    let resolver = TableScanResolver::for_request(
+        statement,
+        permission,
+        &[(&catalog.table, &involved)],
+        context,
+    )
+    .await?;
     let (resolved, col_types) = resolver
         .resolve(&catalog.table, pushdown.filter(), &involved)
         .await?;
