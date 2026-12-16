@@ -161,12 +161,25 @@ async fn lakekeeper_answering(status: u16, load: &'static str) -> LakekeeperCata
 }
 
 async fn generic_load_error(client: &LakekeeperCatalogClient) -> String {
+    generic_load_error_with(
+        client,
+        ConnectionCreds {
+            use_vended_credentials: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn generic_load_error_with(
+    client: &LakekeeperCatalogClient,
+    creds: ConnectionCreds,
+) -> String {
     let table = TableIdentifier {
         name: "ns.sales".into(),
         generic: true,
     };
     let storage = sample_storage();
-    let creds = ConnectionCreds::default();
     match client
         .load_for_scan(&table, connection_storage(&storage, &creds))
         .await
@@ -269,5 +282,21 @@ async fn a_generic_table_opens_by_the_format_its_load_reports() {
         .await
         .is_err(),
         "the reader follows the format: a directory without a log is no Delta table"
+    );
+}
+
+/// Scenario: A generic table is read only with the credential Lakekeeper vends for it
+#[tokio::test]
+async fn a_generic_table_is_refused_before_any_request_once_vending_is_off() {
+    // Every request would fail as a 500, so a refusal naming vending was decided before any.
+    let client = lakekeeper_answering(500, "never asked").await;
+
+    let message = generic_load_error_with(&client, ConnectionCreds::default()).await;
+
+    assert!(
+        message.contains("ns.sales")
+            && message.contains("use_vended_credentials")
+            && !message.contains("500"),
+        "{message}"
     );
 }

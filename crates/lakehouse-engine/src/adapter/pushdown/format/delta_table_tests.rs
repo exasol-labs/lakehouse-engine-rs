@@ -465,3 +465,59 @@ async fn a_checkpoint_the_store_refuses_fails_the_declaration() {
         })
     );
 }
+
+/// The vendored `basic_partitioned` table whose first commit declares the reader feature
+/// `feature`, as a catalog-managed table's log does.
+async fn delta_store_declaring(feature: &str) -> Arc<dyn ObjectStore> {
+    use object_store::ObjectStoreExt;
+    let store = vendored_delta_store("basic_partitioned").await;
+    let key = object_store::path::Path::from("t/_delta_log/00000000000000000000.json");
+    let first = String::from_utf8(
+        store
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let gated = first.replace(
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
+        &format!(
+            r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["{feature}"],"writerFeatures":["{feature}","inCommitTimestamp"]}}}}"#
+        ),
+    );
+    // The kernel accepts a catalog-managed protocol only with in-commit timestamps enabled.
+    let gated = gated.replace(
+        r#""configuration":{}"#,
+        r#""configuration":{"delta.enableInCommitTimestamps":"true"}"#,
+    );
+    assert_ne!(gated, first, "the fixture's protocol line was replaced");
+    store.put(&key, PutPayload::from(gated)).await.unwrap();
+    store
+}
+
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+#[tokio::test]
+async fn a_catalog_managed_log_without_catalog_commits_is_refused_not_failed() {
+    for feature in ["catalogManaged", "catalogOwned-preview"] {
+        let declared = declare_from_storage(
+            "s3://bucket/t/",
+            &sample_storage(),
+            delta_store_declaring(feature).await,
+            generic_ident(),
+            None,
+        )
+        .await;
+        match declared {
+            Ok(DeltaDeclaration::Refused(reason)) => assert!(
+                !reason.contains("Unity Catalog"),
+                "{feature}: the refusal must not name another catalog: {reason}"
+            ),
+            Ok(DeltaDeclaration::Declared(_)) => panic!("{feature}: declared"),
+            Err(error) => panic!("{feature}: a catalog-managed log is a refusal: {error}"),
+        }
+    }
+}

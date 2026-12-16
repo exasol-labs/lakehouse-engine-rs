@@ -17,7 +17,7 @@ use super::format::{
 use super::{ConnectionStorage, LoadedTable};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::lakekeeper_generic::{
-    GenericStorage, LakekeeperCatalogClient, generic_storage,
+    GenericStorage, LakekeeperCatalogClient, NEEDS_VENDING, generic_storage,
 };
 use crate::adapter::permission::PermissionGate;
 use crate::adapter::table_identity::{GenericFormat, TableIdentifier};
@@ -145,6 +145,12 @@ async fn open_generic_table(
     table_identifier: &str,
     connection: ConnectionStorage<'_>,
 ) -> Result<Arc<dyn LoadedTable>, UdfError> {
+    // Without vending the scan would read with the CONNECTION's own keys, never the vended ones.
+    if !connection.creds.use_vended_credentials {
+        return Err(UdfError::User(format!(
+            "pushdown: generic table '{table_identifier}' cannot be planned: {NEEDS_VENDING}"
+        )));
+    }
     let (namespace, name) = parse_table_ident(table_identifier)?;
     let ident = CatalogTableIdent {
         namespace: namespace.inner(),

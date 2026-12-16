@@ -357,7 +357,7 @@ async fn generic_catalog(
 
 fn ident(namespace: &[&str], name: &str) -> CatalogTableIdent {
     CatalogTableIdent {
-        namespace: namespace.iter().map(|s| s.to_string()).collect(),
+        namespace: namespace.iter().map(ToString::to_string).collect(),
         name: name.into(),
     }
 }

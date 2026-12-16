@@ -17,6 +17,7 @@ use lakehouse_catalog::{
     redact_secret_values, with_bucket_region,
 };
 use object_store::ObjectStore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::adapter::direct_storage::admit_directory;
 use crate::adapter::parquet_directory::DirectoryOptions;
@@ -31,7 +32,8 @@ use crate::scan::{build_admission_limited_store, build_table_root_store};
 #[path = "lakekeeper_generic_tests.rs"]
 mod tests;
 
-const NEEDS_VENDING: &str = "generic tables need use_vended_credentials in the CONNECTION";
+pub(crate) const NEEDS_VENDING: &str =
+    "generic tables need use_vended_credentials in the CONNECTION";
 const NOT_LOADABLE: &str = "catalog reported it is not a loadable generic table";
 
 /// The Iceberg REST client of the same CONNECTION serves the Iceberg tables and the session.
@@ -90,6 +92,7 @@ impl LakekeeperCatalogClient {
         &self,
         ident: CatalogTableIdent,
         listed_format: Option<String>,
+        budget: &ReadBudget,
     ) -> Result<TableAdmission, UdfError> {
         if !self.creds.use_vended_credentials {
             return Ok(skipped(ident, NEEDS_VENDING.to_string()));
@@ -97,12 +100,14 @@ impl LakekeeperCatalogClient {
         if GenericFormat::of_catalog(listed_format.as_deref().unwrap_or_default()).is_none() {
             return Ok(skipped(ident, unreadable_format(listed_format.as_deref())));
         }
+        let load = budget.one_read().await?;
         let session = Box::pin(self.iceberg.session()).await?;
         let table = match Box::pin(load_generic_table(session, &ident, &self.creds)).await? {
             GenericTableLoad::NotFound => return Ok(skipped(ident, NOT_LOADABLE.to_string())),
             GenericTableLoad::Denied(detail) => return Ok(skipped(ident, detail)),
             GenericTableLoad::Loaded(table) => table,
         };
+        drop(load);
         // The load is authoritative: the format may have changed since the listing.
         let Some(format) = GenericFormat::of_catalog(&table.format) else {
             return Ok(skipped(ident, unreadable_format(Some(&table.format))));
@@ -113,6 +118,7 @@ impl LakekeeperCatalogClient {
             Err(UdfError::User(detail)) => return Ok(skipped(ident, detail)),
             Err(error) => return Err(error),
         };
+        let _files = budget.every_read().await?;
         let storage = Box::pin(placed_storage(&name, &table, backend)).await?;
         let secrets = storage.backend.secret_values();
         let named =
@@ -245,6 +251,38 @@ async fn placed_storage(
     })
 }
 
+/// `METADATA_READ_CONCURRENCY` across one listing's generic tables: a catalog load is one read,
+/// and a table's file phase may itself issue that many reads, so it holds the whole budget.
+pub(crate) struct ReadBudget {
+    permits: Semaphore,
+    size: u32,
+}
+
+impl ReadBudget {
+    pub(crate) fn new(size: NonZeroUsize) -> Self {
+        let size = u32::try_from(size.get()).unwrap_or(u32::MAX);
+        Self {
+            permits: Semaphore::new(size as usize),
+            size,
+        }
+    }
+
+    pub(crate) async fn one_read(&self) -> Result<SemaphorePermit<'_>, UdfError> {
+        self.permits.acquire().await.map_err(closed_budget)
+    }
+
+    pub(crate) async fn every_read(&self) -> Result<SemaphorePermit<'_>, UdfError> {
+        self.permits
+            .acquire_many(self.size)
+            .await
+            .map_err(closed_budget)
+    }
+}
+
+fn closed_budget(_: tokio::sync::AcquireError) -> UdfError {
+    UdfError::User("the metadata read budget of this listing was closed".into())
+}
+
 fn generic_table_error(name: &str, location: &str, error: UdfError, secrets: &[&str]) -> UdfError {
     UdfError::User(redact_secret_values(
         &format!("generic table '{name}' at '{location}' cannot be read: {error}"),
@@ -309,13 +347,14 @@ impl CatalogClient for LakekeeperCatalogClient {
             }
         }
         Box::pin(async move {
-            let (mut listing, admissions) = futures::try_join!(
-                self.iceberg.load_listed_tables(&iceberg),
-                stream::iter(generic)
-                    .map(|(ident, format)| self.admit_generic(ident, format))
-                    .buffered(self.metadata_read_concurrency.get())
-                    .try_collect::<Vec<TableAdmission>>()
-            )?;
+            // One branch after the other, so the two never add their read budgets together.
+            let mut listing = self.iceberg.load_listed_tables(&iceberg).await?;
+            let budget = ReadBudget::new(self.metadata_read_concurrency);
+            let admissions = stream::iter(generic)
+                .map(|(ident, format)| self.admit_generic(ident, format, &budget))
+                .buffered(self.metadata_read_concurrency.get())
+                .try_collect::<Vec<TableAdmission>>()
+                .await?;
             let generic: CatalogListing = admissions.into_iter().collect();
             listing.tables.extend(generic.tables);
             listing.skipped.extend(generic.skipped);

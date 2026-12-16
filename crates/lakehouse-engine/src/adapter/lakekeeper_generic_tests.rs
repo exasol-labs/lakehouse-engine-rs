@@ -347,3 +347,28 @@ fn the_client_reports_the_iceberg_session_prefix() {
     let client = client(UNREACHABLE_CATALOG, true);
     assert_eq!(client.catalog_prefix(), client.iceberg().catalog_prefix());
 }
+
+/// Scenario: Planning keeps at most METADATA_READ_CONCURRENCY metadata reads in flight
+#[tokio::test]
+async fn a_file_phase_holds_the_whole_read_budget_and_loads_share_it() {
+    let budget = ReadBudget::new(NonZeroUsize::new(3).unwrap());
+
+    let loads = [
+        budget.one_read().await.unwrap(),
+        budget.one_read().await.unwrap(),
+        budget.one_read().await.unwrap(),
+    ];
+    assert!(
+        budget.permits.try_acquire().is_err(),
+        "three loads use a budget of three"
+    );
+    drop(loads);
+
+    let files = budget.every_read().await.unwrap();
+    assert!(
+        budget.permits.try_acquire().is_err(),
+        "no load runs beside a file phase"
+    );
+    drop(files);
+    assert!(budget.permits.try_acquire_many(3).is_ok());
+}

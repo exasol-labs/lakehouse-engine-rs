@@ -137,6 +137,13 @@ pub(crate) async fn declare_from_storage(
                 redacted(refusal, &secrets).to_string(),
             ));
         }
+        // No catalog supplies commits here, so a catalog-managed log cannot be read at all.
+        Err(OpenError::CatalogMismatch(_)) => {
+            return Ok(DeltaDeclaration::Refused(format!(
+                "the Delta log of table root '{table_root}' declares the table catalog-managed, \
+                 which needs catalog commits this catalog does not supply"
+            )));
+        }
         Err(error) => return Err(redacted(error.into(), &secrets)),
     };
     let columns = snapshot
