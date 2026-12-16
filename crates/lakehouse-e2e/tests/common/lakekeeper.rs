@@ -308,7 +308,7 @@ pub fn lakekeeper_create_adls_warehouse(profile: &AdlsWarehouseProfile) {
     );
 }
 
-/// Lakekeeper 0.13.1 reports an already-provisioned warehouse as HTTP 400
+/// Lakekeeper reports an already-provisioned warehouse as HTTP 400
 /// `CreateWarehouseStorageProfileOverlap`, not 409; both count as success. The response
 /// body never reaches a panic message, since `storage_credential` carries a secret.
 fn post_warehouse(
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(vended_storage["key-prefix"], vended_profile.name());
         assert_eq!(
             vended_storage["sas-enabled"], true,
-            "the vended-credential warehouse matches Lakekeeper v0.13.1's own \
+            "the vended-credential warehouse matches Lakekeeper's own \
              sas-enabled default, so Lakekeeper mints a SAS token per request"
         );
 

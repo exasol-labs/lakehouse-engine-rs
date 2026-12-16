@@ -106,7 +106,7 @@ services:
         ipv4_address: ${LH_SUBNET_PREFIX:-10.84}.0.34
 
   lakekeeper-migrate:
-    image: "${LH_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:v0.13.1}"
+    image: "${LH_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:v0.15.3}"
     entrypoint: ["/home/nonroot/lakekeeper", "migrate"]
     environment:
       - LAKEKEEPER__PG_ENCRYPTION_KEY=This-is-NOT-Secure!
@@ -125,7 +125,7 @@ services:
       - lakehouse
 
   lakekeeper:
-    image: "${LH_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:v0.13.1}"
+    image: "${LH_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:v0.15.3}"
     command: ["serve"]
     environment:
       - LAKEKEEPER__PG_ENCRYPTION_KEY=This-is-NOT-Secure!

@@ -415,8 +415,7 @@ credentials.**
   whole `data-stack` bucket**, not scoped to the warehouse's own key prefix — that prefix only
   exists after `lakekeeper-provision.sh` reads the source catalog at provisioning time, after the
   stack has already applied its IAM policy. Compensating controls, strongest to weakest:
-  `lakekeeper-provision.sh` contains no destructive verb of any kind
-  (`deploy/scripts/tests/lakekeeper.test.sh` scans its source text for one). The warehouse's
+  `lakekeeper-provision.sh` contains no destructive verb of any kind. The warehouse's
   `delete-profile` is the SOFT profile, a one-week delay window rather than a guarantee — a
   `force` drop or a purge-drop still removes files. The credential is created and destroyed with
   the ephemeral stack. The Exasol CONNECTION itself keeps the read-only `engine-reader` key pair,

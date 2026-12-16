@@ -4,8 +4,8 @@ Recorded exchanges with `POST /management/v1/action/batch-check`, captured from 
 `lakekeeper-e2e` stack. They are input for #415 (the adapter's permission client) and describe what
 Lakekeeper answers, not what the adapter does.
 
-Pinned versions: Lakekeeper `v0.13.1`, OpenFGA `v1.14.2`, Keycloak `26.0.7`. A version change needs a
-recapture.
+Lakekeeper, OpenFGA, and Keycloak run at the versions `docker-compose.lakekeeper.yml` pins. A version
+change needs a recapture.
 
 ## Files
 

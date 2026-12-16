@@ -168,7 +168,7 @@ fn export_creates_missing_namespace_and_table() {
         .unwrap_or_else(|| panic!("the catalog must hold {table}"));
     assert_eq!(
         iceberg_columns(&metadata),
-        [("ID", "decimal(9,0)", false), ("LABEL", "string", false)]
+        [("ID", "decimal(9, 0)", false), ("LABEL", "string", false)]
     );
     let vs = "LK_EXPORT_TWO_LEVELS";
     STATIC.read_back(vs, &namespace);
@@ -213,13 +213,13 @@ fn export_round_trips_every_supported_type() {
 /// The Iceberg column of each `TYPES_TABLE` column, as the export maps its Exasol type: every
 /// column optional.
 const TYPES_ICEBERG_COLUMNS: [(&str, &str, bool); 14] = [
-    ("ID", "decimal(9,0)", false),
-    ("D9_0", "decimal(9,0)", false),
-    ("D12_0", "decimal(12,0)", false),
-    ("D18_0", "decimal(18,0)", false),
-    ("D9_2", "decimal(9,2)", false),
-    ("D18_2", "decimal(18,2)", false),
-    ("D36_6", "decimal(36,6)", false),
+    ("ID", "decimal(9, 0)", false),
+    ("D9_0", "decimal(9, 0)", false),
+    ("D12_0", "decimal(12, 0)", false),
+    ("D18_0", "decimal(18, 0)", false),
+    ("D9_2", "decimal(9, 2)", false),
+    ("D18_2", "decimal(18, 2)", false),
+    ("D36_6", "decimal(36, 6)", false),
     ("DBL", "double", false),
     ("FLAG", "boolean", false),
     ("TXT", "string", false),
@@ -553,8 +553,8 @@ fn export_appends_into_a_table_an_export_created() {
          FROM {SOURCE_TABLE} WHERE ID > 500)"
     );
     let columns = [
-        ("ID", "decimal(18,0)", false),
-        ("AMOUNT", "decimal(10,2)", false),
+        ("ID", "decimal(18, 0)", false),
+        ("AMOUNT", "decimal(10, 2)", false),
         ("NAME", "string", false),
     ];
 
