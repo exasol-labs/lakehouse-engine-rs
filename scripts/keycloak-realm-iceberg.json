@@ -810,7 +810,7 @@
     {
       "clientId": "lakehouse-opa-bridge",
       "name": "lakehouse-opa-bridge",
-      "description": "The Lakekeeper OPA bridge's own identity. Checking another user's grants needs describe and manage_grants on the lakehouse_authz warehouse. Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
+      "description": "The Lakekeeper OPA bridge's own identity.",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,
@@ -860,7 +860,7 @@
     {
       "clientId": "lakehouse-opa-analyst",
       "name": "lakehouse-opa-analyst",
-      "description": "The user of the OPA policy's requests: a request names the token sub, which the bridge maps to oidc~<sub>. Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
+      "description": "The user whose grants the OPA policy checks.",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,
