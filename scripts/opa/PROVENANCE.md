@@ -5,8 +5,8 @@
 | Field | Value |
 |-------|-------|
 | Repository | https://github.com/lakekeeper/lakekeeper |
-| Tag | `v0.13.1` |
-| Commit | `1f6a1fb6ee0ef78d5cb0ca5a96837ee579a03f1c` |
+| Tag | `v0.15.3` |
+| Commit | `b347211addeb40ff50755776f79ab45e48bc8210` |
 | Path | `authz/opa-bridge/policies` |
 | License | Apache-2.0 |
 
