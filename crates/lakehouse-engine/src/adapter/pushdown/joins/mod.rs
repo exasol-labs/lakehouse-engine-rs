@@ -1,8 +1,6 @@
-use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
-use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 use vs_expression::Expr;
 
@@ -55,7 +53,7 @@ use statistics::{statistics_columns, statistics_line};
 /// Fails the request unless every `column` node of `pushdown` binds one table of the query, a
 /// leg of `join` or the request's one table, and that table declares it (#615). `declared` holds
 /// each leg's columns in leg order, as the caller already read them from `involvedTables`. Both
-/// planners run it before any catalog request.
+/// planners run it before they load a table.
 pub(crate) fn ensure_columns_declared(
     request: &AdapterRequest,
     pushdown: &PushdownRequest,
@@ -133,7 +131,7 @@ fn empty_join_sql(
 /// names or be one table joined to itself. With no such pair every leg keeps its own fan-out,
 /// the N-scan, and Exasol joins them.
 /// A column that binds no single leg, or that its leg does not declare, fails the request
-/// before any catalog call ([`ensure_columns_declared`]).
+/// before any table is loaded ([`ensure_columns_declared`]).
 ///
 /// No plan-time check compares the sides' storage backends: each side reads through its own
 /// store. The one unservable collapse (two sides on one DataFusion registry key needing
@@ -143,7 +141,6 @@ pub(super) async fn plan_join(
     pushdown: &PushdownRequest,
     join: &DetectedJoin,
     statement: &StatementCatalog,
-    permission: &PermissionCheck,
     context: &PushdownContext<'_>,
 ) -> Result<Json, UdfError> {
     // Legs are indexed positionally, not by tableName, which a self-join's occurrences share.
@@ -174,15 +171,7 @@ pub(super) async fn plan_join(
         None => (pushdown, join),
     };
     let filter = pushdown.filter();
-    // Built once for every leg, so every leg's identifier passes its rule before any catalog
-    // request.
-    let identifiers: Vec<&TableIdentifier> = join
-        .tables
-        .iter()
-        .map(|leaf| &leaf.table_identifier)
-        .collect();
-    let resolver =
-        TableScanResolver::for_request(statement, permission, &identifiers, context).await?;
+    let resolver = TableScanResolver::new(statement, context);
     let side_filters: Vec<Option<Expr>> = (0..join.tables.len())
         .map(|leg| leg_pruning_filter(filter, &join.nodes, &legs, leg))
         .collect();

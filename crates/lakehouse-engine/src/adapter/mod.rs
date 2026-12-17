@@ -360,9 +360,12 @@ async fn handle_pushdown_request(
     let request = AdapterRequest::parse(request)?;
     let table = resolve_pushdown_identifier(&request)?;
 
-    handle_pushdown(&request, statement, permission, &table, context)
-        .await
-        .map_err(|e| redact_error(&config.storage, e))
+    async {
+        statement.admit(&request, permission).await?;
+        handle_pushdown(&request, statement, &table, context).await
+    }
+    .await
+    .map_err(|e| redact_error(&config.storage, e))
 }
 
 /// `schemaMetadataInfo.properties` wins on conflict.

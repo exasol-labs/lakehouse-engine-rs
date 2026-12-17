@@ -9,9 +9,10 @@ use exasol_udf_sdk::error::UdfError;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
-use crate::adapter::permission::PermissionSettings;
+use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::VsProperties;
-use crate::adapter::pushdown::{LoadedTable, ScanCatalog};
+use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
+use crate::adapter::table_identity::read_identifier;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
 use lakehouse_catalog::TableIdentifier;
 
@@ -117,38 +118,54 @@ impl StatementCatalog {
         &self.connection
     }
 
-    pub(crate) fn client(&self) -> &dyn ScanCatalog {
-        self.client.as_ref()
-    }
-
-    pub(crate) fn is_admitted(&self, table_identifier: &str) -> bool {
-        self.admitted_tables().contains(table_identifier)
-    }
-
-    /// The `tables` that no permission check of the statement admitted yet, in their order.
-    pub(crate) fn unchecked<'i>(&self, tables: &[&'i TableIdentifier]) -> Vec<&'i TableIdentifier> {
-        let admitted = self.admitted_tables();
-        tables
-            .iter()
-            .copied()
-            .filter(|table| !admitted.contains(&table.name))
-            .collect()
+    /// Runs right after a request is parsed, before it is planned. Every involved table's identifier
+    /// passes its kind's rule before any catalog request, so a malformed one surfaces its own error.
+    /// An enforced `check` then asks once for the tables the statement has not admitted yet.
+    pub(crate) async fn admit(
+        &self,
+        request: &AdapterRequest,
+        check: &PermissionCheck,
+    ) -> Result<(), UdfError> {
+        let mut unchecked = Vec::new();
+        for table in request.involved_tables() {
+            let table = read_identifier(request, &table.name)?;
+            self.client.check_identifier(&table.name)?;
+            if !self.admitted_tables().contains(&table.name) {
+                unchecked.push(table);
+            }
+        }
+        if let PermissionCheck::Enforced(gate) = check
+            && !unchecked.is_empty()
+        {
+            let unchecked: Vec<&TableIdentifier> = unchecked.iter().collect();
+            let creds = &self.connection.creds;
+            let admitted = self.client.authorize(gate, &unchecked, creds).await?;
+            self.admitted_tables().extend(admitted);
+        }
+        Ok(())
     }
 
     fn admitted_tables(&self) -> MutexGuard<'_, HashSet<String>> {
         self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn admit(&self, identifiers: Vec<String>) {
-        self.admitted_tables().extend(identifiers);
-    }
-
     /// The first caller for an identifier loads the table, and every concurrent or later caller
     /// shares that load. A failed load keeps nothing, so the next caller loads again.
+    ///
+    /// Every plan reads its tables through here, so a table that no check admitted is never read.
     pub(crate) async fn loaded_table(
         &self,
         table: &TableIdentifier,
     ) -> Result<Arc<dyn LoadedTable>, UdfError> {
+        if !matches!(self.connection.permission, PermissionSettings::Off)
+            && !self.admitted_tables().contains(&table.name)
+        {
+            return Err(UdfError::User(format!(
+                "pushdown: the Lakekeeper permission check did not cover table \
+                 '{}', so the adapter does not read it",
+                table.name
+            )));
+        }
         // Keyed by name alone: generic and Iceberg tables share one identifier space.
         let cell = Arc::clone(
             self.loaded

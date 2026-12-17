@@ -1480,7 +1480,6 @@ pub(crate) async fn pushdown_over(
     handle_pushdown(
         &AdapterRequest::parse(request)?,
         &statement,
-        &PermissionCheck::Off,
         &table,
         &context,
     )
