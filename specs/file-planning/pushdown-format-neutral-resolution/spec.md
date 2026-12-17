@@ -22,9 +22,9 @@ Plans every pushdown request shape the same way for every table format. A table'
   scan resolve identically
 * *AND* the adapter MUST NOT gate any request shape on the table format or the catalog kind, so
   enabling a format enables every shape at once and a shape that fails does so as a defect rather than
-  as a refusal. The one exception is `vs-adapter/lakekeeper-permission-check`, which refuses every
+  as a refusal. The one exception is `catalog/lakekeeper-permission-check`, which refuses every
   shape alike while the CONNECTION payload sets `permission_check` to `LAKEKEEPER` under any catalog
-  kind other than Iceberg REST
+  kind other than Iceberg REST and Lakekeeper
 * *AND* the SQL the adapter generates for each request SHALL be decided from the request alone, so the
   same request over an Iceberg table and over a Delta table with the same columns yields the same
   pushdown decisions
@@ -63,7 +63,7 @@ Plans every pushdown request shape the same way for every table format. A table'
   type this engine does not map
 * *WHEN* the adapter plans the request
 * *THEN* the adapter SHALL return the reader's own clean plan-time error, naming the column and its
-  Delta type, and MUST NOT return a scan-driving SQL response. `vs-adapter/catalog-kind-selection` states
+  Delta type, and MUST NOT return a scan-driving SQL response. `catalog/catalog-kind-rules` states
   the refusal of a table whose catalog reports a format the kind does not plan
 * *AND* the adapter MUST NOT fall back to the Iceberg resolution path, emit a partial file list, or
   return rows, because a table that cannot be planned has no correct partial answer

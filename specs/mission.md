@@ -41,6 +41,7 @@ The payoff: open lakehouse data (Iceberg, Databricks) becomes first-class and qu
 
 8. **Catalog and storage access**: the `CATALOG_KIND` of the virtual schema selects how tables are found, and the `TABLE_INCLUDE` and `TABLE_EXCLUDE` glob patterns choose which source tables the virtual schema exposes. Every request to an Iceberg REST catalog, a Lakekeeper management API, a Unity Catalog, or an OAuth2 token endpoint times out on a silent catalog and retries a transient failure.
    - **Iceberg REST**: Apache Iceberg tables through an Iceberg REST catalog, via `iceberg-rust`. This is also one route to Databricks-managed tables. The adapter authenticates with a static bearer token or OAuth2 client credentials. Lakekeeper is the REST catalog the E2E suite tests against.
+   - **Lakekeeper**: `CATALOG_KIND = 'LAKEKEEPER'` reads a Lakekeeper catalog's Iceberg tables and its Delta and Parquet generic tables, the latter with Lakekeeper's vended credentials.
    - **Unity Catalog**: Delta and Parquet tables through a Unity Catalog, Databricks-managed or self-hosted OSS, via `delta-kernel-rs`. This is the other route to Databricks-managed tables. The adapter authenticates with a personal access token, OAuth M2M, or no auth. A CONNECTION that supplies both a token and a client ID/secret pair is rejected.
    - **AWS Glue**: `CATALOG_KIND = 'GLUE'` reads the Glue Data Catalog through its native API. An Iceberg table plans from the metadata file Glue points to, and a Hive Parquet table plans from its registered partitions. The adapter signs every Glue request with AWS SigV4 and reads storage with the CONNECTION's static credentials or the session of the AWS IAM role the CONNECTION names, because this kind has no credential vending. Glue's Iceberg REST endpoint (SigV4 with vended credentials) is a second Glue route.
    - **Direct storage**: catalog-free Parquet directories read straight from object storage, with Hive partitioning.
@@ -88,7 +89,7 @@ Architecture: see specs/architecture.md.
 | Work-unit shard | One of G scan units (G = node_count × parallelism_factor, capped at 300); each is its own `shard_key` group, scanned in turn by its node's single scan instance |
 | File distributor | The LUA SET script `LAKEHOUSE_DISTRIBUTE_FILES`, installed outside the `.so`, that feeds the file list to the scalar scan UDF |
 | DataFusion runtime | A vectorized query engine session that one scan UDF invocation (one shard group) creates for itself |
-| CATALOG_KIND | Virtual schema property that selects the catalog: absent for Iceberg REST, else `UNITY_CATALOG`, `GLUE`, or `DIRECT_STORAGE` |
+| CATALOG_KIND | Virtual schema property that selects the catalog: absent for Iceberg REST, else `LAKEKEEPER`, `UNITY_CATALOG`, `GLUE`, or `DIRECT_STORAGE` |
 | CONNECTION | Exasol object that holds the catalog address and the JSON credentials for catalog and storage |
 | AdapterNotes | State that Exasol persists for a virtual schema between CREATE and pushdown: skipped tables and the Iceberg REST catalog prefix at schema level, one identifier note per virtual table, and one note per column |
 | Vended credentials | Short-lived per-table storage credentials that a catalog issues; they reach the scan UDF only inside a sealed envelope |

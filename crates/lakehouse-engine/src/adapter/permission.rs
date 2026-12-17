@@ -5,7 +5,7 @@ use crate::adapter::catalog_kind::CatalogKind;
 use crate::connection::{CHECK_FIELD, MAPPING_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, TableReadDecision, lakekeeper_batch_check,
+    CatalogSession, CheckedTable, ConnectionCreds, TableReadDecision, lakekeeper_batch_check,
     lakekeeper_management_url,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
@@ -14,8 +14,8 @@ const LAKEKEEPER: &str = "LAKEKEEPER";
 /// The largest planned template renders in 19 units, a 5,000-entry lookup table in 8.
 const RENDER_FUEL: u64 = 100_000;
 
-const REQUIRES_ICEBERG_REST: &str =
-    "permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind";
+const REQUIRES_LAKEKEEPER_CAPABLE_KIND: &str =
+    "permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind";
 
 /// The parsed permission fields of one CONNECTION. `Off` reads neither `user_mapping` nor the
 /// current user, so a CONNECTION without `permission_check` changes no request.
@@ -54,8 +54,10 @@ impl PermissionSettings {
     /// match, so a new kind is refused without an edit here.
     pub(crate) fn require_supported_kind(&self, kind: CatalogKind) -> Result<(), UdfError> {
         match self {
-            Self::Lakekeeper(_) if kind != CatalogKind::IcebergRest => {
-                Err(UdfError::User(REQUIRES_ICEBERG_REST.into()))
+            Self::Lakekeeper(_)
+                if !matches!(kind, CatalogKind::IcebergRest | CatalogKind::Lakekeeper) =>
+            {
+                Err(UdfError::User(REQUIRES_LAKEKEEPER_CAPABLE_KIND.into()))
             }
             Self::Lakekeeper(_) | Self::Off => Ok(()),
         }
@@ -188,11 +190,12 @@ impl PermissionGate {
     pub(crate) async fn authorize(
         &self,
         session: &CatalogSession,
-        tables: &[&str],
+        tables: &[CheckedTable<'_>],
         creds: &ConnectionCreds,
     ) -> Result<(), UdfError> {
         let decisions = lakekeeper_batch_check(session, &self.principal, tables, creds).await?;
-        self.verdict(tables, &decisions)
+        let names: Vec<&str> = tables.iter().map(CheckedTable::name).collect();
+        self.verdict(&names, &decisions)
     }
 
     /// A table without an allowing decision counts as denied, so an answer that covers fewer

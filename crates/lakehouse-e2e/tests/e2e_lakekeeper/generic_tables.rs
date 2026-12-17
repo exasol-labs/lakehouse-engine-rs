@@ -1,0 +1,711 @@
+//! Lakekeeper generic tables under `CATALOG_KIND = 'LAKEKEEPER'`: listing, skips, scans of
+//! Delta and Parquet generic tables against native oracle tables, refusals, and the permission
+//! check. Each test owns its namespace and virtual schema in the vended warehouse.
+
+use super::common::e2e_harness::{
+    VsProps, create_virtual_schema_with_password, enumerated_table_names, error_text, exa_conn,
+    schema_notes, skipped_entries, table_comment, try_create_virtual_schema_with_password,
+    value_to_string,
+};
+use super::common::exasol_ws::ExaConn;
+use super::common::lakekeeper::{
+    WAREHOUSE_VENDED, http_client, keycloak_client_credentials_token,
+    lakekeeper_connection_password, management_base,
+};
+use super::common::lakekeeper_authz::warehouse_id_by_name;
+use super::common::lakekeeper_generic::{
+    drop_generic_table, ensure_namespace, register_generic_table, register_generic_table_at,
+    upload_vendored_data_files, upload_vendored_delta, vendored_file, write_object_under,
+    write_parquet_under,
+};
+use super::common::raw_parquet::delete_fixture_object;
+use super::common::seed::{E2E_DIM_TABLE, E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
+use super::common::stack::CatalogConnectionPassword;
+use super::{
+    ALLOWED_USER, DENIED_USER, LAKEKEEPER_CATALOG_URI_INTERNAL, PERMISSION_TEMPLATE,
+    assert_refused, connect_as, create_proxy_virtual_schema, mapped_principal, permission_setup,
+    proxy_catalog_uri, setup,
+};
+
+use arrow::array::{Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use serde_json::json;
+use std::sync::Arc;
+
+const ORACLE_SCHEMA: &str = "GT_ORACLE";
+const CONN_GT_VENDED: &str = "GT_VENDED_CREDS";
+const CONN_GT_STATIC: &str = "GT_STATIC_CREDS";
+
+fn vended() -> CatalogConnectionPassword {
+    lakekeeper_connection_password(WAREHOUSE_VENDED, true)
+}
+
+/// A `LAKEKEEPER` virtual schema over `namespace` of the vended warehouse.
+fn lakekeeper_props<'a>(vs: &'a str, namespace: &'a str) -> VsProps<'a> {
+    VsProps::new(vs, namespace)
+        .with_catalog_conn_name(CONN_GT_VENDED)
+        .with_catalog_kind("LAKEKEEPER")
+}
+
+fn create_lakekeeper_vs(conn: &mut ExaConn, vs: &str, namespace: &str) {
+    create_virtual_schema_with_password(
+        conn,
+        &lakekeeper_props(vs, namespace),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &vended(),
+    );
+}
+
+fn sorted_rows(conn: &mut ExaConn, sql: &str) -> Vec<Vec<String>> {
+    let columns = conn.query_columns(sql);
+    let height = columns.first().map_or(0, Vec::len);
+    let mut rows: Vec<Vec<String>> = (0..height)
+        .map(|row| {
+            columns
+                .iter()
+                .map(|col| value_to_string(&col[row]))
+                .collect()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[track_caller]
+fn assert_same_rows(conn: &mut ExaConn, virtual_sql: &str, oracle_sql: &str) {
+    let got = sorted_rows(conn, virtual_sql);
+    let expected = sorted_rows(conn, oracle_sql);
+    assert!(
+        !expected.is_empty(),
+        "the oracle query returns rows: {oracle_sql}"
+    );
+    assert_eq!(
+        got, expected,
+        "{virtual_sql} must return the rows of {oracle_sql}"
+    );
+}
+
+/// Native tables holding the rows the vendored Delta tables hold at their current version.
+fn create_oracle_tables(conn: &mut ExaConn) {
+    let o = ORACLE_SCHEMA;
+    for sql in [
+        format!("CREATE SCHEMA IF NOT EXISTS {o}"),
+        format!("CREATE OR REPLACE TABLE {o}.DV (\"VALUE\" BIGINT)"),
+        format!("INSERT INTO {o}.DV VALUES (1),(2),(3),(4),(5),(6),(7),(8)"),
+        format!("CREATE OR REPLACE TABLE {o}.PARTITIONED (LETTER VARCHAR(10), \"NUMBER\" BIGINT)"),
+        format!(
+            "INSERT INTO {o}.PARTITIONED VALUES ('a',1),('b',2),('c',3),('a',4),('e',5),(NULL,6)"
+        ),
+        format!(
+            "CREATE OR REPLACE TABLE {o}.HIVE (REGION VARCHAR(10), \"YEAR\" VARCHAR(10), \
+             ID BIGINT, NAME VARCHAR(20))"
+        ),
+        format!(
+            "INSERT INTO {o}.HIVE VALUES ('eu','2024',1,'one'),('eu','2025',2,'two'),\
+             ('us','2024',3,'three'),('us','2024',4,'four')"
+        ),
+    ] {
+        conn.execute(&sql);
+    }
+}
+
+fn id_name_batch(ids: &[i64], names: &[&str]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(names.to_vec())),
+        ],
+    )
+    .expect("a two-column batch")
+}
+
+/// The Hive-partitioned Parquet directory of the oracle's `HIVE` table.
+fn write_hive_directory(base: &str) {
+    for (path, ids, names) in [
+        ("region=eu/year=2024/part-0.parquet", &[1][..], &["one"][..]),
+        ("region=eu/year=2025/part-0.parquet", &[2], &["two"]),
+        (
+            "region=us/year=2024/part-0.parquet",
+            &[3, 4],
+            &["three", "four"],
+        ),
+    ] {
+        write_parquet_under(base, path, &id_name_batch(ids, names));
+    }
+}
+
+/// Registers a Delta generic table holding the vendored `fixture`; returns its base location.
+fn delta_generic(namespace: &[&str], name: &str, fixture: &str, doc: Option<&str>) -> String {
+    let base = register_generic_table(WAREHOUSE_VENDED, namespace, name, "delta", doc);
+    upload_vendored_delta(fixture, &base);
+    base
+}
+
+/// Scenario: The Iceberg REST kind sends no generic-table request
+#[test]
+fn iceberg_rest_kind_lists_iceberg_tables_only() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = [E2E_NAMESPACE, "gt_iceberg_rest"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "hidden", "basic_partitioned", None);
+    create_virtual_schema_with_password(
+        &mut conn,
+        &VsProps::new("GT_ICEBERG_REST", E2E_NAMESPACE).with_catalog_conn_name(CONN_GT_VENDED),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &vended(),
+    );
+
+    let tables = enumerated_table_names(&mut conn, "GT_ICEBERG_REST");
+    assert!(tables.contains(&E2E_TABLE.to_uppercase()), "{tables:?}");
+    assert!(
+        !tables.iter().any(|t| t.starts_with("GT_")),
+        "the Iceberg REST kind lists no generic table: {tables:?}"
+    );
+    assert!(skipped_entries(&mut conn, "GT_ICEBERG_REST").is_empty());
+}
+
+/// Scenario: CATALOG_KIND naming Lakekeeper resolves the Lakekeeper kind
+/// Scenario: Schema-level adapterNotes hold only the skipped tables and the catalog prefix
+/// Scenario: The Iceberg REST catalog prefix is recorded at schema level
+#[test]
+fn lakekeeper_kind_lists_iceberg_and_generic_tables() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = [E2E_NAMESPACE, "gt_kind"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "sales", "basic_partitioned", None);
+    let events = E2E_TABLE.to_uppercase();
+    let include = format!("{events},GT_KIND__SALES");
+    create_virtual_schema_with_password(
+        &mut conn,
+        &lakekeeper_props("GT_KIND", E2E_NAMESPACE).with_property("TABLE_INCLUDE", &include),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &vended(),
+    );
+
+    let mut tables = enumerated_table_names(&mut conn, "GT_KIND");
+    tables.sort();
+    assert_eq!(tables, [events.clone(), "GT_KIND__SALES".to_string()]);
+    assert_eq!(
+        conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM GT_KIND.{events}")),
+        SEED_TOTAL_ROWS as i64
+    );
+    assert_eq!(
+        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_KIND.GT_KIND__SALES"),
+        6
+    );
+
+    let notes = schema_notes(&mut conn, "GT_KIND");
+    assert!(
+        notes
+            .get("CATALOG_PREFIX")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty()),
+        "the Lakekeeper kind records CATALOG_PREFIX: {notes:?}"
+    );
+    let keys: Vec<&String> = notes.keys().collect();
+    assert_eq!(keys, ["CATALOG_PREFIX", "SKIPPED_TABLES"], "{notes:?}");
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[test]
+fn generic_tables_are_listed_with_columns_from_their_files() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = ["gt_listing"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    ensure_namespace(WAREHOUSE_VENDED, &["gt_listing", "child"]);
+    delta_generic(&ns, "partitioned", "basic_partitioned", None);
+    delta_generic(&ns, "name_mapped", "cdf-column-mapping-name-mode", None);
+    let child = register_generic_table(
+        WAREHOUSE_VENDED,
+        &["gt_listing", "child"],
+        "dv",
+        "delta",
+        None,
+    );
+    upload_vendored_delta("table-with-dv-small", &child);
+    let hive = register_generic_table(WAREHOUSE_VENDED, &ns, "hive", "parquet", None);
+    write_hive_directory(&hive);
+
+    create_lakekeeper_vs(&mut conn, "GT_LISTING", "gt_listing");
+
+    let mut tables = enumerated_table_names(&mut conn, "GT_LISTING");
+    tables.sort();
+    assert_eq!(tables, ["CHILD__DV", "HIVE", "NAME_MAPPED", "PARTITIONED"]);
+
+    let columns = sorted_rows(
+        &mut conn,
+        "SELECT COLUMN_TABLE, COLUMN_NAME FROM SYS.EXA_ALL_COLUMNS \
+         WHERE COLUMN_SCHEMA = 'GT_LISTING'",
+    );
+    for (table, column) in [
+        ("PARTITIONED", "LETTER"),
+        ("PARTITIONED", "NUMBER"),
+        ("PARTITIONED", "A_FLOAT"),
+        ("NAME_MAPPED", "ID"),
+        ("NAME_MAPPED", "NAME"),
+        ("HIVE", "REGION"),
+        ("HIVE", "YEAR"),
+        ("HIVE", "ID"),
+        ("HIVE", "NAME"),
+        ("CHILD__DV", "VALUE"),
+    ] {
+        let expected = vec![table.to_string(), column.to_string()];
+        assert!(columns.contains(&expected), "{expected:?} in {columns:?}");
+    }
+
+    let notes = sorted_rows(
+        &mut conn,
+        "SELECT TABLE_NAME, ADAPTER_NOTES FROM SYS.EXA_ALL_VIRTUAL_TABLES \
+         WHERE TABLE_SCHEMA = 'GT_LISTING'",
+    );
+    for (table, note) in [
+        (
+            "CHILD__DV",
+            r#"{"format":"delta","name":"gt_listing.child.dv"}"#,
+        ),
+        ("HIVE", r#"{"format":"parquet","name":"gt_listing.hive"}"#),
+        (
+            "PARTITIONED",
+            r#"{"format":"delta","name":"gt_listing.partitioned"}"#,
+        ),
+    ] {
+        assert!(
+            notes.contains(&vec![table.to_string(), note.to_string()]),
+            "{table} carries {note}: {notes:?}"
+        );
+    }
+    assert!(skipped_entries(&mut conn, "GT_LISTING").is_empty());
+}
+
+/// Scenario: A generic table the adapter cannot read is skipped with its reason
+/// Scenario: Every skipped table is recorded with its reason under every catalog kind
+#[test]
+fn unreadable_generic_tables_are_skipped_with_reasons() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = ["gt_skips"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "readable", "basic_partitioned", None);
+    register_generic_table(WAREHOUSE_VENDED, &ns, "lance_t", "lance", None);
+    register_generic_table(WAREHOUSE_VENDED, &ns, "empty_parquet", "parquet", None);
+    let no_log = register_generic_table(WAREHOUSE_VENDED, &ns, "no_log", "delta", None);
+    write_object_under(&no_log, "README.txt", "not a delta table");
+    let future = delta_generic(&ns, "future_feature", "basic_partitioned", None);
+    let first_commit = "_delta_log/00000000000000000000.json";
+    let gated = vendored_file("basic_partitioned", first_commit).replace(
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
+        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#,
+    );
+    assert!(
+        gated.contains("futureFeature"),
+        "the fixture's protocol line was replaced"
+    );
+    write_object_under(&future, first_commit, gated);
+
+    create_lakekeeper_vs(&mut conn, "GT_SKIPS", "gt_skips");
+
+    assert_eq!(enumerated_table_names(&mut conn, "GT_SKIPS"), ["READABLE"]);
+    let mut skipped = skipped_entries(&mut conn, "GT_SKIPS");
+    skipped.sort();
+    let names: Vec<&str> = skipped.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "gt_skips.empty_parquet",
+            "gt_skips.future_feature",
+            "gt_skips.lance_t",
+            "gt_skips.no_log"
+        ],
+        "{skipped:?}"
+    );
+    assert_eq!(skipped[0].1, "holds no data file", "{skipped:?}");
+    assert!(
+        skipped[1].1.starts_with("Delta log cannot be read: ")
+            && skipped[1].1.contains("futureFeature"),
+        "{skipped:?}"
+    );
+    assert_eq!(
+        skipped[2].1,
+        "generic table format 'lance' is not readable; readable formats are delta and parquet"
+    );
+    assert!(
+        skipped[3].1.starts_with("Delta log cannot be read: "),
+        "{skipped:?}"
+    );
+}
+
+/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+#[test]
+fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
+    create_proxy_virtual_schema();
+    let mut conn = exa_conn();
+    // `scripts/proxy/filter` answers 403 to this table's load and to every storage request
+    // under `gt_fail_storage_root`.
+    let load_ns = ["gt_fail_load"];
+    ensure_namespace(WAREHOUSE_VENDED, &load_ns);
+    delta_generic(&load_ns, "forbidden", "basic_partitioned", None);
+    delta_generic(&load_ns, "readable", "basic_partitioned", None);
+    let storage_ns = ["gt_fail_storage"];
+    ensure_namespace(WAREHOUSE_VENDED, &storage_ns);
+    let root = register_generic_table_at(
+        WAREHOUSE_VENDED,
+        &storage_ns,
+        "unreachable",
+        "delta",
+        "s3://warehouse/lakehouse_vended/gt_fail_storage_root",
+    );
+    upload_vendored_delta("basic_partitioned", &root);
+    let props = |vs, namespace| {
+        VsProps::new(vs, namespace)
+            .proxied("GT_PROXY_CREDS")
+            .with_catalog_kind("LAKEKEEPER")
+    };
+
+    create_virtual_schema_with_password(
+        &mut conn,
+        &props("GT_FAIL_LOAD", "gt_fail_load"),
+        &proxy_catalog_uri(),
+        &vended().via_proxy(),
+    );
+    assert_eq!(
+        enumerated_table_names(&mut conn, "GT_FAIL_LOAD"),
+        ["READABLE"]
+    );
+    let skipped = skipped_entries(&mut conn, "GT_FAIL_LOAD");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0].0, "gt_fail_load.forbidden");
+    assert!(
+        skipped[0].1.contains("403") && !skipped[0].1.contains("eyJ"),
+        "{skipped:?}"
+    );
+
+    let resp = try_create_virtual_schema_with_password(
+        &mut conn,
+        &props("GT_FAIL_STORAGE", "gt_fail_storage"),
+        &proxy_catalog_uri(),
+        &vended().via_proxy(),
+    );
+    let message = error_text(&resp, "CREATE VIRTUAL SCHEMA GT_FAIL_STORAGE");
+    for part in ["gt_fail_storage.unreachable", "gt_fail_storage_root"] {
+        assert!(message.contains(part), "must name {part}: {message}");
+    }
+    assert!(!message.contains("eyJ"), "leaks a token: {message}");
+}
+
+/// Scenario: A Delta generic table returns the rows of its current version under every pushdown shape
+/// Scenario: A Delta table returns the rows of its current version
+/// Scenario: A Unity Catalog or Glue table is planned by the format its catalog reports
+#[test]
+fn delta_generic_table_matches_native_rows_under_every_shape() {
+    setup();
+    let mut conn = exa_conn();
+    create_oracle_tables(&mut conn);
+    let ns = [E2E_NAMESPACE, "gt_delta"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "dv", "table-with-dv-small", None);
+    delta_generic(&ns, "partitioned", "basic_partitioned", None);
+    delta_generic(&ns, "cm", "cdf-column-mapping-name-mode", None);
+    let dim = E2E_DIM_TABLE.to_uppercase();
+    let include = format!("GT_DELTA__*,{dim}");
+    create_virtual_schema_with_password(
+        &mut conn,
+        &lakekeeper_props("GT_DELTA", E2E_NAMESPACE).with_property("TABLE_INCLUDE", &include),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &vended(),
+    );
+
+    let o = ORACLE_SCHEMA;
+    for (virtual_sql, oracle_sql) in [
+        (
+            "SELECT \"VALUE\" FROM GT_DELTA.GT_DELTA__DV".to_string(),
+            format!("SELECT \"VALUE\" FROM {o}.DV"),
+        ),
+        (
+            "SELECT \"VALUE\" FROM GT_DELTA.GT_DELTA__DV WHERE \"VALUE\" > 2 \
+             ORDER BY \"VALUE\" DESC LIMIT 3"
+                .to_string(),
+            format!(
+                "SELECT \"VALUE\" FROM {o}.DV WHERE \"VALUE\" > 2 ORDER BY \"VALUE\" DESC LIMIT 3"
+            ),
+        ),
+        (
+            "SELECT LETTER, COUNT(*), SUM(\"NUMBER\") FROM GT_DELTA.GT_DELTA__PARTITIONED \
+             GROUP BY LETTER"
+                .to_string(),
+            format!(
+                "SELECT LETTER, COUNT(*), SUM(\"NUMBER\") FROM {o}.PARTITIONED GROUP BY LETTER"
+            ),
+        ),
+        (
+            "SELECT COUNT(DISTINCT LETTER) FROM GT_DELTA.GT_DELTA__PARTITIONED".to_string(),
+            format!("SELECT COUNT(DISTINCT LETTER) FROM {o}.PARTITIONED"),
+        ),
+        (
+            "SELECT \"NUMBER\" FROM GT_DELTA.GT_DELTA__PARTITIONED WHERE LETTER IS NULL"
+                .to_string(),
+            format!("SELECT \"NUMBER\" FROM {o}.PARTITIONED WHERE LETTER IS NULL"),
+        ),
+        (
+            format!(
+                "SELECT p.LETTER, d.C_NAME FROM GT_DELTA.GT_DELTA__PARTITIONED p \
+                 JOIN GT_DELTA.{dim} d ON p.\"NUMBER\" = d.C_CUSTKEY"
+            ),
+            format!(
+                "SELECT p.LETTER, d.C_NAME FROM {o}.PARTITIONED p \
+                 JOIN GT_DELTA.{dim} d ON p.\"NUMBER\" = d.C_CUSTKEY"
+            ),
+        ),
+    ] {
+        assert_same_rows(&mut conn, &virtual_sql, &oracle_sql);
+    }
+
+    let rows = conn.query_scalar_i64("SELECT COUNT(*) FROM GT_DELTA.GT_DELTA__CM");
+    let ids = conn.query_scalar_i64("SELECT COUNT(ID) FROM GT_DELTA.GT_DELTA__CM");
+    assert!(rows > 0, "the name-mapped table holds rows");
+    assert_eq!(
+        ids, rows,
+        "every row reads ID through the column's physical name"
+    );
+}
+
+/// Scenario: A Parquet generic table returns its directory's rows with partition values
+#[test]
+fn parquet_generic_table_matches_native_rows() {
+    setup();
+    let mut conn = exa_conn();
+    create_oracle_tables(&mut conn);
+    let ns = ["gt_parquet"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    let base = register_generic_table(WAREHOUSE_VENDED, &ns, "hive", "parquet", None);
+    write_hive_directory(&base);
+    create_lakekeeper_vs(&mut conn, "GT_PARQUET", "gt_parquet");
+
+    let o = ORACLE_SCHEMA;
+    for (virtual_sql, oracle_sql) in [
+        (
+            "SELECT REGION, \"YEAR\", ID, NAME FROM GT_PARQUET.HIVE".to_string(),
+            format!("SELECT REGION, \"YEAR\", ID, NAME FROM {o}.HIVE"),
+        ),
+        (
+            "SELECT ID, NAME FROM GT_PARQUET.HIVE WHERE REGION = 'us'".to_string(),
+            format!("SELECT ID, NAME FROM {o}.HIVE WHERE REGION = 'us'"),
+        ),
+        (
+            "SELECT \"YEAR\", COUNT(*) FROM GT_PARQUET.HIVE GROUP BY \"YEAR\"".to_string(),
+            format!("SELECT \"YEAR\", COUNT(*) FROM {o}.HIVE GROUP BY \"YEAR\""),
+        ),
+    ] {
+        assert_same_rows(&mut conn, &virtual_sql, &oracle_sql);
+    }
+}
+
+/// Scenario: A generic table is read only with the credential Lakekeeper vends for it
+#[test]
+fn generic_tables_read_only_with_vended_credentials() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = [E2E_NAMESPACE, "gt_vending"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "sales", "basic_partitioned", None);
+    let events = E2E_TABLE.to_uppercase();
+    let include = format!("{events},GT_VENDING__SALES");
+
+    create_virtual_schema_with_password(
+        &mut conn,
+        &VsProps::new("GT_VENDING_STATIC", E2E_NAMESPACE)
+            .with_catalog_conn_name(CONN_GT_STATIC)
+            .with_catalog_kind("LAKEKEEPER")
+            .with_property("TABLE_INCLUDE", &include),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &lakekeeper_connection_password(WAREHOUSE_VENDED, false),
+    );
+    assert_eq!(
+        enumerated_table_names(&mut conn, "GT_VENDING_STATIC"),
+        std::slice::from_ref(&events)
+    );
+    let skipped = skipped_entries(&mut conn, "GT_VENDING_STATIC");
+    assert!(
+        skipped.contains(&(
+            format!("{E2E_NAMESPACE}.gt_vending.sales"),
+            "generic tables need use_vended_credentials in the CONNECTION".to_string()
+        )),
+        "{skipped:?}"
+    );
+
+    // The vended CONNECTION holds no storage key, so the rows come through the vended credential.
+    let password = vended();
+    assert!(password.access_key.is_empty() && password.secret_key.is_empty());
+    create_virtual_schema_with_password(
+        &mut conn,
+        &lakekeeper_props("GT_VENDING", E2E_NAMESPACE).with_property("TABLE_INCLUDE", &include),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &password,
+    );
+    assert_eq!(
+        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SALES"),
+        6
+    );
+}
+
+/// Scenario: A generic note the virtual schema cannot plan is refused with a refresh hint
+#[test]
+fn stale_generic_note_is_refused_with_refresh_hint() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = ["gt_stale"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    for table in ["dropped", "reformatted", "relanced"] {
+        drop_generic_table(WAREHOUSE_VENDED, &ns, table);
+        delta_generic(&ns, table, "basic_partitioned", None);
+    }
+    create_lakekeeper_vs(&mut conn, "GT_STALE", "gt_stale");
+    let count = "SELECT COUNT(*) FROM GT_STALE.REFORMATTED";
+    let as_delta = sorted_rows(&mut conn, count);
+
+    for table in ["dropped", "reformatted", "relanced"] {
+        drop_generic_table(WAREHOUSE_VENDED, &ns, table);
+    }
+    let base = register_generic_table(WAREHOUSE_VENDED, &ns, "reformatted", "parquet", None);
+    upload_vendored_data_files("basic_partitioned", &base);
+    register_generic_table(WAREHOUSE_VENDED, &ns, "relanced", "lance", None);
+
+    // The load's format picks the reader: the same data files, recreated as Parquet, still read.
+    assert_eq!(sorted_rows(&mut conn, count), as_delta);
+    for (table, cause) in [
+        ("DROPPED", "no longer has the generic table"),
+        ("RELANCED", "'lance'"),
+    ] {
+        let sql = format!("SELECT * FROM GT_STALE.{table}");
+        let message = error_text(&conn.try_execute(&sql), &sql);
+        for expected in [
+            format!("gt_stale.{}", table.to_lowercase()).as_str(),
+            cause,
+            "ALTER VIRTUAL SCHEMA ... REFRESH",
+        ] {
+            assert!(
+                message.contains(expected),
+                "{sql}: must name {expected}: {message}"
+            );
+        }
+    }
+}
+
+/// Scenario: A scoped refresh loads only the requested generic tables
+#[test]
+fn scoped_refresh_loads_only_the_requested_generic_table() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = ["gt_scoped"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "alpha", "basic_partitioned", None);
+    let second = delta_generic(&ns, "beta", "table-with-dv-small", None);
+    let broken = format!("{second}/_delta_log/00000000000000000099.json");
+    delete_fixture_object(&broken);
+    create_lakekeeper_vs(&mut conn, "GT_SCOPED", "gt_scoped");
+    let skipped = skipped_entries(&mut conn, "GT_SCOPED");
+    assert!(
+        skipped.is_empty(),
+        "both tables read at CREATE: {skipped:?}"
+    );
+
+    // A gap in the beta table's log makes it unreadable, so loading it would drop it.
+    write_object_under(&second, "_delta_log/00000000000000000099.json", "{}");
+    conn.execute("ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES ALPHA");
+    let mut tables = enumerated_table_names(&mut conn, "GT_SCOPED");
+    tables.sort();
+    let skipped = skipped_entries(&mut conn, "GT_SCOPED");
+    assert_eq!(tables, ["ALPHA", "BETA"], "skipped: {skipped:?}");
+    assert_eq!(
+        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_SCOPED.ALPHA"),
+        6
+    );
+
+    conn.execute("ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES BETA");
+    assert_eq!(enumerated_table_names(&mut conn, "GT_SCOPED"), ["ALPHA"]);
+    delete_fixture_object(&broken);
+}
+
+/// Scenario: A Lakekeeper generic table reports its doc as its comment
+#[test]
+fn generic_tables_report_doc_as_comment() {
+    setup();
+    let mut conn = exa_conn();
+    let ns = ["gt_comments"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "documented", "basic_partitioned", Some("orders"));
+    delta_generic(&ns, "plain", "basic_partitioned", None);
+    let hive = register_generic_table(WAREHOUSE_VENDED, &ns, "hive", "parquet", Some("regions"));
+    write_hive_directory(&hive);
+    create_lakekeeper_vs(&mut conn, "GT_COMMENTS", "gt_comments");
+
+    assert_eq!(
+        table_comment(&mut conn, "GT_COMMENTS", "DOCUMENTED"),
+        json!("orders")
+    );
+    assert_eq!(
+        table_comment(&mut conn, "GT_COMMENTS", "PLAIN"),
+        json!(null)
+    );
+    assert_eq!(
+        table_comment(&mut conn, "GT_COMMENTS", "HIVE"),
+        json!("regions")
+    );
+}
+
+/// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked
+/// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
+#[test]
+fn permission_check_covers_generic_tables() {
+    setup();
+    permission_setup();
+    let mut sys = exa_conn();
+    let ns = ["gt_permission"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "sales", "basic_partitioned", None);
+    let vs = "GT_PERMISSION";
+    create_virtual_schema_with_password(
+        &mut sys,
+        &VsProps::new(vs, "gt_permission")
+            .with_catalog_conn_name("GT_PERMISSION_CREDS")
+            .with_catalog_kind("LAKEKEEPER"),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &vended().with_permission_check(PERMISSION_TEMPLATE),
+    );
+    for user in [ALLOWED_USER, DENIED_USER] {
+        sys.execute(&format!("GRANT SELECT ON SCHEMA {vs} TO {}", user.0));
+    }
+    grant_warehouse_select(&mapped_principal(ALLOWED_USER));
+
+    let sql = format!("SELECT COUNT(*) FROM {vs}.SALES");
+    assert_eq!(connect_as(ALLOWED_USER).query_scalar_i64(&sql), 6);
+    assert_refused(DENIED_USER, &sql, &["gt_permission.sales"], &[]);
+}
+
+/// Gives `user_id` `select` on the whole vended warehouse; a held grant is left as it is.
+fn grant_warehouse_select(user_id: &str) {
+    let url = format!(
+        "{}/permissions/warehouse/{}/assignments",
+        management_base(),
+        warehouse_id_by_name(WAREHOUSE_VENDED)
+    );
+    let resp = http_client()
+        .post(&url)
+        .bearer_auth(keycloak_client_credentials_token())
+        .json(&json!({"writes": [{"type": "select", "user": user_id}], "deletes": []}))
+        .send()
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    assert!(
+        status.is_success() || body.contains("already exists"),
+        "grant select on {WAREHOUSE_VENDED} to {user_id} returned {status}: {body}"
+    );
+}

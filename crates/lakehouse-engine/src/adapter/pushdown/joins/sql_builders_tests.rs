@@ -10,6 +10,7 @@ use super::super::tests::{
 };
 use super::*;
 use crate::adapter::pushdown::test_support::*;
+use crate::adapter::table_identity::TableIdentifier;
 use crate::adapter::tuning::Tuning;
 use crate::scan::spec::{ColumnRef, ScanStorage, SortKey, StorageBackend, StorageProps};
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
@@ -964,7 +965,7 @@ fn seam_legs() -> JoinLegs {
         .map(|name| JoinLeaf {
             table_name: (*name).to_string(),
             table_alias: None,
-            table_identifier: format!("lh.{}", name.to_lowercase()),
+            table_identifier: TableIdentifier::iceberg(format!("lh.{}", name.to_lowercase())),
         })
         .collect();
     legs_from_leaves(leaves)

@@ -4,8 +4,12 @@ use crate::adapter::pushdown::test_support::{
 };
 use lakehouse_catalog::{CatalogColumn, ColumnSourceType, TableFormat};
 
-type ListingPipeline =
-    fn(&[String], &CatalogListing, EngineTimestampSupport) -> Result<Vec<Json>, UdfError>;
+type ListingPipeline = fn(
+    CatalogKind,
+    &[String],
+    &CatalogListing,
+    EngineTimestampSupport,
+) -> Result<Vec<Json>, UdfError>;
 
 type CatalogClientConstruction = fn(
     &ResolvedConnectionConfig,
@@ -72,12 +76,14 @@ fn both_kinds_share_one_listing_pipeline() {
     );
 
     let ib_tables = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &configured_ns,
         &iceberg_listing,
         EngineTimestampSupport::MillisecondOnly,
     )
     .unwrap();
     let uc_tables = build_listing_virtual_tables(
+        CatalogKind::UnityCatalogNative,
         &configured_ns,
         &unity_listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -130,7 +136,13 @@ fn build_listing_virtual_tables_declares_timestamp_at_the_given_precision() {
         ),
     ];
     for (engine, expected) in cases {
-        let tables = build_listing_virtual_tables(&configured_ns, &listing, engine).unwrap();
+        let tables = build_listing_virtual_tables(
+            CatalogKind::IcebergRest,
+            &configured_ns,
+            &listing,
+            engine,
+        )
+        .unwrap();
         let columns = tables[0]["columns"].as_array().unwrap();
         assert_eq!(columns[0]["dataType"], expected, "iceberg on {engine:?}");
         assert_eq!(columns[1]["dataType"], expected, "delta on {engine:?}");
@@ -164,6 +176,7 @@ fn declared_listing(declarations: Vec<Option<String>>) -> CatalogListing {
 fn listed_tables(listing: &CatalogListing) -> Result<Vec<Json>, UdfError> {
     let namespaces = vec!["cat".to_string(), "sch".to_string()];
     build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &namespaces,
         listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -253,5 +266,40 @@ fn build_listing_virtual_tables_reports_not_null_only_for_non_nullable_unrefused
             vec![None],
             vec![None],
         ]
+    );
+}
+
+/// Scenario: CATALOG_KIND naming Lakekeeper resolves the Lakekeeper kind
+#[test]
+fn the_lakekeeper_kind_builds_its_client_and_checks_the_directory_properties() {
+    let creds = ConnectionCreds {
+        warehouse: "wh".into(),
+        use_vended_credentials: true,
+        ..ConnectionCreds::default()
+    };
+    let construct = |props: Json| {
+        let storage = connection::storage_block(&creds, false);
+        construct_catalog_client(
+            &resolved_connection(
+                CatalogKind::Lakekeeper,
+                "http://lakekeeper:8181/catalog",
+                storage,
+                creds.clone(),
+            ),
+            &VsProperties::parse(&props, Check::Lenient).expect("the properties parse"),
+            Some("wh-id".into()),
+        )
+    };
+
+    let client = construct(json!({})).expect("the Lakekeeper kind builds its client");
+    assert!(client.reads_generic_tables());
+
+    let err = construct(json!({"MERGE_SCHEMA": "maybe"}))
+        .err()
+        .expect("an unparseable MERGE_SCHEMA fails construction")
+        .to_string();
+    assert!(
+        err.contains("MERGE_SCHEMA") && err.contains("maybe"),
+        "{err}"
     );
 }

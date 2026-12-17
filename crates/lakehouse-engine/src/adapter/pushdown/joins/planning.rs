@@ -1,4 +1,4 @@
-use crate::adapter::table_identity::read_identifier;
+use crate::adapter::table_identity::{TableIdentifier, read_identifier};
 use exasol_udf_sdk::error::UdfError;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -17,7 +17,7 @@ pub(crate) struct JoinLeaf {
     /// alias-less occurrence is a distinct leg identity.
     pub table_alias: Option<String>,
     /// Original-cased catalog identifier from the identifier note of the leg's involved table.
-    pub table_identifier: String,
+    pub table_identifier: TableIdentifier,
 }
 
 /// One join node of the FROM tree, with the legs of each of its sides.
@@ -152,7 +152,7 @@ impl ResolvedJoinSide {
 /// with the distinct count of each of `statistics_columns`.
 pub(super) async fn resolve_one_join_side(
     table_name: &str,
-    table_identifier: &str,
+    table_identifier: &TableIdentifier,
     resolver: &TableScanResolver<'_>,
     filter: Option<&Expr>,
     involved: &InvolvedColumns<'_>,
@@ -164,7 +164,7 @@ pub(super) async fn resolve_one_join_side(
         .await?;
     let side = ResolvedJoinSide::new(
         table_name.to_string(),
-        table_identifier.to_string(),
+        table_identifier.name.clone(),
         resolved,
         column_types,
     );

@@ -1,5 +1,6 @@
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
+use crate::adapter::table_identity::TableIdentifier;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
 use serde_json::Value as Json;
@@ -175,10 +176,10 @@ pub(super) async fn plan_join(
     let filter = pushdown.filter();
     // Built once for every leg, so every leg's identifier passes its rule before any catalog
     // request.
-    let identifiers: Vec<&str> = join
+    let identifiers: Vec<&TableIdentifier> = join
         .tables
         .iter()
-        .map(|leaf| leaf.table_identifier.as_str())
+        .map(|leaf| &leaf.table_identifier)
         .collect();
     let resolver =
         TableScanResolver::for_request(statement, permission, &identifiers, context).await?;

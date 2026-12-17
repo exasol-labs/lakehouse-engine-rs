@@ -65,7 +65,14 @@ impl VendedCredentialSet {
     /// The set `answer` vends for `location`, from the same credential source that
     /// [`resolve_vended_storage`] selects.
     pub fn of(answer: &LoadTableResult, location: &str) -> Self {
-        Self(vended_credential_config(answer, location).clone())
+        Self(
+            vended_credential_config(
+                &answer.config,
+                answer.storage_credentials.as_deref(),
+                location,
+            )
+            .clone(),
+        )
     }
 
     /// The set read as S3 keys. A refusal names the missing or unreadable key, never a value.
@@ -98,8 +105,26 @@ pub fn resolve_vended_storage(
     allow_http: bool,
     address: &StaticStoreAddress,
 ) -> Result<StorageBackend, UdfError> {
+    resolve_vended_storage_in(
+        &result.config,
+        result.storage_credentials.as_deref(),
+        anchor,
+        allow_http,
+        address,
+    )
+}
+
+/// [`resolve_vended_storage`] over a credential source of any answer that carries the Iceberg
+/// REST `config` and `storage-credentials` fields, such as a Lakekeeper generic-table load.
+pub(crate) fn resolve_vended_storage_in(
+    config: &HashMap<String, String>,
+    storage_credentials: Option<&[StorageCredential]>,
+    anchor: &str,
+    allow_http: bool,
+    address: &StaticStoreAddress,
+) -> Result<StorageBackend, UdfError> {
     let scheme = scheme_of(anchor);
-    let vended = vended_credential_config(result, anchor);
+    let vended = vended_credential_config(config, storage_credentials, anchor);
     match classify_vended_scheme(&scheme) {
         Some(VendedBackendKind::S3) => s3_backend(
             iceberg_vended_s3(vended, anchor)?,
@@ -121,14 +146,13 @@ pub fn resolve_vended_storage(
 /// `storage-credentials` entry, else the flat `config` map. A matched entry is authoritative for
 /// the whole set; the two sources never mix. It carries credentials, so never quote it.
 pub(crate) fn vended_credential_config<'a>(
-    result: &'a LoadTableResult,
+    config: &'a HashMap<String, String>,
+    storage_credentials: Option<&'a [StorageCredential]>,
     location: &str,
 ) -> &'a HashMap<String, String> {
-    result
-        .storage_credentials
-        .as_deref()
+    storage_credentials
         .and_then(|credentials| covering_credential(credentials, location))
-        .unwrap_or(&result.config)
+        .unwrap_or(config)
 }
 
 /// The config of the longest non-empty `prefix` entry that `location` starts with. Schemes are
