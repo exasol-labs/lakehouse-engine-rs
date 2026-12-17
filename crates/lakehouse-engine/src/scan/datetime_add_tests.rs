@@ -933,6 +933,34 @@ async fn the_scan_session_computes_a_nanosecond_call() {
     );
 }
 
+/// The typed pass renders `d - n` like this, also over an unsigned Parquet column.
+#[tokio::test]
+async fn the_scan_session_subtracts_a_count_of_every_numeric_type() {
+    for count_type in [
+        "UInt8",
+        "UInt16",
+        "UInt32",
+        "UInt64",
+        "Int32",
+        "Int64",
+        "Float64",
+        "Decimal128(36, 10)",
+    ] {
+        let sql = format!(
+            "SELECT {ADD_DAYS_FN}(CAST(DATE '2024-01-10' AS DATE), (0 - (c))) \
+             FROM (SELECT arrow_cast(x, '{count_type}') AS c FROM (VALUES (3)) v(x)) q"
+        );
+        let batch = collect(&scan_session(), &sql)
+            .await
+            .unwrap_or_else(|e| panic!("a {count_type} count must subtract, got: {e}"));
+        assert_eq!(
+            rendered(batch.column(0)),
+            [Some("2024-01-07".to_string())],
+            "{count_type}"
+        );
+    }
+}
+
 /// Scenario: A result outside Exasol's datetime range fails the query
 #[tokio::test]
 async fn a_failure_is_recorded_on_the_session() {
