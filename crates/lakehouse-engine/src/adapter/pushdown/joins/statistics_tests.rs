@@ -4,13 +4,17 @@ use super::*;
 use crate::adapter::pushdown::test_support::{
     aliased_col, and, ast, compare, num_lit, predicate_equal, scalar_fn, str_lit, table_col,
 };
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
     JoinLeaf {
         table_name: table_name.to_string(),
         table_alias: table_alias.map(str::to_string),
-        table_identifier: format!("lh.{}", table_name.to_ascii_lowercase()),
+        table_identifier: TableIdentifier::iceberg(format!(
+            "lh.{}",
+            table_name.to_ascii_lowercase()
+        )),
     }
 }
 

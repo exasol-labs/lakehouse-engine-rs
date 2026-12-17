@@ -160,23 +160,37 @@ fn invalid_permission_fields_are_rejected_naming_the_field() {
     }
 }
 
+/// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
 #[test]
-fn each_mode_needs_the_iceberg_rest_kind() {
-    for (fields, refusal) in [
+fn each_mode_needs_a_catalog_kind_it_supports() {
+    use CatalogKind::{DirectStorage, Glue, IcebergRest, Lakekeeper, UnityCatalogNative};
+    for (fields, supported, refusal) in [
         (
             lakekeeper("{{ user }}"),
-            "permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind",
+            &[IcebergRest, Lakekeeper][..],
+            "permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind",
         ),
         (
             opa("{{ user }}"),
+            &[IcebergRest],
             "permission_check = 'OPA_TRINO' requires the Iceberg REST catalog kind",
         ),
     ] {
         let settings = parsed(fields);
-        let under = |kind| settings.require_connection(kind, "http://lk/catalog", &bearer());
-
-        under(CatalogKind::IcebergRest).unwrap();
-        assert_eq!(user_error(under(CatalogKind::UnityCatalogNative)), refusal);
+        for kind in [
+            IcebergRest,
+            Lakekeeper,
+            UnityCatalogNative,
+            Glue,
+            DirectStorage,
+        ] {
+            let checked = settings.require_connection(kind, "http://lk/catalog", &bearer());
+            if supported.contains(&kind) {
+                assert!(checked.is_ok(), "{kind:?}");
+            } else {
+                assert_eq!(user_error(checked), refusal, "{kind:?}");
+            }
+        }
     }
 }
 

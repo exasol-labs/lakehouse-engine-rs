@@ -7,7 +7,7 @@ use crate::adapter::column_notes::TableNotes;
 use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_URI_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision,
+    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableIdentifier, TableReadDecision,
     check_opa_policy_uri, lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
@@ -114,7 +114,7 @@ impl PermissionSettings {
     }
 
     /// Runs before any catalog request, so a CONNECTION the check cannot work with costs none.
-    /// The kind is compared, not matched, so a new kind is refused without an edit here.
+    /// Each mode names the kinds it supports, so a new kind is refused without an edit here.
     pub(crate) fn require_connection(
         &self,
         kind: CatalogKind,
@@ -124,9 +124,19 @@ impl PermissionSettings {
         let Self::Enabled { policy, .. } = self else {
             return Ok(());
         };
-        if kind != CatalogKind::IcebergRest {
+        let (supported, kinds) = match policy {
+            PolicySource::Lakekeeper => (
+                matches!(kind, CatalogKind::IcebergRest | CatalogKind::Lakekeeper),
+                "the Iceberg REST or the LAKEKEEPER catalog kind",
+            ),
+            PolicySource::Opa { .. } => (
+                kind == CatalogKind::IcebergRest,
+                "the Iceberg REST catalog kind",
+            ),
+        };
+        if !supported {
             return Err(UdfError::User(format!(
-                "{CHECK_FIELD} = '{}' requires the Iceberg REST catalog kind",
+                "{CHECK_FIELD} = '{}' requires {kinds}",
                 policy.mode()
             )));
         }
@@ -270,17 +280,21 @@ impl PermissionGate {
     pub(crate) async fn authorize(
         &self,
         session: &CatalogSession,
-        tables: &[(String, TableNotes<'_>)],
+        tables: &[(TableIdentifier, TableNotes<'_>)],
         creds: &ConnectionCreds,
     ) -> Result<(), UdfError> {
-        let identifiers: Vec<&str> = tables.iter().map(|(table, _)| table.as_str()).collect();
+        let names: Vec<&str> = tables
+            .iter()
+            .map(|(table, _)| table.name.as_str())
+            .collect();
         let principal = &self.principal;
         match &self.policy {
             PolicySource::Lakekeeper => {
+                let identifiers: Vec<_> = tables.iter().map(|(table, _)| table).collect();
                 let decisions =
                     lakekeeper_batch_check(session, principal, &identifiers, creds).await?;
                 self.verdict(
-                    &identifiers,
+                    &names,
                     &decisions,
                     &format!(
                         "Lakekeeper denies read_data on each, or the table does not exist. Only a \
@@ -303,7 +317,7 @@ impl PermissionGate {
                     .iter()
                     .map(|(table, notes)| {
                         Ok(OpaTable {
-                            table,
+                            table: &table.name,
                             columns: source_columns(notes)?,
                         })
                     })
@@ -315,7 +329,7 @@ impl PermissionGate {
                     "AccessCatalog, and with it every table,"
                 };
                 self.verdict(
-                    &identifiers,
+                    &names,
                     &decisions.tables,
                     &format!(
                         "The policy at {OPA_URI_FIELD} '{policy_uri}' denies {denied} in the \

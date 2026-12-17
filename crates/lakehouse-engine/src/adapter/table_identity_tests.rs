@@ -1,6 +1,11 @@
 use super::*;
 use crate::adapter::pushdown::test_support::{assert_mentions, user_message};
 
+/// The note of an Iceberg table, as a test encodes one.
+pub(crate) fn iceberg_note(ident: &CatalogTableIdent) -> String {
+    encode_identifier_note(CatalogKind::IcebergRest, TableFormat::Iceberg, ident)
+}
+
 fn request_with_note(table: &str, note: Json) -> AdapterRequest {
     involving(json!([{"name": table, "adapterNotes": note}]))
 }
@@ -20,9 +25,9 @@ fn the_encoded_note_round_trips_through_the_reader() {
         namespace: vec!["prod".into(), "finance".into()],
         name: "Straße".into(),
     };
-    let request = request_with_note("STRASSE", Json::String(encode_identifier_note(&ident)));
+    let request = request_with_note("STRASSE", Json::String(iceberg_note(&ident)));
     assert_eq!(
-        read_identifier(&request, "STRASSE").unwrap(),
+        read_identifier(&request, "STRASSE").unwrap().name,
         "prod.finance.Straße"
     );
 }
@@ -52,7 +57,10 @@ fn a_missing_or_unreadable_note_fails_naming_the_table_and_refresh() {
 fn members_other_than_name_are_ignored() {
     let note = json!({"name": "lh.orders", "stamp": "1", "nested": {"name": "other"}});
     let request = request_with_note("ORDERS", Json::String(note.to_string()));
-    assert_eq!(read_identifier(&request, "ORDERS").unwrap(), "lh.orders");
+    assert_eq!(
+        read_identifier(&request, "ORDERS").unwrap(),
+        TableIdentifier::iceberg("lh.orders")
+    );
 }
 
 #[test]
@@ -61,9 +69,29 @@ fn the_entry_is_chosen_by_name_not_by_position() {
         {"name": "CUSTOMER", "adapterNotes": "{\"name\": \"lh.customer\"}"},
         {"name": "ORDERS", "adapterNotes": "{\"name\": \"lh.orders\"}"},
     ]));
-    assert_eq!(read_identifier(&request, "ORDERS").unwrap(), "lh.orders");
+    assert_eq!(
+        read_identifier(&request, "ORDERS").unwrap(),
+        TableIdentifier::iceberg("lh.orders")
+    );
     assert_eq!(
         read_identifier(&request, "CUSTOMER").unwrap(),
-        "lh.customer"
+        TableIdentifier::iceberg("lh.customer")
     );
+}
+
+/// Scenario: Pushdown derives the scanned Iceberg table from the involved virtual table
+#[test]
+fn a_note_format_other_than_iceberg_loads_a_generic_table() {
+    for (note, generic) in [
+        (json!({"name": "ns.sales", "format": "delta"}), Some(true)),
+        (
+            json!({"name": "ns.sales", "format": "ICEBERG"}),
+            Some(false),
+        ),
+        (json!({"name": "ns.sales", "format": null}), None),
+    ] {
+        let request = request_with_note("SALES", Json::String(note.to_string()));
+        let read = read_identifier(&request, "SALES").ok();
+        assert_eq!(read.map(|table| table.generic), generic, "{note}");
+    }
 }

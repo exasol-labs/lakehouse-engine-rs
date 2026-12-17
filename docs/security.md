@@ -138,7 +138,7 @@ A user who can [bypass the adapter](#who-can-bypass-the-adapter) bypasses this c
 
 ### Setup
 
-The check needs the Iceberg REST catalog kind, a catalog URI that ends in `/catalog` (a gateway that rewrites paths is not supported), and a Lakekeeper server with an authorization backend such as OpenFGA. Every other catalog kind fails with `permission_check = 'LAKEKEEPER' requires the Iceberg REST catalog kind`.
+The check needs the Iceberg REST or the `LAKEKEEPER` catalog kind, a catalog URI that ends in `/catalog` (a gateway that rewrites paths is not supported), and a Lakekeeper server with an authorization backend such as OpenFGA. Every other catalog kind fails with `permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind`. Under the `LAKEKEEPER` kind, the check covers generic tables too.
 
 Grant the CONNECTION's identity `manage_grants` on the warehouse or on the namespace. Lakekeeper answers a check for another identity only when the caller holds `can_read_assignments` on each checked table. Without that grant, every query fails with 403 `CannotInspectPermissions`. The same grant lets the identity manage grants, so the CONNECTION's client secret is a grant-administration credential.
 

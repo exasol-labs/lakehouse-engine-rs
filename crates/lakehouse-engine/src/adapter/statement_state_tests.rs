@@ -86,7 +86,7 @@ async fn a_malformed_identifier_anywhere_in_the_request_is_refused_by_its_kinds_
 }
 
 #[tokio::test]
-async fn an_enforced_check_reads_no_table_that_no_check_admitted() {
+async fn a_kind_that_runs_no_check_admits_no_table_so_none_is_read() {
     let mut connection = resolved_connection(
         CatalogKind::DirectStorage,
         "s3://warehouse",
@@ -96,9 +96,24 @@ async fn an_enforced_check_reads_no_table_that_no_check_admitted() {
     connection.permission = lakekeeper_settings();
     let props = VsProperties::parse(&Json::Null, Check::Lenient).unwrap();
     let statement = StatementCatalog::open(connection, &props, None).unwrap();
+    let id = [("ID", ExasolType::decimal(18, 0))];
+    let request = with_identifier_notes(
+        serde_json::json!({
+            "involvedTables": [involved_table_json("EVENTS", &id)],
+            "pushdownRequest": {"selectListDataTypes": []},
+        }),
+        &[("EVENTS", "events")],
+    );
+    let check = lakekeeper_settings()
+        .check_for(|| Some("ALICE".into()))
+        .unwrap();
+    statement
+        .admit(&adapter_request(&request), &check)
+        .await
+        .unwrap();
 
     let err = statement
-        .loaded_table("events")
+        .loaded_table(&TableIdentifier::iceberg("events"))
         .await
         .err()
         .expect("a table no check admitted must not be read");

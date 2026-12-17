@@ -6,8 +6,8 @@ use std::sync::Arc;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
     CatalogClient, CatalogProps, CatalogTable, CatalogTableIdent, ConnectionCreds,
-    GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat, UnityCatalogSession,
-    parse_glue_table_ident, parse_table_ident,
+    GenericTableFault, GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat,
+    TableIdentifier, UnityCatalogSession, parse_glue_table_ident, parse_table_ident,
 };
 
 use super::format::{
@@ -17,7 +17,9 @@ use super::format::{
 use super::{ConnectionStorage, LoadedTable};
 use crate::adapter::column_notes::TableNotes;
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
+use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::permission::PermissionGate;
+use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::ObjectLocation;
 
@@ -39,7 +41,7 @@ pub(crate) trait ScanCatalog: CatalogClient {
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _tables: &'a [(String, TableNotes<'a>)],
+        _tables: &'a [(TableIdentifier, TableNotes<'a>)],
         _creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -48,7 +50,7 @@ pub(crate) trait ScanCatalog: CatalogClient {
     /// Opens the table's filter-independent state, which every reference to it then prunes.
     fn load_for_scan<'a>(
         &'a self,
-        table_identifier: &'a str,
+        table: &'a TableIdentifier,
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>>;
 }
@@ -61,20 +63,21 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        tables: &'a [(String, TableNotes<'a>)],
+        tables: &'a [(TableIdentifier, TableNotes<'a>)],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async move {
             gate.authorize(self.session().await?, tables, creds).await?;
-            Ok(tables.iter().map(|(table, _)| table.clone()).collect())
+            Ok(tables.iter().map(|(table, _)| table.name.clone()).collect())
         })
     }
 
     fn load_for_scan<'a>(
         &'a self,
-        table_identifier: &'a str,
+        table: &'a TableIdentifier,
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
+        let table_identifier = table.name.as_str();
         Box::pin(async move {
             let catalog_props = CatalogProps {
                 warehouse: connection.creds.warehouse.clone(),
@@ -93,6 +96,73 @@ impl ScanCatalog for IcebergRestCatalogClient {
     }
 }
 
+impl ScanCatalog for LakekeeperCatalogClient {
+    fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError> {
+        parse_table_ident(table_identifier).map(drop)
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        gate: &'a PermissionGate,
+        tables: &'a [(TableIdentifier, TableNotes<'a>)],
+        creds: &'a ConnectionCreds,
+    ) -> UdfFuture<'a, Vec<String>> {
+        self.iceberg().authorize(gate, tables, creds)
+    }
+
+    fn load_for_scan<'a>(
+        &'a self,
+        table: &'a TableIdentifier,
+        connection: ConnectionStorage<'a>,
+    ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
+        if table.generic {
+            Box::pin(open_generic_table(self, &table.name))
+        } else {
+            self.iceberg().load_for_scan(table, connection)
+        }
+    }
+}
+
+/// Loads the generic table again and plans it by the format that load reports.
+async fn open_generic_table(
+    client: &LakekeeperCatalogClient,
+    table_identifier: &str,
+) -> Result<Arc<dyn LoadedTable>, UdfError> {
+    let (namespace, name) = parse_table_ident(table_identifier)?;
+    let ident = CatalogTableIdent {
+        namespace: namespace.inner(),
+        name,
+    };
+    // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
+    let table = Box::pin(client.open_generic(&ident))
+        .await?
+        .map_err(|fault| unplannable_generic_table(table_identifier, fault))?;
+    Ok(match table.format {
+        GenericFormat::Delta => {
+            Arc::new(DeltaTable::open_in_storage(&table.root, table.backend, table.store).await?)
+        }
+        GenericFormat::Parquet => {
+            let location = ObjectLocation::from_raw(&table.root)?;
+            Arc::new(ParquetDirectoryTable::open(&table.store, &location, &table.backend).await?)
+        }
+    })
+}
+
+/// Only a stale table gets the refresh hint: a refresh would drop a table whose CONNECTION or
+/// grant is at fault.
+fn unplannable_generic_table(table_identifier: &str, fault: GenericTableFault) -> UdfError {
+    let (reason, hint) = match fault {
+        GenericTableFault::Stale(reason) => (
+            reason,
+            "; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again",
+        ),
+        GenericTableFault::Refused(reason) => (reason, ""),
+    };
+    UdfError::User(format!(
+        "pushdown: generic table '{table_identifier}' cannot be planned: {reason}{hint}"
+    ))
+}
+
 impl ScanCatalog for UnityCatalogSession {
     fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError> {
         unity_table_ident(table_identifier).map(drop)
@@ -100,9 +170,10 @@ impl ScanCatalog for UnityCatalogSession {
 
     fn load_for_scan<'a>(
         &'a self,
-        table_identifier: &'a str,
+        table: &'a TableIdentifier,
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
+        let table_identifier = table.name.as_str();
         Box::pin(async move {
             let table = self
                 .load_table(&unity_table_ident(table_identifier)?)
@@ -119,9 +190,10 @@ impl ScanCatalog for GlueCatalogSession {
 
     fn load_for_scan<'a>(
         &'a self,
-        table_identifier: &'a str,
+        table: &'a TableIdentifier,
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
+        let table_identifier = table.name.as_str();
         Box::pin(async move {
             let table = self
                 .load_table(&parse_glue_table_ident(table_identifier)?)
@@ -138,9 +210,10 @@ impl ScanCatalog for DirectStorageCatalogClient {
 
     fn load_for_scan<'a>(
         &'a self,
-        table_identifier: &'a str,
+        table: &'a TableIdentifier,
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
+        let table_identifier = table.name.as_str();
         Box::pin(async move {
             let table_root = direct_storage_table_root(self.root(), table_identifier)?;
             let table =

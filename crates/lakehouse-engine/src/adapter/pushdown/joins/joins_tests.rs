@@ -9,6 +9,7 @@ use crate::adapter::pushdown::{ResolvedScan, ScanUdfs};
 use crate::scan::spec::{FileEntry, LogicalField};
 use crate::types::exasol_type::ExasolType;
 use futures::FutureExt;
+use lakehouse_catalog::TableIdentifier;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -324,7 +325,7 @@ pub(super) fn legs_of(names: &[&str]) -> JoinLegs {
         .map(|name| JoinLeaf {
             table_name: (*name).to_string(),
             table_alias: None,
-            table_identifier: format!("lh.{}", name.to_lowercase()),
+            table_identifier: TableIdentifier::iceberg(format!("lh.{}", name.to_lowercase())),
         })
         .collect();
     legs_from_leaves(leaves)
@@ -389,12 +390,12 @@ pub(super) fn self_join_legs() -> JoinLegs {
         JoinLeaf {
             table_name: "FACT_ORDERS".to_string(),
             table_alias: Some("A".to_string()),
-            table_identifier: "lh.fact_orders".to_string(),
+            table_identifier: TableIdentifier::iceberg("lh.fact_orders"),
         },
         JoinLeaf {
             table_name: "FACT_ORDERS".to_string(),
             table_alias: Some("B".to_string()),
-            table_identifier: "lh.fact_orders".to_string(),
+            table_identifier: TableIdentifier::iceberg("lh.fact_orders"),
         },
     ])
 }

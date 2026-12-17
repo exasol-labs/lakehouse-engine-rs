@@ -314,6 +314,11 @@ impl CatalogRequestError {
         self.status == Some(StatusCode::NOT_FOUND)
     }
 
+    /// A 403 answer: the catalog refuses this identity the object.
+    pub(crate) fn is_forbidden(&self) -> bool {
+        self.status == Some(StatusCode::FORBIDDEN)
+    }
+
     pub(crate) fn is_bad_request(&self) -> bool {
         self.status == Some(StatusCode::BAD_REQUEST)
     }

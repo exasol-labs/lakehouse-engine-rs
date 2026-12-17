@@ -13,6 +13,7 @@ use crate::adapter::pushdown::test_support::*;
 use crate::adapter::tuning::Tuning;
 use crate::scan::spec::{ColumnRef, ScanStorage, SortKey, StorageBackend, StorageProps};
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
+use lakehouse_catalog::TableIdentifier;
 
 /// The N-scan wrapper over the two-table `request`, its CUSTOMER and ORDERS sides one file each.
 fn n_scan_sql(request: &Json) -> Result<String, UdfError> {
@@ -964,7 +965,7 @@ fn seam_legs() -> JoinLegs {
         .map(|name| JoinLeaf {
             table_name: (*name).to_string(),
             table_alias: None,
-            table_identifier: format!("lh.{}", name.to_lowercase()),
+            table_identifier: TableIdentifier::iceberg(format!("lh.{}", name.to_lowercase())),
         })
         .collect();
     legs_from_leaves(leaves)

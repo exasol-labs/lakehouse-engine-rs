@@ -35,10 +35,13 @@ fn tables_path(namespace: &str) -> String {
 /// A table name is one path segment, so a reserved character such as `#`, `?`, or `/` is
 /// percent-encoded instead of changing the route.
 fn table_path(namespace: &str, table_name: &str) -> String {
-    let segment: String = url::form_urlencoded::byte_serialize(table_name.as_bytes())
+    format!("{}/{}", tables_path(namespace), path_segment(table_name))
+}
+
+pub(crate) fn path_segment(name: &str) -> String {
+    url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()
-        .replace('+', "%20");
-    format!("{}/{segment}", tables_path(namespace))
+        .replace('+', "%20")
 }
 
 /// The Iceberg REST route of the tables in `namespace` (`namespaces/{namespace}/tables`), relative

@@ -252,6 +252,9 @@ pub(crate) enum ResultRule {
     Number,
     /// An integer over integers, a number over numbers.
     Arithmetic,
+    /// `+` and `-`. Exasol reads a number beside a DATE or TIMESTAMP as a count of days, and the
+    /// result keeps the date's type. Over numbers it is [`Self::Arithmetic`].
+    DayArithmetic,
     /// A number over numbers, never an integer: `SQRT(2)` is not one.
     NumberOverNumbers,
     FirstArgument,
@@ -376,8 +379,8 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
     use ScanRewrite as W;
     use TextArgs as T;
     &[
-        F::new("ADD", 2..=2, E::Infix("+"), S::Infix("+")).typed(T::Never, R::Arithmetic),
-        F::new("SUB", 2..=2, E::Infix("-"), S::Infix("-")).typed(T::Never, R::Arithmetic),
+        F::new("ADD", 2..=2, E::Infix("+"), S::Infix("+")).typed(T::Never, R::DayArithmetic),
+        F::new("SUB", 2..=2, E::Infix("-"), S::Infix("-")).typed(T::Never, R::DayArithmetic),
         F::new("MULT", 2..=2, E::Infix("*"), S::Infix("*"))
             .typed(T::Never, R::Arithmetic)
             .checks_finite(),

@@ -9,10 +9,10 @@ use crate::exasol::catalog_connection_name;
 use crate::scan::sealed::{
     SealedStorageKey, connection_password_carries_key_material, derive_sealed_storage_key,
 };
-use crate::scan::spec::{CatalogProps, StorageBackend};
+use crate::scan::spec::StorageBackend;
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
-use lakehouse_catalog::{StorageCreds, scheme_of};
+use lakehouse_catalog::{StorageCreds, lakekeeper_api_url, scheme_of};
 
 use super::catalog_kind::CatalogKind;
 use super::permission::{PermissionSettings, PolicyFields};
@@ -100,12 +100,10 @@ fn validate_kind_preconditions(
     address: &str,
 ) -> Result<(), UdfError> {
     match kind {
-        CatalogKind::IcebergRest => {
-            if creds.warehouse.is_empty() {
-                return Err(UdfError::User(format!(
-                    "CONNECTION '{name}' password is missing required field: {REQUIRED_KEY}"
-                )));
-            }
+        CatalogKind::IcebergRest => require_warehouse(name, creds)?,
+        CatalogKind::Lakekeeper => {
+            require_warehouse(name, creds)?;
+            lakekeeper_api_url(address)?;
         }
         CatalogKind::UnityCatalogNative => {
             if creds.use_sigv4 {
@@ -120,6 +118,15 @@ fn validate_kind_preconditions(
             validate_direct_storage_preconditions(name, creds, address)?;
         }
         CatalogKind::Glue => validate_glue_preconditions(name, creds)?,
+    }
+    Ok(())
+}
+
+fn require_warehouse(name: &str, creds: &ConnectionCreds) -> Result<(), UdfError> {
+    if creds.warehouse.is_empty() {
+        return Err(UdfError::User(format!(
+            "CONNECTION '{name}' password is missing required field: {REQUIRED_KEY}"
+        )));
     }
     Ok(())
 }
@@ -216,13 +223,6 @@ fn supplied_catalog_auth_fields(creds: &ConnectionCreds) -> Vec<&'static str> {
 
 pub fn storage_block(creds: &ConnectionCreds, allow_http: bool) -> StorageBackend {
     StorageCreds::from(creds).backend(allow_http)
-}
-
-pub fn catalog_block(creds: &ConnectionCreds, table: &str) -> CatalogProps {
-    CatalogProps {
-        warehouse: creds.warehouse.clone(),
-        table: table.to_string(),
-    }
 }
 
 #[cfg(test)]
