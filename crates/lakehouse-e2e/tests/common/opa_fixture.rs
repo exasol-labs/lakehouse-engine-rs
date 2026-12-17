@@ -30,6 +30,8 @@ pub const CONN_OPA: &str = "LK_OPA_CATALOG_CREDS";
 
 /// The decision of `scripts/opa/lakehouse/policy.rego`, as the adapter reaches it.
 pub const OPA_POLICY_URI_INTERNAL: &str = "http://opa:8181/v1/data/lakehouse/allow";
+/// The decision that Trino uses: the bridge with `scripts/opa/lakehouse/allow_managed.rego`.
+pub const OPA_BRIDGE_POLICY_URI_INTERNAL: &str = "http://opa:8181/v1/data/trino/allow";
 
 pub const OPA_COLUMNS: [&str; 4] = ["id", "name", "amount", "secret"];
 

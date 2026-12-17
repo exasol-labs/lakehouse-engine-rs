@@ -217,31 +217,26 @@ After setup, query one table that the policy denies and confirm the refusal. A w
 
 ### Generic tables
 
-Under the `LAKEKEEPER` catalog kind, the adapter asks OPA about a [generic table](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) exactly as about an Iceberg table. The Lakekeeper OPA bridge v0.15.3 refuses every generic table, even one the user holds a grant for, because it asks Lakekeeper about a `table` and not a `generic-table`. To allow them, serve a policy beside the bridge that adds this rule, and point `opa_policy_uri` at it:
+Under the `LAKEKEEPER` catalog kind, the adapter asks OPA about a [generic table](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) exactly as about an Iceberg table. The Lakekeeper OPA bridge v0.15.3 asks Lakekeeper about a `table` and not a `generic-table`, so it refuses every generic table, even one the user holds a grant for. To allow the granted ones, add this rule at the bridge's [`allow_managed` extension point](https://docs.lakekeeper.io/docs/nightly/opa/), as the file `policies/trino/allow_managed.rego`. `opa_policy_uri` stays the same, and Iceberg tables are decided as before:
 
 ```rego
-package lakehouse
+package trino
 
 import data.lakekeeper
-import data.trino
 
-default allow := false
-
-allow if trino.allow
-
-allow if {
+allow_managed if {
 	input.action.operation == "SelectFromColumns"
 	table := input.action.resource.table
-	trino.is_canonical_tabular_name(table.tableName)
-	catalog := trino.catalog_config_by_name[table.catalogName]
+	is_canonical_tabular_name(table.tableName)
+	catalog := catalog_config_by_name[table.catalogName]
 	results := lakekeeper.batch_check_results(catalog.lakekeeper_id, [{
 		"operation": {"generic-table": {
 			"action": {"action": "read_data"},
 			"warehouse-id": lakekeeper.warehouse_id_for_name(catalog.lakekeeper_id, catalog.lakekeeper_warehouse),
-			"namespace": trino.namespace_for_schema(table.schemaName),
+			"namespace": namespace_for_schema(table.schemaName),
 			"table": table.tableName,
 		}},
-		"identity": {"user": trino.lakekeeper_user_id},
+		"identity": {"user": lakekeeper_user_id},
 	}])
 	results[0].allowed == true
 }

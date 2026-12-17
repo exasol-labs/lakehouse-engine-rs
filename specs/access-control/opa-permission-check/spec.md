@@ -8,7 +8,7 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 * `opa_policy_uri` is the address of one OPA decision, such as `https://opa.internal:8181/v1/data/trino/allow`. `opa_trino_catalog` is the Trino catalog name that the policy knows the warehouse by, and defaults to the CONNECTION's `warehouse`.
 * `user_mapping` follows the template rules of `access-control/lakekeeper-permission-check`. Its output is the Trino user name, so it carries no `oidc~` prefix: the Lakekeeper OPA bridge adds that prefix itself.
 * OPA answers HTTP 200 with `{"result": true}` or `{"result": false}`, and HTTP 200 with `{}` when the address names no decision.
-* Lakekeeper decides a generic table (`catalog/lakekeeper-generic-tables`) only under its `generic-table` operation and denies it under `table`. The Lakekeeper OPA bridge, as of v0.15.3, asks only about `table`, so it denies every generic table unless a policy rule asks about `generic-table`.
+* Lakekeeper decides a generic table (`catalog/lakekeeper-generic-tables`) only under its `generic-table` operation and denies it under `table`. The Lakekeeper OPA bridge, as of v0.15.3, asks only about `table`, so it denies every generic table unless a rule at its `allow_managed` extension point asks about `generic-table`.
 * Creating, refreshing, and altering a virtual schema validate the fields and ask OPA nothing, so the table listing shows tables that a querying user may not read.
 
 ## Scenarios
@@ -59,8 +59,7 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 * *GIVEN* a virtual schema of the `LAKEKEEPER` catalog kind with `permission_check` set to `OPA_TRINO`, over an Iceberg table and a Delta generic table, and an Exasol user whose Lakekeeper principal may read both
 * *WHEN* the user queries each table
 * *THEN* the adapter SHALL ask OPA about the generic table with the same `SelectFromColumns` input as about an Iceberg table, and SHALL NOT ask Lakekeeper itself
-* *AND* under a policy that allows what the bridge allows and reads that Lakekeeper grants under `generic-table`, both queries SHALL return the table's rows, and the same queries of a user without the grant SHALL receive the denial of "A denial by OPA refuses the whole query"
-* *AND* under the bridge's own policy, the query over the Iceberg table SHALL return the table's rows, and the query over the generic table SHALL receive that denial
+* *AND* under the bridge's decision with an `allow_managed` rule that allows reads that Lakekeeper grants under `generic-table`, both queries SHALL return the table's rows, and the same queries of a user without the grant SHALL receive the denial of "A denial by OPA refuses the whole query"
 
 ### Scenario: A denial by OPA refuses the whole query
 

@@ -22,8 +22,9 @@ use crate::common::lakekeeper_authz::{
 };
 use crate::common::lakekeeper_generic::ensure_namespace;
 use crate::common::opa_fixture::{
-    CONN_OPA, OPA_ALLOWED, OPA_COLUMNS, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED,
-    OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema, opa_rows,
+    CONN_OPA, OPA_ALLOWED, OPA_BRIDGE_POLICY_URI_INTERNAL, OPA_COLUMNS, OPA_DENIED,
+    OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL, VS_OPA,
+    ensure_opa_virtual_schema, opa_rows,
 };
 use crate::common::seed::{E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
 use crate::common::stack::{
@@ -470,9 +471,6 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
     ] {
         grant_on_vended_warehouse(&format!("oidc~{}", trino_user(user)), relation);
     }
-    let password = |policy_uri: &str| {
-        lakekeeper_connection_password(WAREHOUSE_VENDED, true).with_opa_check(TEMPLATE, policy_uri)
-    };
     let mut sys = exa_conn();
     let include = format!("{},GT_OPA__SALES", E2E_TABLE.to_uppercase());
     create_virtual_schema_with_password(
@@ -482,7 +480,8 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
             .with_catalog_kind("LAKEKEEPER")
             .with_property("TABLE_INCLUDE", &include),
         LAKEKEEPER_CATALOG_URI_INTERNAL,
-        &password(OPA_POLICY_URI_INTERNAL),
+        &lakekeeper_connection_password(WAREHOUSE_VENDED, true)
+            .with_opa_check(TEMPLATE, OPA_BRIDGE_POLICY_URI_INTERNAL),
     );
     for (user, _) in [READER, WIDE_READER] {
         sys.execute(&format!("GRANT SELECT ON SCHEMA {VS} TO {user}"));
@@ -499,14 +498,4 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
         let message = assert_refused_for(WIDE_READER, sql, table);
         assert!(message.contains("denies SelectFromColumns"), "{message}");
     }
-
-    // The bridge alone asks Lakekeeper about a `table`, which a generic table is not.
-    sys.execute(&build_create_connection_sql(
-        CONN,
-        LAKEKEEPER_CATALOG_URI_INTERNAL,
-        &password(&OPA_POLICY_URI_INTERNAL.replace("/lakehouse/", "/trino/")),
-    ));
-    let mut reader = connect_as(READER);
-    assert_eq!(reader.query_scalar_i64(&iceberg), SEED_TOTAL_ROWS as i64);
-    assert_refused_for(READER, &generic, &generic_name);
 }
