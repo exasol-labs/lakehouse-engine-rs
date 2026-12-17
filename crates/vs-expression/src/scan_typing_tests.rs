@@ -2518,6 +2518,10 @@ fn a_filter_over_a_bare_double_column_keeps_the_bare_column() {
     );
 }
 
+fn half() -> Json {
+    lit("literal_exactnumeric", "0.5")
+}
+
 #[test]
 fn a_day_count_added_to_a_date_renders_as_add_days() {
     let ts = r#"CAST("TS" AS TIMESTAMP(6))"#;
@@ -2529,6 +2533,10 @@ fn a_day_count_added_to_a_date_renders_as_add_days() {
         ("SUB", [col("TS"), num_lit(1)], format!("{ts}, (0 - (1))")),
         ("SUB", [col("TS"), num_lit(-1)], format!("{ts}, (0 - (-1))")),
         ("ADD", [col("D"), col("I")], format!(r#"{d}, "I""#)),
+        ("ADD", [col("D"), half()], format!("{d}, 0.5")),
+        ("SUB", [col("D"), col("N")], format!(r#"{d}, (0 - ("N"))"#)),
+        ("ADD", [col("TS"), col("B")], format!("{ts}, {flag}")),
+        ("ADD", [col("TS"), null_lit()], format!("{ts}, NULL")),
         ("ADD", [col("D"), null_lit()], format!("{d}, NULL")),
         ("ADD", [col("B"), col("D")], format!("{d}, {flag}")),
         ("SUB", [col("D"), col("B")], format!("{d}, (0 - ({flag}))")),
@@ -2581,6 +2589,11 @@ fn plus_and_minus_the_scan_cannot_match_decline() {
         ("ADD", [col("D"), col("S")]),
         ("ADD", [col("D"), col("UNKNOWN")]),
         ("ADD", [col("LTZ"), num_lit(1)]),
+        ("ADD", [col("TS"), half()]),
+        ("ADD", [half(), col("TS")]),
+        ("SUB", [col("TS"), half()]),
+        ("ADD", [col("TS"), col("F")]),
+        ("ADD", [col("TS"), scalar_fn("ADD", [col("I"), half()])]),
         (
             "ADD",
             [col("D"), lit("literal_exactnumeric", "10000000001")],

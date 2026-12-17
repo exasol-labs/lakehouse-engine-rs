@@ -229,20 +229,31 @@ fn date_add_functions_match_native() {
     assert_cases_match_native(&cases);
 }
 
-/// A day count added to or subtracted from each date, in every operand order Exasol accepts.
-fn day_arithmetic_expressions(counts: &[&str]) -> Vec<String> {
-    ["C_DATE", "C_TS"]
-        .into_iter()
-        .flat_map(|date| {
-            counts.iter().flat_map(move |count| {
-                [
-                    format!("{date} + {count}"),
-                    format!("{count} + {date}"),
-                    format!("{date} - {count}"),
-                ]
-            })
+/// Under DOUBLE, Exasol adds the fraction of a count to a TIMESTAMP instead of rounding the count.
+const DOUBLE_ARITHMETIC: &str = "TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'";
+
+const WHOLE_COUNTS: [&str; 6] = ["ID", "1", "-1", "C_BOOL", "NULL", "NULLIF(ID, 3)"];
+const FRACTIONAL_COUNTS: [&str; 4] = ["C_DECIMAL_A", "C_DOUBLE", "0.5", "1.25"];
+
+/// Each count added to or subtracted from `date`, in every operand order Exasol accepts.
+fn day_arithmetic_expressions(date: &str, counts: &[&str]) -> Vec<String> {
+    counts
+        .iter()
+        .flat_map(|count| {
+            [
+                format!("{date} + {count}"),
+                format!("{count} + {date}"),
+                format!("{date} - {count}"),
+            ]
         })
         .collect()
+}
+
+fn filter_and_aggregate(expression: &str) -> [String; 2] {
+    [
+        format!("SELECT ID FROM {{T}} WHERE {expression} > TIMESTAMP '2024-01-01 18:00:00'"),
+        format!("SELECT MAX({expression}) FROM {{T}}"),
+    ]
 }
 
 fn day_arithmetic_row_cases() -> Vec<DateAddCase> {
@@ -254,19 +265,10 @@ fn day_arithmetic_row_cases() -> Vec<DateAddCase> {
             Has(SCAN_FUNCTION)
         }
     };
-    let counts = [
-        "ID",
-        "C_DECIMAL_A",
-        "C_DOUBLE",
-        "1",
-        "-1",
-        "0.5",
-        "1.25",
-        "C_BOOL",
-        "NULL",
-        "NULLIF(ID, 3)",
-    ];
-    let mut cases: Vec<DateAddCase> = day_arithmetic_expressions(&counts)
+    let mut expressions = day_arithmetic_expressions("C_DATE", &WHOLE_COUNTS);
+    expressions.extend(day_arithmetic_expressions("C_DATE", &FRACTIONAL_COUNTS));
+    expressions.extend(day_arithmetic_expressions("C_TS", &WHOLE_COUNTS));
+    let mut cases: Vec<DateAddCase> = expressions
         .into_iter()
         .map(|expression| {
             DateAddCase::new(
@@ -275,15 +277,14 @@ fn day_arithmetic_row_cases() -> Vec<DateAddCase> {
             )
         })
         .collect();
-    for expression in day_arithmetic_expressions(&["ID", "0.5"]) {
-        for query in [
-            format!("SELECT ID FROM {{T}} WHERE {expression} > TIMESTAMP '2024-01-02 12:00:00'"),
-            format!("SELECT {expression}, COUNT(*) FROM {{T}} GROUP BY {expression}"),
-            format!("SELECT MAX({expression}) FROM {{T}}"),
-        ] {
-            cases.push(DateAddCase::new(query, Has(SCAN_FUNCTION)));
-        }
-    }
+    let mut repeated = day_arithmetic_expressions("C_DATE", &["ID", "0.5"]);
+    repeated.extend(day_arithmetic_expressions("C_TS", &["ID"]));
+    cases.extend(
+        repeated
+            .iter()
+            .flat_map(|expression| filter_and_aggregate(expression))
+            .map(|query| DateAddCase::new(query, Has(SCAN_FUNCTION))),
+    );
     // The outer call runs in the scan only over an argument whose type the adapter derives.
     cases.extend([
         DateAddCase::new(
@@ -322,15 +323,43 @@ fn day_arithmetic_range_error_cases() -> Vec<DateAddCase> {
     .collect()
 }
 
+fn fractional_timestamp_cases() -> Vec<DateAddCase> {
+    let mut queries: Vec<String> = day_arithmetic_expressions("C_TS", &FRACTIONAL_COUNTS)
+        .iter()
+        .map(|expression| format!("SELECT ID, {expression} FROM {{T}}"))
+        .collect();
+    queries.extend(
+        day_arithmetic_expressions("C_TS", &["0.5", "C_DOUBLE"])
+            .iter()
+            .flat_map(|expression| filter_and_aggregate(expression)),
+    );
+    queries.extend([
+        "SELECT COUNT(*) FROM {T} GROUP BY C_TS + 0.5".to_string(),
+        "SELECT C_TS + 0.5, COUNT(*) FROM {T} GROUP BY C_TS + 0.5".to_string(),
+        "SELECT ID, ADD_DAYS(C_TS + 0.5, 1) FROM {T}".to_string(),
+    ]);
+    queries
+        .into_iter()
+        .map(|query| DateAddCase::new(query, Lacks(SCAN_FUNCTION)))
+        .collect()
+}
+
 fn assert_cases_match_native(cases: &[(DateAddCase, Expect)]) {
+    assert_cases_match_native_under(DEFAULT_SESSION, cases);
+}
+
+/// [`assert_cases_match_native`] in sessions that apply `setting`.
+fn assert_cases_match_native_under(setting: &str, cases: &[(DateAddCase, Expect)]) {
     lakehouse_vs();
     let table = typed_table();
     let mut conn = exa_conn();
     create_native_copy(&mut conn, &table, TYPED_COLUMNS);
 
-    let failures = case_failures(cases, exa_conn, |conn, (case, expect)| {
-        mismatch(conn, &table, case, *expect)
-    });
+    let failures = case_failures(
+        cases,
+        || exa_session(setting),
+        |conn, (case, expect)| mismatch(conn, &table, case, *expect),
+    );
 
     assert!(
         failures.is_empty(),
@@ -356,6 +385,26 @@ fn day_arithmetic_matches_native() {
         .chain(expecting(Expect::Error, day_arithmetic_range_error_cases()))
         .collect();
     assert_cases_match_native(&cases);
+
+    let mut expressions = day_arithmetic_expressions("C_DATE", &["0.5"]);
+    expressions.extend(day_arithmetic_expressions("C_TS", &["ID", "C_BOOL"]));
+    let in_both_modes = expressions
+        .iter()
+        .map(|expression| format!("SELECT ID, {expression} FROM {{T}}"))
+        .chain(["SELECT ID, ADD_DAYS(C_TS, 0.5) FROM {T}".to_string()])
+        .map(|query| DateAddCase::new(query, Has(SCAN_FUNCTION)))
+        .collect();
+    let cases: Vec<_> = expecting(Expect::Rows, in_both_modes).collect();
+    assert_cases_match_native_under(DOUBLE_ARITHMETIC, &cases);
+}
+
+/// Scenario: A count that may hold a fraction, added to a TIMESTAMP, runs in Exasol
+#[test]
+fn a_fractional_count_over_a_timestamp_follows_the_session_arithmetic() {
+    let cases: Vec<_> = expecting(Expect::Rows, fractional_timestamp_cases()).collect();
+    for mode in [DOUBLE_ARITHMETIC, DEFAULT_SESSION] {
+        assert_cases_match_native_under(mode, &cases);
+    }
 }
 
 /// Scenario: A GROUP BY key that adds a day count to a date splits without being selected

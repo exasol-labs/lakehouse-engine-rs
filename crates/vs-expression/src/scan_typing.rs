@@ -1145,16 +1145,17 @@ struct DayOperands {
     count: usize,
 }
 
+/// Over a TIMESTAMP the count must be whole by type: under `TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'`,
+/// which no pushdown request states, Exasol adds its fraction of a day instead of rounding it.
 fn day_operands(types: &[Inferred]) -> Option<DayOperands> {
-    let is_date = |ty: Inferred| ty == DATE || ty.timestamp_precision().is_some();
-    let is_count = |ty: Inferred| ty == BOOLEAN || ty.is_numeric();
+    let moves = |date: Inferred, count: Inferred| {
+        let is_whole = count == BOOLEAN || count.is_integer();
+        date == DATE && (is_whole || count.is_numeric())
+            || date.timestamp_precision().is_some() && is_whole
+    };
     match *types {
-        [first, second] if is_date(first) && is_count(second) => {
-            Some(DayOperands { date: 0, count: 1 })
-        }
-        [first, second] if is_count(first) && is_date(second) => {
-            Some(DayOperands { date: 1, count: 0 })
-        }
+        [first, second] if moves(first, second) => Some(DayOperands { date: 0, count: 1 }),
+        [first, second] if moves(second, first) => Some(DayOperands { date: 1, count: 0 }),
         _ => None,
     }
 }
@@ -1203,7 +1204,7 @@ fn refuse_unmatched_day_arithmetic(
     }
     refuse_implicit_text(node, types)?;
     Err(decline(format!(
-        "{} over operands that are neither numbers nor a date and a day count: {}",
+        "{} over operands that are neither numbers nor a date and a day count the scan can add: {}",
         function.name,
         short(node)
     )))

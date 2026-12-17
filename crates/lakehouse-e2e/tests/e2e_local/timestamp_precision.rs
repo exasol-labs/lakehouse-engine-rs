@@ -791,6 +791,7 @@ fn iceberg_timestamp_literal_prunes_at_its_columns_unit() {
 
 /// Scenario: The four functions over a TIMESTAMP keep its fractional seconds in the scan
 /// Scenario: A day count added to or subtracted from a date runs in the scan as ADD_DAYS
+/// Scenario: A GROUP BY key that adds a day count to a date splits without being selected
 /// Scenario: A timestamp filter compares at full precision
 #[test]
 fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
@@ -805,7 +806,7 @@ fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
     // The seeded instants differ only in their last nanosecond digit, so only a result that keeps
     // it equals the literal for a strict subset of the rows.
     let first = chrono::DateTime::from_timestamp_nanos(TSPRECISION_NANOS[0]).naive_utc();
-    let queries: Vec<String> = [
+    let queries: Vec<(String, PathCheck)> = [
         ("ADD_DAYS", chrono::Duration::days(1)),
         ("ADD_WEEKS", chrono::Duration::weeks(1)),
         ("ADD_HOURS", chrono::Duration::hours(1)),
@@ -820,23 +821,24 @@ fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
         ]
     })
     .chain(
-        ["TS_NS + ID", "0.5 + TS_NS", "TS_NS - 1.25", "TS_NS - -1"]
+        ["TS_NS + ID", "1 + TS_NS", "TS_NS - 1", "TS_NS - -1"]
             .map(|expression| format!("SELECT ID, {expression} FROM {{T}}")),
     )
     .chain([format!(
         "SELECT ID FROM {{T}} WHERE TS_NS + 1 = TIMESTAMP '{}'",
         (first + chrono::Duration::days(1)).format("%Y-%m-%d %H:%M:%S%.9f")
     )])
+    .map(|query| (query, PathCheck::Has("vs_add_")))
+    .chain(
+        [
+            "SELECT COUNT(*) FROM {T} GROUP BY TS_NS + 1",
+            "SELECT TS_NS + 1, COUNT(*) FROM {T} GROUP BY TS_NS + 1",
+        ]
+        .map(|query| (query.to_string(), PathCheck::Split)),
+    )
     .collect();
-    let failures = case_failures(&queries, exa_conn, |conn, query| {
-        native_copy_mismatch(
-            conn,
-            &qualified,
-            NATIVE_COPY,
-            query,
-            PathCheck::Has("vs_add_"),
-            Expect::Rows,
-        )
+    let failures = case_failures(&queries, exa_conn, |conn, (query, path)| {
+        native_copy_mismatch(conn, &qualified, NATIVE_COPY, query, *path, Expect::Rows)
     });
 
     assert!(
