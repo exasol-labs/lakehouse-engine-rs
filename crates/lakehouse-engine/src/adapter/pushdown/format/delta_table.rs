@@ -5,13 +5,18 @@ use delta_kernel::table_features::ColumnMappingMode;
 use exasol_udf_sdk::error::UdfError;
 use vs_expression::Expr;
 
+use super::catalog_declaration::COLUMN_MAPPING_MODE_PROPERTY;
 use super::delta_predicate::to_delta_predicate;
 use super::delta_replay::{DeltaSnapshot, OpenError};
 use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{LoadedTable, PlannedFiles, UdfFuture, hex_binary_partition_values, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::scan::spec::{FileEntry, LogicalField};
-use lakehouse_catalog::{CatalogCommits, StorageBackend};
+use lakehouse_catalog::{
+    CatalogColumn, CatalogCommits, CatalogTable, CatalogTableIdent, CatalogTableType,
+    ColumnSourceType, StorageBackend, TableFormat,
+};
+use object_store::ObjectStore;
 
 #[cfg(test)]
 #[path = "delta_table_tests.rs"]
@@ -34,6 +39,40 @@ impl DeltaTable {
     ) -> Result<Self, UdfError> {
         let distinct_counts = storage.distinct_counts();
         let (table_root, effective_storage, store) = storage.open_store().await?;
+        Self::open_log(
+            table_root,
+            effective_storage,
+            store,
+            Some(&storage),
+            distinct_counts,
+        )
+        .await
+    }
+
+    /// A Delta table that no catalog ratifies commits for, read through `effective_storage`,
+    /// which built `store`. It has no property statistics.
+    pub(in crate::adapter) async fn open_in_storage(
+        table_root: &str,
+        effective_storage: StorageBackend,
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<Self, UdfError> {
+        Self::open_log(
+            table_root,
+            effective_storage,
+            store,
+            None,
+            PropertyDistinctCounts::default(),
+        )
+        .await
+    }
+
+    async fn open_log(
+        table_root: &str,
+        effective_storage: StorageBackend,
+        store: Arc<dyn ObjectStore>,
+        unity: Option<&UnityTableStorage<'_>>,
+        distinct_counts: PropertyDistinctCounts,
+    ) -> Result<Self, UdfError> {
         // This layer made the credential decision, so it knows which secrets an object-store
         // error could echo; replay and schema know none.
         let secrets = effective_storage.secret_values();
@@ -44,14 +83,13 @@ impl DeltaTable {
         };
         // The entry's feature key only saves a log read. A catalog-managed log need not open on
         // its own, so without the key any failed open asks the catalog before it is final.
-        let named = storage.names_catalog_managed();
-        let first = if named {
-            storage.catalog_commits().await?
-        } else {
-            None
+        let named = unity.is_some_and(UnityTableStorage::names_catalog_managed);
+        let first = match unity {
+            Some(storage) if named => storage.catalog_commits().await?,
+            _ => None,
         };
-        let opened = match open(first).await? {
-            Err(error) if !named => match storage.catalog_commits().await {
+        let opened = match (open(first).await?, unity) {
+            (Err(error), Some(storage)) if !named => match storage.catalog_commits().await {
                 Ok(Some(commits)) => open(Some(commits)).await?,
                 // A catalog that cannot answer must not hide why a plain table's log failed.
                 Err(catalog) if matches!(error, OpenError::CatalogMismatch(_)) => {
@@ -59,7 +97,7 @@ impl DeltaTable {
                 }
                 _ => Err(error),
             },
-            opened => opened,
+            (opened, _) => opened,
         };
         let snapshot = opened.map_err(|error| redacted(error.into(), &secrets))?;
         Ok(Self {
@@ -69,6 +107,70 @@ impl DeltaTable {
             distinct_counts,
         })
     }
+}
+
+/// How CREATE sees a Delta table that no catalog declares.
+pub(crate) enum DeltaDeclaration {
+    Declared(Box<CatalogTable>),
+    /// The kernel refused the table's current snapshot; the text names why.
+    Refused(String),
+}
+
+/// Declares a Delta table from its current snapshot alone, as a catalog would: each column's
+/// Spark type JSON, the partition columns, and the column-mapping mode in force, so the Unity
+/// declaration path declares it. A failed storage read is an error, never a refusal.
+pub(crate) async fn declare_from_storage(
+    table_root: &str,
+    effective_storage: &StorageBackend,
+    store: Arc<dyn ObjectStore>,
+    ident: CatalogTableIdent,
+    comment: Option<String>,
+) -> Result<DeltaDeclaration, UdfError> {
+    let secrets = effective_storage.secret_values();
+    let root = table_root.to_string();
+    let opened =
+        off_the_runtime(move || Ok(DeltaSnapshot::open_ungated(store, &root, None))).await?;
+    let snapshot = match opened {
+        Ok(snapshot) => snapshot,
+        Err(OpenError::Refused(refusal)) => {
+            return Ok(DeltaDeclaration::Refused(
+                redacted(refusal, &secrets).to_string(),
+            ));
+        }
+        // No catalog supplies commits here, so a catalog-managed log cannot be read at all.
+        Err(OpenError::CatalogMismatch(_)) => {
+            return Ok(DeltaDeclaration::Refused(format!(
+                "the Delta log of table root '{table_root}' declares the table catalog-managed, \
+                 which needs catalog commits this catalog does not supply"
+            )));
+        }
+        Err(error) => return Err(redacted(error.into(), &secrets)),
+    };
+    let columns = snapshot
+        .schema()
+        .fields()
+        .map(|field| {
+            let type_json = serde_json::to_string(field).ok();
+            CatalogColumn::new(field.name(), ColumnSourceType::Unity { type_json })
+        })
+        .collect();
+    let mode = match snapshot.column_mapping_mode() {
+        ColumnMappingMode::None => "none",
+        ColumnMappingMode::Id => "id",
+        ColumnMappingMode::Name => "name",
+    };
+    Ok(DeltaDeclaration::Declared(Box::new(CatalogTable {
+        ident,
+        table_type: CatalogTableType::Table,
+        storage_location: Some(table_root.to_string()),
+        format: TableFormat::Delta,
+        vended_credential_key: None,
+        partition_columns: snapshot.partition_columns(),
+        columns,
+        metadata_location: None,
+        properties: [(COLUMN_MAPPING_MODE_PROPERTY.to_string(), mode.to_string())].into(),
+        comment,
+    })))
 }
 
 impl LoadedTable for DeltaTable {

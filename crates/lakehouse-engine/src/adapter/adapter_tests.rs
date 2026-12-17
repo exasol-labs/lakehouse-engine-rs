@@ -485,6 +485,7 @@ fn refresh_writes_an_identifier_note_on_every_returned_table() {
         skipped: Vec::new(),
     };
     let tables = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &["ns".to_string()],
         &listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -565,7 +566,9 @@ fn pushdown_known_involved_table_resolves_identifier() {
     );
 
     assert_eq!(
-        resolve_pushdown_identifier(&adapter_request(&request)).unwrap(),
+        resolve_pushdown_identifier(&adapter_request(&request))
+            .unwrap()
+            .name,
         "prod.finance.orders",
         "ORDERS must resolve to prod.finance.orders"
     );
@@ -581,12 +584,18 @@ fn the_identifier_note_records_the_bare_directory_name_and_round_trips() {
         ],
         skipped: Vec::new(),
     };
-    let tables =
-        build_listing_virtual_tables(&[], &listing, EngineTimestampSupport::MillisecondOnly)
-            .unwrap();
+    let tables = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
+        &[],
+        &listing,
+        EngineTimestampSupport::MillisecondOnly,
+    )
+    .unwrap();
 
     assert_eq!(
-        resolve_pushdown_identifier(&pushdown_over(&tables, "ORDERS")).unwrap(),
+        resolve_pushdown_identifier(&pushdown_over(&tables, "ORDERS"))
+            .unwrap()
+            .name,
         "Orders",
         "the recorded bare directory name round-trips through pushdown resolution"
     );
@@ -636,6 +645,7 @@ fn create_vs_records_the_multi_level_identifier_in_the_table_note() {
         skipped: Vec::new(),
     };
     let tables = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &["prod".to_string(), "finance".to_string()],
         &listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -643,11 +653,15 @@ fn create_vs_records_the_multi_level_identifier_in_the_table_note() {
     .unwrap();
 
     assert_eq!(
-        resolve_pushdown_identifier(&pushdown_over(&tables, "ORDERS")).unwrap(),
+        resolve_pushdown_identifier(&pushdown_over(&tables, "ORDERS"))
+            .unwrap()
+            .name,
         "prod.finance.orders"
     );
     assert_eq!(
-        read_identifier(&pushdown_over(&tables, "EU__ORDERS"), "EU__ORDERS").unwrap(),
+        read_identifier(&pushdown_over(&tables, "EU__ORDERS"), "EU__ORDERS")
+            .unwrap()
+            .name,
         "prod.finance.eu.orders"
     );
 }
@@ -672,6 +686,7 @@ fn a_flatten_collision_among_listed_tables_fails_the_listing() {
         skipped: Vec::new(),
     };
     let message = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &["prod".to_string(), "finance".to_string()],
         &listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -717,6 +732,7 @@ fn iceberg_listing_is_behavior_identical_behind_the_trait() {
     };
 
     let tables_json = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &configured_ns,
         &listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -789,6 +805,14 @@ fn skipped_tables_are_recorded_with_reasons_for_every_kind() {
                 detail: "projection.enabled=true".to_string(),
             },
         ),
+        skipped_entry(
+            "lance_t",
+            SkipReason::GenericTable {
+                detail: "generic table format 'lance' is not readable; readable formats are \
+                         delta and parquet"
+                    .to_string(),
+            },
+        ),
     ];
 
     let parsed = parsed_notes(&json!({"type": "createVirtualSchema"}), &skipped);
@@ -808,6 +832,11 @@ fn skipped_tables_are_recorded_with_reasons_for_every_kind() {
             "InputFormat=org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
         ),
         ("sales.projected", "Glue table", "projection.enabled=true"),
+        (
+            "sales.lance_t",
+            "generic table",
+            "generic table format 'lance' is not readable; readable formats are delta and parquet",
+        ),
     ];
     assert_eq!(recorded.len(), expected.len());
     for ((table, kind, reason), (entry, source)) in
@@ -855,6 +884,7 @@ fn an_all_skipped_namespace_creates_an_empty_schema_recording_every_skip() {
     };
 
     let tables_json = build_listing_virtual_tables(
+        CatalogKind::IcebergRest,
         &["sales".to_string()],
         &listing,
         EngineTimestampSupport::MillisecondOnly,
@@ -1281,5 +1311,35 @@ fn declared_comment_removes_nul_and_truncates_by_characters() {
             expected,
             "source {source:?}"
         );
+    }
+}
+
+/// Scenario: Delta and Parquet generic tables are listed beside the Iceberg tables with columns read from their files
+#[test]
+fn only_the_lakekeeper_kind_writes_a_generic_note_and_only_for_delta_and_parquet() {
+    let table = |format| named_table(&["ns"], "t", format, Vec::new());
+    let note = |kind, format| -> Json {
+        serde_json::from_str(&identifier_note(kind, &table(format))).unwrap()
+    };
+
+    assert_eq!(
+        note(CatalogKind::Lakekeeper, TableFormat::Delta),
+        json!({"name": "ns.t", "format": "delta"})
+    );
+    assert_eq!(
+        note(CatalogKind::Lakekeeper, TableFormat::Parquet),
+        json!({"name": "ns.t", "format": "parquet"})
+    );
+    assert_eq!(
+        note(CatalogKind::Lakekeeper, TableFormat::Iceberg),
+        json!({"name": "ns.t"})
+    );
+    for kind in [
+        CatalogKind::IcebergRest,
+        CatalogKind::UnityCatalogNative,
+        CatalogKind::Glue,
+    ] {
+        assert_eq!(note(kind, TableFormat::Delta), json!({"name": "ns.t"}));
+        assert_eq!(note(kind, TableFormat::Parquet), json!({"name": "ns.t"}));
     }
 }

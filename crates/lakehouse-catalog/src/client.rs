@@ -143,6 +143,10 @@ pub enum SkipReason {
     NotPlannableGlueTable {
         detail: String,
     },
+    /// `detail` is the reason a Lakekeeper generic table is not exposed, in full.
+    GenericTable {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

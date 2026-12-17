@@ -60,7 +60,7 @@ Lets a CONNECTION name an AWS IAM role that the engine assumes through AWS STS `
 
 * *GIVEN* a CONNECTION under the `GLUE` catalog kind that supplies `aws_assume_role_arn` beside the base key pair, optionally with `aws_external_id` or `aws_sts_endpoint`
 * *WHEN* the adapter resolves the connection
-* *THEN* the adapter SHALL accept it under the Glue validation of `vs-adapter/catalog-kind-selection`, and SHALL derive its sealing key, so the scan can receive the session
+* *THEN* the adapter SHALL accept it under the Glue validation of `catalog/catalog-kind-rules`, and SHALL derive its sealing key, so the scan can receive the session
 * *AND* under the `GLUE` kind, `aws_external_id` or `aws_sts_endpoint` without `aws_assume_role_arn` SHALL be rejected as for every other kind
 
 ### Scenario: A wrong external id is denied by AWS STS
