@@ -402,8 +402,8 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::new("CONCAT", 1..=MANY, E::Infix("||"), S::Call("concat")).typed(T::All, R::Text),
         F::new("CASE", 2..=MANY, E::InterleavedCase, S::InterleavedCase),
         F::call("ABS", 1..=1, S::Call("abs")).typed(T::Never, R::Arithmetic),
-        F::call("FLOOR", 1..=1, S::Call("floor")).typed(T::Never, R::NumberOverNumbers),
-        F::call("CEIL", 1..=1, S::Call("ceil")).typed(T::Never, R::NumberOverNumbers),
+        F::call("FLOOR", 1..=1, S::Call("floor")).typed(T::Never, R::Arithmetic),
+        F::call("CEIL", 1..=1, S::Call("ceil")).typed(T::Never, R::Arithmetic),
         F::call("SQRT", 1..=1, S::Call("sqrt")).typed(T::Never, R::NumberOverNumbers),
         F::call("EXP", 1..=1, S::Call("exp")).typed(T::Never, R::NumberOverNumbers),
         F::call("LN", 1..=1, S::Call("ln"))
@@ -428,8 +428,8 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("COT", 1..=1, S::Call("cot"))
             .typed(T::Never, R::NumberOverNumbers)
             .checks_finite(),
-        F::call("ROUND", 1..=2, S::Call("round")).typed(T::Never, R::NumberOverNumbers),
-        F::call("TRUNC", 1..=2, S::Call("trunc")).typed(T::Never, R::NumberOverNumbers),
+        F::call("ROUND", 1..=2, S::Call("round")).typed(T::Never, R::Arithmetic),
+        F::call("TRUNC", 1..=2, S::Call("trunc")).typed(T::Never, R::Arithmetic),
         F::call("LOG", 2..=2, S::Call("log"))
             .typed(T::Never, R::NumberOverNumbers)
             .checks_finite(),

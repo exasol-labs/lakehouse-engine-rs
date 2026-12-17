@@ -787,12 +787,38 @@ const DECIMAL_ROUNDING_PLACES: [Option<i128>; 8] = [
     Some(1),
 ];
 
+/// The first two differ by 1 above 2^53, where a DOUBLE cannot tell them apart.
+const ROUNDING_BIGINTS: [Option<i64>; 8] = [
+    Some(1_796_502_611_123_456_789),
+    Some(1_796_502_611_123_456_790),
+    Some(-1_796_502_611_123_456_789),
+    Some(i64::MAX),
+    Some(i64::MIN),
+    Some(0),
+    Some(15),
+    None,
+];
+
+/// The first two leave INT when rounded to tens.
+const ROUNDING_INTS: [Option<i32>; 8] = [
+    Some(i32::MAX),
+    Some(i32::MIN),
+    Some(15),
+    Some(-15),
+    Some(14),
+    Some(0),
+    Some(-4),
+    None,
+];
+
 fn decimal_rounding_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("ID", DataType::Int64, false),
         Field::new("DCM", DataType::Decimal128(9, 2), true),
         Field::new("X", DataType::Float64, true),
         Field::new("PLACES", DataType::Decimal128(9, 0), true),
+        Field::new("BIG", DataType::Int64, true),
+        Field::new("CNT", DataType::Int32, true),
     ]));
     RecordBatch::try_new(
         schema,
@@ -809,6 +835,8 @@ fn decimal_rounding_batch() -> RecordBatch {
                     .with_precision_and_scale(9, 0)
                     .expect("DECIMAL(9,0) is valid"),
             ),
+            Arc::new(Int64Array::from(ROUNDING_BIGINTS.to_vec())),
+            Arc::new(Int32Array::from(ROUNDING_INTS.to_vec())),
         ],
     )
     .expect("decimal_rounding batch construction is infallible")
@@ -2550,6 +2578,74 @@ fn round_and_trunc_by_digit_count_match_native() {
             ));
         }
     }
+    let mut cases: Vec<_> = cases
+        .into_iter()
+        .map(|(query, path)| (query, path, Expect::Rows))
+        .collect();
+    // DataFusion's 10^400 is infinite, which would make each value NULL.
+    cases.extend([
+        (
+            "SELECT ID, ROUND(X, 400) FROM {T}".into(),
+            PathCheck::Lacks("round("),
+            Expect::Error,
+        ),
+        (
+            "SELECT ID, TRUNC(X, -400) FROM {T}".into(),
+            PathCheck::Lacks("trunc("),
+            Expect::Error,
+        ),
+    ]);
+    let failures = case_failures(&cases, exa_conn, |conn, (query, path, expect)| {
+        native_copy_mismatch(conn, &table, NATIVE_COPY, query, *path, *expect)
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Scenario: TRUNC, ROUND, FLOOR, and CEIL over an integer compute exactly in the scan
+#[test]
+fn rounding_an_integer_matches_native() {
+    setup();
+    let mut conn = exa_conn();
+    let table = vs_table(VS_DIRECT, "DECIMAL_ROUNDING");
+    create_native_copy(&mut conn, &table, "BIG, CNT");
+
+    let calls = [
+        "TRUNC(BIG)",
+        "FLOOR(BIG)",
+        "CEIL(BIG)",
+        "ROUND(BIG, -1)",
+        "ROUND(CNT, -1)",
+        "TRUNC(CNT, -1)",
+    ];
+    let mut cases: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            (
+                format!("SELECT {call}, COUNT(*) FROM {{T}} GROUP BY {call}"),
+                PathCheck::Split,
+            )
+        })
+        .collect();
+    cases.extend([
+        // One declined item would move the whole select list, so one marker proves every call.
+        (
+            format!("SELECT ID, {} FROM {{T}}", calls.join(", ")),
+            PathCheck::Has("trunc("),
+        ),
+        (
+            "SELECT ID FROM {T} WHERE TRUNC(BIG) = 1796502611123456789".into(),
+            PathCheck::Has("trunc("),
+        ),
+        (
+            "SELECT MAX(ROUND(CNT, -1)) FROM {T}".into(),
+            PathCheck::Has("round("),
+        ),
+        // Each outer call takes the rounded value as an integer.
+        (
+            "SELECT ID, CAST(TRUNC(BIG) AS VARCHAR(50)), DIV(ROUND(CNT, -1), 3) FROM {T}".into(),
+            PathCheck::Has("trunc("),
+        ),
+    ]);
     let failures = case_failures(&cases, exa_conn, |conn, (query, path)| {
         native_copy_mismatch(conn, &table, NATIVE_COPY, query, *path, Expect::Rows)
     });

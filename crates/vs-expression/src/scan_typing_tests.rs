@@ -924,7 +924,7 @@ fn a_fractional_function_of_integers_is_not_integer_text() {
     let fractional = [
         scalar_fn("SQRT", [col("I")]),
         scalar_fn("LN", [col("I")]),
-        scalar_fn("ROUND", [col("I")]),
+        scalar_fn("ROUND", [col("N")]),
         scalar_fn("FLOAT_DIV", [col("I"), col("I")]),
     ];
     for function in fractional {
@@ -1558,6 +1558,8 @@ fn trunc_and_round_push_only_with_a_whole_number_literal_digit_count() {
         ("cast column", cast_to(ExasolType::decimal(18, 0), col("I"))),
         ("fractional literal", num_lit("1.5")),
         ("DOUBLE literal", lit("literal_double", "2")),
+        ("literal above 36", num_lit("37")),
+        ("literal below -36", num_lit("-37")),
         ("literal beyond 32 bits", num_lit("3000000000")),
     ];
     for name in ["TRUNC", "ROUND"] {
@@ -1574,11 +1576,44 @@ fn trunc_and_round_push_only_with_a_whole_number_literal_digit_count() {
             render(&scalar_fn(name, [col("N")])).unwrap(),
             format!(r#"{function}("N")"#)
         );
-        for places in ["2", "-2"] {
+        for places in ["2", "-2", "36", "-36"] {
             assert_eq!(
                 render(&scalar_fn(name, [col("N"), num_lit(places)])).unwrap(),
                 format!(r#"{function}("N", {places})"#)
             );
+        }
+    }
+}
+
+#[test]
+fn rounding_an_integer_computes_in_decimal_and_stays_an_integer() {
+    let product = scalar_fn("MULT", [col("I"), col("I")]);
+    for (name, function) in [
+        ("TRUNC", "trunc"),
+        ("ROUND", "round"),
+        ("FLOOR", "floor"),
+        ("CEIL", "ceil"),
+    ] {
+        let rounded = scalar_fn(name, [col("I")]);
+        assert_eq!(
+            render(&rounded).unwrap(),
+            format!(r#"{function}(CAST("I" AS DECIMAL(9,0)))"#)
+        );
+        assert!(inferred(&rounded).is_integer(), "{name} of an integer");
+        assert_eq!(
+            render(&scalar_fn(name, [product.clone()])).unwrap(),
+            format!(
+                r#"{function}(CAST({} AS DECIMAL(36,0)))"#,
+                render(&product).unwrap()
+            )
+        );
+        for other in ["N", "F"] {
+            let rounded = scalar_fn(name, [col(other)]);
+            assert!(
+                !render(&rounded).unwrap().contains("CAST("),
+                "{name}({other})"
+            );
+            assert!(!inferred(&rounded).is_integer(), "{name}({other})");
         }
     }
 }
