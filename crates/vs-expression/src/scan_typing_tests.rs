@@ -1548,6 +1548,38 @@ fn trunc_and_round_push_only_over_numbers() {
 }
 
 #[test]
+fn trunc_and_round_push_only_with_a_whole_number_literal_digit_count() {
+    let declined = [
+        ("DECIMAL column", col("I")),
+        ("cast column", cast_to(ExasolType::decimal(18, 0), col("I"))),
+        ("fractional literal", num_lit("1.5")),
+        ("DOUBLE literal", lit("literal_double", "2")),
+        ("literal beyond 32 bits", num_lit("3000000000")),
+    ];
+    for name in ["TRUNC", "ROUND"] {
+        let function = name.to_lowercase();
+        for value in ["N", "F"] {
+            for (label, places) in &declined {
+                assert!(
+                    render(&scalar_fn(name, [col(value), places.clone()])).is_err(),
+                    "{name}({value}) by a {label} must decline"
+                );
+            }
+        }
+        assert_eq!(
+            render(&scalar_fn(name, [col("N")])).unwrap(),
+            format!(r#"{function}("N")"#)
+        );
+        for places in ["2", "-2"] {
+            assert_eq!(
+                render(&scalar_fn(name, [col("N"), num_lit(places)])).unwrap(),
+                format!(r#"{function}("N", {places})"#)
+            );
+        }
+    }
+}
+
+#[test]
 fn a_date_part_function_takes_its_fixed_native_type() {
     for source in ["D", "TS", "TS0", "TS9"] {
         for (name, ty) in [

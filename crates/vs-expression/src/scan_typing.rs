@@ -1044,10 +1044,13 @@ fn scan_scalar(
         arguments
     };
     match function.scan {
-        // A DATE or TIMESTAMP form of TRUNC or ROUND has no DataFusion namesake.
-        ScanForm::Call("trunc" | "round") if !types.iter().all(|ty| ty.is_numeric()) => {
+        // DataFusion has no DATE or TIMESTAMP form of TRUNC or ROUND, and takes no DECIMAL digit count.
+        ScanForm::Call("trunc" | "round")
+            if !types.iter().all(|ty| ty.is_numeric())
+                || !call.arguments.get(1).is_none_or(is_i32_literal) =>
+        {
             return Err(decline(format!(
-                "{} computes over numbers only: {}",
+                "{} computes over numbers only, with a whole-number literal digit count: {}",
                 function.name,
                 short(node)
             )));
@@ -1075,6 +1078,10 @@ fn scan_scalar(
         }
         _ => Ok(scalar),
     }
+}
+
+fn is_i32_literal(expr: &Expr) -> bool {
+    matches!(expr.as_literal(), Some(Literal::ExactNumeric(value)) if value.parse::<i32>().is_ok())
 }
 
 /// `DATE_TRUNC` on calendar fields, because DataFusion's `date_trunc` passes a DATE, and a

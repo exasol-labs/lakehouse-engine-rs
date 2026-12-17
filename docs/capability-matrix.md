@@ -191,7 +191,7 @@ The names come from the Exasol
 | `REPLACE` | ✓ |  |
 | `REVERSE` | ✓ |  |
 | `RIGHT` | ✓ |  |
-| `ROUND` | ✓ |  |
+| `ROUND` | ✓ | Some forms run in Exasol SQL. |
 | `RPAD` | ✓ |  |
 | `RTRIM` | ✓ |  |
 | `SECOND` | ✓ |  |
@@ -259,7 +259,7 @@ The names come from the Exasol
 | `TO_YMINTERVAL` |  | Result type has no DataFusion mapping. |
 | `TRANSLATE` | ✓ |  |
 | `TRIM` | ✓ |  |
-| `TRUNC` | ✓ |  |
+| `TRUNC` | ✓ | Some forms run in Exasol SQL. |
 | `TYPEOF` |  |  |
 | `UNICODE` | ✓ |  |
 | `UNICODECHR` | ✓ |  |
