@@ -6,7 +6,7 @@ use crate::adapter::pushdown::test_support::{
     aliased_col, and, ast, compare, num_lit, or, parse_pushdown, predicate_equal, scalar_fn,
     str_lit, table_col, table_ref, table_ref_as,
 };
-use crate::adapter::table_identity::TableIdentifier;
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {

@@ -1319,7 +1319,7 @@ fn declared_comment_removes_nul_and_truncates_by_characters() {
 fn only_the_lakekeeper_kind_writes_a_generic_note_and_only_for_delta_and_parquet() {
     let table = |format| named_table(&["ns"], "t", format, Vec::new());
     let note = |kind, format| -> Json {
-        serde_json::from_str(&identifier_note(kind, &table(format))).unwrap()
+        serde_json::from_str(&encode_identifier_note(kind, format, &table(format).ident)).unwrap()
     };
 
     assert_eq!(

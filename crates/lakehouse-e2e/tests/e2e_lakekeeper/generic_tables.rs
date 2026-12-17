@@ -580,7 +580,7 @@ fn stale_generic_note_is_refused_with_refresh_hint() {
     // The load's format picks the reader: the same data files, recreated as Parquet, still read.
     assert_eq!(sorted_rows(&mut conn, count), as_delta);
     for (table, cause) in [
-        ("DROPPED", "no longer has the generic table"),
+        ("DROPPED", "not a loadable generic table"),
         ("RELANCED", "'lance'"),
     ] {
         let sql = format!("SELECT * FROM GT_STALE.{table}");

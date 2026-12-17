@@ -6,10 +6,10 @@ use crate::adapter::pushdown::request::JoinKind;
 use crate::adapter::pushdown::support::RowProjection;
 use crate::adapter::pushdown::test_support::*;
 use crate::adapter::pushdown::{ResolvedScan, ScanUdfs};
-use crate::adapter::table_identity::TableIdentifier;
 use crate::scan::spec::{FileEntry, LogicalField};
 use crate::types::exasol_type::ExasolType;
 use futures::FutureExt;
+use lakehouse_catalog::TableIdentifier;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 

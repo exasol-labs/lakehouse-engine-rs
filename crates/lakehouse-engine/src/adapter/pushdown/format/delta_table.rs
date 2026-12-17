@@ -124,7 +124,6 @@ pub(crate) async fn declare_from_storage(
     effective_storage: &StorageBackend,
     store: Arc<dyn ObjectStore>,
     ident: CatalogTableIdent,
-    comment: Option<String>,
 ) -> Result<DeltaDeclaration, UdfError> {
     let secrets = effective_storage.secret_values();
     let root = table_root.to_string();
@@ -169,7 +168,7 @@ pub(crate) async fn declare_from_storage(
         columns,
         metadata_location: None,
         properties: [(COLUMN_MAPPING_MODE_PROPERTY.to_string(), mode.to_string())].into(),
-        comment,
+        comment: None,
     })))
 }
 

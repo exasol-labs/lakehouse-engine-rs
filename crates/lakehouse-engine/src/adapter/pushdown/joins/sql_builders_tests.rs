@@ -10,10 +10,10 @@ use super::super::tests::{
 };
 use super::*;
 use crate::adapter::pushdown::test_support::*;
-use crate::adapter::table_identity::TableIdentifier;
 use crate::adapter::tuning::Tuning;
 use crate::scan::spec::{ColumnRef, ScanStorage, SortKey, StorageBackend, StorageProps};
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
+use lakehouse_catalog::TableIdentifier;
 
 /// The N-scan wrapper over the two-table `request`, its CUSTOMER and ORDERS sides one file each.
 fn n_scan_sql(request: &Json) -> Result<String, UdfError> {

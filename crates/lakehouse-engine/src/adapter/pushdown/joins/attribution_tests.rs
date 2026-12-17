@@ -5,8 +5,8 @@ use crate::adapter::pushdown::test_support::{
     inner_join, num_lit, order_by_element, predicate_equal, pushdown_request, request_check,
     scalar_fn, table_col, table_ref_as, user_message,
 };
-use crate::adapter::table_identity::TableIdentifier;
 use crate::types::exasol_type::ExasolType;
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 impl super::JoinLegs {

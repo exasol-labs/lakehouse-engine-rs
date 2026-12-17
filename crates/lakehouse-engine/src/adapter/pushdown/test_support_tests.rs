@@ -5,8 +5,7 @@ use super::shard_paths::relativize_shards_to_root;
 use super::*;
 use crate::adapter::column_notes::TableNotes;
 use crate::adapter::properties::{Check, VsProperties};
-use crate::adapter::table_identity::TableIdentifier;
-use crate::adapter::table_identity::encode_identifier_note;
+use crate::adapter::table_identity::tests::iceberg_note;
 use crate::adapter::tuning::Tuning;
 use crate::adapter::{ResolvedConnectionConfig, get_properties};
 use crate::scan::sealed::{SealedStorageKey, derive_sealed_storage_key};
@@ -19,6 +18,7 @@ use crate::scan::test_support::WithFiles;
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 use futures::FutureExt;
 use futures::future::{self, BoxFuture};
+use lakehouse_catalog::TableIdentifier;
 use lakehouse_catalog::{
     CatalogColumn, CatalogTable, CatalogTableIdent, CatalogTableType, ColumnSourceType, TableFormat,
 };
@@ -1193,7 +1193,7 @@ pub(crate) fn with_identifier_notes(mut request: Json, identifiers: &[(&str, &st
                 name: segments.pop().unwrap_or_default(),
                 namespace: segments,
             };
-            involved["adapterNotes"] = encode_identifier_note(&ident).into();
+            involved["adapterNotes"] = iceberg_note(&ident).into();
         }
     }
     request
@@ -1966,7 +1966,7 @@ impl PushdownRequestBuilder {
             .iter()
             .map(|(name, columns)| {
                 let mut table = involved_table_json(name, columns);
-                table["adapterNotes"] = encode_identifier_note(&CatalogTableIdent {
+                table["adapterNotes"] = iceberg_note(&CatalogTableIdent {
                     name: name.to_lowercase(),
                     namespace: vec!["lh".to_string()],
                 })
@@ -2075,40 +2075,4 @@ pub(crate) fn dispatch_base(table: ResolvedScan) -> CommonScanSpec {
     dispatch_context()
         .common_spec(&table)
         .expect("the test CONNECTION names its storage")
-}
-
-/// A store holding the vendored Delta table `name` under `s3://bucket/t/`.
-pub(crate) async fn vendored_delta_store(name: &str) -> Arc<dyn object_store::ObjectStore> {
-    let fixture = format!(
-        "{}/../../scripts/unity/fixtures/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let fixture = fixture.as_str();
-    use object_store::ObjectStoreExt;
-    let store = object_store::memory::InMemory::new();
-    let mut pending = vec![std::path::PathBuf::from(fixture)];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).expect("the fixture is vendored") {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let relative = path
-                .strip_prefix(fixture)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string();
-            let key = object_store::path::Path::parse(format!("t/{relative}")).unwrap();
-            store
-                .put(
-                    &key,
-                    object_store::PutPayload::from(std::fs::read(&path).unwrap()),
-                )
-                .await
-                .unwrap();
-        }
-    }
-    Arc::new(store)
 }

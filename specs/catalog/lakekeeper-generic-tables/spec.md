@@ -25,7 +25,7 @@ A virtual schema over a Lakekeeper catalog exposes the catalog's Delta and Parqu
 * *GIVEN* a `LAKEKEEPER` virtual schema whose CONNECTION sets `use_vended_credentials`, over a Lakekeeper namespace that holds an Iceberg table, a Delta generic table with a partition column and `name` column mapping, a Parquet generic table whose `base-location` holds Hive-partitioned files, and, in a child namespace, a Delta generic table whose format Lakekeeper reports as `Delta`
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the response SHALL list the Iceberg table and all three generic tables, each generic table named by the rule that names an Iceberg table (`vs-adapter/create-virtual-schema`), and `TABLE_INCLUDE` and `TABLE_EXCLUDE` SHALL hide a generic table as they hide an Iceberg table
-* *AND* the adapter SHALL list the generic tables of the configured namespace and of each descendant namespace that the Iceberg enumeration descends into, following every `next-page-token`, and SHALL load each exposed generic table once, with `X-Iceberg-Access-Delegation: vended-credentials`, after the Iceberg tables, keeping at most `METADATA_READ_CONCURRENCY` generic-table loads, Delta log reads, and Parquet footer reads in flight together, where one Delta table's log read counts as one read
+* *AND* the adapter SHALL list the generic tables of the configured namespace and of each descendant namespace that the Iceberg enumeration descends into, following every `next-page-token`, and SHALL load each exposed generic table once, with `X-Iceberg-Access-Delegation: vended-credentials`, after the Iceberg tables, keeping at most `METADATA_READ_CONCURRENCY` generic-table loads, Delta log reads, and Parquet footer reads in flight together, where one Delta table's log read counts as one read and itself sends at most `METADATA_READ_CONCURRENCY` storage requests at once
 * *AND* a Delta generic table's columns, partition columns, column-mapping binding keys, and refusals SHALL come from the schema, `partitionColumns`, and `delta.columnMapping.mode` configuration of the current version of its Delta log, declared as a Unity Catalog Delta table's `type_json` columns are declared (`unity-catalog/unity-catalog-create-virtual-schema-delta-columns`)
 * *AND* a Parquet generic table's columns and partition columns SHALL come from the shared directory seam over its `base-location`, under the virtual schema's `MERGE_SCHEMA` and `HIVE_PARTITIONING` values, as a direct-storage table's do (`direct-storage/direct-storage-table-discovery`)
 * *AND* the adapter MUST NOT read a generic table's `schema` or `statistics` field
@@ -86,11 +86,10 @@ A virtual schema over a Lakekeeper catalog exposes the catalog's Delta and Parqu
 
 ### Scenario: A generic note the virtual schema cannot plan is refused with a refresh hint
 
-* *GIVEN* a virtual table whose identifier note carries a `format` member other than `iceberg`, compared without regard to case
+* *GIVEN* a virtual table of a `LAKEKEEPER` virtual schema whose identifier note carries a `format` member other than `iceberg`, compared without regard to case
 * *WHEN* a query reads it
 * *THEN* the pushdown SHALL load the table through `GET .../generic-tables/{table}` and plan it by the format that load reports, so a table recreated in the other readable format SHALL be read in its new format
-* *AND* after its generic table was dropped, after it was recreated in a format the adapter cannot read, or through a pushdown under a catalog kind other than `LAKEKEEPER`, the query SHALL fail with an error that names the table, states the cause (the catalog no longer has the generic table, the format its load reports, or the catalog kind is no longer `LAKEKEEPER`), and names `ALTER VIRTUAL SCHEMA ... REFRESH`
-* *AND* a load answered HTTP 403 SHALL fail the query with the redacted refusal
+* *AND* after its generic table was dropped, after it was recreated in a format the adapter cannot read, or when the load answers HTTP 403, the query SHALL fail with an error that names the table, states the reason a refresh records in `SKIPPED_TABLES` for it, and names `ALTER VIRTUAL SCHEMA ... REFRESH`
 * *AND* the adapter MUST NOT plan the table as an Iceberg table
 
 ### Scenario: A scoped refresh loads only the requested generic tables

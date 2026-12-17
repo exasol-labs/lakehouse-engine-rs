@@ -4,6 +4,7 @@
 use crate::iceberg_io::{PostAnswer, authed_get_json, authed_post_json, quote_catalog_body};
 use crate::namespace::{list_pages, list_tables, parse_table_ident, walk_namespaces};
 use crate::redaction::redact_credentials;
+use crate::session::path_segment;
 use crate::storage::StaticStoreAddress;
 use crate::vended::resolve_vended_storage_in;
 use crate::{CatalogSession, CatalogTableIdent, ConnectionCreds, StorageBackend};
@@ -22,17 +23,18 @@ const READ_CHECK_ID: &str = "read-data";
 const CANNOT_INSPECT_ERROR_TYPE: &str = "CannotInspectPermissions";
 const NEEDS_LAKEKEEPER: &str = "The catalog must be a Lakekeeper server.";
 
-/// One dotted table identifier to check, with the kind of object Lakekeeper authorizes it as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CheckedTable<'a> {
-    Iceberg(&'a str),
-    Generic(&'a str),
+/// A table's dotted catalog identifier, and whether Lakekeeper catalogs it as a generic table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableIdentifier {
+    pub name: String,
+    pub generic: bool,
 }
 
-impl<'a> CheckedTable<'a> {
-    pub fn name(&self) -> &'a str {
-        match self {
-            Self::Iceberg(name) | Self::Generic(name) => name,
+impl TableIdentifier {
+    pub fn iceberg(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            generic: false,
         }
     }
 }
@@ -85,7 +87,7 @@ fn beside_catalog(catalog_uri: &str, segment: &str) -> Option<String> {
 pub async fn lakekeeper_batch_check(
     session: &CatalogSession,
     principal: &str,
-    tables: &[CheckedTable<'_>],
+    tables: &[&TableIdentifier],
     creds: &ConnectionCreds,
 ) -> Result<Vec<TableReadDecision>, UdfError> {
     let distinct = distinct_in_first_seen_order(tables);
@@ -124,7 +126,7 @@ pub async fn lakekeeper_batch_check(
     }
 }
 
-fn distinct_in_first_seen_order<'a>(tables: &[CheckedTable<'a>]) -> Vec<CheckedTable<'a>> {
+fn distinct_in_first_seen_order<'a>(tables: &[&'a TableIdentifier]) -> Vec<&'a TableIdentifier> {
     let mut seen = HashSet::new();
     tables
         .iter()
@@ -217,14 +219,14 @@ struct CheckResult {
 
 fn build_batch_check<'a>(
     principal: &'a str,
-    tables: &[CheckedTable<'_>],
+    tables: &[&TableIdentifier],
     warehouse_id: &'a str,
 ) -> Result<BatchCheckRequest<'a>, UdfError> {
     let checks = tables
         .iter()
         .enumerate()
         .map(|(index, checked)| {
-            let (namespace, table) = parse_table_ident(checked.name())?;
+            let (namespace, table) = parse_table_ident(&checked.name)?;
             let target = TableOperation {
                 warehouse_id,
                 namespace: namespace.inner(),
@@ -236,9 +238,10 @@ fn build_batch_check<'a>(
             Ok(TableCheck {
                 id: check_id(index),
                 identity: Identity { user: principal },
-                operation: match checked {
-                    CheckedTable::Iceberg(_) => Operation::Table(target),
-                    CheckedTable::Generic(_) => Operation::GenericTable(target),
+                operation: if checked.generic {
+                    Operation::GenericTable(target)
+                } else {
+                    Operation::Table(target)
                 },
             })
         })
@@ -251,7 +254,7 @@ fn build_batch_check<'a>(
 
 /// A body is a batch-check answer only when its `results` hold exactly one boolean `allowed`
 /// for each check id. Anything else is `None`, never a partial answer.
-fn read_decisions(distinct: &[CheckedTable<'_>], body: &str) -> Option<Vec<TableReadDecision>> {
+fn read_decisions(distinct: &[&TableIdentifier], body: &str) -> Option<Vec<TableReadDecision>> {
     let answer: BatchCheckAnswer = serde_json::from_str(body).ok()?;
     let mut allowed_by_id = HashMap::with_capacity(answer.results.len());
     for result in answer.results {
@@ -267,7 +270,7 @@ fn read_decisions(distinct: &[CheckedTable<'_>], body: &str) -> Option<Vec<Table
         .enumerate()
         .map(|(index, table)| {
             Some(TableReadDecision {
-                table: table.name().to_string(),
+                table: table.name.clone(),
                 allowed: *allowed_by_id.get(&check_id(index))?,
             })
         })
@@ -277,64 +280,12 @@ fn read_decisions(distinct: &[CheckedTable<'_>], body: &str) -> Option<Vec<Table
 const GENERIC_TABLES_API: &str =
     "The LAKEKEEPER catalog kind needs a Lakekeeper catalog that serves the generic-table API.";
 
-/// One generic table a listing names. `format` is absent when Lakekeeper reports none.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GenericTableIdent {
-    pub ident: CatalogTableIdent,
-    pub format: Option<String>,
-}
-
-/// The Iceberg and generic tables of a namespace and its descendants, from one namespace walk.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LakekeeperListing {
-    pub iceberg: Vec<CatalogTableIdent>,
-    pub generic: Vec<GenericTableIdent>,
-}
-
-/// A generic table's load answer. It carries vended credentials, so `Debug` shows none.
-pub struct LoadedGenericTable {
-    pub format: String,
-    pub base_location: String,
-    pub doc: Option<String>,
-    config: HashMap<String, String>,
-    storage_credentials: Option<Vec<StorageCredential>>,
-}
-
-impl std::fmt::Debug for LoadedGenericTable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoadedGenericTable")
-            .field("format", &self.format)
-            .field("base_location", &self.base_location)
-            .finish_non_exhaustive()
-    }
-}
-
-impl LoadedGenericTable {
-    /// The storage the table's vended credential reaches, under the shared vended-storage
-    /// policy anchored at `base-location`.
-    pub fn vended_storage(
-        &self,
-        allow_http: bool,
-        address: &StaticStoreAddress,
-    ) -> Result<StorageBackend, UdfError> {
-        resolve_vended_storage_in(
-            &self.config,
-            self.storage_credentials.as_deref(),
-            &self.base_location,
-            allow_http,
-            address,
-        )
-    }
-}
-
-/// A 404 and a 403 are their own outcomes, because the listing skips such a table instead of
-/// failing; `Denied` carries the redacted refusal.
-#[derive(Debug)]
-pub enum GenericTableLoad {
-    Loaded(LoadedGenericTable),
-    NotFound,
-    Denied(String),
-}
+/// The Iceberg tables and the generic tables of a namespace and its descendants, each generic
+/// table with the format Lakekeeper reports, if any.
+pub type LakekeeperListing = (
+    Vec<CatalogTableIdent>,
+    Vec<(CatalogTableIdent, Option<String>)>,
+);
 
 #[derive(Deserialize)]
 struct ListGenericTablesAnswer {
@@ -350,20 +301,39 @@ struct GenericTableIdentifier {
     format: Option<String>,
 }
 
+/// A generic table's load answer. It carries vended credentials, so it has no `Debug`.
 #[derive(Deserialize)]
-struct LoadGenericTableAnswer {
-    table: GenericTableData,
+pub struct LoadedGenericTable {
+    pub table: GenericTable,
     config: Option<HashMap<String, String>>,
     #[serde(rename = "storage-credentials")]
     storage_credentials: Option<Vec<StorageCredential>>,
 }
 
 #[derive(Deserialize)]
-struct GenericTableData {
-    format: String,
-    #[serde(rename = "base-location")]
-    base_location: String,
-    doc: Option<String>,
+pub struct GenericTable {
+    pub format: String,
+    #[serde(rename = "base-location", default)]
+    pub base_location: String,
+    pub doc: Option<String>,
+}
+
+impl LoadedGenericTable {
+    /// The storage the table's vended credential reaches, under the shared vended-storage
+    /// policy anchored at `base-location`.
+    pub fn vended_storage(
+        &self,
+        allow_http: bool,
+        address: &StaticStoreAddress,
+    ) -> Result<StorageBackend, UdfError> {
+        resolve_vended_storage_in(
+            self.config.as_ref().unwrap_or(&HashMap::new()),
+            self.storage_credentials.as_deref(),
+            &self.table.base_location,
+            allow_http,
+            address,
+        )
+    }
 }
 
 /// Lists the Iceberg tables and the generic tables of `configured_ns` and of each descendant
@@ -384,42 +354,34 @@ pub async fn list_lakekeeper_tables(
                 list_tables(session, &ns, creds),
                 list_generic_tables(session, &ns, creds)
             )?;
-            Ok(vec![(iceberg, generic)])
+            let iceberg = iceberg.into_iter().map(|ident| CatalogTableIdent {
+                namespace: ident.namespace.inner(),
+                name: ident.name,
+            });
+            Ok(vec![(iceberg.collect::<Vec<_>>(), generic)])
         },
     )
     .await?;
-    let mut listing = LakekeeperListing {
-        iceberg: Vec::new(),
-        generic: Vec::new(),
-    };
-    for (iceberg, generic) in listed {
-        listing
-            .iceberg
-            .extend(iceberg.iter().map(|ident| CatalogTableIdent {
-                namespace: ident.namespace.as_ref().to_vec(),
-                name: ident.name.clone(),
-            }));
-        listing.generic.extend(generic);
-    }
-    Ok(listing)
+    let (iceberg, generic): (Vec<_>, Vec<_>) = listed.into_iter().unzip();
+    Ok((iceberg.concat(), generic.concat()))
 }
 
 async fn list_generic_tables(
     session: &CatalogSession,
     ns: &NamespaceIdent,
     creds: &ConnectionCreds,
-) -> Result<Vec<GenericTableIdent>, UdfError> {
+) -> Result<Vec<(CatalogTableIdent, Option<String>)>, UdfError> {
     let url = generic_tables_url(session, ns, None)?;
     list_pages(session, &url, &[], creds, |page: ListGenericTablesAnswer| {
         let idents = page
             .identifiers
             .into_iter()
-            .map(|listed| GenericTableIdent {
-                ident: CatalogTableIdent {
+            .map(|listed| {
+                let ident = CatalogTableIdent {
                     namespace: listed.namespace,
                     name: listed.name,
-                },
-                format: listed.format,
+                };
+                (ident, listed.format)
             })
             .collect();
         (idents, page.next_page_token)
@@ -434,43 +396,26 @@ async fn list_generic_tables(
     })
 }
 
-/// Loads one generic table with `X-Iceberg-Access-Delegation: vended-credentials`.
+/// Loads one generic table with `X-Iceberg-Access-Delegation: vended-credentials`. The inner
+/// error is why this one table cannot be loaded (404 or 403), which a listing skips.
 pub async fn load_generic_table(
     session: &CatalogSession,
     ident: &CatalogTableIdent,
     creds: &ConnectionCreds,
-) -> Result<GenericTableLoad, UdfError> {
-    let ns = NamespaceIdent::from_vec(ident.namespace.clone()).map_err(|error| {
-        UdfError::User(format!(
-            "generic table '{}' has an invalid namespace: {error}",
-            ident.name
-        ))
-    })?;
-    let url = generic_tables_url(session, &ns, Some(&ident.name))?;
+) -> Result<Result<LoadedGenericTable, String>, UdfError> {
     let named = format!("{}.{}", ident.namespace.join("."), ident.name);
-    match authed_get_json::<LoadGenericTableAnswer>(
-        session.http(),
-        &url,
-        session.auth(),
-        true,
-        creds,
-    )
-    .await
-    {
-        Ok(answer) => Ok(GenericTableLoad::Loaded(LoadedGenericTable {
-            format: answer.table.format,
-            base_location: answer.table.base_location,
-            doc: answer.table.doc,
-            config: answer.config.unwrap_or_default(),
-            storage_credentials: answer.storage_credentials,
-        })),
-        Err(error) if error.is_not_found() => Ok(GenericTableLoad::NotFound),
-        Err(error) if error.is_forbidden() => Ok(GenericTableLoad::Denied(format!(
-            "failed to load generic table '{named}': {error}"
-        ))),
-        Err(error) => Err(UdfError::User(format!(
-            "failed to load generic table '{named}': {error}"
-        ))),
+    let failed =
+        |error: &dyn std::fmt::Display| format!("failed to load generic table '{named}': {error}");
+    let ns = NamespaceIdent::from_vec(ident.namespace.clone())
+        .map_err(|error| UdfError::User(failed(&error)))?;
+    let url = generic_tables_url(session, &ns, Some(&ident.name))?;
+    match authed_get_json(session.http(), &url, session.auth(), true, creds).await {
+        Ok(table) => Ok(Ok(table)),
+        Err(error) if error.is_not_found() => Ok(Err(
+            "catalog reported it is not a loadable generic table".into(),
+        )),
+        Err(error) if error.is_forbidden() => Ok(Err(failed(&error))),
+        Err(error) => Err(UdfError::User(failed(&error))),
     }
 }
 
@@ -494,12 +439,7 @@ fn generic_tables_url(
         ns.to_url_string()
     );
     Ok(match table {
-        Some(name) => {
-            let segment: String = url::form_urlencoded::byte_serialize(name.as_bytes())
-                .collect::<String>()
-                .replace('+', "%20");
-            format!("{tables}/{segment}")
-        }
+        Some(name) => format!("{tables}/{}", path_segment(name)),
         None => tables,
     })
 }

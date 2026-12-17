@@ -11,30 +11,25 @@ use std::sync::{Arc, Mutex, PoisonError};
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
-    CatalogClient, CatalogListing, CatalogTableIdent, ConnectionCreds, GenericTableLoad,
-    IcebergRestCatalogClient, LoadedGenericTable, SkipReason, SkippedTable, StaticStoreAddress,
-    StorageBackend, TableAdmission, list_lakekeeper_tables, load_generic_table,
-    redact_secret_values, with_bucket_region,
+    CatalogClient, CatalogListing, CatalogTableIdent, ConnectionCreds, IcebergRestCatalogClient,
+    SkipReason, SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission,
+    list_lakekeeper_tables, load_generic_table, redact_secret_values, with_bucket_region,
 };
 use object_store::ObjectStore;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::RwLock;
 
 use crate::adapter::direct_storage::admit_directory;
 use crate::adapter::parquet_directory::DirectoryOptions;
 use crate::adapter::pushdown::{DeltaDeclaration, declare_from_storage};
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
-use crate::scan::ObjectLocation;
-use crate::scan::spec::DEFAULT_S3_MAX_CONNECTIONS;
-use crate::scan::{build_admission_limited_store, build_table_root_store};
+use crate::scan::{ObjectLocation, build_admission_limited_store};
 
 #[cfg(test)]
 #[path = "lakekeeper_generic_tests.rs"]
 mod tests;
 
-pub(crate) const NEEDS_VENDING: &str =
-    "generic tables need use_vended_credentials in the CONNECTION";
-const NOT_LOADABLE: &str = "catalog reported it is not a loadable generic table";
+const NEEDS_VENDING: &str = "generic tables need use_vended_credentials in the CONNECTION";
 
 /// The Iceberg REST client of the same CONNECTION serves the Iceberg tables and the session.
 pub struct LakekeeperCatalogClient {
@@ -48,10 +43,13 @@ pub struct LakekeeperCatalogClient {
     listed_generic: Mutex<HashMap<String, Option<String>>>,
 }
 
-/// A generic table's root and the vended storage that reads it.
-pub(crate) struct GenericStorage {
-    pub(crate) table_root: String,
+/// A loaded generic table, and the store its vended credential reads its files through.
+pub(crate) struct GenericTable {
+    pub(crate) format: GenericFormat,
+    pub(crate) root: String,
     pub(crate) backend: StorageBackend,
+    pub(crate) store: Arc<dyn ObjectStore>,
+    doc: Option<String>,
 }
 
 impl LakekeeperCatalogClient {
@@ -72,10 +70,6 @@ impl LakekeeperCatalogClient {
         }
     }
 
-    pub(crate) fn metadata_read_concurrency(&self) -> NonZeroUsize {
-        self.metadata_read_concurrency
-    }
-
     pub(crate) fn iceberg(&self) -> &IcebergRestCatalogClient {
         &self.iceberg
     }
@@ -86,216 +80,128 @@ impl LakekeeperCatalogClient {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Vending is checked first, so a CONNECTION without it loads no generic table at all. A
-    /// fault of this table alone skips it; a failing catalog or storage fails the request.
+    /// Loads the generic table and opens its storage with the vended credential only, never the
+    /// CONNECTION's own keys. The inner error is a fault of this table alone, which a listing
+    /// skips and a query reports; a failing catalog or storage is the outer error.
+    pub(crate) async fn open_generic(
+        &self,
+        ident: &CatalogTableIdent,
+    ) -> Result<Result<GenericTable, String>, UdfError> {
+        // Checked first, so a CONNECTION without vending sends no request.
+        if !self.creds.use_vended_credentials {
+            return Ok(Err(NEEDS_VENDING.into()));
+        }
+        let session = Box::pin(self.iceberg.session()).await?;
+        let loaded = match Box::pin(load_generic_table(session, ident, &self.creds)).await? {
+            Ok(loaded) => loaded,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let Some(format) = GenericFormat::of_catalog(&loaded.table.format) else {
+            return Ok(Err(unreadable_format(Some(&loaded.table.format))));
+        };
+        let root = loaded.table.base_location.trim();
+        if root.is_empty() {
+            return Ok(Err("its base-location is empty".into()));
+        }
+        let address = StaticStoreAddress::from(&self.creds);
+        let backend = match loaded.vended_storage(self.allow_http, &address) {
+            Ok(backend) => backend,
+            Err(UdfError::User(reason)) => return Ok(Err(reason)),
+            Err(error) => return Err(error),
+        };
+        let named = |error| generic_table_error(ident, root, error, &[]);
+        let backend = with_bucket_region(backend, root).await.map_err(named)?;
+        let store = build_admission_limited_store(
+            &backend,
+            ObjectLocation::from_raw(root).map_err(named)?.store_root(),
+            self.metadata_read_concurrency,
+            &backend.secret_values(),
+        )?;
+        Ok(Ok(GenericTable {
+            format,
+            root: root.to_string(),
+            backend,
+            store,
+            doc: loaded.table.doc,
+        }))
+    }
+
+    /// `reads` keeps one listing within `METADATA_READ_CONCURRENCY`: a load and a Delta table's log
+    /// count as one read each, and a Parquet table's footers, which alone may take them all,
+    /// exclude every other read.
     async fn admit_generic(
         &self,
         ident: CatalogTableIdent,
         listed_format: Option<String>,
-        budget: &ReadBudget,
+        reads: &RwLock<()>,
     ) -> Result<TableAdmission, UdfError> {
-        if !self.creds.use_vended_credentials {
-            return Ok(skipped(ident, NEEDS_VENDING.to_string()));
-        }
-        if GenericFormat::of_catalog(listed_format.as_deref().unwrap_or_default()).is_none() {
+        if self.creds.use_vended_credentials
+            && GenericFormat::of_catalog(listed_format.as_deref().unwrap_or_default()).is_none()
+        {
             return Ok(skipped(ident, unreadable_format(listed_format.as_deref())));
         }
-        let load = budget.one_read().await?;
-        let session = Box::pin(self.iceberg.session()).await?;
-        let table = match Box::pin(load_generic_table(session, &ident, &self.creds)).await? {
-            GenericTableLoad::NotFound => return Ok(skipped(ident, NOT_LOADABLE.to_string())),
-            GenericTableLoad::Denied(detail) => return Ok(skipped(ident, detail)),
-            GenericTableLoad::Loaded(table) => table,
+        let load = reads.read().await;
+        let table = match Box::pin(self.open_generic(&ident)).await? {
+            Ok(table) => table,
+            Err(reason) => return Ok(skipped(ident, reason)),
         };
-        drop(load);
-        // The load is authoritative: the format may have changed since the listing.
-        let Some(format) = GenericFormat::of_catalog(&table.format) else {
-            return Ok(skipped(ident, unreadable_format(Some(&table.format))));
+        let _footers = if table.format == GenericFormat::Parquet {
+            drop(load);
+            Some(reads.write().await)
+        } else {
+            None
         };
-        let name = catalog_identifier_string(&ident);
-        let backend = match vended_backend(&table, &self.creds, self.allow_http) {
-            Ok(backend) => backend,
-            Err(UdfError::User(detail)) => return Ok(skipped(ident, detail)),
-            Err(error) => return Err(error),
-        };
-        let _files = budget.file_phase(format).await?;
-        let storage = Box::pin(placed_storage(&name, &table, backend)).await?;
-        let secrets = storage.backend.secret_values();
-        let named =
-            |error: UdfError| generic_table_error(&name, &table.base_location, error, &secrets);
-        let store = storage
-            .store_for(format, self.metadata_read_concurrency)
-            .map_err(named)?;
-        Box::pin(self.declare_files(format, ident, table.doc.clone(), &storage, store))
+        // Boxed: the nested log-read future otherwise exceeds clippy's layout query depth.
+        Box::pin(self.declare_files(&table, ident.clone()))
             .await
-            .map_err(named)
+            .map_err(|error| {
+                generic_table_error(&ident, &table.root, error, &table.backend.secret_values())
+            })
     }
 
-    /// The columns of a generic table of `format`, read from its files in `store`.
-    pub(crate) async fn declare_files(
+    /// The table's columns, read from its files.
+    async fn declare_files(
         &self,
-        format: GenericFormat,
+        table: &GenericTable,
         ident: CatalogTableIdent,
-        doc: Option<String>,
-        storage: &GenericStorage,
-        store: Arc<dyn ObjectStore>,
     ) -> Result<TableAdmission, UdfError> {
-        match format {
+        let mut admission = match table.format {
             GenericFormat::Delta => {
-                // Boxed: the nested log-read future otherwise exceeds clippy's layout query depth.
-                let declaration = Box::pin(declare_from_storage(
-                    &storage.table_root,
-                    &storage.backend,
-                    store,
-                    ident.clone(),
-                    doc,
-                ))
-                .await?;
-                Ok(match declaration {
+                let store = Arc::clone(&table.store);
+                match declare_from_storage(&table.root, &table.backend, store, ident.clone())
+                    .await?
+                {
                     DeltaDeclaration::Declared(declared) => TableAdmission::Admitted(*declared),
                     DeltaDeclaration::Refused(reason) => {
                         skipped(ident, format!("Delta log cannot be read: {reason}"))
                     }
-                })
+                }
             }
             GenericFormat::Parquet => {
-                let location = ObjectLocation::from_raw(&storage.table_root)?;
-                let admission = Box::pin(admit_directory(
-                    &store,
-                    &location,
+                admit_directory(
+                    &table.store,
+                    &ObjectLocation::from_raw(&table.root)?,
                     self.options,
                     self.metadata_read_concurrency,
                     ident,
-                ))
-                .await?;
-                Ok(match admission {
-                    TableAdmission::Admitted(mut declared) => {
-                        declared.comment = doc;
-                        TableAdmission::Admitted(declared)
-                    }
-                    skipped => skipped,
-                })
-            }
-        }
-    }
-}
-
-impl GenericStorage {
-    /// A Delta log reader's store is bounded by connections, a directory listing's store
-    /// admits `concurrency` footer reads at a time.
-    pub(crate) fn store_for(
-        &self,
-        format: GenericFormat,
-        concurrency: NonZeroUsize,
-    ) -> Result<Arc<dyn ObjectStore>, UdfError> {
-        let secrets = self.backend.secret_values();
-        match format {
-            GenericFormat::Delta => build_table_root_store(
-                &self.backend,
-                &self.table_root,
-                DEFAULT_S3_MAX_CONNECTIONS,
-                &secrets,
-            ),
-            GenericFormat::Parquet => {
-                let location = ObjectLocation::from_raw(&self.table_root)?;
-                build_admission_limited_store(
-                    &self.backend,
-                    location.store_root(),
-                    concurrency,
-                    &secrets,
                 )
+                .await?
             }
+        };
+        if let TableAdmission::Admitted(declared) = &mut admission {
+            declared.comment = table.doc.clone();
         }
+        Ok(admission)
     }
 }
 
-/// The vended storage of a loaded generic table, which never falls back to the CONNECTION's
-/// static keys. Every failure names the table and its `base-location`.
-pub(crate) async fn generic_storage(
-    name: &str,
-    table: &LoadedGenericTable,
-    creds: &ConnectionCreds,
-    allow_http: bool,
-) -> Result<GenericStorage, UdfError> {
-    let backend = vended_backend(table, creds, allow_http)
-        .map_err(|error| generic_table_error(name, &table.base_location, error, &[]))?;
-    placed_storage(name, table, backend).await
-}
-
-/// The table's own credential and location, before any storage request: a failure here is a
-/// fault of this table alone.
-fn vended_backend(
-    table: &LoadedGenericTable,
-    creds: &ConnectionCreds,
-    allow_http: bool,
-) -> Result<StorageBackend, UdfError> {
-    if table.base_location.trim().is_empty() {
-        return Err(UdfError::User("its base-location is empty".into()));
-    }
-    table.vended_storage(allow_http, &StaticStoreAddress::from(creds))
-}
-
-/// Places the bucket's region, which may ask the storage.
-async fn placed_storage(
-    name: &str,
-    table: &LoadedGenericTable,
-    backend: StorageBackend,
-) -> Result<GenericStorage, UdfError> {
-    let location = table.base_location.trim();
-    let backend = with_bucket_region(backend, location)
-        .await
-        .map_err(|error| generic_table_error(name, location, error, &[]))?;
-    Ok(GenericStorage {
-        table_root: location.to_string(),
-        backend,
-    })
-}
-
-/// `METADATA_READ_CONCURRENCY` across one listing's generic tables: a catalog load and a Delta
-/// table's log read count as one read each, and a Parquet table's footer reads hold the whole budget.
-pub(crate) struct ReadBudget {
-    permits: Semaphore,
-    size: u32,
-}
-
-impl ReadBudget {
-    pub(crate) fn new(size: NonZeroUsize) -> Self {
-        let size = u32::try_from(size.get()).unwrap_or(u32::MAX);
-        Self {
-            permits: Semaphore::new(size as usize),
-            size,
-        }
-    }
-
-    pub(crate) async fn one_read(&self) -> Result<SemaphorePermit<'_>, UdfError> {
-        self.permits.acquire().await.map_err(closed_budget)
-    }
-
-    /// The kernel reads a Delta log's commits in parallel whatever it holds, so a Delta table
-    /// takes one permit; a Parquet directory may issue `size` footer reads itself (#765).
-    pub(crate) async fn file_phase(
-        &self,
-        format: GenericFormat,
-    ) -> Result<SemaphorePermit<'_>, UdfError> {
-        match format {
-            GenericFormat::Delta => self.one_read().await,
-            GenericFormat::Parquet => self.every_read().await,
-        }
-    }
-
-    async fn every_read(&self) -> Result<SemaphorePermit<'_>, UdfError> {
-        self.permits
-            .acquire_many(self.size)
-            .await
-            .map_err(closed_budget)
-    }
-}
-
-fn closed_budget(_: tokio::sync::AcquireError) -> UdfError {
-    UdfError::User("the metadata read budget of this listing was closed".into())
-}
-
-fn generic_table_error(name: &str, location: &str, error: UdfError, secrets: &[&str]) -> UdfError {
+fn generic_table_error(
+    ident: &CatalogTableIdent,
+    location: &str,
+    error: UdfError,
+    secrets: &[&str],
+) -> UdfError {
+    let name = catalog_identifier_string(ident);
     UdfError::User(redact_secret_values(
         &format!("generic table '{name}' at '{location}' cannot be read: {error}"),
         secrets,
@@ -327,7 +233,7 @@ impl CatalogClient for LakekeeperCatalogClient {
         let namespace = namespace.to_vec();
         Box::pin(async move {
             let session = Box::pin(self.iceberg.session()).await?;
-            let listing = Box::pin(list_lakekeeper_tables(
+            let (mut idents, generic) = Box::pin(list_lakekeeper_tables(
                 session,
                 &namespace,
                 &self.creds,
@@ -335,10 +241,9 @@ impl CatalogClient for LakekeeperCatalogClient {
             ))
             .await?;
             let mut listed_generic = self.listed_generic();
-            let mut idents = listing.iceberg;
-            for generic in listing.generic {
-                listed_generic.insert(catalog_identifier_string(&generic.ident), generic.format);
-                idents.push(generic.ident);
+            for (ident, format) in generic {
+                listed_generic.insert(catalog_identifier_string(&ident), format);
+                idents.push(ident);
             }
             Ok(idents)
         })
@@ -361,9 +266,9 @@ impl CatalogClient for LakekeeperCatalogClient {
         Box::pin(async move {
             // One branch after the other, so the two never add their read budgets together.
             let mut listing = self.iceberg.load_listed_tables(&iceberg).await?;
-            let budget = ReadBudget::new(self.metadata_read_concurrency);
+            let reads = RwLock::new(());
             let admissions = stream::iter(generic)
-                .map(|(ident, format)| self.admit_generic(ident, format, &budget))
+                .map(|(ident, format)| self.admit_generic(ident, format, &reads))
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect::<Vec<TableAdmission>>()
                 .await?;

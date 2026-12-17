@@ -12,9 +12,9 @@ use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::connection::ConnectionCreds;
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
-use crate::adapter::table_identity::TableIdentifier;
 use crate::scan::spec::{CommonScanSpec, ScanSpec};
 use exasol_udf_sdk::error::UdfError;
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 mod binary_filter;

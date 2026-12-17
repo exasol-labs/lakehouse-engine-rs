@@ -291,8 +291,7 @@ fn the_lakekeeper_kind_builds_its_client_and_checks_the_directory_properties() {
         )
     };
 
-    let client = construct(json!({})).expect("the Lakekeeper kind builds its client");
-    assert!(client.reads_generic_tables());
+    construct(json!({})).expect("the Lakekeeper kind builds its client");
 
     let err = construct(json!({"MERGE_SCHEMA": "maybe"}))
         .err()
