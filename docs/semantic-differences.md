@@ -111,14 +111,15 @@ The scan computes a cast of text to a `VARCHAR(n)` shorter than its source, or t
 ## ADD_DAYS, ADD_WEEKS, ADD_HOURS, and ADD_MINUTES before 1582-10-15
 
 Before 1582-10-15, native Exasol uses the Julian calendar and the scan the proleptic Gregorian
-calendar. A call the scan computes can return a different date when it crosses a leap day only the
+calendar. This also covers a number of days added to or subtracted from a date with `+` or `-`. A
+call the scan computes can return a different date when it crosses a leap day only the
 Julian calendar has, or 1582-10-15. For example, `ADD_DAYS(d, 1)` with `d` = 1000-02-28 returns
 `1000-03-01` instead of `1000-02-29`.
 
 ## Nanosecond timestamps outside 1677 to 2262
 
 The scan computes a timestamp with more than 6 fractional digits in nanoseconds, which span only
-1677-09-21 to 2262-04-11. This covers `ADD_DAYS` and its siblings, and the arguments of
+1677-09-21 to 2262-04-11. This covers `ADD_DAYS` and its siblings, `ts_ns + n` and `ts_ns - n`, and the arguments of
 `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN`. A query fails when such a value meets
 or produces a date outside that span, such as a `9999-12-31` sentinel. Native Exasol returns rows.
 
@@ -130,7 +131,7 @@ When the scan narrows a timestamp to fewer fractional digits, it drops the extra
 1970, while native Exasol rounds down. The two differ only for a value before 1970 whose digits go
 beyond the target precision: `CAST(TIMESTAMP '1969-12-31 23:59:59.999999' AS TIMESTAMP(3))` returns
 `1970-01-01 00:00:00.000`, and native Exasol returns `1969-12-31 23:59:59.999`. This covers a CAST
-to a TIMESTAMP with fewer digits, `ADD_DAYS` and its siblings, and a CASE, `GREATEST`, or `LEAST`
+to a TIMESTAMP with fewer digits, `ADD_DAYS` and its siblings, `ts + n` and `ts - n`, and a CASE, `GREATEST`, or `LEAST`
 over timestamps of different precisions. On Exasol 8, which declares a microsecond column as
 `TIMESTAMP(3)`, it also covers `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN` over such
 a column, whose result can then differ by 1 millisecond.
