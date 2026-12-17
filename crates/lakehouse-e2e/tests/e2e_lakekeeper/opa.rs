@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
+use super::generic_tables::{delta_generic, grant_on_vended_warehouse};
 use super::{
     ExasolUser, assert_no_secret_or_token, connect_as, create_proxy_virtual_schema,
     proxy_catalog_uri, recreate_users, select_table, setup, sorted_rows, token_post,
@@ -13,15 +14,18 @@ use crate::common::e2e_harness::{
     VsProps, create_virtual_schema_with_password, error_text, exa_conn, explain_virtual_sql,
 };
 use crate::common::lakekeeper::{
-    LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, lakekeeper_connection_password,
+    LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, WAREHOUSE_VENDED,
+    lakekeeper_connection_password,
 };
 use crate::common::lakekeeper_authz::{
-    CHECK_ID, Grant, READER_B, batch_check, ensure_authz_fixture,
+    BRIDGE, CHECK_ID, Grant, READER_B, batch_check, ensure_authz_fixture,
 };
+use crate::common::lakekeeper_generic::ensure_namespace;
 use crate::common::opa_fixture::{
     CONN_OPA, OPA_ALLOWED, OPA_COLUMNS, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED,
     OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema, opa_rows,
 };
+use crate::common::seed::{E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
 use crate::common::stack::{
     self, CatalogConnectionPassword, assert_resolves_only_through_proxy,
     build_create_connection_sql, url_host, via_proxy,
@@ -125,16 +129,21 @@ fn swap_connection(password: &CatalogConnectionPassword) {
 
 /// Runs `sql` as `user`, which the check must refuse for each table in `denied` and no other.
 fn assert_refused(user: ExasolUser, sql: &str, denied: &[&str]) -> String {
+    let tables: Vec<String> = denied.iter().map(|table| opa_table(table)).collect();
+    assert_refused_for(user, sql, &tables.join(", "))
+}
+
+/// [`assert_refused`] for tables outside the OPA namespace, as the message lists them.
+fn assert_refused_for(user: ExasolUser, sql: &str, denied: &str) -> String {
     let message = error_text(
         &connect_as(user).try_execute(sql),
         &format!("{}: {sql}", user.0),
     );
-    let tables: Vec<String> = denied.iter().map(|table| opa_table(table)).collect();
     for part in [
         "the OPA permission check refuses the query",
         &format!("Exasol user '{}'", user.0),
         &format!("the Trino user '{}'", trino_user(user)),
-        &format!("may not read {}. ", tables.join(", ")),
+        &format!("may not read {denied}. "),
         "One denied column denies the whole table, even when the query does not read that column",
     ] {
         assert!(message.contains(part), "{sql}: needs {part:?}: {message}");
@@ -438,4 +447,66 @@ fn an_opa_checked_statement_asks_once_per_new_table() {
              table that no earlier pushdown checked"
         );
     }
+}
+
+/// Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
+/// Scenario: The OPA policy decides a live Exasol user's query
+#[test]
+fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
+    const VS: &str = "LK_OPA_GENERIC";
+    const CONN: &str = "LK_OPA_GENERIC_CREDS";
+    opa_setup();
+    let ns = [E2E_NAMESPACE, "gt_opa"];
+    ensure_namespace(WAREHOUSE_VENDED, &ns);
+    delta_generic(&ns, "sales", "basic_partitioned", None);
+    for relation in ["describe", "manage_grants"] {
+        grant_on_vended_warehouse(ensure_authz_fixture().principal_id(&BRIDGE), relation);
+    }
+    // `describe` opens the catalog to both users, so only the table decision tells them apart.
+    for (user, relation) in [
+        (READER, "describe"),
+        (READER, "select"),
+        (WIDE_READER, "describe"),
+    ] {
+        grant_on_vended_warehouse(&format!("oidc~{}", trino_user(user)), relation);
+    }
+    let password = |policy_uri: &str| {
+        lakekeeper_connection_password(WAREHOUSE_VENDED, true).with_opa_check(TEMPLATE, policy_uri)
+    };
+    let mut sys = exa_conn();
+    let include = format!("{},GT_OPA__SALES", E2E_TABLE.to_uppercase());
+    create_virtual_schema_with_password(
+        &mut sys,
+        &VsProps::new(VS, E2E_NAMESPACE)
+            .with_catalog_conn_name(CONN)
+            .with_catalog_kind("LAKEKEEPER")
+            .with_property("TABLE_INCLUDE", &include),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &password(OPA_POLICY_URI_INTERNAL),
+    );
+    for (user, _) in [READER, WIDE_READER] {
+        sys.execute(&format!("GRANT SELECT ON SCHEMA {VS} TO {user}"));
+    }
+    let iceberg = format!("SELECT COUNT(*) FROM {}", virtual_table(VS, E2E_TABLE));
+    let generic = format!("SELECT COUNT(*) FROM {VS}.GT_OPA__SALES");
+    let iceberg_name = format!("{E2E_NAMESPACE}.{E2E_TABLE}");
+    let generic_name = format!("{E2E_NAMESPACE}.gt_opa.sales");
+
+    let mut reader = connect_as(READER);
+    assert_eq!(reader.query_scalar_i64(&iceberg), SEED_TOTAL_ROWS as i64);
+    assert_eq!(reader.query_scalar_i64(&generic), 6);
+    for (sql, table) in [(&iceberg, &iceberg_name), (&generic, &generic_name)] {
+        let message = assert_refused_for(WIDE_READER, sql, table);
+        assert!(message.contains("denies SelectFromColumns"), "{message}");
+    }
+
+    // The bridge alone asks Lakekeeper about a `table`, which a generic table is not.
+    sys.execute(&build_create_connection_sql(
+        CONN,
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &password(&OPA_POLICY_URI_INTERNAL.replace("/lakehouse/", "/trino/")),
+    ));
+    let mut reader = connect_as(READER);
+    assert_eq!(reader.query_scalar_i64(&iceberg), SEED_TOTAL_ROWS as i64);
+    assert_refused_for(READER, &generic, &generic_name);
 }

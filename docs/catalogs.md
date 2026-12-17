@@ -345,7 +345,7 @@ USING LHVS.LAKEHOUSE_ADAPTER WITH
 - **Comment.** A generic table's `doc` becomes the virtual table's comment.
 - **Skipped and failed tables.** A problem with one generic table skips that table and lists it in [SKIPPED_TABLES](#reading-skipped_tables) with the reason: Lakekeeper refuses to load it (HTTP 403) or no longer has it, it has no vended credential that covers its base location, its base location is empty or has a scheme the adapter cannot read, its Delta log cannot be read, or its Parquet directory has no data file. When the catalog or the storage fails, for example the catalog answers HTTP 500 or the storage refuses a read, the `CREATE`, `REFRESH`, or `SET PROPERTIES` fails with an error that names the table and its location.
 - **Renamed, dropped, or reformatted.** A query reads a generic table in the format Lakekeeper reports when the query runs. A query on a generic table that Lakekeeper no longer holds, or that now has a format the adapter cannot read, fails and asks for `ALTER VIRTUAL SCHEMA ... REFRESH`.
-- **Permission check.** [`permission_check`](security.md#lakekeeper-permission-check) covers generic tables too: the adapter asks Lakekeeper whether the user may read each generic table, the same as each Iceberg table.
+- **Permission check.** [`"permission_check": "LAKEKEEPER"`](security.md#lakekeeper-permission-check) covers generic tables too: the adapter asks Lakekeeper whether the user may read each generic table, the same as each Iceberg table. With `"permission_check": "OPA_TRINO"` the OPA policy decides generic tables, and the Lakekeeper OPA bridge needs [one more rule](security.md#generic-tables) to allow them.
 
 ## Unity Catalog (Delta and Parquet tables)
 

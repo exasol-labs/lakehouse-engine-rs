@@ -196,11 +196,11 @@ The check does not provide row-level or column-level authorization. The [OPA per
 
 ## OPA permission check
 
-A deployment that runs Trino with [Open Policy Agent](https://www.openpolicyagent.org/) (OPA) keeps its access policy in OPA. When the CONNECTION payload of a virtual schema sets `"permission_check": "OPA_TRINO"`, the adapter asks OPA the questions Trino asks for reading a table, and refuses the query unless the policy allows every table. The policy needs no change. Like the Lakekeeper check, it covers `SELECT` and `EXPLAIN VIRTUAL`, and it checks no user when a virtual schema is created, refreshed, or altered.
+A deployment that runs Trino with [Open Policy Agent](https://www.openpolicyagent.org/) (OPA) keeps its access policy in OPA. When the CONNECTION payload of a virtual schema sets `"permission_check": "OPA_TRINO"`, the adapter asks OPA the questions Trino asks for reading a table, and refuses the query unless the policy allows every table. The policy needs no change for Iceberg tables; see [Generic tables](#generic-tables) for the others. Like the Lakekeeper check, it covers `SELECT` and `EXPLAIN VIRTUAL`, and it checks no user when a virtual schema is created, refreshed, or altered.
 
 ### OPA setup
 
-The check needs the Iceberg REST catalog kind and a CONNECTION that authenticates with a `token` or with `client_id` and `client_secret`, because OPA is asked with the catalog's bearer token. Any other CONNECTION is refused. The catalog needs no Lakekeeper management API, and the CONNECTION's identity needs no `manage_grants`. OPA must be reachable from the Exasol nodes.
+The check needs the Iceberg REST or the `LAKEKEEPER` catalog kind and a CONNECTION that authenticates with a `token` or with `client_id` and `client_secret`, because OPA is asked with the catalog's bearer token. Any other CONNECTION is refused. Under Iceberg REST the catalog needs no Lakekeeper management API, and the CONNECTION's identity needs no `manage_grants`. OPA must be reachable from the Exasol nodes.
 
 ```json
 "permission_check":  "OPA_TRINO",
@@ -214,6 +214,38 @@ The check needs the Iceberg REST catalog kind and a CONNECTION that authenticate
 - **`user_mapping`** follows the [user_mapping](#user_mapping) rules and yields the Trino user name. For the Lakekeeper OPA bridge, leave out the `oidc~` prefix, because the bridge adds it.
 
 After setup, query one table that the policy denies and confirm the refusal. A wrong Trino catalog name can allow every table: the Lakekeeper OPA bridge with `TRINO_ALLOW_UNMANAGED_CATALOGS=true` allows any user every table of a catalog name that it does not manage.
+
+### Generic tables
+
+Under the `LAKEKEEPER` catalog kind, the adapter asks OPA about a [generic table](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) exactly as about an Iceberg table. The Lakekeeper OPA bridge v0.15.3 refuses every generic table, even one the user holds a grant for, because it asks Lakekeeper about a `table` and not a `generic-table`. To allow them, serve a policy beside the bridge that adds this rule, and point `opa_policy_uri` at it:
+
+```rego
+package lakehouse
+
+import data.lakekeeper
+import data.trino
+
+default allow := false
+
+allow if trino.allow
+
+allow if {
+	input.action.operation == "SelectFromColumns"
+	table := input.action.resource.table
+	trino.is_canonical_tabular_name(table.tableName)
+	catalog := trino.catalog_config_by_name[table.catalogName]
+	results := lakekeeper.batch_check_results(catalog.lakekeeper_id, [{
+		"operation": {"generic-table": {
+			"action": {"action": "read_data"},
+			"warehouse-id": lakekeeper.warehouse_id_for_name(catalog.lakekeeper_id, catalog.lakekeeper_warehouse),
+			"namespace": trino.namespace_for_schema(table.schemaName),
+			"table": table.tableName,
+		}},
+		"identity": {"user": trino.lakekeeper_user_id},
+	}])
+	results[0].allowed == true
+}
+```
 
 ### What OPA is asked
 

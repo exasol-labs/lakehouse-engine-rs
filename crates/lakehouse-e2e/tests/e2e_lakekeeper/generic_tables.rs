@@ -140,7 +140,12 @@ fn write_hive_directory(base: &str) {
 }
 
 /// Registers a Delta generic table holding the vendored `fixture`; returns its base location.
-fn delta_generic(namespace: &[&str], name: &str, fixture: &str, doc: Option<&str>) -> String {
+pub(super) fn delta_generic(
+    namespace: &[&str],
+    name: &str,
+    fixture: &str,
+    doc: Option<&str>,
+) -> String {
     let base = register_generic_table(WAREHOUSE_VENDED, namespace, name, "delta", doc);
     upload_vendored_delta(fixture, &base);
     base
@@ -698,15 +703,15 @@ fn permission_check_covers_generic_tables() {
     for user in [ALLOWED_USER, DENIED_USER] {
         sys.execute(&format!("GRANT SELECT ON SCHEMA {vs} TO {}", user.0));
     }
-    grant_warehouse_select(&mapped_principal(ALLOWED_USER));
+    grant_on_vended_warehouse(&mapped_principal(ALLOWED_USER), "select");
 
     let sql = format!("SELECT COUNT(*) FROM {vs}.SALES");
     assert_eq!(connect_as(ALLOWED_USER).query_scalar_i64(&sql), 6);
     assert_refused(DENIED_USER, &sql, &["gt_permission.sales"], &[]);
 }
 
-/// Gives `user_id` `select` on the whole vended warehouse; a held grant is left as it is.
-fn grant_warehouse_select(user_id: &str) {
+/// Gives `user_id` `relation` on the whole vended warehouse; a held grant is left as it is.
+pub(super) fn grant_on_vended_warehouse(user_id: &str, relation: &str) {
     let url = format!(
         "{}/permissions/warehouse/{}/assignments",
         management_base(),
@@ -715,13 +720,13 @@ fn grant_warehouse_select(user_id: &str) {
     let resp = http_client()
         .post(&url)
         .bearer_auth(keycloak_client_credentials_token())
-        .json(&json!({"writes": [{"type": "select", "user": user_id}], "deletes": []}))
+        .json(&json!({"writes": [{"type": relation, "user": user_id}], "deletes": []}))
         .send()
         .unwrap_or_else(|e| panic!("POST {url}: {e}"));
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
     assert!(
         status.is_success() || body.contains("already exists"),
-        "grant select on {WAREHOUSE_VENDED} to {user_id} returned {status}: {body}"
+        "grant {relation} on {WAREHOUSE_VENDED} to {user_id} returned {status}: {body}"
     );
 }

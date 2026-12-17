@@ -162,34 +162,29 @@ fn invalid_permission_fields_are_rejected_naming_the_field() {
 
 /// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
 #[test]
-fn each_mode_needs_a_catalog_kind_it_supports() {
-    use CatalogKind::{DirectStorage, Glue, IcebergRest, Lakekeeper, UnityCatalogNative};
-    for (fields, supported, refusal) in [
-        (
-            lakekeeper("{{ user }}"),
-            &[IcebergRest, Lakekeeper][..],
-            "permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind",
-        ),
-        (
-            opa("{{ user }}"),
-            &[IcebergRest],
-            "permission_check = 'OPA_TRINO' requires the Iceberg REST catalog kind",
-        ),
+fn each_mode_needs_the_iceberg_rest_or_the_lakekeeper_kind() {
+    for (fields, mode) in [
+        (lakekeeper("{{ user }}"), "LAKEKEEPER"),
+        (opa("{{ user }}"), "OPA_TRINO"),
     ] {
         let settings = parsed(fields);
+        let under = |kind| settings.require_connection(kind, "http://lk/catalog", &bearer());
+
+        for kind in [CatalogKind::IcebergRest, CatalogKind::Lakekeeper] {
+            assert!(under(kind).is_ok(), "{mode} {kind:?}");
+        }
         for kind in [
-            IcebergRest,
-            Lakekeeper,
-            UnityCatalogNative,
-            Glue,
-            DirectStorage,
+            CatalogKind::UnityCatalogNative,
+            CatalogKind::Glue,
+            CatalogKind::DirectStorage,
         ] {
-            let checked = settings.require_connection(kind, "http://lk/catalog", &bearer());
-            if supported.contains(&kind) {
-                assert!(checked.is_ok(), "{kind:?}");
-            } else {
-                assert_eq!(user_error(checked), refusal, "{kind:?}");
-            }
+            assert_eq!(
+                user_error(under(kind)),
+                format!(
+                    "permission_check = '{mode}' requires the Iceberg REST or the LAKEKEEPER \
+                     catalog kind"
+                )
+            );
         }
     }
 }

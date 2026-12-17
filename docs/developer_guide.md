@@ -56,7 +56,7 @@ set explicitly wins over the default:
 (`scripts/opa/PROVENANCE.md`) and the custom rules in `scripts/opa/lakehouse/`.
 
 - **Policy**: `/v1/data/lakehouse/allow` allows what the bridge allows at `/v1/data/trino/allow`,
-  except two rules. Nobody may read the column `secret` of `lakehouse_authz.opa.denied_column` or of
+  and reading a generic table that Lakekeeper grants, except two rules. Nobody may read the column `secret` of `lakehouse_authz.opa.denied_column` or of
   `lakehouse_authz.opa.denied_mixed`, which is stored as `Denied_Mixed` with the column `Secret`.
   The user `lk.opa_catalog_denied@lakehouse.test` may not access the catalog `lakehouse_authz`. A
   request has the shape of Trino's OPA access-control request. Restart the `opa` service after an

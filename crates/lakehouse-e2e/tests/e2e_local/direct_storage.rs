@@ -1846,7 +1846,7 @@ fn malformed_connections_are_rejected_at_create_virtual_schema() {
             .with_opa_check("{{ user }}", "http://opa.invalid/v1/data/trino/allow"),
             &[
                 "CONNECTION 'REJECTS_OPA_POLICY_CREDS'",
-                "permission_check = 'OPA_TRINO' requires the Iceberg REST catalog kind",
+                "permission_check = 'OPA_TRINO' requires the Iceberg REST or the LAKEKEEPER catalog kind",
             ],
         ),
         (

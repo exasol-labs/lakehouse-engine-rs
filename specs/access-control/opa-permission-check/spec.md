@@ -8,6 +8,7 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 * `opa_policy_uri` is the address of one OPA decision, such as `https://opa.internal:8181/v1/data/trino/allow`. `opa_trino_catalog` is the Trino catalog name that the policy knows the warehouse by, and defaults to the CONNECTION's `warehouse`.
 * `user_mapping` follows the template rules of `access-control/lakekeeper-permission-check`. Its output is the Trino user name, so it carries no `oidc~` prefix: the Lakekeeper OPA bridge adds that prefix itself.
 * OPA answers HTTP 200 with `{"result": true}` or `{"result": false}`, and HTTP 200 with `{}` when the address names no decision.
+* Lakekeeper decides a generic table (`catalog/lakekeeper-generic-tables`) only under its `generic-table` operation and denies it under `table`. The Lakekeeper OPA bridge, as of v0.15.3, asks only about `table`, so it denies every generic table unless a policy rule asks about `generic-table`.
 * Creating, refreshing, and altering a virtual schema validate the fields and ask OPA nothing, so the table listing shows tables that a querying user may not read.
 
 ## Scenarios
@@ -17,8 +18,8 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 * *GIVEN* a CONNECTION payload that sets `permission_check` to `OPA_TRINO` and has one defect: an absent `opa_policy_uri`, one that is not an absolute `http` or `https` URL, or one that holds user information; an `opa_policy_uri` or `opa_trino_catalog` that is not a JSON string; an absent `user_mapping` or one that does not compile; or neither a `token` nor a `client_id` and `client_secret` pair
 * *WHEN* the adapter handles a createVirtualSchema, refresh, setProperties, or pushdown request through that CONNECTION
 * *THEN* the adapter SHALL return an error that names the CONNECTION and the field at fault, without contacting OPA, AWS STS, or the catalog, and MUST NOT fall back to running with the check off
-* *AND* under any catalog kind other than Iceberg REST, the adapter SHALL return the error `permission_check = 'OPA_TRINO' requires the Iceberg REST catalog kind` in the same way
-* *AND* the adapter SHALL accept a catalog URI that does not end in `/catalog`, because it contacts no Lakekeeper management API
+* *AND* under any catalog kind other than Iceberg REST and Lakekeeper, the adapter SHALL return the error `permission_check = 'OPA_TRINO' requires the Iceberg REST or the LAKEKEEPER catalog kind` in the same way
+* *AND* under Iceberg REST, the adapter SHALL accept a catalog URI that does not end in `/catalog`, because it contacts no Lakekeeper management API
 * *AND* no error message SHALL contain a credential value
 
 ### Scenario: OPA fields without OPA_TRINO have no effect
@@ -52,6 +53,14 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 * *AND* a pushdown request whose tables earlier pushdowns of the statement all checked SHALL send no request to OPA, and no decision SHALL outlive the statement
 * *AND* each request SHALL carry the bearer token of the statement's one catalog session, so the check adds no OAuth2 grant
 * *AND* the pushdown SQL SHALL be byte-identical to the SQL that the same request yields with the check off
+
+### Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
+
+* *GIVEN* a virtual schema of the `LAKEKEEPER` catalog kind with `permission_check` set to `OPA_TRINO`, over an Iceberg table and a Delta generic table, and an Exasol user whose Lakekeeper principal may read both
+* *WHEN* the user queries each table
+* *THEN* the adapter SHALL ask OPA about the generic table with the same `SelectFromColumns` input as about an Iceberg table, and SHALL NOT ask Lakekeeper itself
+* *AND* under a policy that allows what the bridge allows and reads that Lakekeeper grants under `generic-table`, both queries SHALL return the table's rows, and the same queries of a user without the grant SHALL receive the denial of "A denial by OPA refuses the whole query"
+* *AND* under the bridge's own policy, the query over the Iceberg table SHALL return the table's rows, and the query over the generic table SHALL receive that denial
 
 ### Scenario: A denial by OPA refuses the whole query
 

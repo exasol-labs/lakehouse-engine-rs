@@ -114,7 +114,7 @@ impl PermissionSettings {
     }
 
     /// Runs before any catalog request, so a CONNECTION the check cannot work with costs none.
-    /// Each mode names the kinds it supports, so a new kind is refused without an edit here.
+    /// The kind is compared, not matched, so a new kind is refused without an edit here.
     pub(crate) fn require_connection(
         &self,
         kind: CatalogKind,
@@ -124,19 +124,9 @@ impl PermissionSettings {
         let Self::Enabled { policy, .. } = self else {
             return Ok(());
         };
-        let (supported, kinds) = match policy {
-            PolicySource::Lakekeeper => (
-                matches!(kind, CatalogKind::IcebergRest | CatalogKind::Lakekeeper),
-                "the Iceberg REST or the LAKEKEEPER catalog kind",
-            ),
-            PolicySource::Opa { .. } => (
-                kind == CatalogKind::IcebergRest,
-                "the Iceberg REST catalog kind",
-            ),
-        };
-        if !supported {
+        if !matches!(kind, CatalogKind::IcebergRest | CatalogKind::Lakekeeper) {
             return Err(UdfError::User(format!(
-                "{CHECK_FIELD} = '{}' requires {kinds}",
+                "{CHECK_FIELD} = '{}' requires the Iceberg REST or the LAKEKEEPER catalog kind",
                 policy.mode()
             )));
         }
