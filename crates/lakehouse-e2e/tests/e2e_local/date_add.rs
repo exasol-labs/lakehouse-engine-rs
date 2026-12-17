@@ -1,8 +1,8 @@
-//! `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTES` over the typed table: each query over
+//! `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, `ADD_MINUTES`, `+`, and `-` over the typed table: each query over
 //! the virtual table must match the same query over a native copy, and the scan must compute the
 //! forms it advertises.
 
-use crate::common::e2e_harness::PathCheck::{Has, Lacks, Unchecked};
+use crate::common::e2e_harness::PathCheck::{Has, Lacks, Split, Unchecked, Wrapper};
 use crate::common::e2e_harness::*;
 use crate::common::exasol_ws::ExaConn;
 use crate::fixtures::{TYPED_COLUMNS, lakehouse_vs, typed_table};
@@ -219,11 +219,6 @@ fn mismatch(conn: &mut ExaConn, table: &str, case: &DateAddCase, expect: Expect)
 /// Scenario: The four functions render verbatim in the Exasol dialect
 #[test]
 fn date_add_functions_match_native() {
-    lakehouse_vs();
-    let table = typed_table();
-    let mut conn = exa_conn();
-    create_native_copy(&mut conn, &table, TYPED_COLUMNS);
-
     let rows = row_cases()
         .into_iter()
         .chain(finer_literal_cases())
@@ -231,10 +226,140 @@ fn date_add_functions_match_native() {
         .map(|case| (case, Expect::Rows));
     let errors = error_cases().into_iter().map(|case| (case, Expect::Error));
     let cases: Vec<_> = rows.chain(errors).collect();
+    assert_cases_match_native(&cases);
+}
 
-    let failures = case_failures(&cases, exa_conn, |conn, (case, expect)| {
-        mismatch(conn, &table, case, *expect)
-    });
+/// Under DOUBLE, Exasol adds the fraction of a count to a TIMESTAMP instead of rounding the count.
+const DOUBLE_ARITHMETIC: &str = "TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'";
+
+const WHOLE_COUNTS: [&str; 6] = ["ID", "1", "-1", "C_BOOL", "NULL", "NULLIF(ID, 3)"];
+const FRACTIONAL_COUNTS: [&str; 4] = ["C_DECIMAL_A", "C_DOUBLE", "0.5", "1.25"];
+
+/// Each count added to or subtracted from `date`, in every operand order Exasol accepts.
+fn day_arithmetic_expressions(date: &str, counts: &[&str]) -> Vec<String> {
+    counts
+        .iter()
+        .flat_map(|count| {
+            [
+                format!("{date} + {count}"),
+                format!("{count} + {date}"),
+                format!("{date} - {count}"),
+            ]
+        })
+        .collect()
+}
+
+fn filter_and_aggregate(expression: &str) -> [String; 2] {
+    [
+        format!("SELECT ID FROM {{T}} WHERE {expression} > TIMESTAMP '2024-01-01 18:00:00'"),
+        format!("SELECT MAX({expression}) FROM {{T}}"),
+    ]
+}
+
+fn day_arithmetic_row_cases() -> Vec<DateAddCase> {
+    // Exasol folds an expression over a NULL literal, so it may not reach the scan.
+    let path = |expression: &str| {
+        if expression.split(' ').any(|operand| operand == "NULL") {
+            Unchecked
+        } else {
+            Has(SCAN_FUNCTION)
+        }
+    };
+    let mut expressions = day_arithmetic_expressions("C_DATE", &WHOLE_COUNTS);
+    expressions.extend(day_arithmetic_expressions("C_DATE", &FRACTIONAL_COUNTS));
+    expressions.extend(day_arithmetic_expressions("C_TS", &WHOLE_COUNTS));
+    let mut cases: Vec<DateAddCase> = expressions
+        .into_iter()
+        .map(|expression| {
+            DateAddCase::new(
+                format!("SELECT ID, {expression} FROM {{T}}"),
+                path(&expression),
+            )
+        })
+        .collect();
+    let mut repeated = day_arithmetic_expressions("C_DATE", &["ID", "0.5"]);
+    repeated.extend(day_arithmetic_expressions("C_TS", &["ID"]));
+    cases.extend(
+        repeated
+            .iter()
+            .flat_map(|expression| filter_and_aggregate(expression))
+            .map(|query| DateAddCase::new(query, Has(SCAN_FUNCTION))),
+    );
+    // The outer call runs in the scan only over an argument whose type the adapter derives.
+    cases.extend([
+        DateAddCase::new(
+            "SELECT ID, ADD_HOURS(C_DATE + 1, 1) FROM {T}",
+            Has("vs_add_hours(CAST(vs_add_days("),
+        ),
+        DateAddCase::new(
+            "SELECT ID, ADD_DAYS(C_TS - 1, 1) FROM {T}",
+            Has("vs_add_days(CAST(vs_add_days("),
+        ),
+        DateAddCase::new(
+            "SELECT ID, C_DATE + (C_DATE - DATE '2024-01-01') FROM {T}",
+            Has(SCAN_FUNCTION),
+        ),
+    ]);
+    cases
+}
+
+/// The CASE over a column keeps Exasol from folding the expression.
+fn day_arithmetic_range_error_cases() -> Vec<DateAddCase> {
+    [
+        ("DATE '9999-12-31'", "+ 1"),
+        ("TIMESTAMP '9999-12-31 00:00:00'", "+ 1"),
+        ("DATE '0001-01-01'", "- 1"),
+        ("TIMESTAMP '0001-01-01 00:00:00'", "- 1"),
+    ]
+    .into_iter()
+    .flat_map(|(limit, step)| {
+        let expression = format!("CASE WHEN ID > 0 THEN {limit} END {step}");
+        [
+            format!("SELECT ID, {expression} FROM {{T}}"),
+            format!("SELECT ID FROM {{T}} WHERE {expression} IS NOT NULL"),
+        ]
+    })
+    .map(|query| DateAddCase::new(query, Has(SCAN_FUNCTION)))
+    .collect()
+}
+
+fn fractional_timestamp_cases() -> Vec<DateAddCase> {
+    let mut queries: Vec<String> = day_arithmetic_expressions("C_TS", &FRACTIONAL_COUNTS)
+        .iter()
+        .map(|expression| format!("SELECT ID, {expression} FROM {{T}}"))
+        .collect();
+    queries.extend(
+        day_arithmetic_expressions("C_TS", &["0.5", "C_DOUBLE"])
+            .iter()
+            .flat_map(|expression| filter_and_aggregate(expression)),
+    );
+    queries.extend([
+        "SELECT COUNT(*) FROM {T} GROUP BY C_TS + 0.5".to_string(),
+        "SELECT C_TS + 0.5, COUNT(*) FROM {T} GROUP BY C_TS + 0.5".to_string(),
+        "SELECT ID, ADD_DAYS(C_TS + 0.5, 1) FROM {T}".to_string(),
+    ]);
+    queries
+        .into_iter()
+        .map(|query| DateAddCase::new(query, Lacks(SCAN_FUNCTION)))
+        .collect()
+}
+
+fn assert_cases_match_native(cases: &[(DateAddCase, Expect)]) {
+    assert_cases_match_native_under(DEFAULT_SESSION, cases);
+}
+
+/// [`assert_cases_match_native`] in sessions that apply `setting`.
+fn assert_cases_match_native_under(setting: &str, cases: &[(DateAddCase, Expect)]) {
+    lakehouse_vs();
+    let table = typed_table();
+    let mut conn = exa_conn();
+    create_native_copy(&mut conn, &table, TYPED_COLUMNS);
+
+    let failures = case_failures(
+        cases,
+        || exa_session(setting),
+        |conn, (case, expect)| mismatch(conn, &table, case, *expect),
+    );
 
     assert!(
         failures.is_empty(),
@@ -243,6 +368,99 @@ fn date_add_functions_match_native() {
         cases.len(),
         failures.join("\n")
     );
+}
+
+fn expecting(
+    expect: Expect,
+    cases: Vec<DateAddCase>,
+) -> impl Iterator<Item = (DateAddCase, Expect)> {
+    cases.into_iter().map(move |case| (case, expect))
+}
+
+/// Scenario: A day count added to or subtracted from a date runs in the scan as ADD_DAYS
+/// Scenario: The typed pass tells a DATE from a TIMESTAMP
+#[test]
+fn day_arithmetic_matches_native() {
+    let cases: Vec<_> = expecting(Expect::Rows, day_arithmetic_row_cases())
+        .chain(expecting(Expect::Error, day_arithmetic_range_error_cases()))
+        .collect();
+    assert_cases_match_native(&cases);
+
+    let mut expressions = day_arithmetic_expressions("C_DATE", &["0.5"]);
+    expressions.extend(day_arithmetic_expressions("C_TS", &["ID", "C_BOOL"]));
+    let in_both_modes = expressions
+        .iter()
+        .map(|expression| format!("SELECT ID, {expression} FROM {{T}}"))
+        .chain(["SELECT ID, ADD_DAYS(C_TS, 0.5) FROM {T}".to_string()])
+        .map(|query| DateAddCase::new(query, Has(SCAN_FUNCTION)))
+        .collect();
+    let cases: Vec<_> = expecting(Expect::Rows, in_both_modes).collect();
+    assert_cases_match_native_under(DOUBLE_ARITHMETIC, &cases);
+}
+
+/// Scenario: A count that may hold a fraction, added to a TIMESTAMP, runs in Exasol
+#[test]
+fn a_fractional_count_over_a_timestamp_follows_the_session_arithmetic() {
+    let cases: Vec<_> = expecting(Expect::Rows, fractional_timestamp_cases()).collect();
+    for mode in [DOUBLE_ARITHMETIC, DEFAULT_SESSION] {
+        assert_cases_match_native_under(mode, &cases);
+    }
+}
+
+/// Scenario: A GROUP BY key that adds a day count to a date splits without being selected
+#[test]
+fn a_day_arithmetic_group_key_splits() {
+    let cases = [
+        "C_TS + 1",
+        "1 + C_TS",
+        "C_TS - 1",
+        "C_DATE + 1",
+        "C_DATE + 0.5",
+    ]
+    .into_iter()
+    .flat_map(|key| {
+        [
+            format!("SELECT COUNT(*) FROM {{T}} GROUP BY {key}"),
+            format!("SELECT {key}, COUNT(*) FROM {{T}} GROUP BY {key}"),
+        ]
+    })
+    .map(|query| DateAddCase::new(query, Split))
+    .collect();
+    let cases: Vec<_> = expecting(Expect::Rows, cases).collect();
+    assert_cases_match_native(&cases);
+}
+
+/// Scenario: Date arithmetic that adds no day count runs in Exasol
+#[test]
+fn other_date_arithmetic_matches_native() {
+    let in_exasol = [
+        "C_TS - C_TS IS NOT NULL",
+        "C_TS - C_DATE IS NOT NULL",
+        "C_DATE + '1' > DATE '2024-01-02'",
+    ]
+    .map(|filter| DateAddCase::new(format!("SELECT ID FROM {{T}} WHERE {filter}"), Wrapper));
+    let date_difference = DateAddCase::new(
+        "SELECT ID FROM {T} WHERE C_DATE - C_DATE = 0",
+        Has("\"filter\":\""),
+    );
+    let count_beyond_the_limit = DateAddCase::new(
+        "SELECT ID, C_DATE + 10000000001 FROM {T}",
+        Lacks(SCAN_FUNCTION),
+    );
+    let rows = in_exasol.into_iter().chain([date_difference]).collect();
+    let cases: Vec<_> = expecting(Expect::Rows, rows)
+        .chain(expecting(Expect::Error, vec![count_beyond_the_limit]))
+        .collect();
+    assert_cases_match_native(&cases);
+}
+
+/// Scenario: Addition and subtraction over a BOOLEAN run in Exasol
+#[test]
+fn boolean_arithmetic_runs_in_exasol() {
+    let cases = ["C_BOOL + 1 > 1", "ID - C_BOOL > 1"]
+        .map(|filter| DateAddCase::new(format!("SELECT ID FROM {{T}} WHERE {filter}"), Wrapper));
+    let cases: Vec<_> = expecting(Expect::Rows, cases.into()).collect();
+    assert_cases_match_native(&cases);
 }
 
 /// Scenario: A date before 1582-10-15 follows the proleptic Gregorian calendar in the scan

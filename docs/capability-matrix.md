@@ -78,7 +78,7 @@ The names come from the Exasol
 |---|:---:|---|
 | `ABS` | ✓ |  |
 | `ACOS` | ✓ |  |
-| `ADD` | ✓ |  |
+| `ADD` | ✓ | Some forms run in Exasol SQL. |
 | `ADD_DAYS` | ✓ | Some forms run in Exasol SQL. |
 | `ADD_HOURS` | ✓ | Some forms run in Exasol SQL. |
 | `ADD_MINUTES` | ✓ | Some forms run in Exasol SQL. |
@@ -244,7 +244,7 @@ The names come from the Exasol
 | `ST_WITHIN` |  | No GEOMETRY type. |
 | `ST_X` |  | No GEOMETRY type. |
 | `ST_Y` |  | No GEOMETRY type. |
-| `SUB` | ✓ |  |
+| `SUB` | ✓ | Some forms run in Exasol SQL. |
 | `SUBSTR` | ✓ |  |
 | `SYSDATE` | ✓ | Folded into a literal. |
 | `SYSTIMESTAMP` | ✓ | Folded into a literal. |

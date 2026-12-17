@@ -6,6 +6,8 @@ pub mod column_notes;
 pub mod connection;
 pub mod direct_storage;
 pub mod direct_storage_properties;
+mod lakekeeper_generic;
+pub use lakekeeper_generic::LakekeeperCatalogClient;
 pub mod parquet_directory;
 mod permission;
 mod properties;
@@ -27,7 +29,7 @@ use crate::adapter::capabilities::get_capabilities_response;
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::column_notes::{checked_note, declares_not_null};
 use crate::adapter::connection::ConnectionCreds;
-use crate::adapter::connection::{Resolved, catalog_block, read_connection, storage_block};
+use crate::adapter::connection::{Resolved, read_connection, storage_block};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::{Check, PROP_CATALOG_CONNECTION, PROP_NAMESPACE, VsProperties};
@@ -53,7 +55,7 @@ use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::udf_log;
 use lakehouse_catalog::{
     CatalogClient, CatalogListing, CatalogTableIdent, GlueCatalogSession, IcebergRestCatalogClient,
-    SkippedTable, UnityCatalogSession, resolve_aws_identity,
+    SkippedTable, TableIdentifier, UnityCatalogSession, resolve_aws_identity,
 };
 use serde_json::{Value as Json, json};
 use std::num::NonZeroUsize;
@@ -250,7 +252,10 @@ fn handle_create_virtual_schema(
     // Optional under direct storage: the CONNECTION address alone denotes the storage subtree.
     let configured_ns: Vec<String> = match config.catalog_kind {
         CatalogKind::DirectStorage => Vec::new(),
-        CatalogKind::IcebergRest | CatalogKind::UnityCatalogNative | CatalogKind::Glue => {
+        CatalogKind::IcebergRest
+        | CatalogKind::Lakekeeper
+        | CatalogKind::UnityCatalogNative
+        | CatalogKind::Glue => {
             let namespace = props.namespace.as_deref().ok_or_else(|| {
                 UdfError::User(format!("property '{PROP_NAMESPACE}' is required"))
             })?;
@@ -271,8 +276,13 @@ fn handle_create_virtual_schema(
     let engine_timestamps =
         EngineTimestampSupport::from(ExasolVersion::of(&ctx.database_version()));
 
-    let tables_json = build_listing_virtual_tables(&configured_ns, &listing, engine_timestamps)
-        .map_err(|e| redact_error(&config.storage, e))?;
+    let tables_json = build_listing_virtual_tables(
+        config.catalog_kind,
+        &configured_ns,
+        &listing,
+        engine_timestamps,
+    )
+    .map_err(|e| redact_error(&config.storage, e))?;
 
     for entry in &listing.skipped {
         udf_log!(ctx, warn, "{}", skip_warning(entry));
@@ -348,12 +358,14 @@ async fn handle_pushdown_request(
 ) -> Result<Json, UdfError> {
     let config = statement.connection();
     let request = AdapterRequest::parse(request)?;
-    let iceberg_identifier = resolve_pushdown_identifier(&request)?;
-    let catalog = catalog_block(&config.creds, &iceberg_identifier);
+    let table = resolve_pushdown_identifier(&request)?;
 
-    handle_pushdown(&request, statement, permission, &catalog, context)
-        .await
-        .map_err(|e| redact_error(&config.storage, e))
+    async {
+        statement.admit(&request, permission).await?;
+        handle_pushdown(&request, statement, &table, context).await
+    }
+    .await
+    .map_err(|e| redact_error(&config.storage, e))
 }
 
 /// `schemaMetadataInfo.properties` wins on conflict.
@@ -443,6 +455,20 @@ fn client_of_kind(
             catalog_prefix,
             metadata_read_concurrency,
         ))),
+        CatalogKind::Lakekeeper => Ok(Box::new(LakekeeperCatalogClient::new(
+            IcebergRestCatalogClient::new(
+                catalog_uri.clone(),
+                creds.clone(),
+                config.allow_http,
+                catalog_prefix,
+                metadata_read_concurrency,
+            ),
+            creds.clone(),
+            config.allow_http,
+            direct_storage_properties::resolve_direct_storage_properties(props, catalog_uri)?
+                .directory_options(),
+            metadata_read_concurrency,
+        ))),
         CatalogKind::UnityCatalogNative => Ok(Box::new(UnityCatalogSession::new(
             catalog_uri,
             creds.clone(),
@@ -472,6 +498,7 @@ fn client_of_kind(
 /// The full-Unicode `to_uppercase` fold is a deliberate Exasol-target trade-off: `ß` expands to
 /// `SS`, so two columns differing only in that expansion collapse to one name with no check.
 fn build_listing_virtual_tables(
+    kind: CatalogKind,
     configured_ns: &[String],
     listing: &CatalogListing,
     engine_timestamps: EngineTimestampSupport,
@@ -511,7 +538,7 @@ fn build_listing_virtual_tables(
             .collect::<Result<Vec<Json>, UdfError>>()?;
         let mut table_json = json!({
             "name": exasol_name,
-            "adapterNotes": encode_identifier_note(&table.ident),
+            "adapterNotes": encode_identifier_note(kind, table.format, &table.ident),
             "columns": columns,
         });
         if let Some(comment) = declared_comment(table.comment.as_deref()) {
@@ -537,7 +564,7 @@ fn declared_comment(source: Option<&str>) -> Option<String> {
     })
 }
 
-fn resolve_pushdown_identifier(request: &AdapterRequest) -> Result<String, UdfError> {
+fn resolve_pushdown_identifier(request: &AdapterRequest) -> Result<TableIdentifier, UdfError> {
     let involved_table_name = request
         .involved_tables()
         .first()

@@ -7,53 +7,20 @@ use super::ResolvedScan;
 use super::binary_filter::with_binary_literals;
 use super::context::PushdownContext;
 use super::support::{ColumnTypes, InvolvedColumns};
-use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
 use crate::scan::spec::LogicalField;
-
-#[cfg(test)]
-#[path = "scan_resolution_tests.rs"]
-mod tests;
+use lakehouse_catalog::TableIdentifier;
 
 /// One request's tables, resolved through its statement's catalog, so every request of the
 /// statement shares one catalog session and every reference to a table shares one load.
-///
-/// Every shape loads tables through [`Self::resolve`], so the permission check runs once here and
-/// a shape added later cannot skip it.
 pub(super) struct TableScanResolver<'a> {
     statement: &'a StatementCatalog,
-    permission: &'a PermissionCheck,
     context: &'a PushdownContext<'a>,
 }
 
 impl<'a> TableScanResolver<'a> {
-    /// Every `table_identifiers` entry passes its kind's identifier rule before any catalog
-    /// request, so a malformed identifier surfaces its own error instead of a transport error.
-    ///
-    /// With an enforced `permission`, one batch-check covers the identifiers that no earlier
-    /// request of the statement checked, before any of them is loaded.
-    pub(super) async fn for_request(
-        statement: &'a StatementCatalog,
-        permission: &'a PermissionCheck,
-        table_identifiers: &[&str],
-        context: &'a PushdownContext<'a>,
-    ) -> Result<Self, UdfError> {
-        let client = statement.client();
-        for identifier in table_identifiers {
-            client.check_identifier(identifier)?;
-        }
-        if let PermissionCheck::Enforced(gate) = permission {
-            let unchecked = statement.unchecked(table_identifiers);
-            if !unchecked.is_empty() {
-                let creds = &statement.connection().creds;
-                statement.admit(client.authorize(gate, &unchecked, creds).await?);
-            }
-        }
-        Ok(Self {
-            statement,
-            permission,
-            context,
-        })
+    pub(super) fn new(statement: &'a StatementCatalog, context: &'a PushdownContext<'a>) -> Self {
+        Self { statement, context }
     }
 
     /// `table_identifier` is the original-cased identifier from the involved table's identifier
@@ -64,11 +31,10 @@ impl<'a> TableScanResolver<'a> {
     /// point has both the request types and the binary layouts.
     pub(super) async fn resolve(
         &self,
-        table_identifier: &str,
+        table: &TableIdentifier,
         filter: Option<&Expr>,
         involved: &InvolvedColumns<'_>,
     ) -> Result<(ResolvedScan, ColumnTypes), UdfError> {
-        self.require_admitted(table_identifier)?;
         let declared = involved.notes.declared_schema()?;
         let column_types = ColumnTypes::of(
             involved,
@@ -78,7 +44,7 @@ impl<'a> TableScanResolver<'a> {
         );
         // Retyped so every reader prunes binary comparisons on the raw bytes.
         let filter = filter.map(|filter| with_binary_literals(filter.clone(), &column_types));
-        let loaded = self.statement.loaded_table(table_identifier).await?;
+        let loaded = self.statement.loaded_table(table).await?;
         let scan = ResolvedScan::resolve(loaded.as_ref(), declared, filter.as_ref()).await?;
         Ok((scan, column_types))
     }
@@ -87,7 +53,7 @@ impl<'a> TableScanResolver<'a> {
     /// resolved. A name its declaration lacks has none, and no name asks the table nothing.
     pub(super) async fn distinct_counts(
         &self,
-        table_identifier: &str,
+        table: &TableIdentifier,
         scan: &ResolvedScan,
         columns: &BTreeSet<String>,
     ) -> Result<Vec<Option<u64>>, UdfError> {
@@ -103,22 +69,11 @@ impl<'a> TableScanResolver<'a> {
         if asked.is_empty() {
             return Ok(vec![None; columns.len()]);
         }
-        let loaded = self.statement.loaded_table(table_identifier).await?;
+        let loaded = self.statement.loaded_table(table).await?;
         let mut answered = loaded.distinct_counts(&asked).await?.into_iter();
         Ok(fields
             .iter()
             .map(|field| field.and_then(|_| answered.next().flatten()))
             .collect())
-    }
-
-    fn require_admitted(&self, table_identifier: &str) -> Result<(), UdfError> {
-        match self.permission {
-            PermissionCheck::Off => Ok(()),
-            PermissionCheck::Enforced(_) if self.statement.is_admitted(table_identifier) => Ok(()),
-            PermissionCheck::Enforced(_) => Err(UdfError::User(format!(
-                "pushdown: the Lakekeeper permission check did not cover table \
-                 '{table_identifier}', so the adapter does not read it"
-            ))),
-        }
     }
 }

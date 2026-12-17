@@ -8,12 +8,16 @@ const CATALOG_KIND_DIRECT_STORAGE: &str = "DIRECT_STORAGE";
 
 const CATALOG_KIND_GLUE: &str = "GLUE";
 
+const CATALOG_KIND_LAKEKEEPER: &str = "LAKEKEEPER";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogKind {
     IcebergRest,
     UnityCatalogNative,
     DirectStorage,
     Glue,
+    /// The Iceberg REST kind plus Lakekeeper's generic tables.
+    Lakekeeper,
 }
 
 impl CatalogKind {
@@ -28,8 +32,11 @@ impl CatalogKind {
                 Ok(Self::DirectStorage)
             }
             Some(value) if value.eq_ignore_ascii_case(CATALOG_KIND_GLUE) => Ok(Self::Glue),
+            Some(value) if value.eq_ignore_ascii_case(CATALOG_KIND_LAKEKEEPER) => {
+                Ok(Self::Lakekeeper)
+            }
             Some(value) => Err(UdfError::User(format!(
-                "unrecognized '{PROP_CATALOG_KIND}' value '{value}'; leave it absent for Iceberg REST (the default), or set it to '{CATALOG_KIND_UNITY_CATALOG}', '{CATALOG_KIND_DIRECT_STORAGE}', or '{CATALOG_KIND_GLUE}'"
+                "unrecognized '{PROP_CATALOG_KIND}' value '{value}'; leave it absent for Iceberg REST (the default), or set it to '{CATALOG_KIND_UNITY_CATALOG}', '{CATALOG_KIND_DIRECT_STORAGE}', '{CATALOG_KIND_GLUE}', or '{CATALOG_KIND_LAKEKEEPER}'"
             ))),
         }
     }

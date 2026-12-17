@@ -575,17 +575,6 @@ fn storage_block_falls_through_to_s3_for_an_unvalidated_azure_shape() {
     }
 }
 
-#[test]
-fn catalog_block_maps_creds_to_catalog_props() {
-    let ctx = with_conn("http://catalog.example.com", &minimal_password());
-    let resolved = read_connection(&ctx, Some("MY_CONN"), CatalogKind::IcebergRest).unwrap();
-    let catalog = catalog_block(&resolved.creds, "db.my_table");
-
-    assert_eq!(resolved.uri, "http://catalog.example.com");
-    assert_eq!(catalog.warehouse, "wh");
-    assert_eq!(catalog.table, "db.my_table");
-}
-
 /// Scenario: Static S3 credentials are optional regardless of catalog auth mode
 #[test]
 fn s3_fields_optional_when_not_sigv4() {
@@ -1586,4 +1575,47 @@ fn the_path_style_guard_skips_a_role_with_vending() {
     .to_string();
     assert!(err.contains("path_style"), "{err}");
     assert!(!err.contains(BASE_SECRET), "{err}");
+}
+
+/// Scenario: CATALOG_KIND naming Lakekeeper resolves the Lakekeeper kind
+#[test]
+fn lakekeeper_kind_validates_the_connection_as_iceberg_rest_does() {
+    let password = serde_json::json!({ "endpoint": "http://s3.example.com" }).to_string();
+    let ctx = with_conn("http://lk:8181/catalog", &password);
+    let error = read_connection(&ctx, Some("MY_CONN"), CatalogKind::Lakekeeper)
+        .expect_err("a Lakekeeper CONNECTION without a warehouse must be rejected");
+    assert!(
+        error.to_string().contains(REQUIRED_KEY),
+        "expected the missing warehouse to be named, got: {error}"
+    );
+
+    let ctx = with_conn("http://lk:8181/catalog/", &minimal_password());
+    let resolved = read_connection(&ctx, Some("MY_CONN"), CatalogKind::Lakekeeper)
+        .expect("a Lakekeeper CONNECTION with a /catalog URI and a warehouse is accepted");
+    assert_eq!(resolved.creds.warehouse, "wh");
+}
+
+/// Scenario: CATALOG_KIND naming Lakekeeper resolves the Lakekeeper kind
+/// Scenario: A catalog without the generic-table API fails the request
+#[test]
+fn lakekeeper_kind_rejects_a_catalog_uri_without_the_catalog_suffix() {
+    for uri in [
+        "http://lk:8181",
+        "http://lk:8181/iceberg",
+        "http://lk:8181/catalog?x=1",
+    ] {
+        let ctx = with_conn(uri, &minimal_password());
+        let error = read_connection(&ctx, Some("MY_CONN"), CatalogKind::Lakekeeper)
+            .expect_err("a Lakekeeper catalog URI must end in /catalog");
+        let message = error.to_string();
+        assert!(message.contains(uri), "expected the URI in: {message}");
+        assert!(
+            message.contains("LAKEKEEPER") && message.contains("/catalog"),
+            "expected the kind and the /catalog rule in: {message}"
+        );
+        assert!(!message.contains("SECRET"), "no credential in: {message}");
+    }
+    let ctx = with_conn("http://lk:8181", &minimal_password());
+    read_connection(&ctx, Some("MY_CONN"), CatalogKind::IcebergRest)
+        .expect("the Iceberg REST kind keeps accepting a URI without /catalog");
 }

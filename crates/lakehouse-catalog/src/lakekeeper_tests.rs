@@ -12,20 +12,65 @@ fn recorded(text: &str) -> Value {
     serde_json::from_str(&text).expect("a fixture is one JSON object")
 }
 
+/// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked
+#[test]
+fn a_generic_table_is_checked_as_a_generic_table_operation_beside_an_iceberg_table() {
+    let delta = TableIdentifier {
+        generic: true,
+        ..TableIdentifier::iceberg("ns.delta_t")
+    };
+    let tables = [&delta, &TableIdentifier::iceberg("ns.ice")];
+
+    let json =
+        serde_json::to_value(build_batch_check(PRINCIPAL, &tables, WAREHOUSE_ID).unwrap()).unwrap();
+
+    assert_eq!(
+        json["checks"][0]["operation"],
+        json!({"generic-table": {
+            "warehouse-id": WAREHOUSE_ID,
+            "namespace": ["ns"],
+            "table": "delta_t",
+            "action": {"action": "read_data"}
+        }})
+    );
+    assert_eq!(
+        json["checks"][1]["operation"],
+        json!({"table": {
+            "warehouse-id": WAREHOUSE_ID,
+            "namespace": ["ns"],
+            "table": "ice",
+            "action": {"action": "read_data"}
+        }})
+    );
+}
+
 #[test]
 fn the_request_equals_the_one_recorded_from_lakekeeper() {
     let fixture = recorded(include_str!(
         "../tests/fixtures/lakekeeper/batch-check/allowed.json"
     ));
 
-    let request = build_batch_check(PRINCIPAL, &["authz.authz_alpha"], WAREHOUSE_ID).unwrap();
+    let request = build_batch_check(
+        PRINCIPAL,
+        &[&TableIdentifier::iceberg("authz.authz_alpha")],
+        WAREHOUSE_ID,
+    )
+    .unwrap();
 
     assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
 }
 
 #[test]
 fn each_table_gets_its_own_check_id_and_a_nested_namespace_is_split() {
-    let request = build_batch_check(PRINCIPAL, &["a.b.t", "c.u"], WAREHOUSE_ID).unwrap();
+    let request = build_batch_check(
+        PRINCIPAL,
+        &[
+            &TableIdentifier::iceberg("a.b.t"),
+            &TableIdentifier::iceberg("c.u"),
+        ],
+        WAREHOUSE_ID,
+    )
+    .unwrap();
 
     let json = serde_json::to_value(request).unwrap();
     let ids: Vec<&str> = json["checks"]
@@ -43,15 +88,23 @@ fn each_table_gets_its_own_check_id_and_a_nested_namespace_is_split() {
 
 #[test]
 fn a_table_without_a_namespace_is_refused() {
-    assert!(build_batch_check(PRINCIPAL, &["bare"], WAREHOUSE_ID).is_err());
+    assert!(
+        build_batch_check(
+            PRINCIPAL,
+            &[&TableIdentifier::iceberg("bare")],
+            WAREHOUSE_ID
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn repeated_tables_are_checked_once_in_first_seen_order() {
-    assert_eq!(
-        distinct_in_first_seen_order(&["a.t", "b.u", "a.t"]),
-        ["a.t", "b.u"]
+    let (a, b) = (
+        &TableIdentifier::iceberg("a.t"),
+        &TableIdentifier::iceberg("b.u"),
     );
+    assert_eq!(distinct_in_first_seen_order(&[a, b, a]), [a, b]);
 }
 
 /// Scenario: A denied table refuses the whole query
@@ -69,7 +122,8 @@ fn recorded_answers_read_as_allowed_or_denied() {
     ] {
         let body = recorded(text)["response"]["body"].to_string();
 
-        let decisions = read_decisions(&["authz.authz_alpha"], &body).unwrap();
+        let decisions =
+            read_decisions(&[&TableIdentifier::iceberg("authz.authz_alpha")], &body).unwrap();
 
         assert_eq!(decisions[0].allowed, allowed);
     }
@@ -82,7 +136,11 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
         {"id": "read-data", "allowed": true},
         {"id": "read-data-1", "allowed": false}
     ]});
-    let decisions = read_decisions(&tables, &good.to_string()).unwrap();
+    let decisions = read_decisions(
+        &tables.map(TableIdentifier::iceberg).each_ref(),
+        &good.to_string(),
+    )
+    .unwrap();
     assert_eq!(
         decisions.iter().map(|d| d.allowed).collect::<Vec<_>>(),
         [true, false]
@@ -99,7 +157,11 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
     ]});
     for body in [missing, duplicate, not_boolean, json!({"error": {}})] {
         assert!(
-            read_decisions(&tables, &body.to_string()).is_none(),
+            read_decisions(
+                &tables.map(TableIdentifier::iceberg).each_ref(),
+                &body.to_string()
+            )
+            .is_none(),
             "{body}"
         );
     }
@@ -160,7 +222,18 @@ async fn check_against(
     };
     let catalog_uri = format!("{uri}/catalog");
     let session = CatalogSession::resolve(&catalog_uri, "wh", None, &creds).await?;
-    lakekeeper_batch_check(&session, PRINCIPAL, tables, &creds).await
+    let checked: Vec<_> = tables
+        .iter()
+        .copied()
+        .map(TableIdentifier::iceberg)
+        .collect();
+    lakekeeper_batch_check(
+        &session,
+        PRINCIPAL,
+        &checked.iter().collect::<Vec<_>>(),
+        &creds,
+    )
+    .await
 }
 
 fn recorded_response(text: &str) -> (u16, String) {
@@ -248,9 +321,14 @@ async fn a_batch_check_answered_503_once_succeeds_at_the_second_attempt() {
         .await
         .expect("the config lookup succeeds");
 
-    let decisions = lakekeeper_batch_check(&session, PRINCIPAL, &tables, &creds)
-        .await
-        .expect("a 503 on the batch-check is retried to success");
+    let decisions = lakekeeper_batch_check(
+        &session,
+        PRINCIPAL,
+        &tables.map(TableIdentifier::iceberg).each_ref(),
+        &creds,
+    )
+    .await
+    .expect("a 503 on the batch-check is retried to success");
 
     assert!(decisions[0].allowed);
     let posts = requests
@@ -260,4 +338,80 @@ async fn a_batch_check_answered_503_once_succeeds_at_the_second_attempt() {
         .filter(|r| r.starts_with("POST"))
         .count();
     assert_eq!(posts, 2);
+}
+
+/// Scenario: A catalog without the generic-table API fails the request
+#[tokio::test]
+async fn a_failed_generic_listing_names_the_url_and_the_api_without_the_token() {
+    let (uri, _) = crate::test_support::spawn_server("application/json", |request| {
+        if request.starts_with("GET /catalog/v1/config") {
+            (
+                200,
+                format!(r#"{{"defaults":{{"prefix":"{WAREHOUSE_ID}"}}}}"#),
+            )
+        } else if request.contains("/generic-tables") {
+            (404, "no route".into())
+        } else if request.contains("parent=") {
+            (200, r#"{"namespaces":[]}"#.into())
+        } else {
+            (200, r#"{"identifiers":[]}"#.into())
+        }
+    })
+    .await;
+    let creds = ConnectionCreds {
+        token: Some("tok-secret".into()),
+        ..crate::test_support::base_creds()
+    };
+    let session = CatalogSession::resolve(&format!("{uri}/catalog"), "wh", None, &creds)
+        .await
+        .unwrap();
+
+    let message = list_lakekeeper_tables(&session, &["ns".into()], &creds, NonZeroUsize::MIN)
+        .await
+        .expect_err("a catalog without the generic-table API fails the listing")
+        .to_string();
+
+    assert!(
+        message.contains(&format!(
+            "{uri}/lakekeeper/v1/{WAREHOUSE_ID}/namespaces/ns/generic-tables"
+        )),
+        "{message}"
+    );
+    assert!(message.contains("generic-table API"), "{message}");
+    assert!(message.contains("404"), "{message}");
+    assert!(!message.contains("tok-secret"), "{message}");
+}
+
+/// Scenario: A catalog without the generic-table API fails the request
+#[tokio::test]
+async fn generic_listing_needs_a_prefix() {
+    let (uri, requests) = crate::test_support::spawn_server("application/json", |request| {
+        if request.starts_with("GET /catalog/v1/config") {
+            (200, r#"{"defaults":{}}"#.into())
+        } else if request.contains("parent=") {
+            (200, r#"{"namespaces":[]}"#.into())
+        } else {
+            (200, r#"{"identifiers":[]}"#.into())
+        }
+    })
+    .await;
+    let creds = crate::test_support::base_creds();
+    let session = CatalogSession::resolve(&format!("{uri}/catalog"), "wh", None, &creds)
+        .await
+        .unwrap();
+
+    let message = list_lakekeeper_tables(&session, &["ns".into()], &creds, NonZeroUsize::MIN)
+        .await
+        .expect_err("a catalog with no warehouse prefix fails the listing")
+        .to_string();
+
+    assert!(message.contains("names no warehouse prefix"), "{message}");
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.contains("/lakekeeper/v1/")),
+        "no generic-table request is sent without a prefix"
+    );
 }

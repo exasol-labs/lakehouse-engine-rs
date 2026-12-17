@@ -57,6 +57,20 @@ fn glue_catalog_kind_resolves_case_insensitively() {
     }
 }
 
+/// Scenario: CATALOG_KIND naming Lakekeeper resolves the Lakekeeper kind
+#[test]
+fn lakekeeper_catalog_kind_resolves_case_insensitively() {
+    for value in ["LAKEKEEPER", "lakekeeper", "LakeKeeper"] {
+        let kind = CatalogKind::parse(Some(value)).expect("LAKEKEEPER is a valid catalog kind");
+        assert_eq!(
+            kind,
+            CatalogKind::Lakekeeper,
+            "'{value}' must resolve to Lakekeeper"
+        );
+    }
+}
+
+/// Scenario: An unrecognized CATALOG_KIND value is rejected with a clear error
 #[test]
 fn unrecognized_catalog_kind_is_rejected() {
     let props = json!({ "CATALOG_KIND": "SNOWFLAKE" });
@@ -80,6 +94,10 @@ fn unrecognized_catalog_kind_is_rejected() {
     assert!(
         message.contains(CATALOG_KIND_GLUE),
         "expected the error to name the accepted Glue value, got: {message}"
+    );
+    assert!(
+        message.contains(CATALOG_KIND_LAKEKEEPER),
+        "expected the error to name the accepted Lakekeeper value, got: {message}"
     );
     assert!(
         message.to_lowercase().contains("absent") && message.to_lowercase().contains("iceberg"),

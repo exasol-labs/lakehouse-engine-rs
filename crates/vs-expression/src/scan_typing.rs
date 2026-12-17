@@ -16,8 +16,8 @@ use crate::scan_sql;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::version::ExasolVersion;
 use crate::{
-    aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql, is_null_literal,
-    junction_sql, short,
+    ADD_DAYS_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql,
+    is_null_literal, junction_sql, short,
 };
 
 /// The Exasol type of a `column` node, keyed however the caller binds columns.
@@ -369,6 +369,11 @@ impl ResultRule {
                 Inferred::Exact(ExasolType::decimal(precision, 0))
             }
             ResultRule::Number => partial(Partial::Number),
+            ResultRule::DayArithmetic => match day_operands(args) {
+                Some(DayOperands { date, .. }) => args[date],
+                None if args == [DATE, DATE] => partial(Partial::Integer),
+                None => ResultRule::Arithmetic.result_type(args, version),
+            },
             ResultRule::Arithmetic if args.iter().all(|ty| ty.is_integer()) => {
                 partial(Partial::Integer)
             }
@@ -1027,8 +1032,14 @@ fn scan_scalar(
     if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = function.scan {
         return time_difference(node, unit_seconds, arguments, &types);
     }
+    if function.result == ResultRule::DayArithmetic {
+        if let Some(operands) = day_operands(&types) {
+            return day_arithmetic(node, call, arguments, &types, operands);
+        }
+        refuse_unmatched_day_arithmetic(node, function, &types)?;
+    }
     let mut arguments = if let ScanForm::DateAddition(_) = function.scan {
-        date_addition(node, call, arguments, &types)?
+        date_addition(node, call.arguments.get(1), arguments, &types)?
     } else {
         let converted: Vec<Inferred> = types
             .iter()
@@ -1135,12 +1146,88 @@ fn may_compute_non_finite(function: &ScalarFunction, types: &[Inferred]) -> bool
                     .any(|&ty| ty == DOUBLE || ty == Inferred::Partial(Partial::Number)))
 }
 
-/// The arguments of an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES`, which the scan
-/// computes over a DATE or a TIMESTAMP, in `Date32` or a microsecond or nanosecond timestamp. The
-/// first argument gets a CAST to that type, whatever Arrow type holds it.
-fn date_addition(
+/// Where a `+` or `-` that moves a date by a count of days holds each of the two.
+struct DayOperands {
+    date: usize,
+    count: usize,
+}
+
+/// Over a TIMESTAMP the count must be whole by type: under `TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'`,
+/// which no pushdown request states, Exasol adds its fraction of a day instead of rounding it.
+fn day_operands(types: &[Inferred]) -> Option<DayOperands> {
+    let moves = |date: Inferred, count: Inferred| {
+        let is_whole = count == BOOLEAN || count.is_integer();
+        date == DATE && (is_whole || count.is_numeric())
+            || date.timestamp_precision().is_some() && is_whole
+    };
+    match *types {
+        [first, second] if moves(first, second) => Some(DayOperands { date: 0, count: 1 }),
+        [first, second] if moves(second, first) => Some(DayOperands { date: 1, count: 0 }),
+        _ => None,
+    }
+}
+
+/// `x + n`, `n + x`, or `x - n` as the `ADD_DAYS` Exasol reads it as: DataFusion adds no number to
+/// a timestamp and no fraction to a date.
+fn day_arithmetic(
     node: &Expr,
     call: &ScalarCall,
+    arguments: Vec<String>,
+    types: &[Inferred],
+    DayOperands { date, count }: DayOperands,
+) -> Result<String, UdfError> {
+    let subtracts = is_subtraction(call.function);
+    if subtracts && date != 0 {
+        return Err(decline(format!(
+            "a date subtracted from a number: {}",
+            short(node)
+        )));
+    }
+    let mut arguments = date_addition(
+        node,
+        call.arguments.get(count),
+        vec![arguments[date].clone(), arguments[count].clone()],
+        &[types[date], types[count]],
+    )?;
+    if subtracts {
+        // DataFusion negates no unsigned integer, which a Parquet column can hold.
+        arguments[1] = format!("(0 - ({}))", arguments[1]);
+    }
+    Ok(format!("{ADD_DAYS_FN}({})", arguments.join(", ")))
+}
+
+/// Of `+` and `-` that move no date, DataFusion matches Exasol over numbers and over a DATE minus
+/// a DATE. An operand of unknown type passes only where no other operand needs a conversion.
+fn refuse_unmatched_day_arithmetic(
+    node: &Expr,
+    function: &ScalarFunction,
+    types: &[Inferred],
+) -> Result<(), UdfError> {
+    let over_numbers = types
+        .iter()
+        .all(|ty| ty.is_numeric() || *ty == Inferred::Unknown);
+    if over_numbers || is_subtraction(function) && types == [DATE, DATE] {
+        return Ok(());
+    }
+    refuse_implicit_text(node, types)?;
+    Err(decline(format!(
+        "{} over operands that are neither numbers nor a date and a day count the scan can add: {}",
+        function.name,
+        short(node)
+    )))
+}
+
+fn is_subtraction(function: &ScalarFunction) -> bool {
+    function.scan == ScanForm::Infix("-")
+}
+
+/// The arguments of an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES`, which the scan
+/// computes over a DATE or a TIMESTAMP, in `Date32` or a microsecond or nanosecond timestamp. The
+/// first argument gets a CAST to that type, whatever Arrow type holds it. `count_node` is the node of
+/// the second argument.
+fn date_addition(
+    node: &Expr,
+    count_node: Option<&Expr>,
     arguments: Vec<String>,
     types: &[Inferred],
 ) -> Result<Vec<String>, UdfError> {
@@ -1178,7 +1265,7 @@ fn date_addition(
             short(node)
         )));
     };
-    refuse_constant_count_beyond_scan_limit(node, call)?;
+    refuse_constant_count_beyond_scan_limit(node, count_node)?;
     Ok(vec![scan_sql::cast(&first, cast_target)?, count])
 }
 
@@ -1232,10 +1319,11 @@ fn time_difference(
     ))
 }
 
-fn refuse_constant_count_beyond_scan_limit(node: &Expr, call: &ScalarCall) -> Result<(), UdfError> {
-    let Some(Expr::Literal(Literal::ExactNumeric(count) | Literal::Double(count))) =
-        call.arguments.get(1)
-    else {
+fn refuse_constant_count_beyond_scan_limit(
+    node: &Expr,
+    count: Option<&Expr>,
+) -> Result<(), UdfError> {
+    let Some(Expr::Literal(Literal::ExactNumeric(count) | Literal::Double(count))) = count else {
         return Ok(());
     };
     let magnitude = count.parse::<f64>().ok().map(f64::abs);

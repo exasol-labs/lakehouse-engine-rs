@@ -295,7 +295,11 @@ An aggregate that appears only in `ORDER BY`, as in
 
 ### Select a calculated group key, or cast it
 
-`GROUP BY YEAR(d)` runs in the engine when `YEAR(d)` is also in the select list. Other calculated
+`GROUP BY YEAR(d)` runs in the engine when `YEAR(d)` is also in the select list. Two
+date keys run in the engine selected or not: a `DATE` plus or minus a number, such as
+`GROUP BY d + 1`, and a `TIMESTAMP` plus or minus a value of an integer type, such as
+`GROUP BY ts + 1`. `GROUP BY ts + n` over a `DOUBLE` or
+`DECIMAL(9,1)` `n` sends every row to Exasol, even when each `n` is whole. Other calculated
 keys, such as `GROUP BY qty * 2`, need a `CAST` to a fixed type. See
 [Aggregation](capabilities.md#aggregation).
 

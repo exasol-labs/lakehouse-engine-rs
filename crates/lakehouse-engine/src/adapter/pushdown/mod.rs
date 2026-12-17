@@ -10,10 +10,10 @@
 use crate::adapter::catalog_kind::CatalogKind;
 #[cfg(test)]
 use crate::adapter::connection::ConnectionCreds;
-use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
-use crate::scan::spec::{CatalogProps, CommonScanSpec, ScanSpec};
+use crate::scan::spec::{CommonScanSpec, ScanSpec};
 use exasol_udf_sdk::error::UdfError;
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 mod binary_filter;
@@ -46,8 +46,8 @@ use empty_result::empty_result_sql;
 mod shard_paths;
 
 mod format;
-pub(crate) use format::declare_columns;
 pub use format::{ConnectionStorage, LoadedTable, RefusedColumn, ResolvedScan};
+pub(crate) use format::{DeltaDeclaration, declare_columns, declare_from_storage};
 
 mod scan_catalog;
 pub(crate) use scan_catalog::ScanCatalog;
@@ -106,8 +106,7 @@ mod dispatch_golden;
 pub(crate) async fn handle_pushdown(
     request: &AdapterRequest,
     statement: &StatementCatalog,
-    permission: &PermissionCheck,
-    catalog: &CatalogProps,
+    table: &TableIdentifier,
     context: &PushdownContext<'_>,
 ) -> Result<Json, UdfError> {
     let pushdown = context.clock.fold(request.pushdown())?;
@@ -117,7 +116,7 @@ pub(crate) async fn handle_pushdown(
     match detect_join(request, &pushdown)? {
         JoinShape::NotAJoin => {}
         JoinShape::Join(join) => {
-            return plan_join(request, &pushdown, &join, statement, permission, context).await;
+            return plan_join(request, &pushdown, &join, statement, context).await;
         }
     }
 
@@ -133,11 +132,9 @@ pub(crate) async fn handle_pushdown(
     // a bare LIMIT never precedes an ordering the adapter did not render (decision [4]).
     let has_order_by = !pushdown.order_by().is_empty();
 
-    let resolver =
-        TableScanResolver::for_request(statement, permission, &[catalog.table.as_str()], context)
-            .await?;
+    let resolver = TableScanResolver::new(statement, context);
     let (resolved, col_types) = resolver
-        .resolve(&catalog.table, pushdown.filter(), &involved)
+        .resolve(table, pushdown.filter(), &involved)
         .await?;
     let scan = ScanTranslator::over(
         &col_types,

@@ -75,20 +75,24 @@ fn invalid_permission_properties_are_rejected() {
     }
 }
 
+/// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
 #[test]
-fn the_check_needs_the_iceberg_rest_kind() {
+fn the_check_needs_the_iceberg_rest_or_the_lakekeeper_kind() {
     let settings = checked("{{ user }}");
 
-    assert!(
-        settings
-            .require_supported_kind(CatalogKind::IcebergRest)
-            .is_ok()
-    );
-    assert!(
-        settings
-            .require_supported_kind(CatalogKind::UnityCatalogNative)
-            .is_err()
-    );
+    for kind in [CatalogKind::IcebergRest, CatalogKind::Lakekeeper] {
+        assert!(settings.require_supported_kind(kind).is_ok(), "{kind:?}");
+    }
+    for kind in [
+        CatalogKind::UnityCatalogNative,
+        CatalogKind::Glue,
+        CatalogKind::DirectStorage,
+    ] {
+        assert_eq!(
+            user_error(settings.require_supported_kind(kind)),
+            "permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind"
+        );
+    }
 }
 
 #[test]
