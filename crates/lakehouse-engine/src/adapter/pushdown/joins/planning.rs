@@ -1,5 +1,6 @@
-use crate::adapter::table_identity::{TableIdentifier, read_identifier};
+use crate::adapter::table_identity::read_identifier;
 use exasol_udf_sdk::error::UdfError;
+use lakehouse_catalog::TableIdentifier;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use vs_expression::Expr;

@@ -5,7 +5,7 @@ use crate::adapter::catalog_kind::CatalogKind;
 use crate::connection::{CHECK_FIELD, MAPPING_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, CheckedTable, ConnectionCreds, TableReadDecision, lakekeeper_batch_check,
+    CatalogSession, ConnectionCreds, TableIdentifier, TableReadDecision, lakekeeper_batch_check,
     lakekeeper_management_url,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
@@ -190,11 +190,11 @@ impl PermissionGate {
     pub(crate) async fn authorize(
         &self,
         session: &CatalogSession,
-        tables: &[CheckedTable<'_>],
+        tables: &[&TableIdentifier],
         creds: &ConnectionCreds,
     ) -> Result<(), UdfError> {
         let decisions = lakekeeper_batch_check(session, &self.principal, tables, creds).await?;
-        let names: Vec<&str> = tables.iter().map(CheckedTable::name).collect();
+        let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
         self.verdict(&names, &decisions)
     }
 

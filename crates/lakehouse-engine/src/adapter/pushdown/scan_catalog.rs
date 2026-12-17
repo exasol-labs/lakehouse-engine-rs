@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogClient, CatalogProps, CatalogTable, CatalogTableIdent, CheckedTable, ConnectionCreds,
-    GenericTableLoad, GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat,
-    UnityCatalogSession, load_generic_table, parse_glue_table_ident, parse_table_ident,
+    CatalogClient, CatalogProps, CatalogTable, CatalogTableIdent, ConnectionCreds,
+    GenericTableFault, GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat,
+    TableIdentifier, UnityCatalogSession, parse_glue_table_ident, parse_table_ident,
 };
 
 use super::format::{
@@ -16,14 +16,11 @@ use super::format::{
 };
 use super::{ConnectionStorage, LoadedTable};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
-use crate::adapter::lakekeeper_generic::{
-    GenericStorage, LakekeeperCatalogClient, NEEDS_VENDING, generic_storage,
-};
+use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::permission::PermissionGate;
-use crate::adapter::table_identity::{GenericFormat, TableIdentifier};
+use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::ObjectLocation;
-use object_store::ObjectStore;
 
 #[cfg(test)]
 #[path = "scan_catalog_tests.rs"]
@@ -42,16 +39,10 @@ pub(crate) trait ScanCatalog: CatalogClient {
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _identifiers: &'a [CheckedTable<'a>],
+        _identifiers: &'a [&'a TableIdentifier],
         _creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
-    }
-
-    /// Whether the kind plans a generic table. Pushdown refuses a generic identifier note under a
-    /// kind that does not, before any catalog request.
-    fn reads_generic_tables(&self) -> bool {
-        false
     }
 
     /// Opens the table's filter-independent state, which every reference to it then prunes.
@@ -70,16 +61,13 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        identifiers: &'a [CheckedTable<'a>],
+        identifiers: &'a [&'a TableIdentifier],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async move {
             gate.authorize(self.session().await?, identifiers, creds)
                 .await?;
-            Ok(identifiers
-                .iter()
-                .map(|table| table.name().to_string())
-                .collect())
+            Ok(identifiers.iter().map(|table| table.name.clone()).collect())
         })
     }
 
@@ -115,14 +103,10 @@ impl ScanCatalog for LakekeeperCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        identifiers: &'a [CheckedTable<'a>],
+        identifiers: &'a [&'a TableIdentifier],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         self.iceberg().authorize(gate, identifiers, creds)
-    }
-
-    fn reads_generic_tables(&self) -> bool {
-        true
     }
 
     fn load_for_scan<'a>(
@@ -131,85 +115,50 @@ impl ScanCatalog for LakekeeperCatalogClient {
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
         if table.generic {
-            Box::pin(open_generic_table(self, &table.name, connection))
+            Box::pin(open_generic_table(self, &table.name))
         } else {
             self.iceberg().load_for_scan(table, connection)
         }
     }
 }
 
-/// Loads the generic table again and plans it by the format that load reports, so a table
-/// dropped since CREATE, or recreated in a format the adapter cannot read, gets the refresh hint.
+/// Loads the generic table again and plans it by the format that load reports.
 async fn open_generic_table(
     client: &LakekeeperCatalogClient,
     table_identifier: &str,
-    connection: ConnectionStorage<'_>,
 ) -> Result<Arc<dyn LoadedTable>, UdfError> {
-    // Without vending the scan would read with the CONNECTION's own keys, never the vended ones.
-    if !connection.creds.use_vended_credentials {
-        return Err(UdfError::User(format!(
-            "pushdown: generic table '{table_identifier}' cannot be planned: {NEEDS_VENDING}"
-        )));
-    }
     let (namespace, name) = parse_table_ident(table_identifier)?;
     let ident = CatalogTableIdent {
         namespace: namespace.inner(),
         name,
     };
     // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
-    let session = Box::pin(client.iceberg().session()).await?;
-    let loaded = match Box::pin(load_generic_table(session, &ident, connection.creds)).await? {
-        GenericTableLoad::Loaded(loaded) => loaded,
-        GenericTableLoad::Denied(message) => return Err(UdfError::User(message)),
-        GenericTableLoad::NotFound => {
-            return Err(stale_generic_note(
-                table_identifier,
-                "the catalog no longer has the generic table",
-            ));
+    let table = Box::pin(client.open_generic(&ident))
+        .await?
+        .map_err(|fault| unplannable_generic_table(table_identifier, fault))?;
+    Ok(match table.format {
+        GenericFormat::Delta => {
+            Arc::new(DeltaTable::open_in_storage(&table.root, table.backend, table.store).await?)
         }
-    };
-    let Some(format) = GenericFormat::of_catalog(&loaded.format) else {
-        return Err(stale_generic_note(
-            table_identifier,
-            &format!(
-                "its load reports the format '{}', which the adapter cannot read",
-                loaded.format
-            ),
-        ));
-    };
-    let storage = Box::pin(generic_storage(
-        table_identifier,
-        &loaded,
-        connection.creds,
-        connection.allow_http,
-    ))
-    .await?;
-    let store = storage.store_for(format, client.metadata_read_concurrency())?;
-    open_generic_files(format, &storage, store).await
-}
-
-/// Opens a generic table of `format` from its files in `store`.
-async fn open_generic_files(
-    format: GenericFormat,
-    storage: &GenericStorage,
-    store: Arc<dyn ObjectStore>,
-) -> Result<Arc<dyn LoadedTable>, UdfError> {
-    Ok(match format {
-        GenericFormat::Delta => Arc::new(
-            DeltaTable::open_in_storage(&storage.table_root, storage.backend.clone(), store)
-                .await?,
-        ),
         GenericFormat::Parquet => {
-            let location = ObjectLocation::from_raw(&storage.table_root)?;
-            Arc::new(ParquetDirectoryTable::open(&store, &location, &storage.backend).await?)
+            let location = ObjectLocation::from_raw(&table.root)?;
+            Arc::new(ParquetDirectoryTable::open(&table.store, &location, &table.backend).await?)
         }
     })
 }
 
-fn stale_generic_note(table_identifier: &str, cause: &str) -> UdfError {
+/// Only a stale table gets the refresh hint: a refresh would drop a table whose CONNECTION or
+/// grant is at fault.
+fn unplannable_generic_table(table_identifier: &str, fault: GenericTableFault) -> UdfError {
+    let (reason, hint) = match fault {
+        GenericTableFault::Stale(reason) => (
+            reason,
+            "; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again",
+        ),
+        GenericTableFault::Refused(reason) => (reason, ""),
+    };
     UdfError::User(format!(
-        "pushdown: generic table '{table_identifier}' cannot be planned: {cause}; run ALTER \
-         VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again"
+        "pushdown: generic table '{table_identifier}' cannot be planned: {reason}{hint}"
     ))
 }
 

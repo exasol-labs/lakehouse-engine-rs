@@ -12,8 +12,8 @@ use tokio::sync::OnceCell;
 use crate::adapter::permission::PermissionSettings;
 use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{LoadedTable, ScanCatalog};
-use crate::adapter::table_identity::TableIdentifier;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
+use lakehouse_catalog::TableIdentifier;
 
 #[cfg(test)]
 #[path = "statement_state_tests.rs"]

@@ -9,18 +9,8 @@ use super::context::PushdownContext;
 use super::support::{ColumnTypes, InvolvedColumns};
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
-use crate::adapter::table_identity::TableIdentifier;
 use crate::scan::spec::LogicalField;
-use lakehouse_catalog::CheckedTable;
-
-/// A generic note under another kind is never planned as an Iceberg table of the same name.
-fn generic_note_outside_lakekeeper(table_identifier: &str) -> UdfError {
-    UdfError::User(format!(
-        "pushdown: table '{table_identifier}' is a Lakekeeper generic table, and the catalog kind \
-         is no longer LAKEKEEPER; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's \
-         tables under the current kind"
-    ))
-}
+use lakehouse_catalog::TableIdentifier;
 
 #[cfg(test)]
 #[path = "scan_resolution_tests.rs"]
@@ -52,16 +42,9 @@ impl<'a> TableScanResolver<'a> {
         let client = statement.client();
         for table in tables {
             client.check_identifier(&table.name)?;
-            if table.generic && !client.reads_generic_tables() {
-                return Err(generic_note_outside_lakekeeper(&table.name));
-            }
         }
         if let PermissionCheck::Enforced(gate) = permission {
-            let unchecked: Vec<CheckedTable<'_>> = statement
-                .unchecked(tables)
-                .into_iter()
-                .map(TableIdentifier::checked)
-                .collect();
+            let unchecked = statement.unchecked(tables);
             if !unchecked.is_empty() {
                 let creds = &statement.connection().creds;
                 statement.admit(client.authorize(gate, &unchecked, creds).await?);

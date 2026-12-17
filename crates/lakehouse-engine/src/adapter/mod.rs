@@ -41,10 +41,7 @@ use crate::adapter::scoped_refresh::{RequestedTables, ScopedRefresh};
 use crate::adapter::skipped_tables::{SkippedTables, insert_skipped_tables, skip_kind_and_reason};
 use crate::adapter::statement_state::{STATEMENT_STATES, StatementCatalog, VirtualSchemaState};
 use crate::adapter::table_filter::TableFilter;
-use crate::adapter::table_identity::{
-    GenericFormat, TableIdentifier, encode_generic_identifier_note, encode_identifier_note,
-    read_identifier,
-};
+use crate::adapter::table_identity::{encode_identifier_note, read_identifier};
 use crate::adapter::tables::{
     catalog_identifier_string, flatten_table_name, reject_name_collisions,
 };
@@ -57,8 +54,8 @@ use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::udf_log;
 use lakehouse_catalog::{
-    CatalogClient, CatalogListing, CatalogTable, CatalogTableIdent, GlueCatalogSession,
-    IcebergRestCatalogClient, SkippedTable, TableFormat, UnityCatalogSession, resolve_aws_identity,
+    CatalogClient, CatalogListing, CatalogTableIdent, GlueCatalogSession, IcebergRestCatalogClient,
+    SkippedTable, TableIdentifier, UnityCatalogSession, resolve_aws_identity,
 };
 use serde_json::{Value as Json, json};
 use std::num::NonZeroUsize;
@@ -465,7 +462,8 @@ fn client_of_kind(
             ),
             creds.clone(),
             config.allow_http,
-            direct_storage_properties::resolve_directory_options(props)?,
+            direct_storage_properties::resolve_direct_storage_properties(props, catalog_uri)?
+                .directory_options(),
             metadata_read_concurrency,
         ))),
         CatalogKind::UnityCatalogNative => Ok(Box::new(UnityCatalogSession::new(
@@ -537,7 +535,7 @@ fn build_listing_virtual_tables(
             .collect::<Result<Vec<Json>, UdfError>>()?;
         let mut table_json = json!({
             "name": exasol_name,
-            "adapterNotes": identifier_note(kind, table),
+            "adapterNotes": encode_identifier_note(kind, table.format, &table.ident),
             "columns": columns,
         });
         if let Some(comment) = declared_comment(table.comment.as_deref()) {
@@ -547,20 +545,6 @@ fn build_listing_virtual_tables(
     }
 
     Ok(tables_json)
-}
-
-/// Under the Lakekeeper kind, a Delta or Parquet table is a generic table, so its note records
-/// the format the scan loads it as.
-fn identifier_note(kind: CatalogKind, table: &CatalogTable) -> String {
-    match (kind, table.format) {
-        (CatalogKind::Lakekeeper, TableFormat::Delta) => {
-            encode_generic_identifier_note(&table.ident, GenericFormat::Delta)
-        }
-        (CatalogKind::Lakekeeper, TableFormat::Parquet) => {
-            encode_generic_identifier_note(&table.ident, GenericFormat::Parquet)
-        }
-        _ => encode_identifier_note(&table.ident),
-    }
 }
 
 /// Exasol rejects the whole response over this many characters (sqlCode `04000`), counting

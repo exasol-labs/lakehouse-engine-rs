@@ -25,7 +25,7 @@ Resolves a table's identity and current file state before any SQL is built. The 
 * *WHEN* Exasol sends the `pushdown` request
 * *THEN* the adapter SHALL read the Iceberg identifier from the `name` member of the involved table's identifier note, `involvedTables[0].adapterNotes`, read its `format` member when present, ignore any other member, and never list the catalog or derive the identifier from the virtual table name
 * *AND* the adapter SHALL resolve the data-file list and build the scan-driving SQL for exactly that one Iceberg table, loading it from the catalog under that identifier
-* *AND* a note whose `format` member is present and is not `iceberg`, compared without regard to case, names a generic table and SHALL be planned only under the `LAKEKEEPER` catalog kind, per `catalog/lakekeeper-generic-tables`; under every other kind the request SHALL fail with that feature's refresh hint, and the adapter MUST NOT plan it as an Iceberg table
+* *AND* a note whose `format` member is present and is not `iceberg`, compared without regard to case, names a generic table, which only a listing under the `LAKEKEEPER` catalog kind records, and SHALL be planned per `catalog/lakekeeper-generic-tables`
 * *AND* an involved table without a readable identifier note (absent, not a JSON object, without a string `name`, or with a `format` member that is not a string) SHALL fail the request with an error that names the virtual table and `ALTER VIRTUAL SCHEMA ... REFRESH`, never scanning a different or stale table
 
 ### Scenario: Pushdown resolves the file list once and builds a scan-driving query

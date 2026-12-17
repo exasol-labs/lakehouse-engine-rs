@@ -47,22 +47,6 @@ pub(super) fn resolve_direct_storage_properties(
     })
 }
 
-/// The directory options of a Lakekeeper Parquet generic table, under the rule that rejects an
-/// unparseable `MERGE_SCHEMA` or `HIVE_PARTITIONING` value rather than defaulting it.
-pub(super) fn resolve_directory_options(
-    props: &VsProperties,
-) -> Result<DirectoryOptions, UdfError> {
-    let resolved = DirectStorageProperties {
-        base_path: String::new(),
-        merge_schema: parse_bool_property(props.merge_schema.as_deref(), PROP_MERGE_SCHEMA)?,
-        hive_partitioning: parse_bool_property(
-            props.hive_partitioning.as_deref(),
-            PROP_HIVE_PARTITIONING,
-        )?,
-    };
-    Ok(resolved.directory_options())
-}
-
 /// The ONE owner of the base-path join for this kind, so `NAMESPACE` scoping and table-root
 /// composition can never disagree on the separator and list two different prefixes for one table.
 pub fn join_storage_path(base: &str, segment: Option<&str>) -> String {

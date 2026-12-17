@@ -1,8 +1,8 @@
 use crate::adapter::permission::PermissionCheck;
 use crate::adapter::statement_state::StatementCatalog;
-use crate::adapter::table_identity::TableIdentifier;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 use vs_expression::Expr;
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::pushdown::test_support::{sample_storage, statement_over};
-use crate::adapter::table_identity::TableIdentifier;
+use lakehouse_catalog::TableIdentifier;
 
 fn built(value: u32) -> impl FnOnce() -> Result<u32, String> {
     move || Ok(value)
