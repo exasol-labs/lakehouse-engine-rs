@@ -121,3 +121,19 @@ fn a_direct_storage_identifier_naming_no_first_level_directory_is_refused() {
         );
     }
 }
+
+/// Scenario: A generic note the virtual schema cannot plan is refused with a refresh hint
+#[test]
+fn only_a_stale_generic_table_asks_for_a_refresh() {
+    for (fault, asks) in [
+        (GenericTableFault::Stale("why".into()), true),
+        (GenericTableFault::Refused("why".into()), false),
+    ] {
+        let message = unplannable_generic_table("ns.sales", fault).to_string();
+        assert!(
+            message.contains("ns.sales") && message.contains("why"),
+            "{message}"
+        );
+        assert_eq!(message.contains("REFRESH"), asks, "{message}");
+    }
+}

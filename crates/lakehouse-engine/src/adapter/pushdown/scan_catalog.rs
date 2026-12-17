@@ -122,8 +122,7 @@ impl ScanCatalog for LakekeeperCatalogClient {
     }
 }
 
-/// Loads the generic table again and plans it by the format that load reports. Only a stale table
-/// gets the refresh hint: a refresh would drop a table whose CONNECTION or grant is at fault.
+/// Loads the generic table again and plans it by the format that load reports.
 async fn open_generic_table(
     client: &LakekeeperCatalogClient,
     table_identifier: &str,
@@ -134,19 +133,9 @@ async fn open_generic_table(
         name,
     };
     // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
-    let opened = Box::pin(client.open_generic(&ident)).await?;
-    let table = opened.map_err(|fault| {
-        let (reason, hint) = match fault {
-            GenericTableFault::Stale(reason) => (
-                reason,
-                "; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again",
-            ),
-            GenericTableFault::Refused(reason) => (reason, ""),
-        };
-        UdfError::User(format!(
-            "pushdown: generic table '{table_identifier}' cannot be planned: {reason}{hint}"
-        ))
-    })?;
+    let table = Box::pin(client.open_generic(&ident))
+        .await?
+        .map_err(|fault| unplannable_generic_table(table_identifier, fault))?;
     Ok(match table.format {
         GenericFormat::Delta => {
             Arc::new(DeltaTable::open_in_storage(&table.root, table.backend, table.store).await?)
@@ -156,6 +145,21 @@ async fn open_generic_table(
             Arc::new(ParquetDirectoryTable::open(&table.store, &location, &table.backend).await?)
         }
     })
+}
+
+/// Only a stale table gets the refresh hint: a refresh would drop a table whose CONNECTION or
+/// grant is at fault.
+fn unplannable_generic_table(table_identifier: &str, fault: GenericTableFault) -> UdfError {
+    let (reason, hint) = match fault {
+        GenericTableFault::Stale(reason) => (
+            reason,
+            "; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again",
+        ),
+        GenericTableFault::Refused(reason) => (reason, ""),
+    };
+    UdfError::User(format!(
+        "pushdown: generic table '{table_identifier}' cannot be planned: {reason}{hint}"
+    ))
 }
 
 impl ScanCatalog for UnityCatalogSession {
