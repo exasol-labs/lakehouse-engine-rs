@@ -6,6 +6,7 @@ use crate::adapter::pushdown::test_support::{
     scalar_fn, table_col, table_ref_as, user_message,
 };
 use crate::types::exasol_type::ExasolType;
+use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 impl super::JoinLegs {
@@ -19,7 +20,10 @@ fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
     JoinLeaf {
         table_name: table_name.to_string(),
         table_alias: table_alias.map(str::to_string),
-        table_identifier: format!("lh.{}", table_name.to_ascii_lowercase()),
+        table_identifier: TableIdentifier::iceberg(format!(
+            "lh.{}",
+            table_name.to_ascii_lowercase()
+        )),
     }
 }
 

@@ -4,9 +4,10 @@
 
 # Catalogs
 
-The adapter reaches a catalog through one of four catalog kinds, selected by the VS property `CATALOG_KIND`:
+The adapter reaches a catalog through one of five catalog kinds, selected by the VS property `CATALOG_KIND`:
 
 - An **Iceberg REST catalog** for Iceberg tables. This is the default. Select it by leaving `CATALOG_KIND` absent. The literal `'ICEBERG_REST'` is not a recognized value.
+- A **Lakekeeper catalog** (`CATALOG_KIND = 'LAKEKEEPER'`) for Iceberg tables plus Lakekeeper's Delta and Parquet generic tables. See [Lakekeeper generic tables](#lakekeeper-generic-tables-catalog_kind--lakekeeper).
 - A **native Unity Catalog** (`CATALOG_KIND = 'UNITY_CATALOG'`) for Delta and Parquet tables.
 - The **AWS Glue Data Catalog** (`CATALOG_KIND = 'GLUE'`) for Iceberg and Hive Parquet tables.
 - **Direct storage** (`CATALOG_KIND = 'DIRECT_STORAGE'`) for raw Parquet files with no catalog.
@@ -32,6 +33,7 @@ Find the row that matches your catalog. Then copy its recipe.
 | [AWS Glue Data Catalog (Iceberg and Hive Parquet tables)](#aws-glue-data-catalog-catalog_kind--glue) | Glue | SigV4 with static IAM credentials or an assumed IAM role | Supported |
 | [Generic REST with token / OAuth2](#generic-rest-with-static-token-or-oauth2) | Iceberg REST | bearer token or OAuth2 | Supported |
 | [Lakekeeper](#lakekeeper-oidc-via-keycloak--seaweedfs) | Iceberg REST | OAuth2 client-credentials (OIDC) | Supported |
+| [Lakekeeper with generic tables](#lakekeeper-generic-tables-catalog_kind--lakekeeper) | Lakekeeper | OAuth2 client-credentials (OIDC), vended credentials | Supported |
 | [Unity Catalog (Delta and Parquet tables)](#unity-catalog-delta-and-parquet-tables) | Unity Catalog | none, PAT, or Databricks OAuth M2M | Supported |
 | [Direct storage (raw Parquet, no catalog)](#direct-storage-raw-parquet-no-catalog) | Direct storage | none (storage credentials only) | Supported |
 
@@ -320,6 +322,28 @@ CREATE CONNECTION LAKEHOUSE_CATALOG_CREDS
 ```
 
 Create the Virtual Schema exactly as in the static example above. Use the same `NAMESPACE` and `ALLOW_HTTP`, and name the vended CONNECTION.
+
+### Lakekeeper generic tables (`CATALOG_KIND = 'LAKEKEEPER'`)
+
+Lakekeeper also registers [generic tables](https://docs.lakekeeper.io/docs/latest/generic-tables/): tables that are not Iceberg, each with a format and a base location. With `CATALOG_KIND = 'LAKEKEEPER'`, the virtual schema lists the Iceberg tables of the namespace and its Delta and Parquet generic tables, in one walk of the namespace and its children. Without the property, the virtual schema reads Iceberg tables only and sends no generic-table request.
+
+```sql
+CREATE VIRTUAL SCHEMA MY_LAKEHOUSE
+USING LHVS.LAKEHOUSE_ADAPTER WITH
+  CATALOG_CONNECTION = 'LAKEHOUSE_CATALOG_CREDS'
+  CATALOG_KIND       = 'LAKEKEEPER'
+  NAMESPACE          = 'default'
+  ALLOW_HTTP         = 'true';
+```
+
+- **Catalog URI.** `TO` must end in `/catalog`. The adapter reaches the generic-table API at the same address with `/catalog` replaced by `/lakekeeper`. Any other URI fails with `the LAKEKEEPER catalog kind needs a catalog URI ending in '/catalog'`.
+- **Vended credentials only.** Generic tables are read with the credential Lakekeeper vends for each table. Without `"use_vended_credentials": true`, every generic table is skipped with `generic tables need use_vended_credentials in the CONNECTION`, and the Iceberg tables still read.
+- **Grant.** The CONNECTION's identity needs `select` on each generic table it exposes, or on the table's namespace or warehouse. Lakekeeper vends a generic table's credentials only to a caller that can read its data. Without the grant, the table is skipped and listed in [SKIPPED_TABLES](#reading-skipped_tables) with the reason.
+- **Formats.** A `delta` generic table is read as a Delta table at its base location, with its columns and partition columns from the Delta log, and a `parquet` generic table as a Parquet directory, with `MERGE_SCHEMA` and `HIVE_PARTITIONING` applied as under [direct storage](#direct-storage-raw-parquet-no-catalog). The format is matched without regard to case. Any other format is skipped with `generic table format '<format>' is not readable; readable formats are delta and parquet`.
+- **Comment.** A generic table's `doc` becomes the virtual table's comment.
+- **Skipped and failed tables.** A problem with one generic table skips that table and lists it in [SKIPPED_TABLES](#reading-skipped_tables) with the reason: Lakekeeper refuses to load it (HTTP 403) or no longer has it, it has no vended credential that covers its base location, its base location is empty or has a scheme the adapter cannot read, its Delta log cannot be read, or its Parquet directory has no data file. When the catalog or the storage fails, for example the catalog answers HTTP 500 or the storage refuses a read, the `CREATE`, `REFRESH`, or `SET PROPERTIES` fails with an error that names the table and its location.
+- **Renamed, dropped, or reformatted.** A query reads a generic table in the format Lakekeeper reports when the query runs. A query on a generic table that Lakekeeper no longer holds, or that now has a format the adapter cannot read, fails and asks for `ALTER VIRTUAL SCHEMA ... REFRESH`.
+- **Permission check.** [`permission_check`](security.md#lakekeeper-permission-check) covers generic tables too: the adapter asks Lakekeeper whether the user may read each generic table, the same as each Iceberg table.
 
 ## Unity Catalog (Delta and Parquet tables)
 

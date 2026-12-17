@@ -12,7 +12,7 @@ use crate::types::hive_type::parse_hive_type;
 use crate::types::mapping::{arrow_type_to_tag, unity_spark_field};
 
 /// The table property carrying a Delta table's column-mapping mode (PROTOCOL.md § Column Mapping).
-const COLUMN_MAPPING_MODE_PROPERTY: &str = "delta.columnMapping.mode";
+pub(super) const COLUMN_MAPPING_MODE_PROPERTY: &str = "delta.columnMapping.mode";
 
 /// The Unity Delta, Unity Parquet, and Glue Parquet arm of [`super::declare_columns`], one entry
 /// per column in catalog order. Unusable metadata refuses columns, never the statement.

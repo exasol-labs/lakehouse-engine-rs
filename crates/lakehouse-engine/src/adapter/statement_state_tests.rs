@@ -107,7 +107,7 @@ async fn a_kind_that_runs_no_check_admits_no_table_so_none_is_read() {
         .unwrap();
 
     let err = statement
-        .loaded_table("events")
+        .loaded_table(&TableIdentifier::iceberg("events"))
         .await
         .err()
         .expect("a table no check admitted must not be read");

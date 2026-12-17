@@ -14,6 +14,7 @@ use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
 use crate::adapter::table_identity::read_identifier;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
+use lakehouse_catalog::TableIdentifier;
 
 #[cfg(test)]
 #[path = "statement_state_tests.rs"]
@@ -127,16 +128,16 @@ impl StatementCatalog {
     ) -> Result<(), UdfError> {
         let mut unchecked = Vec::new();
         for table in request.involved_tables() {
-            let identifier = read_identifier(request, &table.name)?;
-            self.client.check_identifier(&identifier)?;
-            if !self.admitted_tables().contains(&identifier) {
-                unchecked.push(identifier);
+            let table = read_identifier(request, &table.name)?;
+            self.client.check_identifier(&table.name)?;
+            if !self.admitted_tables().contains(&table.name) {
+                unchecked.push(table);
             }
         }
         if let PermissionCheck::Enforced(gate) = check
             && !unchecked.is_empty()
         {
-            let unchecked: Vec<&str> = unchecked.iter().map(String::as_str).collect();
+            let unchecked: Vec<&TableIdentifier> = unchecked.iter().collect();
             let creds = &self.connection.creds;
             let admitted = self.client.authorize(gate, &unchecked, creds).await?;
             self.admitted_tables().extend(admitted);
@@ -154,25 +155,27 @@ impl StatementCatalog {
     /// Every plan reads its tables through here, so a table that no check admitted is never read.
     pub(crate) async fn loaded_table(
         &self,
-        table_identifier: &str,
+        table: &TableIdentifier,
     ) -> Result<Arc<dyn LoadedTable>, UdfError> {
         if !matches!(self.connection.permission, PermissionSettings::Off)
-            && !self.admitted_tables().contains(table_identifier)
+            && !self.admitted_tables().contains(&table.name)
         {
             return Err(UdfError::User(format!(
                 "pushdown: the Lakekeeper permission check did not cover table \
-                 '{table_identifier}', so the adapter does not read it"
+                 '{}', so the adapter does not read it",
+                table.name
             )));
         }
+        // Keyed by name alone: generic and Iceberg tables share one identifier space.
         let cell = Arc::clone(
             self.loaded
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .entry(table_identifier.to_string())
+                .entry(table.name.clone())
                 .or_default(),
         );
         let connection = self.connection.connection_storage();
-        cell.get_or_try_init(|| self.client.load_for_scan(table_identifier, connection))
+        cell.get_or_try_init(|| self.client.load_for_scan(table, connection))
             .await
             .map(Arc::clone)
     }

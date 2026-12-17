@@ -65,7 +65,7 @@ fn keycloak_token_endpoint_internal() -> String {
     format!("http://keycloak:8080/realms/{KEYCLOAK_REALM}/protocol/openid-connect/token")
 }
 
-pub(super) fn management_base() -> String {
+pub fn management_base() -> String {
     format!("http://localhost:{}/management/v1", lakekeeper_port())
 }
 

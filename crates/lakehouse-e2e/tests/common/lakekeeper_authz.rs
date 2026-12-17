@@ -482,7 +482,7 @@ fn catalog_url(warehouse_id: &str) -> String {
     format!("{}/v1/{warehouse_id}", lakekeeper::catalog_uri_host())
 }
 
-fn warehouse_id_by_name(name: &str) -> String {
+pub fn warehouse_id_by_name(name: &str) -> String {
     let url = format!("{}/warehouse", management_base());
     let exchange = get(&url, &keycloak_client_credentials_token());
     expect_status(&exchange, "Lakekeeper GET /warehouse", &[200]);

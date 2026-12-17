@@ -11,6 +11,8 @@
 mod common;
 #[path = "e2e_lakekeeper/export_write.rs"]
 mod export_write;
+#[path = "e2e_lakekeeper/generic_tables.rs"]
+mod generic_tables;
 #[path = "e2e_lakekeeper/opa.rs"]
 mod opa;
 

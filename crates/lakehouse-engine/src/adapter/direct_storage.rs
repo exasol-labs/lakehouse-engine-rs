@@ -71,35 +71,48 @@ impl DirectStorageCatalogClient {
         &self.root
     }
 
-    /// The one admission rule both listings share, so `SKIPPED_TABLES` reads the same after either.
     async fn admit(&self, ident: CatalogTableIdent) -> Result<TableAdmission, UdfError> {
         let table_root = self.root.child(&ident.name)?;
-        let directory = resolve_parquet_directory(
+        admit_directory(
             &self.store,
-            table_root.key(),
+            &table_root,
             self.options,
             self.metadata_read_concurrency,
-        )
-        .await?;
-        if directory.files.is_empty() {
-            return Ok(TableAdmission::Skipped(SkippedTable {
-                ident,
-                reason: SkipReason::NoDataFile,
-            }));
-        }
-        Ok(TableAdmission::Admitted(CatalogTable {
             ident,
-            table_type: CatalogTableType::Table,
-            storage_location: Some(table_root.to_string()),
-            format: TableFormat::Parquet,
-            vended_credential_key: None,
-            partition_columns: Vec::new(),
-            metadata_location: None,
-            columns: resolve_columns(&directory),
-            properties: Default::default(),
-            comment: None,
-        }))
+        )
+        .await
     }
+}
+
+/// The one admission rule of a Parquet directory, shared by every listing that reads one, so
+/// `SKIPPED_TABLES` reads the same after each.
+pub(crate) async fn admit_directory(
+    store: &Arc<dyn ObjectStore>,
+    table_root: &ObjectLocation,
+    options: DirectoryOptions,
+    footer_concurrency: NonZeroUsize,
+    ident: CatalogTableIdent,
+) -> Result<TableAdmission, UdfError> {
+    let directory =
+        resolve_parquet_directory(store, table_root.key(), options, footer_concurrency).await?;
+    if directory.files.is_empty() {
+        return Ok(TableAdmission::Skipped(SkippedTable {
+            ident,
+            reason: SkipReason::NoDataFile,
+        }));
+    }
+    Ok(TableAdmission::Admitted(CatalogTable {
+        ident,
+        table_type: CatalogTableType::Table,
+        storage_location: Some(table_root.to_string()),
+        format: TableFormat::Parquet,
+        vended_credential_key: None,
+        partition_columns: Vec::new(),
+        metadata_location: None,
+        columns: resolve_columns(&directory),
+        properties: Default::default(),
+        comment: None,
+    }))
 }
 
 impl CatalogClient for DirectStorageCatalogClient {

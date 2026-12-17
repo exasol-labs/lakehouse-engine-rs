@@ -15,7 +15,8 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 
 * *GIVEN* a pushed `ADD`, `SUB`, `MULT`, or `NEG` node over operands the adapter renders, such as `L_EXTENDEDPRICE * L_DISCOUNT`
 * *WHEN* the adapter renders it for the scan or for an Exasol wrapper
-* *THEN* it SHALL render `(<left> + <right>)`, `(<left> - <right>)`, `(<left> * <right>)`, or `(-<operand>)`, with the same text for the scan and for the wrapper
+* *THEN* it SHALL render `(<left> + <right>)`, `(<left> - <right>)`, `(<left> * <right>)`, or `(-<operand>)`, with the same text for the scan and for the wrapper, also over an operand whose type the typed pass does not derive
+* *AND* an `ADD` or `SUB` with a DATE or TIMESTAMP operand SHALL render for the scan as `sql-functions/vs-expression-translator-date-add-fns` states, and one with a BOOLEAN operand as "Addition and subtraction over a BOOLEAN run in Exasol" states
 * *AND* the scan SHALL render a `MULT` over a DOUBLE operand wrapped as `vs_checked_finite((<left> * <right>), 'MULT')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* unary negation SHALL compose inside an aggregate argument, such as `SUM(-<operand>)`
 
@@ -79,3 +80,10 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *WHEN* the scan evaluates that row
 * *THEN* the query SHALL fail with a message that names a division by zero, as native Exasol fails with `data exception - division by zero`
 * *AND* the message SHALL NOT carry the storage-read framing `scan failed: assigned data could not be read`
+
+### Scenario: Addition and subtraction over a BOOLEAN run in Exasol
+
+* *GIVEN* a pushed `ADD` or `SUB` node with a BOOLEAN operand and no DATE or TIMESTAMP operand, such as `flag + 1` or `qty - flag`
+* *WHEN* the adapter plans the request
+* *THEN* the scan SHALL NOT compute it, and the path's fallback SHALL compute it in Exasol SQL
+* *AND* the query SHALL return the rows or the error native Exasol returns
