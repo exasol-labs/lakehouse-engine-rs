@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
-    CatalogClient, CatalogListing, CatalogTableIdent, ConnectionCreds, IcebergRestCatalogClient,
-    SkipReason, SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission,
-    list_lakekeeper_tables, load_generic_table, redact_secret_values, with_bucket_region,
+    CatalogClient, CatalogListing, CatalogTableIdent, ConnectionCreds, GenericTableFault,
+    IcebergRestCatalogClient, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend,
+    TableAdmission, list_lakekeeper_tables, load_generic_table, redact_secret_values,
+    with_bucket_region,
 };
 use object_store::ObjectStore;
 use tokio::sync::RwLock;
@@ -86,27 +87,31 @@ impl LakekeeperCatalogClient {
     pub(crate) async fn open_generic(
         &self,
         ident: &CatalogTableIdent,
-    ) -> Result<Result<GenericTable, String>, UdfError> {
+    ) -> Result<Result<GenericTable, GenericTableFault>, UdfError> {
         // Checked first, so a CONNECTION without vending sends no request.
         if !self.creds.use_vended_credentials {
-            return Ok(Err(NEEDS_VENDING.into()));
+            return Ok(Err(GenericTableFault::Refused(NEEDS_VENDING.into())));
         }
         let session = Box::pin(self.iceberg.session()).await?;
         let loaded = match Box::pin(load_generic_table(session, ident, &self.creds)).await? {
             Ok(loaded) => loaded,
-            Err(reason) => return Ok(Err(reason)),
+            Err(fault) => return Ok(Err(fault)),
         };
         let Some(format) = GenericFormat::of_catalog(&loaded.table.format) else {
-            return Ok(Err(unreadable_format(Some(&loaded.table.format))));
+            return Ok(Err(GenericTableFault::Stale(unreadable_format(Some(
+                &loaded.table.format,
+            )))));
         };
         let root = loaded.table.base_location.trim();
         if root.is_empty() {
-            return Ok(Err("its base-location is empty".into()));
+            return Ok(Err(GenericTableFault::Refused(
+                "its base-location is empty".into(),
+            )));
         }
         let address = StaticStoreAddress::from(&self.creds);
         let backend = match loaded.vended_storage(self.allow_http, &address) {
             Ok(backend) => backend,
-            Err(UdfError::User(reason)) => return Ok(Err(reason)),
+            Err(UdfError::User(reason)) => return Ok(Err(GenericTableFault::Refused(reason))),
             Err(error) => return Err(error),
         };
         let named = |error| generic_table_error(ident, root, error, &[]);
@@ -143,7 +148,9 @@ impl LakekeeperCatalogClient {
         let load = reads.read().await;
         let table = match Box::pin(self.open_generic(&ident)).await? {
             Ok(table) => table,
-            Err(reason) => return Ok(skipped(ident, reason)),
+            Err(GenericTableFault::Stale(reason) | GenericTableFault::Refused(reason)) => {
+                return Ok(skipped(ident, reason));
+            }
         };
         let _footers = if table.format == GenericFormat::Parquet {
             drop(load);

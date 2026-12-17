@@ -20,7 +20,7 @@ use super::common::lakekeeper_generic::{
 };
 use super::common::raw_parquet::delete_fixture_object;
 use super::common::seed::{E2E_DIM_TABLE, E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
-use super::common::stack::CatalogConnectionPassword;
+use super::common::stack::{CatalogConnectionPassword, build_create_connection_sql};
 use super::{
     ALLOWED_USER, DENIED_USER, LAKEKEEPER_CATALOG_URI_INTERNAL, PERMISSION_TEMPLATE,
     assert_refused, connect_as, create_proxy_virtual_schema, mapped_principal, permission_setup,
@@ -552,6 +552,22 @@ fn generic_tables_read_only_with_vended_credentials() {
     assert_eq!(
         conn.query_scalar_i64("SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SALES"),
         6
+    );
+
+    // A refresh would drop the table, so the error must not ask for one.
+    conn.execute(
+        &build_create_connection_sql(
+            CONN_GT_VENDED,
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            &lakekeeper_connection_password(WAREHOUSE_VENDED, false),
+        )
+        .replacen("CREATE OR REPLACE CONNECTION", "ALTER CONNECTION", 1),
+    );
+    let sql = "SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SALES";
+    let message = error_text(&conn.try_execute(sql), sql);
+    assert!(
+        message.contains("use_vended_credentials") && !message.contains("REFRESH"),
+        "{message}"
     );
 }
 

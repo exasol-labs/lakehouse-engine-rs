@@ -6,8 +6,8 @@ use std::sync::Arc;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
     CatalogClient, CatalogProps, CatalogTable, CatalogTableIdent, ConnectionCreds,
-    GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat, TableIdentifier,
-    UnityCatalogSession, parse_glue_table_ident, parse_table_ident,
+    GenericTableFault, GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat,
+    TableIdentifier, UnityCatalogSession, parse_glue_table_ident, parse_table_ident,
 };
 
 use super::format::{
@@ -122,8 +122,8 @@ impl ScanCatalog for LakekeeperCatalogClient {
     }
 }
 
-/// Loads the generic table again and plans it by the format that load reports. A table that no
-/// longer loads gets the refresh hint, because a refresh skips it with the same reason.
+/// Loads the generic table again and plans it by the format that load reports. Only a stale table
+/// gets the refresh hint: a refresh would drop a table whose CONNECTION or grant is at fault.
 async fn open_generic_table(
     client: &LakekeeperCatalogClient,
     table_identifier: &str,
@@ -134,10 +134,17 @@ async fn open_generic_table(
         name,
     };
     // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
-    let table = Box::pin(client.open_generic(&ident)).await?.map_err(|reason| {
+    let opened = Box::pin(client.open_generic(&ident)).await?;
+    let table = opened.map_err(|fault| {
+        let (reason, hint) = match fault {
+            GenericTableFault::Stale(reason) => (
+                reason,
+                "; run ALTER VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again",
+            ),
+            GenericTableFault::Refused(reason) => (reason, ""),
+        };
         UdfError::User(format!(
-            "pushdown: generic table '{table_identifier}' cannot be planned: {reason}; run ALTER \
-             VIRTUAL SCHEMA ... REFRESH to list the catalog's tables again"
+            "pushdown: generic table '{table_identifier}' cannot be planned: {reason}{hint}"
         ))
     })?;
     Ok(match table.format {

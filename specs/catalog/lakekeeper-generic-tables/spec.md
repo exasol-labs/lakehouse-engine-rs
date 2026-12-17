@@ -89,7 +89,8 @@ A virtual schema over a Lakekeeper catalog exposes the catalog's Delta and Parqu
 * *GIVEN* a virtual table of a `LAKEKEEPER` virtual schema whose identifier note carries a `format` member other than `iceberg`, compared without regard to case
 * *WHEN* a query reads it
 * *THEN* the pushdown SHALL load the table through `GET .../generic-tables/{table}` and plan it by the format that load reports, so a table recreated in the other readable format SHALL be read in its new format
-* *AND* after its generic table was dropped, after it was recreated in a format the adapter cannot read, or when the load answers HTTP 403, the query SHALL fail with an error that names the table, states the reason a refresh records in `SKIPPED_TABLES` for it, and names `ALTER VIRTUAL SCHEMA ... REFRESH`
+* *AND* after its generic table was dropped, or after it was recreated in a format the adapter cannot read, the query SHALL fail with an error that names the table, states the reason a refresh records in `SKIPPED_TABLES` for it, and names `ALTER VIRTUAL SCHEMA ... REFRESH`
+* *AND* when the load answers HTTP 403 or vends no usable credential, or the CONNECTION no longer sets `use_vended_credentials`, the query SHALL fail with the reason and MUST NOT name `REFRESH`, because a refresh would drop the table from the virtual schema
 * *AND* the adapter MUST NOT plan the table as an Iceberg table
 
 ### Scenario: A scoped refresh loads only the requested generic tables

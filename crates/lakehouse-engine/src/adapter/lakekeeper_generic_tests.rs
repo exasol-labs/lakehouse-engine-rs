@@ -157,5 +157,20 @@ async fn without_vending_no_generic_table_is_loaded() {
     let opened = client(UNREACHABLE_CATALOG, false)
         .open_generic(&ident)
         .await;
-    assert_eq!(opened.unwrap().err().as_deref(), Some(NEEDS_VENDING));
+    assert_eq!(
+        opened.unwrap().err(),
+        Some(GenericTableFault::Refused(NEEDS_VENDING.into()))
+    );
+}
+
+/// Scenario: A generic note the virtual schema cannot plan is refused with a refresh hint
+#[tokio::test]
+async fn a_load_refused_with_403_is_no_stale_table() {
+    let (uri, _) = lakekeeper(|_| (403, r#"{"error":{}}"#.into())).await;
+    let ident = CatalogTableIdent {
+        namespace: vec!["ns".into()],
+        name: "sales".into(),
+    };
+    let opened = client(&uri, true).open_generic(&ident).await.unwrap();
+    assert!(matches!(opened.err(), Some(GenericTableFault::Refused(_))));
 }

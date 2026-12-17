@@ -396,13 +396,23 @@ async fn list_generic_tables(
     })
 }
 
-/// Loads one generic table with `X-Iceberg-Access-Delegation: vended-credentials`. The inner
-/// error is why this one table cannot be loaded (404 or 403), which a listing skips.
+/// Why one generic table alone cannot be read, which a listing skips. A refresh drops either from
+/// the virtual schema, so only a stale one is worth a refresh.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GenericTableFault {
+    /// The table is gone or has a format the adapter cannot read.
+    Stale(String),
+    /// The table is still there: the CONNECTION, a grant, or its storage location is at fault.
+    Refused(String),
+}
+
+/// Loads one generic table with `X-Iceberg-Access-Delegation: vended-credentials`. A 404 and a
+/// 403 are faults of this one table.
 pub async fn load_generic_table(
     session: &CatalogSession,
     ident: &CatalogTableIdent,
     creds: &ConnectionCreds,
-) -> Result<Result<LoadedGenericTable, String>, UdfError> {
+) -> Result<Result<LoadedGenericTable, GenericTableFault>, UdfError> {
     let named = format!("{}.{}", ident.namespace.join("."), ident.name);
     let failed =
         |error: &dyn std::fmt::Display| format!("failed to load generic table '{named}': {error}");
@@ -411,10 +421,10 @@ pub async fn load_generic_table(
     let url = generic_tables_url(session, &ns, Some(&ident.name))?;
     match authed_get_json(session.http(), &url, session.auth(), true, creds).await {
         Ok(table) => Ok(Ok(table)),
-        Err(error) if error.is_not_found() => Ok(Err(
+        Err(error) if error.is_not_found() => Ok(Err(GenericTableFault::Stale(
             "catalog reported it is not a loadable generic table".into(),
-        )),
-        Err(error) if error.is_forbidden() => Ok(Err(failed(&error))),
+        ))),
+        Err(error) if error.is_forbidden() => Ok(Err(GenericTableFault::Refused(failed(&error)))),
         Err(error) => Err(UdfError::User(failed(&error))),
     }
 }
