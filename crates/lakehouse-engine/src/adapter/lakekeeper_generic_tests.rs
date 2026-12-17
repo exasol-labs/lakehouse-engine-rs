@@ -350,25 +350,25 @@ fn the_client_reports_the_iceberg_session_prefix() {
 
 /// Scenario: Planning keeps at most METADATA_READ_CONCURRENCY metadata reads in flight
 #[tokio::test]
-async fn a_file_phase_holds_the_whole_read_budget_and_loads_share_it() {
+async fn delta_file_phases_run_together_and_a_parquet_one_holds_the_whole_budget() {
     let budget = ReadBudget::new(NonZeroUsize::new(3).unwrap());
 
-    let loads = [
-        budget.one_read().await.unwrap(),
-        budget.one_read().await.unwrap(),
-        budget.one_read().await.unwrap(),
+    let deltas = [
+        budget.file_phase(GenericFormat::Delta).await.unwrap(),
+        budget.file_phase(GenericFormat::Delta).await.unwrap(),
     ];
+    let load = budget.one_read().await.unwrap();
     assert!(
         budget.permits.try_acquire().is_err(),
-        "three loads use a budget of three"
+        "two Delta tables and a load use a budget of three"
     );
-    drop(loads);
+    drop((deltas, load));
 
-    let files = budget.every_read().await.unwrap();
+    let parquet = budget.file_phase(GenericFormat::Parquet).await.unwrap();
     assert!(
         budget.permits.try_acquire().is_err(),
-        "no load runs beside a file phase"
+        "nothing runs beside a Parquet file phase"
     );
-    drop(files);
+    drop(parquet);
     assert!(budget.permits.try_acquire_many(3).is_ok());
 }

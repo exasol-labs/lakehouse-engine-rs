@@ -118,7 +118,7 @@ impl LakekeeperCatalogClient {
             Err(UdfError::User(detail)) => return Ok(skipped(ident, detail)),
             Err(error) => return Err(error),
         };
-        let _files = budget.every_read().await?;
+        let _files = budget.file_phase(format).await?;
         let storage = Box::pin(placed_storage(&name, &table, backend)).await?;
         let secrets = storage.backend.secret_values();
         let named =
@@ -251,8 +251,8 @@ async fn placed_storage(
     })
 }
 
-/// `METADATA_READ_CONCURRENCY` across one listing's generic tables: a catalog load is one read,
-/// and a table's file phase may itself issue that many reads, so it holds the whole budget.
+/// `METADATA_READ_CONCURRENCY` across one listing's generic tables: a catalog load and a Delta
+/// table's log read count as one read each, and a Parquet table's footer reads hold the whole budget.
 pub(crate) struct ReadBudget {
     permits: Semaphore,
     size: u32,
@@ -271,7 +271,19 @@ impl ReadBudget {
         self.permits.acquire().await.map_err(closed_budget)
     }
 
-    pub(crate) async fn every_read(&self) -> Result<SemaphorePermit<'_>, UdfError> {
+    /// The kernel reads a Delta log's commits in parallel whatever it holds, so a Delta table
+    /// takes one permit; a Parquet directory may issue `size` footer reads itself (#765).
+    pub(crate) async fn file_phase(
+        &self,
+        format: GenericFormat,
+    ) -> Result<SemaphorePermit<'_>, UdfError> {
+        match format {
+            GenericFormat::Delta => self.one_read().await,
+            GenericFormat::Parquet => self.every_read().await,
+        }
+    }
+
+    async fn every_read(&self) -> Result<SemaphorePermit<'_>, UdfError> {
         self.permits
             .acquire_many(self.size)
             .await
