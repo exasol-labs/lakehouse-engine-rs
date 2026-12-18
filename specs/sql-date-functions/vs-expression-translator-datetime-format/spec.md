@@ -34,7 +34,7 @@ The inputs on which the scan and Exasol differ are documented in `docs/semantic-
 * *AND* a fraction under `FFn` SHALL read one or more digits and keep the first `n`, and on Exasol 8 the first 3
 * *AND* a second of 60 SHALL fail, as in Exasol
 * *AND* the scan SHALL compute the value in microseconds
-* *AND* a `TO_TIMESTAMP` whose values hold more than 6 fractional digits, which is one under `FF9` on Exasol 2025, SHALL decline, so Exasol computes it and returns the value native Exasol returns, also outside 1677-09-21 to 2262-04-11
+* *AND* a `TO_TIMESTAMP` whose values hold more than 6 fractional digits, which is one under `FF9` on Exasol 2025, SHALL decline as a value, so Exasol computes it and returns the value native Exasol returns, also outside 1677-09-21 to 2262-04-11, while a comparison over it SHALL run in the scan as an exact nanosecond count (`pushdown-types/pushdown-planning-timestamp-literal-precision`)
 
 ### Scenario: A format the translation cannot express declines in the DataFusion dialect
 

@@ -3050,3 +3050,72 @@ fn a_date_result_with_more_than_6_digits_runs_in_exasol() {
         assert!(render(&expr).is_ok(), "{expr}");
     }
 }
+
+/// Scenario: A comparison over a result with more than 6 fractional digits runs in the scan
+#[test]
+fn a_comparison_takes_a_nanosecond_date_result_as_its_count() {
+    let far = "9999-12-31 00:00:00";
+    let near = "2024-01-01 00:00:00.000000001";
+    let add_days = || scalar_fn("ADD_DAYS", [col("TS9"), num_lit(1)]);
+    let add_days_count = r#"vs_add_days_ns_count(CAST("TS9" AS TIMESTAMP(9)), 1)"#;
+    let parse = || {
+        scalar_fn(
+            "TO_TIMESTAMP",
+            [col("S"), str_lit("YYYY-MM-DD HH24:MI:SS.FF9")],
+        )
+    };
+    let cases = [
+        (
+            compare("predicate_greater", add_days(), timestamp_lit(far)),
+            format!("({add_days_count} > {})", nanos(&micro_literal(far), 0)),
+        ),
+        (
+            compare("predicate_less", col("D"), add_days()),
+            format!(r#"({} < {add_days_count})"#, nanos(r#""D""#, 0)),
+        ),
+        (
+            compare("predicate_equal", add_days(), col("TS9")),
+            format!("({add_days_count} = {})", nanos(r#""TS9""#, 9)),
+        ),
+        (
+            between(parse(), col("TS"), timestamp_lit(near)),
+            format!(
+                r#"((vs_to_timestamp_ns_count(nullif("S", ''), '%Y-%m-%d %H:%M:%S%.f', 9) >= {}) AND (vs_to_timestamp_ns_count(nullif("S", ''), '%Y-%m-%d %H:%M:%S%.f', 9) <= {}))"#,
+                nanos(r#""TS""#, 6),
+                nanos(&nano_literal(near), 9)
+            ),
+        ),
+        (
+            in_list(
+                scalar_fn("SUB", [col("TS9"), num_lit(1)]),
+                [col("TS9"), null_lit()],
+            ),
+            format!(
+                r#"((vs_add_days_ns_count(CAST("TS9" AS TIMESTAMP(9)), (0 - (1))) = {}) OR (vs_add_days_ns_count(CAST("TS9" AS TIMESTAMP(9)), (0 - (1))) = NULL))"#,
+                nanos(r#""TS9""#, 9)
+            ),
+        ),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(scan_sql(&expr), expected, "{expr}");
+    }
+    // Only a comparison takes the count: the value itself, or one nested deeper, runs in Exasol.
+    for expr in [
+        add_days(),
+        compare(
+            "predicate_greater",
+            scalar_fn("ADD_DAYS", [add_days(), num_lit(1)]),
+            col("TS9"),
+        ),
+        compare(
+            "predicate_greater",
+            add_days(),
+            timestamp_lit("9999-12-31 00:00:00.500000001"),
+        ),
+    ] {
+        assert!(render(&expr).is_err(), "{expr} must run in Exasol");
+    }
+    let unknown = ScanTyping::new(&columns(), ExasolVersion::Unknown)
+        .render_expression(&ast(&compare("predicate_greater", parse(), col("TS"))));
+    assert!(unknown.is_err(), "an unknown version proves no digits");
+}
