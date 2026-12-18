@@ -144,10 +144,17 @@ fn nanosecond_comparisons_match_a_native_copy() {
         "TS_NS > TIMESTAMP '1000-01-01 00:00:00.5'",
         "TS_NS IN (TS, TIMESTAMP '9999-12-31 00:00:00')",
         "NOT (TS_NS BETWEEN D AND TS)",
-        // DATE_TRUNC floors a nanosecond value to microseconds, which span Exasol's whole range.
-        "DATE_TRUNC('day', TS_NS) < TS_NS",
     ] {
         cases.push((unit_filter(predicate), counts, Expect::Rows));
+    }
+    // DATE_TRUNC floors a nanosecond value to microseconds, which span Exasol's whole range. Exasol 8
+    // compares the column's milliseconds, a documented difference for a value below the millisecond.
+    if engine_honors_declared_precision(&mut exa_conn()) {
+        cases.push((
+            unit_filter("DATE_TRUNC('day', TS_NS) < TS_NS"),
+            counts,
+            Expect::Rows,
+        ));
     }
     let direct = PathCheck::Lacks(NANOSECOND_COUNT);
     cases.extend([
