@@ -2,72 +2,73 @@
 
 ## Summary
 - Axes checked: 4/4
-- Total findings: 11 (Blockers: 4, Findings: 7)
-- Intent Fidelity blockers: 1
+- Total findings: 11 (Blockers: 3, Findings: 8)
+- Intent Fidelity blockers: 0
 
 ## Intent Fidelity
-
-Checked: the user's request (list files from Lakekeeper generic tables, read them in the engine, process them in Exasol by UDF) against every `## Interview` answer. The file list from the engine's listing, chunked base64 rows, the column set, the `FILE_CHUNK_SIZE` default, every non-tabular format as a file table, path filter pushdown, the Rust recipe, and the empty-file row are all carried into the spec deltas. One extra conflicts with an interview answer.
-
-#### [SCOPE_CREEP] BLOCKER
-- Location: intent.md § Directions [D10]; plan.md § Implementation Notes ("With `CHUNK` unprojected it fetches nothing")
-- Issue: The interview rejected this work. `## Interview` records "Rejected: skipping content reads when no chunk column is projected". D10 says "the scan fetches no bytes for it", and the implementation note says "With `CHUNK` unprojected it fetches nothing". The plan builds an optimization the user ruled out of scope.
-- Fix: In intent.md, delete the second clause of D10 and keep only "A query that projects no `CHUNK` still yields one row per chunk". In plan.md § Implementation Notes, delete the sentence "With `CHUNK` unprojected it fetches nothing." If the session wants the optimization anyway, ask the user first and record the answer in `## Interview`.
+no objection — axis checked: the revision "expose a FILE_URL with a presign url, instead of chunks in base64 ... a scalar UDF that just opens a url" is carried through. No artifact except the rejected-option line in `intent.md` names chunks, base64, or a SET UDF. `plan.md` § Summary, the five fixed columns (Interview: "path, size and last_modified, content_type, plus the file URL"), scan-side signing, `FILE_URL_EXPIRY` with default 3600, ADLS by URL plus vended SAS, path filter pushdown, and the Rust recipe in `docs/file-tables.md` each trace to an interview answer. No extra scope found.
 
 ## Feasibility
 
-#### [HIDDEN_DEPENDENCY] BLOCKER
-- Location: catalog/lakekeeper-file-tables/spec.md § Scenario "A generic table of another format is listed as a file table"; plan.md § Implementation Notes ("declares a file table's seven columns as fixed `LogicalField`s")
-- Issue: The spec declares `FILE_PATH VARCHAR(2048) UTF8`, `CONTENT_TYPE VARCHAR(255) UTF8`, and `CHUNK VARCHAR(2000000) ASCII`. A `LogicalField` carries only an `arrow_type` tag, and `types/mapping.rs` maps every string tag (`utf8`, `large_utf8`) to `VARCHAR(2000000)` UTF8 (`arrow_to_exasol_type`, `arrow_type_from_tag`). No tag yields a bounded `VARCHAR(n)` or an `ASCII` character set. `DECIMAL(18,0)` is reachable through `decimal128(18,0)`. The plan therefore needs a type-mapping change, which neither plan.md, the architecture delta (type-mapping component), nor a `scan-types/type-mapping` delta mentions. The scan's declared-output coercion (ADR `declared-output-column-single-authority-emit-type`) must also accept the new declarations.
-- Fix: Choose one. (a) Add an implementation note and a `scan-types/type-mapping` spec delta that say how a fixed column declares a bounded `VARCHAR(n)` and the `ASCII` set, and add the type-mapping change to the architecture delta § Components. (b) Change the spec to the types the current mapping produces (`VARCHAR(2000000) UTF8` for the three strings), and update the scenario and the manual test.
-
-#### [UNSTATED_ASSUMPTION] FINDINGS
-- Location: intent.md § Directions [D4]; plan.md § Verification (`a_changed_object_fails_the_scan` on an in-memory store)
-- Issue: D4 relies on every storage backend to honor `If-Match` (or `If-Unmodified-Since`) on a ranged `GET`: SeaweedFS in the Lakekeeper E2E stack, AWS S3, and ADLS Gen2. Only an in-memory object store tests the behavior. A backend that ignores the header returns mixed versions without error, and a backend that rejects it fails every file-table read.
-- Fix: Add a direction that states the assumption and names the backends. Add one E2E step in `file_tables.rs` that overwrites an object between planning and scanning on the SeaweedFS stack, or record the backends that are not verified in § Verification.
+#### [HIDDEN_DEPENDENCY] FINDINGS
+- Location: plan.md § Implementation Notes ("S3 URLs come from `AmazonS3::signed_urls` over the store the sealed credential resolves")
+- Issue: the scan never holds a concrete `AmazonS3`. `build_undecorated_store` in `crates/lakehouse-engine/src/scan/object_store.rs` (about lines 174-213) builds it and erases it at once to `Arc<dyn ObjectStore>` through `apply_admission_limit`, and every public builder returns the erased type. `Signer` is implemented on `AmazonS3` only (object_store 0.14.2 `src/aws/mod.rs:111`), so the signer needs a new builder path. That path has to keep the endpoint, path-style, `ALLOW_HTTP`, and DNS-cache settings of `s3_builder`, or the URL points at a host the scan never reads from.
+- Fix: in plan.md § Implementation Notes, name a new scan-object-store function that returns the concrete `AmazonS3` from the same `s3_builder(storage, bucket, ...)` call the reader uses. Add "signs file-table URLs" to the scan-object-store component line in the architecture delta.
 
 #### [NFR_IGNORED] FINDINGS
-- Location: catalog/lakekeeper-file-tables/spec.md § Scenario "A file table answers every pushdown shape as a native copy does" (inner join); § Scenario "A file table returns each file as base64 chunks" ("MUST NOT hold a whole file in memory")
-- Issue: A file table that is the smaller leg of an inner join becomes the broadcast dimension. Every node then builds a hash table of all its rows, `CHUNK` included, so every file is held in memory. The dimension's size is judged by raw file bytes against `JOIN_BROADCAST_MAX_BYTES`, while base64 holds 4/3 of that. This contradicts the "MUST NOT hold a whole file in memory" step and the memory bound of Core Capability 4.
-- Fix: Add a direction that states how a file table behaves as a broadcast dimension: either it is never the dimension (it takes the fan-out or the unaccelerated fallback), or its byte size counts as the base64 size and the "MUST NOT hold a whole file in memory" step is limited to the row scan. Add the matching step to the join scenario.
+- Location: plan.md § Impact (Security bullet); intent.md D6
+- Issue: the plan states that `FILE_URL` is a bearer credential, but not what that does to access control. With `permission_check` set to `LAKEKEEPER` or `OPA_TRINO`, the adapter checks the user once, at query time. A URL already handed out keeps working after the grant is revoked, until `FILE_URL_EXPIRY` (up to 604800 s) or the vended session ends. On ADLS it works until Lakekeeper's SAS ends. Two load-bearing claims are also unchecked: that Exasol's query cache never serves a virtual-schema result with old or already-expired URLs, and that the scan's `%udf_debug_level` telemetry never logs a signed URL or the unsealed SAS.
+- Fix: add a direction to intent.md that states the revocation gap and puts it in `docs/security.md`. Verify against live Exasol whether query-cache results can include a file-table query, and record the result as a direction. Add a THEN to "FILE_URL and the pushdown SQL never expose a signing secret" that the scan's debug output holds no `FILE_URL` and no SAS.
 
 ## Requirement Quality
 
-#### [REQUIREMENT_CONFLICT] BLOCKER
-- Location: plan.md § Implementation Notes ("lists the base location through the Parquet directory seam's plain listing step with an any-depth any-name pattern ... keeping zero-length objects"); recorded spec `direct-storage/parquet-directory-seam-file-listing`
-- Issue: The recorded seam spec says the seam "applies one of two file patterns", that "under both patterns ... a zero-length object, SHALL NOT be a data file", and that "the pattern SHALL be an internal parameter: direct storage and Unity Parquet pass Parquet-at-any-depth, Glue passes any-direct-child". The plan adds a third pattern, a third caller, and an exception that keeps zero-length objects, with no delta for that feature. The file-table spec only notes the difference ("unlike the Parquet seam").
-- Fix: Add a CHANGED delta for `direct-storage/parquet-directory-seam-file-listing` that adds the any-depth any-name pattern, names the file-table caller, and states that this pattern keeps zero-length objects. Or change the implementation note so that the file-table reader does its own listing, and state which rules of the seam it copies.
+#### [COMPLETENESS_GAP] BLOCKER
+- Location: catalog/lakekeeper-file-tables/spec.md § Scenario: An ADLS file table's URL carries the vended SAS; plan.md § Scenario Coverage (row "An ADLS file table's URL carries the vended SAS", Unit)
+- Issue: the scenario's THEN "an HTTP `GET` of it SHALL return the object's bytes until the vended SAS expires" is I/O against real Azure. The only planned proof is the unit test `adls_file_url_appends_the_vended_sas`, and the manual row says "unverified until such a warehouse exists". `specs/testing.md` § Coverage rule: "Every scenario in a feature spec has at least one E2E test ... A unit test alone proves a scenario of pure computation with no I/O." So the ADLS behavior the user asked for ("I want compatibility with ADLS") ships with no test. Two of its assumptions are unchecked: that Lakekeeper's directory SAS (`BlobSharedAccessSignature` with `BlobSignedResource::Directory` and `signed_directory_depth`, in `crates/lakekeeper/src/service/storage/az/mod.rs`) authorizes a `GET` of a nested blob on the endpoint the plan picks, and that it does so for the directory depth of nested keys such as `scans/b.PNG`.
+- Fix: choose one option and write it into plan.md. Option 1: add an E2E test that registers a Lakekeeper warehouse on the Azure suite's ADLS account and fetches a nested `FILE_URL` from a UDF. Option 2: split the scenario. Its pure-computation part (URL = blob URL of the key + `?` + vended SAS) stays proven by the unit test. The `GET` claim moves to an intent.md direction that names it unverified, with a `(#TBD)` follow-up for a Lakekeeper-on-ADLS stack listed in plan.md § Context.
 
 #### [COMPLETENESS_GAP] FINDINGS
-- Location: catalog/lakekeeper-file-tables/spec.md § Scenario "A file changed after planning fails the query"; plan.md § Implementation Notes ("A precondition failure or a short read becomes the `changed after the query was planned` user error")
-- Issue: The scenario covers an object that is "overwritten or deleted". A `GET` of a deleted object answers 404 (`NotFound`), not a precondition failure, so the implementation note maps only two of the three outcomes to the error.
-- Fix: In plan.md § Implementation Notes, add "a not-found answer" to the outcomes that become the `changed after the query was planned` error, and add a deleted-object case to `a_changed_object_fails_the_scan`.
-
-#### [COMPLETENESS_GAP] FINDINGS
-- Location: catalog/lakekeeper-file-tables/spec.md § Scenario "A file table returns each file as base64 chunks" and § Scenario "An empty file reads as one row with a NULL chunk"
-- Issue: The file table keeps zero-length objects. S3 consoles and some tools write zero-length directory markers (keys that end in `/`). The spec does not say whether such a marker becomes an empty file row with a `FILE_PATH` that ends in `/`.
-- Fix: Add a step to the empty-file scenario: an object whose key ends in `/` SHALL be absent (or SHALL be listed, if that is the choice), and add the marker to the fixture.
+- Location: catalog/lakekeeper-file-tables/spec.md § Scenario: A file table returns one row per file with a URL that reads it, and § Scenario: An ADLS file table's URL carries the vended SAS
+- Issue: no step covers object keys that need percent-encoding: a space, `#`, `?`, `%`, `+`, or non-ASCII. The ADLS URL is composed by hand (D10), so a raw key breaks it. `FileEntry::path` is "a URL reference that decodes once to the raw key" (`scan/spec.rs:766`), so `FILE_PATH` can show the encoded form instead of the key unless the spec pins it.
+- Fix: add a file such as `my scan#1 é.pdf` to the GIVEN of the row scenario. Add THENs that `FILE_PATH` holds the raw key, that the `GET` of its `FILE_URL` returns its bytes, and that the ADLS URL percent-encodes each path segment. Add that key to the ADLS unit test.
 
 #### [AMBIGUOUS_REQUIREMENT] FINDINGS
-- Location: intent.md § Directions [D5]; vs-properties/property-value-validation/spec.md; plan.md § Manual Testing ("SET FILE_CHUNK_SIZE = '1500000'" fails)
-- Issue: D5 says "1499997 is the largest size whose base64 text (1999996 characters) fits a `VARCHAR(2000000)` cell". Base64 of n bytes is 4 × ceil(n / 3) characters, so 1499998, 1499999, and 1500000 bytes all encode to exactly 2000000 characters, which fit. The stated reason does not produce the stated bound.
-- Fix: Either raise the maximum to 1500000 in D5, the property-value-validation delta, and the manual test (which then uses `'1500001'`), or keep 1499997 and change D5 to the actual reason for it.
+- Location: catalog/lakekeeper-file-tables/spec.md § Scenario: A generic table of another format is listed as a file table ("`FILE_SIZE DECIMAL(18,0)`"); intent.md D12
+- Issue: `scan-types/type-mapping` maps `Int64 / UInt32 / UInt64` to `DECIMAL(20, 0)`. D12 names the logical type of the text columns but not of `FILE_SIZE`, so the declaration, the plan-time comparison type, and the scan's conversion from the `u64` size are not pinned. A tag of `int64` would declare `DECIMAL(20,0)` and contradict the spec.
+- Fix: extend D12 with the `LogicalField` type of `FILE_SIZE` (for example `decimal128(18,0)`) and of `LAST_MODIFIED` (microsecond timestamp, no zone), and state that the scan builds that Arrow type from `FileEntry::size`.
 
 #### [AMBIGUOUS_REQUIREMENT] FINDINGS
-- Location: catalog/lakekeeper-file-tables/spec.md § Scenario "A filter on a file attribute drops files before any file is read"
-- Issue: The step says "evaluating the filter as `file-pruning/pushdown-file-pruning` evaluates a Hive partition predicate". That feature specifies Iceberg pruning. The Hive partition predicate under declared types (decimal `FILE_SIZE`, timestamp `LAST_MODIFIED`, exact `LIKE`) is owned by `file-pruning/partition-predicate-declared-types` and `file-pruning/pruning-predicate-translation`.
-- Fix: Replace the reference with `file-pruning/partition-predicate-declared-types`.
+- Location: catalog/lakekeeper-file-tables/spec.md § Scenario: A file table answers every pushdown shape as a native copy does ("MUST NOT be a join's broadcast dimension"); intent.md D11; plan.md § Implementation Notes ("never broadcast-eligible")
+- Issue: "never the broadcast dimension" still lets the Iceberg leg be broadcast into the file table's fan-out, so the file-list source is the sharded side of a scan join. "never broadcast-eligible" forbids any pair that holds a file table. The two readings need different scan code, a `JoinSpec` whose sharded leg has no Parquet scan, and different `EXPLAIN VIRTUAL` assertions.
+- Fix: choose one reading in D11, the spec THEN, and plan.md. If any pair with a file table is ineligible, write "a pair that holds a file table SHALL NOT be broadcast in either direction". Then make `file_table_matches_native_copy_under_every_shape` assert that neither leg is broadcast.
+
+#### [AMBIGUOUS_REQUIREMENT] FINDINGS
+- Location: catalog/lakekeeper-file-tables/spec.md § Scenario: An ADLS file table's URL carries the vended SAS ("the HTTPS URL of `a.pdf` in the table's filesystem"); intent.md D10 ("blob endpoint URL")
+- Issue: the spec does not name the endpoint (`blob` or `dfs`). It also leaves open the host for a non-public cloud or an Azurite endpoint that the vended config or `ALLOW_HTTP` selects. Lakekeeper signs a Blob-service SAS. A unit test cannot pin "the HTTPS URL".
+- Fix: state in the spec THEN the exact shape, `https://<account>.blob.<endpoint suffix>/<filesystem>/<percent-encoded key>?<SAS>`, and where the account, suffix, and filesystem come from in the sealed ADLS backend. Say whether an `http` endpoint under `ALLOW_HTTP` yields an `http` URL.
 
 ## Design Depth
 
-No `ADR: yes` direction exists, so `[ADR_OVERPROMOTION]` does not apply. Checked against ADRs `partition-columns-via-datafusion-native-mechanism`, `pruning-paths-share-one-parsed-filter`, `catalog-table-neutral-format-tag-opaque-vending-key`, and `declared-output-column-single-authority-emit-type`: no `[ADR_CONFLICT]`. The architecture delta has the correct BASE hash, copies each changed section whole, and matches plan.md's components and data flows: no `[ARCHITECTURE_DRIFT]` beyond the type-mapping gap raised under Feasibility.
+#### [ARCHITECTURE_DRIFT] BLOCKER
+- Location: architecture.md (`<!-- BASE: cb3b3367... -->`, § Components)
+- Issue: the delta was written against a stale base. `git hash-object specs/architecture.md` is now `7d98e6d0d23bb98d5e258976fdf0bcda62c5dd48`, changed by `34a5fbc7 refactor(pushdown): refactor pushdown virtual tables (#774)`. The Components block omits the `virtual-table (crates/lakehouse-engine/src/adapter/virtual_table.rs)` component and restores the old pushdown-planner text ("reads each involved table's catalog identifier from its identifier note and its declared schema from its column notes" instead of "takes each involved table's catalog identifier and declared columns from the table's virtual table"). A CHANGED block replaces the whole section, so recording would delete the #774 architecture.
+- Fix: copy the current § Components, § Data Flow, and § Interfaces from `specs/architecture.md`, then apply only the file-table edits again. Set BASE to `7d98e6d0d23bb98d5e258976fdf0bcda62c5dd48`.
 
-#### [DESIGN_VIOLATION] BLOCKER
-- Location: intent.md § Directions [D3]; plan.md § Implementation Notes ("`ScanTuning` gains `file_chunk_size: Option<u64>`; present only for a file table")
-- Issue: Information hiding. A chunk size is a property of one table, but `ScanTuning` is flattened into `CommonScanSpec` and applies to the whole scan. `JoinSpec`, the broadcast dimension leg, has its own `files`, `logical_schema`, `partition_columns`, and `storage`, but no tuning. In the planned join "with the Iceberg table on the file path", the scan cannot tell which leg is the file table. If the file table is the dimension, the field cannot be expressed. If it is the fact, the field also applies to the Iceberg leg. An `Option` that is "present only for a file table" is also a format flag in disguise, which the AGENTS.md rule "never on format identity" forbids.
-- Fix: Put the chunk size on the leg it describes. For example, add it beside `partition_columns` in both `CommonScanSpec` and `JoinSpec`, or carry it in each `FileEntry`, so each leg's scan source follows from its own content. Update D3, the implementation note, and the architecture delta's datafusion-scan line. Add a join test in which the file table is the dimension and one in which it is the fact.
+#### [ARCHITECTURE_DRIFT] BLOCKER
+- Location: architecture.md (no § Constraints or § External Dependencies block); plan.md § Impact (Security bullet); intent.md D10
+- Issue: plan.md and D10 change two architecture facts that the delta does not cover. (1) § Constraints says "Storage credentials reach the scan UDF only as a CONNECTION name or a sealed envelope". Now the scan emits credentials in result rows: an S3 session token in each `FILE_URL`, and on ADLS the vended SAS, which lists and reads the whole table directory. D10 calls this "a scoped exception to vended credentials travelling only sealed". (2) § External Dependencies lists S3 and ADLS only for "Parquet data files and table metadata files". Object storage is now also reached directly by user UDFs that fetch `FILE_URL`, outside the engine and its proxy settings. The § Data Flow line "a file table's rows come from its file list and read no object" does not show that signed URLs leave through `ctx.emit_batch` to Exasol and on to consumer UDFs.
+- Fix: add a CHANGED § Constraints block (copied from the current file) with a line stating the bearer-URL exception and its ADLS SAS scope. Add a CHANGED § External Dependencies block that extends the S3 and ADLS entries with "files a file table lists, fetched by user UDFs through `FILE_URL`" and the failure impact. Extend the `LAKEHOUSE_SCAN` Data Flow line with the signed URLs leaving the scan.
 
-#### [UNSTATED_ASSUMPTION] FINDINGS
-- Location: intent.md § Directions [D2]; plan.md § Implementation Notes ("records each file's path, size, last-modified instant, ETag, and media type as partition values")
-- Issue: D2 names four attributes, and the implementation note adds the ETag as a fifth partition value. `FileEntry::partition_values` gives a key that `partition_columns` does not list a defined meaning: "a per-file value (an Iceberg `identity` partition field) that wins over the data file". An ETag in that map reuses a field with a different meaning, and `FILE_PATH` repeats `FileEntry.path` in every entry, which enlarges each shard's `files` cell (`VARCHAR(2000000)`).
-- Fix: Add a direction that names the ETag's carrier in the scan spec and explains why it does not conflict with the identity-partition meaning, or carry the ETag in a neutral field of `FileEntry` (for example a widened version field). State whether `FILE_PATH` is filled from `FileEntry.path` instead of a duplicated partition value.
+#### [DESIGN_VIOLATION] FINDINGS
+- Location: intent.md D3; plan.md § Implementation Notes (`file_url_expiry_secs: Option<u64>`)
+- Issue: information hiding. One field holds two decisions: the URL lifetime, and whether the leg is a file-list leg. On ADLS the expiry "has no effect" (D10), yet it must still be set, or the leg reads as a Parquet scan. A future change to either decision (a default expiry sent as `None`, or a mode without a URL) changes the other without notice.
+- Fix: in D3, name the field after the mode it selects, for example `file_list: Option<FileListLeg { url_expiry_secs }>`, a format-neutral leg kind. Or state in D3 that `Some` is the selector on every backend, including ADLS, and that the adapter always sends the resolved value, never `None`, for a file table.
+
+`[ADR_CONFLICT]` — no objection, axis checked: the ADR digest was grepped for credential, sealed, broadcast, partition, and pruning ADRs. `partition-columns-via-datafusion-native-mechanism` and `pruning-paths-share-one-parsed-filter` are reused as written. `plan-visibility-execution-privilege-split` says "Future per-user authorization must preserve both gates". A `FILE_URL` holder reads files without either gate (`EXECUTE ON SCRIPT`, the connection grant), so the plan touches that consequence, but the ADR's decision (plan text is not secret, plan execution is guarded) still holds.
+
+#### [COMPLETENESS_GAP] FINDINGS
+- Location: docs impact list in plan.md § Impact
+- Issue: a project rule is missed. `AGENTS.md` says "A change that pushes down more, or changes which joins are broadcast, also updates the rules in `query-guide.md`". This plan adds pushdown over file tables and excludes them from broadcast, but the docs list omits `docs/query-guide.md`.
+- Fix: add `docs/query-guide.md` to plan.md § Impact, with the rule that a file table is never broadcast and that filters on `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, and `CONTENT_TYPE` prune files. In `docs/security.md`, state that `FILE_URL` is outside the two-gate model of that ADR.
+
+No `ADR: yes` directions exist in intent.md, so `[ADR_OVERPROMOTION]` — axis checked: none to check.

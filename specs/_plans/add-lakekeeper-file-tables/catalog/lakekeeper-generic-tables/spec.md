@@ -45,7 +45,7 @@ A virtual schema over a Lakekeeper catalog exposes the catalog's Delta and Parqu
 
 * *GIVEN* a `LAKEKEEPER` virtual schema and vending over a Delta, a Parquet, and a file generic table, and a CONNECTION that also supplies static storage keys
 * *WHEN* a query reads each table
-* *THEN* the adapter SHALL read the table's log, footers, and listing, and the scan its data files and file chunks, with the vended credential whose `prefix` covers the table's `base-location`, sealed into the scan spec per `storage-access/scan-spec-credential-reference`
+* *THEN* the adapter SHALL read the table's log, footers, and listing, and the scan its data files, and sign a file table's `FILE_URL`s, with the vended credential whose `prefix` covers the table's `base-location`, sealed into the scan spec per `storage-access/scan-spec-credential-reference`
 * *AND* when the load answers no storage credential covering `base-location`, such as under a storage profile that offers only remote signing, the query SHALL fail with an error naming the table and its location, and MUST NOT fall back to the CONNECTION's static keys
 * *AND* a `base-location` with an absent or empty value, or a URI scheme the vended-storage policy does not select a backend for, SHALL fail the query with an error naming the table and the location
 * *AND* when the CONNECTION no longer sets `use_vended_credentials`, a query on a generic table SHALL fail before any catalog request with an error naming the table and stating that generic tables need `use_vended_credentials` in the CONNECTION

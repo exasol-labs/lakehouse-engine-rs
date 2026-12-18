@@ -1,13 +1,14 @@
 # Feature: Lakekeeper File Tables
 
-A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table of a non-tabular format, such as `pdf` or `png`, as a file table: one row per chunk of each file under the table's base location, with the chunk's bytes as base64 text. A UDF in any Exasol script language groups a file's rows, decodes them, and processes the file, for example with OCR.
+A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table of a non-tabular format, such as `pdf` or `png`, as a file table: one row per file under the table's base location, with a presigned `FILE_URL` that reads the file. A scalar UDF in any Exasol script language opens the URL and processes the file, for example with OCR.
 
 ## Background
 
 * A file table is a Lakekeeper generic table whose `format` is neither `iceberg`, `delta`, nor `parquet`, compared without regard to case (`catalog/lakekeeper-generic-tables`). Lakekeeper catalogs only its `base-location`, so the adapter lists the objects under that location with the table's vended credential.
-* Exasol has no binary large object type, and a `VARCHAR` holds at most 2,000,000 characters, so a file reaches Exasol as rows of chunks, each at most `FILE_CHUNK_SIZE` bytes (default 1048576) before encoding.
-* A chunk is base64 text in the RFC 4648 § 4 standard alphabet, with `=` padding and no line breaks.
-* A file table's columns are fixed and come from no file: `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, `CONTENT_TYPE`, `CHUNK_INDEX`, `CHUNK_COUNT`, and `CHUNK`.
+* A file table's columns are fixed and come from no file: `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, `CONTENT_TYPE`, and `FILE_URL`.
+* `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, outside Exasol too. The scan signs it at query time, so it never appears in pushdown SQL.
+* On S3-compatible storage, `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential. It expires after `FILE_URL_EXPIRY` seconds (default 3600) or when the vended session credential expires, whichever comes first.
+* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's directory, and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's HTTPS URL followed by the vended SAS, so it reads and lists every file of the table and expires when Lakekeeper's SAS expires; `FILE_URL_EXPIRY` has no effect. This is a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`): the SAS grants no more than a read of this table, which a `SELECT` on it already grants.
 
 ## Scenarios
 
@@ -16,48 +17,54 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *GIVEN* a `LAKEKEEPER` virtual schema and vending, over a namespace that holds an Iceberg table, a generic table of format `pdf` whose `base-location` holds objects, and a generic table of format `Files` whose `base-location` holds no object
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the response SHALL list both generic tables as file tables, each named by the rule that names an Iceberg table (`vs-adapter/create-virtual-schema`)
-* *AND* each file table SHALL declare, in this order, `FILE_PATH VARCHAR(2000000) UTF8`, `FILE_SIZE DECIMAL(18,0)`, `LAST_MODIFIED` as the `TIMESTAMP` that `scan-types/type-mapping-timestamp-precision` declares for a microsecond timestamp, `CONTENT_TYPE VARCHAR(2000000) UTF8`, `CHUNK_INDEX DECIMAL(18,0)`, `CHUNK_COUNT DECIMAL(18,0)`, and `CHUNK VARCHAR(2000000) UTF8`, with only `CHUNK` nullable
+* *AND* each file table SHALL declare, in this order, `FILE_PATH VARCHAR(2000000) UTF8`, `FILE_SIZE DECIMAL(18,0)`, `LAST_MODIFIED` as the `TIMESTAMP` that `scan-types/type-mapping-timestamp-precision` declares for a microsecond timestamp, `CONTENT_TYPE VARCHAR(2000000) UTF8`, and `FILE_URL VARCHAR(2000000) UTF8`, none nullable
 * *AND* the table without objects SHALL be listed and SHALL return no row
 * *AND* each file table's identifier note SHALL be `{"name": <dotted catalog identifier>, "format": "files"}`, and its comment SHALL be the table's `doc`
 * *AND* the adapter MUST NOT read any object's bytes or the generic table's `schema` field to declare a file table
 
-### Scenario: A file table returns each file as base64 chunks
+### Scenario: A file table returns one row per file with a URL that reads it
 
-* *GIVEN* a file table with `FILE_CHUNK_SIZE` absent, whose `base-location` holds `a.pdf` of 2500000 bytes, `scans/b.PNG` of 10 bytes, `notes/c` with no extension, `_tmp/d.pdf`, and `.keep`, and the zero-length directory marker `scans/`
+* *GIVEN* a file table on S3-compatible storage whose `base-location` holds `a.pdf` of 2500000 bytes, `scans/b.PNG` of 10 bytes, `notes/c` with no extension, the zero-length `empty.txt`, `_tmp/d.pdf`, `.keep`, and the zero-length directory marker `scans/`
 * *WHEN* a query selects every column
-* *THEN* `a.pdf` SHALL read as three rows with `CHUNK_INDEX` 0, 1, and 2 and `CHUNK_COUNT` 3, whose chunks hold 1048576, 1048576, and 402848 bytes, and the decoded chunks joined in `CHUNK_INDEX` order SHALL equal the object's bytes
+* *THEN* the query SHALL return one row each for `a.pdf`, `scans/b.PNG`, `notes/c`, and `empty.txt`, and `_tmp/d.pdf`, `.keep`, and `scans/` SHALL be absent, by the any-file-at-any-depth pattern of `direct-storage/parquet-directory-seam-file-listing`
 * *AND* each row SHALL carry the object key relative to `base-location` in `FILE_PATH`, the object's byte size in `FILE_SIZE`, and its last-modified instant from the listing, in UTC, in `LAST_MODIFIED`
 * *AND* `CONTENT_TYPE` SHALL be the media type of the file extension, compared without regard to case, such as `application/pdf` for `a.pdf` and `image/png` for `scans/b.PNG`, and `application/octet-stream` for `notes/c` and for an unknown extension
-* *AND* `_tmp/d.pdf`, `.keep`, and `scans/` SHALL be absent, by the any-file-at-any-depth pattern of `direct-storage/parquet-directory-seam-file-listing`
-* *AND* after `ALTER VIRTUAL SCHEMA ... SET FILE_CHUNK_SIZE = '1500000'`, the next query SHALL read `a.pdf` as two rows
-* *AND* the scan SHALL fetch each chunk with its own ranged read, and a row scan MUST NOT hold a whole file in memory
+* *AND* an HTTP `GET` of each row's `FILE_URL` from a UDF on the Exasol cluster SHALL return the object's bytes, so a scalar UDF that fetches `FILE_URL` returns `FILE_SIZE` for each row, 0 for `empty.txt`
+* *AND* the scan MUST NOT read any object's bytes
 
-### Scenario: An empty file reads as one row with a NULL chunk
+### Scenario: FILE_URL expires after FILE_URL_EXPIRY
 
-* *GIVEN* a file table whose `base-location` holds the zero-length object `empty.txt`
-* *WHEN* a query selects every column
-* *THEN* `empty.txt` SHALL read as one row with `FILE_SIZE` 0, `CHUNK_INDEX` 0, `CHUNK_COUNT` 0, and a NULL `CHUNK`, unlike the Parquet seam, which skips a zero-length object
+* *GIVEN* a file table on S3-compatible storage and `ALTER VIRTUAL SCHEMA ... SET FILE_URL_EXPIRY = '60'`
+* *WHEN* a query reads `FILE_URL`, and a `GET` of it is sent within 60 seconds and again more than 60 seconds after the query
+* *THEN* the first `GET` SHALL return the object's bytes and the storage SHALL refuse the second
+* *AND* with `FILE_URL_EXPIRY` absent, the URL's signed expiry SHALL be 3600 seconds after signing
 
-### Scenario: A filter on a file attribute drops files before any file is read
+### Scenario: An ADLS file table's URL carries the vended SAS
 
-* *GIVEN* a file table and a native Exasol copy of its rows
+* *GIVEN* a file table on ADLS Gen2, for which Lakekeeper vends a SAS
+* *WHEN* a query reads `FILE_URL` for the object `a.pdf`
+* *THEN* `FILE_URL` SHALL be the blob endpoint URL of `a.pdf` in the table's filesystem, built from the account, endpoint, and filesystem of the sealed ADLS storage, followed by `?` and the vended SAS
+* *AND* `FILE_URL` SHALL be the same whatever `FILE_URL_EXPIRY` holds
+
+### Scenario: A filter on a file attribute drops files before the scan
+
+* *GIVEN* a file table and a native Exasol copy of its rows without `FILE_URL`
 * *WHEN* a query filters on `FILE_PATH` with `LIKE '%.pdf'`, on `FILE_SIZE` with `<`, on `LAST_MODIFIED` with `>=`, on `CONTENT_TYPE` with `=`, and on their combinations under `AND`, `OR`, and `NOT`
-* *THEN* the query SHALL return the rows the same query returns on the native copy
-* *AND* the adapter SHALL drop each file the filter rejects before it shards the file list, evaluating the filter as `file-pruning/partition-predicate-declared-types` evaluates a Hive partition predicate, so the scan reads no byte of a dropped file
-* *AND* a conjunct over `CHUNK_INDEX`, `CHUNK_COUNT`, or `CHUNK` SHALL drop no file at plan time and SHALL apply in the scan
+* *THEN* the query SHALL return the rows, apart from `FILE_URL`, that the same query returns on the native copy
+* *AND* the adapter SHALL drop each file the filter rejects before it shards the file list, evaluating the filter as `file-pruning/partition-predicate-declared-types` evaluates a Hive partition predicate, so the scan signs no URL for a dropped file
+* *AND* a conjunct over `FILE_URL` SHALL drop no file at plan time and SHALL apply in the scan
 
 ### Scenario: A file table answers every pushdown shape as a native copy does
 
-* *GIVEN* a file table, an Iceberg table of the same namespace whose rows name file paths, and a native Exasol copy of the file table's rows
-* *WHEN* queries read the file table as a row scan, a top-N on `FILE_SIZE`, a grouped aggregate of `COUNT(*)` and `SUM(FILE_SIZE)` by `CONTENT_TYPE`, a `COUNT(DISTINCT FILE_PATH)`, and an inner join with the Iceberg table on the file path, and as the input of a SET UDF grouped by `FILE_PATH` that decodes each file and emits its byte length
-* *THEN* each query SHALL return the rows the same query returns on the native copy
-* *AND* the SET UDF SHALL emit each file's `FILE_SIZE`
-* *AND* the file table MUST NOT be a join's broadcast dimension, so a join takes the file table's own fan-out or the unaccelerated wrapper, and no node holds every file's chunks
+* *GIVEN* a file table, an Iceberg table of the same namespace whose rows name file paths, and a native Exasol copy of the file table's rows without `FILE_URL`
+* *WHEN* queries read the file table as a row scan, a top-N on `FILE_SIZE`, a grouped aggregate of `COUNT(*)` and `SUM(FILE_SIZE)` by `CONTENT_TYPE`, a `COUNT(DISTINCT FILE_PATH)`, an inner join with the Iceberg table on the file path, and the input of a scalar UDF that fetches `FILE_URL` and returns the byte count
+* *THEN* each query SHALL return the rows, apart from `FILE_URL`, that the same query returns on the native copy
+* *AND* the scalar UDF SHALL return each file's `FILE_SIZE`
+* *AND* the file table MUST NOT be a join's broadcast dimension, so a join takes the file table's own fan-out or the unaccelerated wrapper
 
-### Scenario: A file changed after planning fails the query
+### Scenario: FILE_URL and the pushdown SQL never expose a signing secret
 
-* *GIVEN* a query over a file table whose object `a.pdf` is overwritten or deleted after the adapter listed it and before the scan reads its chunks
-* *WHEN* the scan reads `a.pdf`
-* *THEN* the query SHALL fail with an error that names the table and `a.pdf` and states that the file changed after the query was planned
-* *AND* the scan MUST NOT emit chunks of two versions of one file
-* *AND* the error MUST NOT contain a vended or static credential value
+* *GIVEN* a file table on S3-compatible storage
+* *WHEN* a query reads `FILE_URL`
+* *THEN* `FILE_URL` SHALL carry only the access key ID, session token, expiry, and signature that SigV4 query authentication needs, and MUST NOT contain the secret access key
+* *AND* the pushdown SQL that `EXPLAIN VIRTUAL` shows MUST NOT contain a `FILE_URL` or a vended credential value

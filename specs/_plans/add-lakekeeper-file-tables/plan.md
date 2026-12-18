@@ -2,16 +2,18 @@
 
 ## Summary
 
-A `LAKEKEEPER` virtual schema exposes each generic table of a non-tabular format, such as `pdf` or `png`, as a file table whose rows are the base64 chunks of the files under its base location. A UDF in any Exasol script language groups a file's rows by `FILE_PATH`, decodes them, and processes the file further, for example with OCR.
+A `LAKEKEEPER` virtual schema exposes each generic table of a non-tabular format, such as `pdf` or `png`, as a file table with one row per file under its base location and a presigned `FILE_URL`. A scalar UDF in any Exasol script language fetches the URL and processes the file, for example with OCR.
 
 ## Context
 
 - Lakekeeper's generic-table `format` is an opaque string, and a load answers only `base-location`, `doc`, and vended credentials; no file list exists in the catalog.
 - The adapter reads only `delta` and `parquet` generic tables today and skips every other format as not readable (`crates/lakehouse-engine/src/adapter/lakekeeper_generic.rs`, `GenericFormat` in `adapter/table_identity.rs`).
-- Exasol has no binary large object type, a `VARCHAR` holds at most 2,000,000 characters, and a UDF can emit no `HASHTYPE`, so file bytes must travel as text rows.
+- Exasol has no binary large object type and a `VARCHAR` holds at most 2,000,000 characters, so the file's bytes do not travel through Exasol: the UDF fetches them over HTTP from the URL.
+- `object_store` 0.14 implements `Signer` for `AmazonS3`, which presigns with session credentials. Its `MicrosoftAzure` signer refuses a SAS credential (`SASforSASNotSupported`), and Lakekeeper vends ADLS Gen2 access as a directory-scoped SAS (`crates/lakekeeper/src/service/storage/az/mod.rs`, `build_directory_sas`, read and list, default 3600 s), so an ADLS URL reuses the vended SAS.
 - No Iceberg table spec or Delta Lake protocol section governs a file table: its files are not table data files. The governing contract is Lakekeeper's Generic Table API, already followed by `catalog/lakekeeper-generic-tables`.
 - The scan already fills per-file partition values through DataFusion's partition columns (ADR `partition-columns-via-datafusion-native-mechanism`) and prunes files by a parsed filter over partition values (ADR `pruning-paths-share-one-parsed-filter`), which a file table's attributes reuse.
-- The scan spec stays format-neutral (`AGENTS.md` § Architecture rules); a chunk size in the scan spec's tuning selects the raw-chunk source, so the scan dispatches on field content and not on format identity.
+- The scan spec stays format-neutral (`AGENTS.md` § Architecture rules); a URL expiry in a leg's `CommonScanSpec` selects the file-list source, so the scan dispatches on field content and not on format identity.
+- ADLS `FILE_URL`s are proven only as composed URLs: no Lakekeeper warehouse on ADLS Gen2 exists in the test suites, so a live `GET` stays unverified until a follow-up stack exists (#TBD).
 - Issue: (#TBD). AGENTS.md requires a human-opened issue before implementation.
 - Architecture delta: `architecture.md` in this plan directory.
 
@@ -29,25 +31,24 @@ A `LAKEKEEPER` virtual schema exposes each generic table of a non-tabular format
 
 - New: under `CATALOG_KIND = 'LAKEKEEPER'`, every generic table whose format is not `iceberg`, `delta`, or `parquet` becomes a queryable file table after the next `CREATE` or `REFRESH`.
 - Behavior change: a generic table that a refresh used to skip as `not readable` (for example `lance`) is listed as a file table. A table reporting no format, or `iceberg`, stays skipped with a new reason text.
-- New virtual schema property `FILE_CHUNK_SIZE` (bytes, 1024 to 1500000, default 1048576).
+- New virtual schema property `FILE_URL_EXPIRY` (seconds, 60 to 604800, default 3600; no effect on ADLS).
+- Security: a user who can `SELECT` a file table receives bearer URLs that read its files outside Exasol until they expire. On ADLS the URL carries the vended SAS, which reads and lists the whole table directory.
 - Identifier note `format` gains the value `files`. Existing `delta` and `parquet` notes are unchanged.
-- `specs/mission.md` Core Capability 8, Lakekeeper bullet, needs "and other generic tables as file tables" when the plan is recorded.
-- Docs: `docs/catalogs.md` (file tables), `docs/tuning.md` (`FILE_CHUNK_SIZE`), a new `docs/file-tables.md` with the Rust SET UDF recipe, linked from `docs/index.md`.
+- `specs/mission.md` Core Capability 8, Lakekeeper bullet, needs "and other generic tables as file tables with presigned URLs" when the plan is recorded, and its Credentials bullet the ADLS SAS exception.
+- Docs: `docs/catalogs.md` (file tables), `docs/tuning.md` (`FILE_URL_EXPIRY`), `docs/security.md` (bearer URLs), a new `docs/file-tables.md` with the Rust scalar UDF recipe, linked from `docs/index.md`.
 - No breaking change for Iceberg, Delta, or Parquet tables.
 
 ## Dependencies
 
-- `object_store` 0.14 `GetOptions` with `if_match` and `range` for conditional chunk reads (already a workspace dependency).
-- `base64` 0.22, already in `Cargo.lock` transitively, becomes a direct dependency of `lakehouse-engine` in `[workspace.dependencies]`.
+- `object_store` 0.14 `signer::Signer` for `AmazonS3` (already a workspace dependency with the `aws` feature).
 
 ## Implementation Notes
 
 - `GenericFormat` gains `Files`; `of_catalog` maps every non-empty format except `iceberg`, `delta`, and `parquet` to it. `encode_identifier_note` writes `files`.
-- The Lakekeeper client declares a file table's seven columns as fixed `LogicalField`s and column notes, reading no object.
-- A file-table reader in `adapter/pushdown/format/` lists the base location through the Parquet directory seam's new any-file-at-any-depth pattern, prunes with the shared Hive partition predicate over the four file attributes, and writes `LAST_MODIFIED` and `CONTENT_TYPE` as partition values and the ETag as `FileEntry.version`.
-- `CommonScanSpec` gains `file_chunk_size: Option<u64>` beside `partition_columns`; `FileEntry` gains `version: Option<String>`, omitted from the wire when absent. The scan builds a chunk table provider for a leg with a chunk size: chunk rows generated from the planned size, `FILE_PATH` and `FILE_SIZE` from the entry, each chunk fetched by one ranged `GET` conditional on the version (else `if_unmodified_since`), base64-encoded, one chunk per batch. With `CHUNK` unprojected it fetches nothing.
+- The Lakekeeper client declares a file table's five columns as fixed `LogicalField`s and column notes, reading no object.
+- A file-table reader in `adapter/pushdown/format/` lists the base location through the Parquet directory seam's new any-file-at-any-depth pattern, prunes with the shared Hive partition predicate over the four file attributes, and writes `LAST_MODIFIED` and `CONTENT_TYPE` as partition values.
+- `CommonScanSpec` gains `file_url_expiry_secs: Option<u64>` beside `partition_columns`. For a leg with it, the scan builds a `MemTable` with one row per assigned `FileEntry` (path, size, partition values, `FILE_URL`) and runs the pushed plan over it, so filters, top-N, and aggregates keep their existing execution. S3 URLs come from `AmazonS3::signed_urls` over the store the sealed credential resolves; ADLS URLs are the object's blob URL with the vended SAS appended.
 - The join planner treats a file table as never broadcast-eligible.
-- A precondition failure, a not-found answer, or a short read becomes the `changed after the query was planned` user error.
 
 ## Dead Code Removal
 
@@ -63,32 +64,33 @@ A `LAKEKEEPER` virtual schema exposes each generic table of a non-tabular format
 | Scenario | Test Type | Test Location | Test Name |
 |----------|-----------|---------------|-----------|
 | A generic table of another format is listed as a file table | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_tables_are_listed_with_fixed_columns` |
-| A file table returns each file as base64 chunks | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_table_reads_files_as_base64_chunks` |
-| An empty file reads as one row with a NULL chunk | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `empty_file_reads_as_one_null_chunk` |
-| A filter on a file attribute drops files before any file is read | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_attribute_filters_drop_files_at_plan_time` |
+| A file table returns one row per file with a URL that reads it | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_table_rows_carry_urls_that_read_each_file` |
+| FILE_URL expires after FILE_URL_EXPIRY | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_url_expires_after_file_url_expiry` (waits 61 s) |
+| An ADLS file table's URL carries the vended SAS | Unit | `crates/lakehouse-engine/src/scan/file_list_tests.rs` | `adls_file_url_appends_the_vended_sas` |
+| A filter on a file attribute drops files before the scan | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_attribute_filters_drop_files_at_plan_time` |
 | A file table answers every pushdown shape as a native copy does | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_table_matches_native_copy_under_every_shape` (joins with the file table on each side, checked with `EXPLAIN VIRTUAL` for no broadcast of it) |
-| A file changed after planning fails the query | Integration | `crates/lakehouse-engine/src/scan/file_chunks_tests.rs` (in-memory object store whose object is overwritten, and one where it is deleted, between plan and read; fault injection) | `a_changed_object_fails_the_scan`, `a_deleted_object_fails_the_scan` |
+| FILE_URL and the pushdown SQL never expose a signing secret | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/file_tables.rs` | `file_url_and_pushdown_sql_hold_no_secret` |
 | The file pattern selects the listing depth and the file-name rule | Unit | `crates/lakehouse-engine/src/adapter/parquet_directory_tests.rs` (in-memory store) | existing pattern test, any-file-at-any-depth case added |
 | A generic table the adapter cannot read is skipped with its reason | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/generic_tables.rs` | `unreadable_generic_tables_are_skipped_with_reasons` (updated) |
 | A generic table with a fault of its own is skipped and a failing catalog or storage fails the request | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/generic_tables.rs` | `a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request` (adds a file table) |
 | A generic table is read only with the credential Lakekeeper vends for it | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/generic_tables.rs` | `generic_tables_read_only_with_vended_credentials` (adds a file table) |
 | A generic note the virtual schema cannot plan is refused with a refresh hint | Integration | `crates/lakehouse-e2e/tests/e2e_lakekeeper/generic_tables.rs` | `stale_generic_note_is_refused_with_refresh_hint` (adds a Delta table recreated as `pdf`) |
 | Every property the adapter reads is known under every catalog kind | Integration | `crates/lakehouse-e2e/tests/e2e_local/property_validation.rs` | existing test at line 175, name list updated |
-| A whole-number tuning value is checked against the range of its type | Integration | `crates/lakehouse-e2e/tests/e2e_local/property_validation.rs` | existing test at line 279, `FILE_CHUNK_SIZE` bounds added |
+| A whole-number tuning value is checked against the range of its type | Integration | `crates/lakehouse-e2e/tests/e2e_local/property_validation.rs` | existing test at line 279, `FILE_URL_EXPIRY` bounds added |
 
-Unit tests for pure logic: base64 chunk boundaries and the media-type table in `crates/lakehouse-engine/src/scan/file_chunks_tests.rs`; `GenericFormat::of_catalog` in `crates/lakehouse-engine/src/adapter/table_identity_tests.rs`.
+Unit tests for pure logic: the media-type table and the ADLS URL composition in `crates/lakehouse-engine/src/scan/file_list_tests.rs`; `GenericFormat::of_catalog` in `crates/lakehouse-engine/src/adapter/table_identity_tests.rs`.
 
-The pushdown-shape test uses a Python SET UDF available in the Docker image's default container to decode chunks; the Rust recipe is checked manually.
+The E2E tests fetch `FILE_URL` with a Python scalar UDF (`urllib`) from the Docker image's default container; the Rust recipe is checked manually. The URL host is the storage endpoint the scan uses, which the Exasol container already reaches.
 
 ### Manual Testing
 
 | Feature | Command | Expected Output |
 |---------|---------|-----------------|
-| Lakekeeper File Tables | `make lakekeeper-up`, upload a 3 MB PDF under a prefix, register a generic table of format `pdf` at that prefix, `CREATE VIRTUAL SCHEMA ... CATALOG_KIND = 'LAKEKEEPER'`, then `SELECT FILE_PATH, CHUNK_INDEX, CHUNK_COUNT, LENGTH(CHUNK) FROM <vs>.<table> ORDER BY 1, 2` | Three rows, `CHUNK_COUNT` 3, lengths 1398104, 1398104, and the remainder |
-| Lakekeeper File Tables (recipe) | Build and install the Rust SET UDF from `docs/file-tables.md`, then `SELECT <udf>(FILE_PATH, CHUNK_INDEX, CHUNK) FROM <vs>.<table> GROUP BY FILE_PATH` | One row per file whose byte count and SHA-256 equal the uploaded file's |
-| Lakekeeper Generic Tables | `ALTER VIRTUAL SCHEMA <vs> REFRESH` over a namespace holding a `lance` generic table | The `lance` table is listed with the seven file-table columns and absent from `SKIPPED_TABLES` |
-| Property Value Validation | `ALTER VIRTUAL SCHEMA <vs> SET FILE_CHUNK_SIZE = '1500001'` | Fails with `invalid value '1500001' for 'FILE_CHUNK_SIZE': expected a whole number from 1024 to 1500000` |
-| Conditional reads (D4) | Against the Lakekeeper stack's SeaweedFS S3 endpoint, a ranged `GET` with a wrong `If-Match` ETag (`curl -H 'If-Match: "x"' -H 'Range: bytes=0-9'`, signed) | HTTP 412; AWS S3 and ADLS Gen2 stay unverified |
+| Lakekeeper File Tables | `make lakekeeper-up`, upload a 3 MB PDF under a prefix, register a generic table of format `pdf` at that prefix, `CREATE VIRTUAL SCHEMA ... CATALOG_KIND = 'LAKEKEEPER'`, then `SELECT FILE_PATH, FILE_SIZE, CONTENT_TYPE, FILE_URL FROM <vs>.<table>` and `curl -o /tmp/f.pdf '<FILE_URL>'` from the host | One row; `curl` writes a file whose SHA-256 equals the uploaded file's |
+| Lakekeeper File Tables (recipe) | Build and install the Rust scalar UDF from `docs/file-tables.md`, then `SELECT FILE_PATH, <udf>(FILE_URL) FROM <vs>.<table>` | One row per file whose byte count and SHA-256 equal the uploaded file's |
+| Lakekeeper File Tables (ADLS) | A Lakekeeper warehouse on ADLS Gen2 with SAS vending, a `pdf` generic table, then `curl` of its `FILE_URL` | The file's bytes; unverified until such a warehouse exists |
+| Lakekeeper Generic Tables | `ALTER VIRTUAL SCHEMA <vs> REFRESH` over a namespace holding a `lance` generic table | The `lance` table is listed with the five file-table columns and absent from `SKIPPED_TABLES` |
+| Property Value Validation | `ALTER VIRTUAL SCHEMA <vs> SET FILE_URL_EXPIRY = '604801'` | Fails with `invalid value '604801' for 'FILE_URL_EXPIRY': expected a whole number from 60 to 604800` |
 
 ### Checklist
 
