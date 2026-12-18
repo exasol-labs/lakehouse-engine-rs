@@ -123,7 +123,7 @@ pub(crate) struct ResolvedJoinSide<'r> {
 
 impl<'r> ResolvedJoinSide<'r> {
     /// Saturating sum: an overflowing total clamps to `u64::MAX`, i.e. over any threshold.
-    pub(crate) fn new(
+    pub(in crate::adapter::pushdown) fn new(
         table: &'r VirtualTable,
         scan: ResolvedScan,
         column_types: ColumnTypes,

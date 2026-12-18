@@ -541,7 +541,6 @@ impl VirtualTableBuilder {
 /// A request fixture parsed as `handle_pushdown_request` parses it, which owns the virtual tables
 /// that its join leaves and resolved sides borrow.
 pub(crate) struct ParsedFixture {
-    json: Json,
     request: AdapterRequest,
 }
 
@@ -556,13 +555,15 @@ pub(crate) fn involving(names: &[&str]) -> ParsedFixture {
         })
         .build_unchecked()
         .0;
-    parsed(&request)
+    ParsedFixture {
+        request: adapter_request(&request),
+    }
 }
 
-/// `request` parsed. Panics on a fixture that does not parse.
+/// `request` parsed. Panics on a fixture that Exasol would not send or that does not parse.
 pub(crate) fn parsed(request: &Json) -> ParsedFixture {
+    assert_exasol_sends(request);
     ParsedFixture {
-        json: request.clone(),
         request: adapter_request(request),
     }
 }
@@ -599,7 +600,7 @@ impl ParsedFixture {
 
     /// The join shape `handle_pushdown` detects.
     pub(crate) fn join_shape(&self) -> JoinShape<'_> {
-        detect_join(&self.request, &parsed_pushdown(&self.json))
+        detect_join(&self.request, self.request.pushdown())
             .expect("every leaf names an involved table")
     }
 
@@ -1936,14 +1937,8 @@ impl PushdownRequestBuilder {
     }
 
     /// Another involved table, as a join involves, each column with the default note.
-    pub(crate) fn table<N: AsRef<str>>(self, name: &str, columns: &[(N, ExasolType)]) -> Self {
-        self.virtual_table(virtual_table(name).columns(columns))
-    }
-
-    /// Another involved table whose columns carry the declarations `table` gives them, such as a
-    /// binary, refused, or partition column.
-    pub(crate) fn virtual_table(mut self, table: VirtualTableBuilder) -> Self {
-        self.tables.push(table);
+    pub(crate) fn table<N: AsRef<str>>(mut self, name: &str, columns: &[(N, ExasolType)]) -> Self {
+        self.tables.push(virtual_table(name).columns(columns));
         self
     }
 

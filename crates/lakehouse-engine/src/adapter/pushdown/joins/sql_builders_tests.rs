@@ -15,10 +15,22 @@ use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 
 /// The N-scan wrapper over the two-table `request`, its CUSTOMER and ORDERS sides one file each.
 fn n_scan_sql(request: &Json) -> Result<String, UdfError> {
+    n_scan_sql_with(
+        request,
+        &[
+            vec![("s3://w/c-0.parquet", 10)],
+            vec![("s3://w/o-0.parquet", 100)],
+        ],
+    )
+}
+
+/// The N-scan wrapper over `request`, leg `i` holding the files `files[i]` of `(path, size)`.
+fn n_scan_sql_with(request: &Json, files: &[Vec<(&str, u64)>]) -> Result<String, UdfError> {
+    let fixture = parsed(request);
     n_scan_sql_over(
-        &parsed_pushdown(request),
-        &parsed(request).join(),
-        &customer_orders_sides(&parsed(request), 10, 100),
+        fixture.request().pushdown(),
+        &fixture.join(),
+        &fixture.sides(files),
         &two_scan_tuning(),
     )
 }
@@ -314,17 +326,12 @@ fn colliding_columns_render_qualified_unified_wrapper_without_error() {
         &[("EVENTS", "lh.events"), ("LABELS", "lh.labels")],
     );
 
-    let fixture = parsed(&request);
-    let detected = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/e-0.parquet", 100)],
-        vec![("s3://w/l-0.parquet", 10)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/e-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 10)],
+        ],
     )
     .expect("the qualified unified fallback must build despite the column-name collision");
 
@@ -342,18 +349,13 @@ fn colliding_columns_render_qualified_unified_wrapper_without_error() {
 #[test]
 fn n_scan_produces_qualified_n_scan_wrapper() {
     let request = three_table_join_request();
-    let fixture = parsed(&request);
-    let multi = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/c-0.parquet", 10)],
-        vec![("s3://w/o-0.parquet", 100)],
-        vec![("s3://w/l-0.parquet", 500)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/c-0.parquet", 10)],
+            vec![("s3://w/o-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 500)],
+        ],
     )
     .expect("an all-inner N-scan wrapper must build, never Err");
 
@@ -385,18 +387,13 @@ fn n_scan_produces_qualified_n_scan_wrapper() {
 #[test]
 fn n_scan_for_q1_shape_supplier_nation_region() {
     let request = q1_join_request();
-    let fixture = parsed(&request);
-    let multi = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/s-0.parquet", 10)],
-        vec![("s3://w/n-0.parquet", 5)],
-        vec![("s3://w/r-0.parquet", 2)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/s-0.parquet", 10)],
+            vec![("s3://w/n-0.parquet", 5)],
+            vec![("s3://w/r-0.parquet", 2)],
+        ],
     )
     .expect("the Q1-shape (supplier⋈nation⋈region) must build, never Err");
 
@@ -419,19 +416,14 @@ fn n_scan_for_q1_shape_supplier_nation_region() {
 #[test]
 fn n_scan_for_nq3_shape_part_partsupp_supplier_nation() {
     let request = nq3_join_request();
-    let fixture = parsed(&request);
-    let multi = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/p-0.parquet", 10)],
-        vec![("s3://w/ps-0.parquet", 40)],
-        vec![("s3://w/s-0.parquet", 5)],
-        vec![("s3://w/n-0.parquet", 3)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/p-0.parquet", 10)],
+            vec![("s3://w/ps-0.parquet", 40)],
+            vec![("s3://w/s-0.parquet", 5)],
+            vec![("s3://w/n-0.parquet", 3)],
+        ],
     )
     .expect("the NQ3-shape (part⋈partsupp⋈supplier⋈nation) must build, never Err");
 
@@ -504,18 +496,13 @@ fn n_scan_renders_qualified_when_three_tables_share_column_name() {
             ("TAGS", "lh.tags"),
         ],
     );
-    let fixture = parsed(&request);
-    let multi = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/e-0.parquet", 100)],
-        vec![("s3://w/l-0.parquet", 10)],
-        vec![("s3://w/t-0.parquet", 10)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/e-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 10)],
+            vec![("s3://w/t-0.parquet", 10)],
+        ],
     )
     .expect("three tables sharing an ID column must still build, never Err");
 
@@ -537,16 +524,12 @@ fn n_scan_renders_qualified_when_three_tables_share_column_name() {
 fn self_join_renders_each_occurrence_as_its_own_leg() {
     for leg_aliases in [[Some("A"), Some("B")], [None, Some("B")]] {
         let request = self_join_request(&leg_aliases);
-        let fixture = parsed(&request);
-        let sides = fixture.sides(&[
-            vec![("s3://w/f0.parquet", 10)],
-            vec![("s3://w/f1.parquet", 10)],
-        ]);
-        let sql = n_scan_sql_over(
-            &parsed_pushdown(&request),
-            &fixture.join(),
-            &sides,
-            &two_scan_tuning(),
+        let sql = n_scan_sql_with(
+            &request,
+            &[
+                vec![("s3://w/f0.parquet", 10)],
+                vec![("s3://w/f1.parquet", 10)],
+            ],
         )
         .expect("a two-leg self-join must build through the unified fallback, never Err");
 
@@ -567,17 +550,13 @@ fn self_join_renders_each_occurrence_as_its_own_leg() {
 #[test]
 fn three_leg_self_join_attaches_each_condition_at_its_own_join_point() {
     let request = self_join_request(&[Some("A"), Some("B"), Some("C")]);
-    let fixture = parsed(&request);
-    let sides = fixture.sides(&[
-        vec![("s3://w/f0.parquet", 10)],
-        vec![("s3://w/f1.parquet", 10)],
-        vec![("s3://w/f2.parquet", 10)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &fixture.join(),
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/f0.parquet", 10)],
+            vec![("s3://w/f1.parquet", 10)],
+            vec![("s3://w/f2.parquet", 10)],
+        ],
     )
     .expect("a three-leg self-join must build through the unified fallback, never Err");
 
@@ -624,16 +603,12 @@ fn n_scan_wrapper_qualifies_every_clause_by_leg() {
     request["pushdownRequest"]["orderBy"] =
         serde_json::json!([order_by_element(custkey("A"), true, false)]);
 
-    let fixture = parsed(&request);
-    let sides = fixture.sides(&[
-        vec![("s3://w/f0.parquet", 10)],
-        vec![("s3://w/f1.parquet", 10)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &fixture.join(),
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/f0.parquet", 10)],
+            vec![("s3://w/f1.parquet", 10)],
+        ],
     )
     .expect("every clause must render against its own occurrence's leg");
 
@@ -664,16 +639,12 @@ fn conditions_attach_by_leg_set_and_leg_local_filters_partition_exactly() {
         compare("predicate_greater", custkey("A"), num_lit(100)),
         predicate_equal(custkey("B"), num_lit(7)),
     ]);
-    let fixture = parsed(&request);
-    let sides = fixture.sides(&[
-        vec![("s3://w/f0.parquet", 10)],
-        vec![("s3://w/f1.parquet", 10)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &fixture.join(),
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/f0.parquet", 10)],
+            vec![("s3://w/f1.parquet", 10)],
+        ],
     )
     .expect("a fully leg-partitioned self-join filter must build");
 
@@ -738,18 +709,13 @@ fn above_threshold_join_falls_back_inner_join_on() {
 #[test]
 fn three_table_join_inner_join_on_chain() {
     let request = three_table_join_request();
-    let fixture = parsed(&request);
-    let detected = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/c-0.parquet", 10)],
-        vec![("s3://w/o-0.parquet", 100)],
-        vec![("s3://w/l-0.parquet", 500)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/c-0.parquet", 10)],
+            vec![("s3://w/o-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 500)],
+        ],
     )
     .expect("the three-table inner-join chain must build");
 
@@ -818,18 +784,13 @@ fn join_conditions_greedy_attach_and_side_local_pushdown() {
         .0,
         &[("N1", "lh.n1"), ("N2", "lh.n2"), ("FACT", "lh.fact")],
     );
-    let fixture = parsed(&request);
-    let detected = fixture.join();
-    let sides = fixture.sides(&[
-        vec![("s3://w/n1-0.parquet", 10)],
-        vec![("s3://w/n2-0.parquet", 10)],
-        vec![("s3://w/f-0.parquet", 500)],
-    ]);
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected,
-        &sides,
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/n1-0.parquet", 10)],
+            vec![("s3://w/n2-0.parquet", 10)],
+            vec![("s3://w/f-0.parquet", 500)],
+        ],
     )
     .expect("the star-shape greedy-attach fallback must build");
 

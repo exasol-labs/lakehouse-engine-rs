@@ -116,19 +116,9 @@ impl DeclaredSchema {
         }
     }
 
-    /// [`Self::of`], failing a declaration the scan cannot plan from.
-    pub fn checked<'d>(
-        table: &str,
-        declarations: impl IntoIterator<Item = &'d ColumnDeclaration>,
-    ) -> Result<Self, UdfError> {
-        let declared = Self::of(table, declarations);
-        declared.ensure_scannable()?;
-        Ok(declared)
-    }
-
     /// `raw_scan` infers a schema from the first data file when given none, and materializes a
     /// partition column only from the logical schema.
-    fn ensure_scannable(&self) -> Result<(), UdfError> {
+    pub(crate) fn ensure_scannable(&self) -> Result<(), UdfError> {
         let table = &self.table;
         if self.logical_schema.is_empty() && !self.refused_columns.is_empty() {
             let reasons = self

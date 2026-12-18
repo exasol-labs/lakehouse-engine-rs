@@ -55,7 +55,7 @@ impl VirtualTable {
             source,
             columns,
         };
-        DeclaredSchema::checked(&read.name, read.columns.iter().map(|column| &column.source))?;
+        read.declared_schema().ensure_scannable()?;
         Ok(read)
     }
 

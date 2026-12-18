@@ -11,7 +11,7 @@ use crate::scan::spec::LogicalField;
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{CatalogTableIdent, TableIdentifier};
-use vs_expression::parse_request;
+use vs_expression::{InvolvedTable, parse_request};
 
 /// A virtual table under construction. Each column carries its own declaration, so no step
 /// matches a declaration to a column by name.
@@ -31,14 +31,19 @@ pub(crate) fn virtual_table(name: &str) -> VirtualTableBuilder {
     }
 }
 
-/// The involved table `involved` as the request model reads it.
-pub(crate) fn read_involved(involved: Json) -> Result<VirtualTable, UdfError> {
+/// The `involvedTables` entry `involved` as the request reader reads it.
+pub(crate) fn involved_table(involved: Json) -> InvolvedTable {
     let request = json!({
         "involvedTables": [involved],
         "pushdownRequest": {"selectListDataTypes": []},
     });
-    let involved = parse_request(&request)?.involved_tables.remove(0);
-    VirtualTable::read(involved)
+    let mut parsed = parse_request(&request).expect("the involved table parses");
+    parsed.involved_tables.remove(0)
+}
+
+/// The involved table `involved` as the request model reads it.
+pub(crate) fn read_involved(involved: Json) -> Result<VirtualTable, UdfError> {
+    VirtualTable::read(involved_table(involved))
 }
 
 /// The declaration of a nullable, unpartitioned, readable text column.
@@ -85,15 +90,6 @@ impl VirtualTableBuilder {
     pub(crate) fn refused(self, name: &str, exa_type: ExasolType, reason: &str) -> Self {
         let declaration = ColumnDeclaration {
             refused: Some(reason.to_string()),
-            ..default_declaration(name)
-        };
-        self.declaration(name, exa_type, declaration)
-    }
-
-    /// A column whose note places it at `position` among the partition columns.
-    pub(crate) fn partition(self, name: &str, exa_type: ExasolType, position: usize) -> Self {
-        let declaration = ColumnDeclaration {
-            partition: Some(position),
             ..default_declaration(name)
         };
         self.declaration(name, exa_type, declaration)

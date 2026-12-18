@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::pushdown::test_support::{assert_mentions, user_message};
+use crate::adapter::virtual_table::test_support::involved_table;
 
 /// The note of an Iceberg table, as a test encodes one.
 pub(crate) fn iceberg_note(ident: &CatalogTableIdent) -> String {
@@ -7,19 +8,7 @@ pub(crate) fn iceberg_note(ident: &CatalogTableIdent) -> String {
 }
 
 fn table_with_note(table: &str, note: Json) -> InvolvedTable {
-    involving(json!({"name": table, "adapterNotes": note}))
-}
-
-/// The involved table `table` of a request, as the request reader reads it.
-fn involving(table: Json) -> InvolvedTable {
-    let request = json!({
-        "involvedTables": [table],
-        "pushdownRequest": {"selectListDataTypes": []},
-    });
-    vs_expression::parse_request(&request)
-        .expect("the involved table parses")
-        .involved_tables
-        .remove(0)
+    involved_table(json!({"name": table, "adapterNotes": note}))
 }
 
 #[test]
@@ -36,7 +25,7 @@ fn the_encoded_note_round_trips_through_the_reader() {
 #[test]
 fn a_missing_or_unreadable_note_fails_naming_the_table_and_refresh() {
     let unreadable = [
-        involving(json!({"name": "ORDERS"})),
+        involved_table(json!({"name": "ORDERS"})),
         table_with_note("ORDERS", Json::Null),
         table_with_note("ORDERS", json!("")),
         table_with_note("ORDERS", json!("not json")),
