@@ -1055,13 +1055,24 @@ fn scan_scalar(
         arguments
     };
     match function.scan {
-        // A DATE or TIMESTAMP form of TRUNC or ROUND has no DataFusion namesake.
-        ScanForm::Call("trunc" | "round") if !types.iter().all(|ty| ty.is_numeric()) => {
+        // DataFusion has no DATE or TIMESTAMP form of TRUNC or ROUND, and takes no DECIMAL digit count.
+        ScanForm::Call("trunc" | "round")
+            if !types.iter().all(|ty| ty.is_numeric())
+                || !call.arguments.get(1).is_none_or(is_scan_digit_count) =>
+        {
             return Err(decline(format!(
-                "{} computes over numbers only: {}",
+                "{} computes over numbers only, with a whole-number literal digit count from -36 to 36: {}",
                 function.name,
                 short(node)
             )));
+        }
+        // DataFusion takes an integer through Float64, exact only to 2^53, and its `round` keeps the
+        // integer width, which a carry can leave.
+        ScanForm::Call("trunc" | "round" | "floor" | "ceil") if types[0].is_integer() => {
+            let precision = types[0]
+                .integer_precision()
+                .unwrap_or(crate::exasol_type::MAX_DECIMAL_PRECISION);
+            arguments[0] = scan_sql::cast(&arguments[0], ExasolType::decimal(precision, 0))?;
         }
         ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types),
         ScanForm::IntegerDiv if !types.iter().all(|ty| ty.is_integer()) => {
@@ -1086,6 +1097,17 @@ fn scan_scalar(
         }
         _ => Ok(scalar),
     }
+}
+
+/// A count beyond the widest DECIMAL changes no DECIMAL, but over a DOUBLE the scan's power of ten
+/// drifts from Exasol's and turns infinite past 308, where Exasol fails the query.
+fn is_scan_digit_count(expr: &Expr) -> bool {
+    let Some(Literal::ExactNumeric(value)) = expr.as_literal() else {
+        return false;
+    };
+    value.parse::<i32>().is_ok_and(|count| {
+        count.unsigned_abs() <= u32::from(crate::exasol_type::MAX_DECIMAL_PRECISION)
+    })
 }
 
 /// `DATE_TRUNC` on calendar fields, because DataFusion's `date_trunc` passes a DATE, and a

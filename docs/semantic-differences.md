@@ -89,6 +89,25 @@ For DECIMAL and integer columns, native Exasol computes `STDDEV`, `VARIANCE`, `V
 precision, so its results can be less precise. The difference grows when the values are large
 and close to each other.
 
+## ROUND and TRUNC of a DOUBLE to a number of digits
+
+`ROUND` and `TRUNC` with a whole-number literal digit count run in the scan. Over a `DOUBLE`, a
+digit count other than 0 can return a different value than native Exasol:
+
+| Expression | Virtual schema | Native Exasol |
+|---|---|---|
+| `ROUND(x, 2)`, where the `DOUBLE` `x` is 1.005 | `1.0` | `1.01` |
+| `ROUND(f, 2)`, where the 32-bit `f` is 0.12 | `0.11999999731779099` | `0.12` |
+| `TRUNC(f, 2)`, where the 32-bit `f` is 0.12 | `0.11999999731779099` | `0.11` |
+
+- `ROUND` can differ in the last kept digit when the value is halfway between two results.
+- A source column stored as a 32-bit `float` appears as `DOUBLE` in Exasol, but the scan rounds it in
+  32-bit arithmetic.
+
+`DECIMAL` values are not affected.
+
+**Workaround:** for a 32-bit column, convert first: `ROUND(CAST(f AS DOUBLE), 2)`.
+
 ## TO_DATE with a format
 
 For one kind of input string the scan fails where native Exasol parses the value:
