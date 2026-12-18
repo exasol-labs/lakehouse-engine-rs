@@ -1,9 +1,9 @@
 use super::*;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::pushdown::test_support::{
-    adapter_request, aliased_col, and, ast, col, compare, inner_join, is_not_null, left_outer_join,
-    nullable_field, order_by_element, parse_pushdown, predicate_equal, str_lit, table_col,
-    table_ref, table_ref_as,
+    adapter_request, aliased_col, and, ast, col, compare, inner_join, is_not_null, join,
+    left_outer_join, nullable_field, order_by_element, parse_pushdown, predicate_equal, str_lit,
+    table_col, table_ref, table_ref_as,
 };
 use crate::adapter::virtual_table::test_support::virtual_table;
 use crate::types::exasol_type::exasol_type_to_json;
@@ -317,12 +317,12 @@ fn a_row_filter_beside_a_right_or_full_outer_join_is_refused() {
         virtual_table("ORDERS").columns(&[("ID", text)]),
     ];
     for join_type in ["right_outer", "full_outer"] {
-        let mut from = inner_join(
+        let from = join(
+            join_type,
             table_ref("CUSTOMER"),
             table_ref("ORDERS"),
             predicate_equal(table_col("CUSTOMER", "ID"), table_col("ORDERS", "ID")),
         );
-        from["join_type"] = join_type.into();
         let request = json!({
             "involvedTables": tables.iter().map(|t| t.involved_json()).collect::<Vec<_>>(),
             "pushdownRequest": {

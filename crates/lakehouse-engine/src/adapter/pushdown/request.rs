@@ -2,6 +2,7 @@
 //! the request JSON once into plain data, and this module checks that data against what Exasol
 //! validates in the result, so planning never re-reads a key and never panics on a malformed request.
 
+use super::joins::padded_sides;
 use crate::adapter::virtual_table::VirtualTable;
 use crate::types::exasol_type::ExasolType;
 use exasol_udf_sdk::error::UdfError;
@@ -132,22 +133,24 @@ fn apply_row_filters(
             condition,
         } => {
             let mut unpadded = apply_row_filters(left, filters)?;
-            let padded = apply_row_filters(right, filters)?;
-            match kind {
-                JoinKind::Inner => unpadded.extend(padded),
-                JoinKind::LeftOuter if !padded.is_empty() => {
-                    *condition = Expr::And([condition.clone()].into_iter().chain(padded).collect());
-                }
-                JoinKind::LeftOuter => {}
-                JoinKind::RightOuter | JoinKind::FullOuter
-                    if unpadded.is_empty() && padded.is_empty() => {}
-                JoinKind::RightOuter | JoinKind::FullOuter => {
-                    return Err(UdfError::User(
-                        "pushdown: the adapter applies an OPA row filter only beside inner and \
-                         left outer joins"
-                            .into(),
-                    ));
-                }
+            let right_filters = apply_row_filters(right, filters)?;
+            let (left_padded, right_padded) = padded_sides(*kind);
+            if left_padded && !(unpadded.is_empty() && right_filters.is_empty()) {
+                return Err(UdfError::User(
+                    "pushdown: the adapter applies an OPA row filter only beside inner and left \
+                     outer joins"
+                        .into(),
+                ));
+            }
+            if right_padded && !right_filters.is_empty() {
+                *condition = Expr::And(
+                    [condition.clone()]
+                        .into_iter()
+                        .chain(right_filters)
+                        .collect(),
+                );
+            } else {
+                unpadded.extend(right_filters);
             }
             Ok(unpadded)
         }

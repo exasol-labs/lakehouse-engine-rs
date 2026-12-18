@@ -3,13 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TOKEN: &str = "tok-5f1c";
 
-fn check(policy_uri: &str) -> OpaReadCheck<'_> {
-    OpaReadCheck {
-        policy_uri,
-        trino_catalog: "Lake_Prod",
-        trino_user: "alice@corp.net",
-    }
-}
+const CHECK: OpaReadCheck<'static> = OpaReadCheck {
+    trino_catalog: "Lake_Prod",
+    trino_user: "alice@corp.net",
+};
 
 fn orders() -> OpaTable<'static> {
     OpaTable {
@@ -20,11 +17,10 @@ fn orders() -> OpaTable<'static> {
 
 #[test]
 fn the_input_equals_the_one_trino_sends_for_reading_a_table() {
-    let check = check("http://opa/v1/data/trino/allow");
     let context = json!({"identity": {"user": "alice@corp.net", "groups": []}});
 
     assert_eq!(
-        access_catalog(&check),
+        access_catalog(&CHECK),
         json!({"input": {
             "context": context,
             "action": {
@@ -34,7 +30,7 @@ fn the_input_equals_the_one_trino_sends_for_reading_a_table() {
         }})
     );
     assert_eq!(
-        select_from_columns(&check, &orders()).unwrap(),
+        select_from_columns(&CHECK, &orders()).unwrap(),
         json!({"input": {
             "context": context,
             "action": {
@@ -69,40 +65,47 @@ fn only_a_boolean_result_is_a_decision() {
 
 #[test]
 fn an_opa_uri_is_an_absolute_http_url_without_user_information() {
-    for field in ["opa_policy_uri", "opa_row_filters_uri"] {
-        for uri in [
-            "http://opa:8181/v1/data/trino/allow",
-            "HTTPS://opa.internal/v1/data/trino/allow",
-        ] {
-            check_opa_uri(field, uri).unwrap_or_else(|error| panic!("{uri}: {error}"));
-        }
-        for uri in [
-            "opa:8181/v1/data/trino/allow",
-            "/v1/data/trino/allow",
-            "ftp://opa/allow",
-            "http://",
-            "http://svc:hunter2@opa/allow",
-            "http://svc@opa/allow",
-            "svc:hunter2@opa/allow",
-        ] {
-            let message = check_opa_uri(field, uri).unwrap_err().to_string();
-            assert!(message.contains(&format!("'{field}'")), "{uri}: {message}");
-            let example = match field {
-                "opa_row_filters_uri" => "/v1/data/trino/rowFilters",
-                _ => "/v1/data/trino/allow",
-            };
-            assert!(message.ends_with(example), "{uri}: {message}");
-            assert!(!message.contains("hunter2"), "{uri}: {message}");
-        }
+    for uri in [
+        "http://opa:8181/v1/data/trino/allow",
+        "HTTPS://opa.internal/v1/data/trino/allow",
+    ] {
+        check_opa_uri(OPA_POLICY_URI_FIELD, uri).unwrap_or_else(|error| panic!("{uri}: {error}"));
+    }
+    for uri in [
+        "opa:8181/v1/data/trino/allow",
+        "/v1/data/trino/allow",
+        "ftp://opa/allow",
+        "http://",
+        "http://svc:hunter2@opa/allow",
+        "http://svc@opa/allow",
+        "svc:hunter2@opa/allow",
+    ] {
+        let message = check_opa_uri(OPA_POLICY_URI_FIELD, uri)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("'opa_policy_uri'"), "{uri}: {message}");
+        assert!(
+            message.ends_with("/v1/data/trino/allow"),
+            "{uri}: {message}"
+        );
+        assert!(!message.contains("hunter2"), "{uri}: {message}");
     }
 }
 
 #[test]
-fn the_row_filter_input_equals_the_one_trino_sends() {
-    let check = check("http://opa/v1/data/trino/allow");
+fn a_row_filters_uri_error_names_its_field_and_a_row_filters_example() {
+    let message = check_opa_uri(OPA_ROW_FILTERS_URI_FIELD, "ftp://opa/rowFilters")
+        .unwrap_err()
+        .to_string();
 
+    assert!(message.contains("'opa_row_filters_uri'"), "{message}");
+    assert!(message.ends_with("/v1/data/trino/rowFilters"), "{message}");
+}
+
+#[test]
+fn the_row_filter_input_equals_the_one_trino_sends() {
     assert_eq!(
-        get_row_filters(&check, "Sales.EU.Orders").unwrap(),
+        get_row_filters(&CHECK, "Sales.EU.Orders").unwrap(),
         json!({"input": {
             "context": {"identity": {"user": "alice@corp.net", "groups": []}},
             "action": {
@@ -188,7 +191,25 @@ async fn ask_against(
 ) -> Result<OpaReadDecisions, UdfError> {
     let (session, creds, uri) = opa_at(answer).await;
     let policy_uri = format!("{uri}/v1/data/trino/allow");
-    opa_read_decisions(&session, &check(&policy_uri), &[orders()], &creds).await
+    opa_read_decisions(&session, &policy_uri, &CHECK, &[orders()], &creds).await
+}
+
+/// Asks the address `uri` of the CONNECTION field `field`: for the decisions about [`orders`], or
+/// for its row filters.
+async fn ask_field(
+    field: &str,
+    session: &CatalogSession,
+    uri: &str,
+    creds: &ConnectionCreds,
+) -> Result<(), UdfError> {
+    match field {
+        OPA_POLICY_URI_FIELD => opa_read_decisions(session, uri, &CHECK, &[orders()], creds)
+            .await
+            .map(drop),
+        _ => opa_row_filters(session, uri, &CHECK, orders().table, creds)
+            .await
+            .map(drop),
+    }
 }
 
 /// Scenario: Every catalog request kind is bounded and retried
@@ -212,13 +233,13 @@ async fn an_opa_request_answered_503_once_succeeds_at_the_second_attempt() {
 async fn an_unreadable_opa_answer_names_the_address_and_hides_the_token() {
     for (field, path, unreadable, defect) in [
         (
-            "opa_policy_uri",
+            OPA_POLICY_URI_FIELD,
             "/v1/data/trino/allow",
             r#""true""#,
             "HTTP 200",
         ),
         (
-            "opa_row_filters_uri",
+            OPA_ROW_FILTERS_URI_FIELD,
             "/v1/data/trino/rowFilters",
             r#""x""#,
             "HTTP 200 with a result that is neither an array nor null",
@@ -235,23 +256,10 @@ async fn an_unreadable_opa_answer_names_the_address_and_hides_the_token() {
         ] {
             let (session, creds, uri) = opa_at(move |_| (status, body.clone())).await;
             let address = format!("{uri}{path}");
-            let failed = match field {
-                "opa_policy_uri" => {
-                    opa_read_decisions(&session, &check(&address), &[orders()], &creds)
-                        .await
-                        .map(drop)
-                }
-                _ => opa_row_filters(
-                    &session,
-                    &address,
-                    &check("unused"),
-                    "Sales.EU.Orders",
-                    &creds,
-                )
+            let message = ask_field(field, &session, &address, &creds)
                 .await
-                .map(drop),
-            };
-            let message = failed.unwrap_err().to_string();
+                .unwrap_err()
+                .to_string();
 
             for part in [named, field, path, "echo"] {
                 assert!(message.contains(part), "{field} needs {part}: {message}");

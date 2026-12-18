@@ -3,8 +3,8 @@ use super::super::attribution::JoinLegs;
 use super::super::planning::{DetectedJoin, JoinLeaf, JoinNode};
 use super::*;
 use crate::adapter::pushdown::test_support::{
-    aliased_col, and, ast, compare, involving, num_lit, or, parse_pushdown, predicate_equal,
-    scalar_fn, str_lit, table_col, table_ref, table_ref_as,
+    aliased_col, and, ast, compare, inner_join, involving, join, num_lit, or, parse_pushdown,
+    predicate_equal, scalar_fn, str_lit, table_col, table_ref, table_ref_as,
 };
 use serde_json::Value as Json;
 
@@ -34,16 +34,6 @@ fn self_join() -> JoinLegs {
 
 fn plus(left: Json, right: Json) -> Json {
     scalar_fn("ADD", [left, right])
-}
-
-fn join(join_type: &str, left: Json, right: Json, condition: Json) -> Json {
-    serde_json::json!({
-        "type": "join", "join_type": join_type, "left": left, "right": right, "condition": condition
-    })
-}
-
-fn inner(left: Json, right: Json, condition: Json) -> Json {
-    join("inner", left, right, condition)
 }
 
 fn request(from: Json, filter: Option<Json>) -> PushdownRequest {
@@ -184,8 +174,8 @@ fn a_join_key_names_its_two_legs_in_from_tree_order() {
 
 #[test]
 fn filters_of_a_nested_three_leg_tree_move_to_the_top_level_filter() {
-    let from = inner(
-        inner(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()])),
+    let from = inner_join(
+        inner_join(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()])),
         table_ref("C"),
         and([bc_key(), c_filter(), b_filter()]),
     );
@@ -193,8 +183,8 @@ fn filters_of_a_nested_three_leg_tree_move_to_the_top_level_filter() {
     let moved = move_condition_filters(&request(from, None), &three_legs())
         .expect("both conditions hold a filter");
 
-    let expected_from = inner(
-        inner(table_ref("A"), table_ref("B"), ab_key()),
+    let expected_from = inner_join(
+        inner_join(table_ref("A"), table_ref("B"), ab_key()),
         table_ref("C"),
         bc_key(),
     );
@@ -208,7 +198,7 @@ fn filters_of_a_nested_three_leg_tree_move_to_the_top_level_filter() {
 #[test]
 fn moved_filters_are_conjoined_after_the_existing_filter() {
     let existing = and([b_filter(), or([a_filter(), c_filter()])]);
-    let from = inner(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()]));
+    let from = inner_join(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()]));
 
     let moved = move_condition_filters(&request(from, Some(existing)), &three_legs())
         .expect("the condition holds a filter");
@@ -226,7 +216,7 @@ fn moved_filters_are_conjoined_after_the_existing_filter() {
 #[test]
 fn several_join_equalities_stay_as_one_conjunction() {
     let second_key = predicate_equal(table_col("A", "J"), table_col("B", "J"));
-    let from = inner(
+    let from = inner_join(
         table_ref("A"),
         table_ref("B"),
         and([ab_key(), a_filter(), second_key.clone()]),
@@ -243,7 +233,7 @@ fn several_join_equalities_stay_as_one_conjunction() {
 fn a_self_join_filter_keeps_its_occurrence_alias() {
     let key = predicate_equal(aliased_col("T", "X", "K"), aliased_col("T", "Y", "K"));
     let filter = predicate_equal(aliased_col("T", "Y", "R"), str_lit("x"));
-    let from = inner(
+    let from = inner_join(
         table_ref_as("T", Some("X")),
         table_ref_as("T", Some("Y")),
         and([key.clone(), filter.clone()]),
@@ -263,7 +253,7 @@ fn a_condition_without_a_join_equality_or_a_filter_is_left_whole() {
         a_filter(),
     ]);
     for (case, condition) in [("no join equality", keyless), ("keys only", ab_key())] {
-        let from = inner(table_ref("A"), table_ref("B"), condition);
+        let from = inner_join(table_ref("A"), table_ref("B"), condition);
 
         let moved = move_condition_filters(&request(from, None), &three_legs());
 
@@ -277,8 +267,8 @@ fn a_keyless_join_keeps_its_condition_while_another_join_moves() {
         compare("predicate_less", table_col("B", "K"), table_col("C", "K")),
         c_filter(),
     ]);
-    let from = inner(
-        inner(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()])),
+    let from = inner_join(
+        inner_join(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()])),
         table_ref("C"),
         keyless.clone(),
     );
@@ -293,8 +283,8 @@ fn a_keyless_join_keeps_its_condition_while_another_join_moves() {
 /// Scenario: The filters of a join on an outer join's null-supplying side stay in its condition
 #[test]
 fn outer_joins_and_null_supplying_subtrees_keep_their_conditions() {
-    let ab = || inner(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()]));
-    let ab_moved = || inner(table_ref("A"), table_ref("B"), ab_key());
+    let ab = || inner_join(table_ref("A"), table_ref("B"), and([ab_key(), a_filter()]));
+    let ab_moved = || inner_join(table_ref("A"), table_ref("B"), ab_key());
     let bc_cond = || and([bc_key(), c_filter()]);
     // (case, from, expected from, expected filter)
     let cases: Vec<(&str, Json, Json, Option<Json>)> = vec![
@@ -384,12 +374,12 @@ fn outer_joins_and_null_supplying_subtrees_keep_their_conditions() {
         ),
         (
             "inner above a right outer join",
-            inner(
+            inner_join(
                 join("right_outer", table_ref("A"), table_ref("B"), ab_key()),
                 table_ref("C"),
                 bc_cond(),
             ),
-            inner(
+            inner_join(
                 join("right_outer", table_ref("A"), table_ref("B"), ab_key()),
                 table_ref("C"),
                 bc_key(),

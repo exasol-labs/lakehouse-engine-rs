@@ -312,7 +312,7 @@ impl PermissionGate {
                 trino_catalog,
                 ..
             } => {
-                let check = self.opa_check(policy_uri, trino_catalog, creds);
+                let check = self.opa_check(trino_catalog, creds);
                 let trino_catalog = check.trino_catalog;
                 let opa_tables: Vec<_> = tables
                     .iter()
@@ -321,7 +321,8 @@ impl PermissionGate {
                         columns: read.columns(),
                     })
                     .collect();
-                let decisions = opa_read_decisions(session, &check, &opa_tables, creds).await?;
+                let decisions =
+                    opa_read_decisions(session, policy_uri, &check, &opa_tables, creds).await?;
                 let denied = if decisions.catalog_allowed {
                     "SelectFromColumns on each"
                 } else {
@@ -359,14 +360,14 @@ impl PermissionGate {
         creds: &ConnectionCreds,
     ) -> Result<Option<Expr>, UdfError> {
         let PolicySource::Opa {
-            policy_uri,
             row_filters_uri: Some(row_filters_uri),
             trino_catalog,
+            ..
         } = &self.policy
         else {
             return Ok(None);
         };
-        let check = self.opa_check(policy_uri, trino_catalog, creds);
+        let check = self.opa_check(trino_catalog, creds);
         let name = &table.source.name;
         let filters = opa_row_filters(session, row_filters_uri, &check, name, creds).await?;
         let columns = table.filter_columns();
@@ -398,12 +399,10 @@ impl PermissionGate {
     /// Who asks OPA, under the names the policy knows.
     fn opa_check<'a>(
         &'a self,
-        policy_uri: &'a str,
         trino_catalog: &'a Option<String>,
         creds: &'a ConnectionCreds,
     ) -> OpaReadCheck<'a> {
         OpaReadCheck {
-            policy_uri,
             trino_catalog: trino_catalog.as_deref().unwrap_or(&creds.warehouse),
             trino_user: &self.principal,
         }
@@ -469,3 +468,7 @@ impl PermissionGate {
 #[cfg(test)]
 #[path = "permission_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "permission_test_support_tests.rs"]
+pub(crate) mod test_support;

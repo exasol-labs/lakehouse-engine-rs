@@ -1,3 +1,4 @@
+use super::test_support::{lakekeeper, opa};
 use super::*;
 use crate::adapter::virtual_table::test_support::virtual_table;
 
@@ -11,24 +12,6 @@ fn user_error<T>(result: Result<T, UdfError>) -> String {
 
 fn principal(template: &str, user: &str) -> Result<String, String> {
     UserMapping::compile(template).unwrap().principal_for(user)
-}
-
-const OPA_URI: &str = "http://opa:8181/v1/data/trino/allow";
-
-fn lakekeeper(mapping: &str) -> PolicyFields<'_> {
-    PolicyFields {
-        permission_check: Some("LAKEKEEPER"),
-        user_mapping: Some(mapping),
-        ..PolicyFields::default()
-    }
-}
-
-fn opa(mapping: &str) -> PolicyFields<'_> {
-    PolicyFields {
-        permission_check: Some("OPA_TRINO"),
-        opa_policy_uri: Some(OPA_URI),
-        ..lakekeeper(mapping)
-    }
 }
 
 fn parsed(fields: PolicyFields<'_>) -> PermissionSettings {
@@ -142,10 +125,6 @@ fn invalid_permission_fields_are_rejected_naming_the_field() {
         opa_policy_uri,
         ..opa("{{ user }}")
     };
-    let row_filters_at = |opa_row_filters_uri| PolicyFields {
-        opa_row_filters_uri,
-        ..opa("{{ user }}")
-    };
     for (fields, parts) in [
         (
             unrecognized,
@@ -157,11 +136,6 @@ fn invalid_permission_fields_are_rejected_naming_the_field() {
         (opa("{{ user "), &["'user_mapping'", "line 1"]),
         (at(None), &["'opa_policy_uri'"]),
         (at(Some("opa:8181/allow")), &["'opa_policy_uri'"]),
-        (row_filters_at(Some("ftp://x")), &["'opa_row_filters_uri'"]),
-        (
-            row_filters_at(Some("http://svc@opa/rowFilters")),
-            &["'opa_row_filters_uri'"],
-        ),
     ] {
         let message = user_error(PermissionSettings::parse(fields));
         for part in parts {
@@ -315,20 +289,4 @@ fn an_allowed_check_admits_what_its_policy_decided() {
         ],
         "OPA admits the columns it was asked about, spelled as the source spells them"
     );
-}
-
-const ROW_FILTERS_URI: &str = "http://opa:8181/v1/data/trino/rowFilters";
-
-fn filtered(mapping: &str) -> PolicyFields<'_> {
-    PolicyFields {
-        opa_row_filters_uri: Some(ROW_FILTERS_URI),
-        ..opa(mapping)
-    }
-}
-
-#[test]
-fn only_an_opa_check_with_a_row_filter_address_filters_rows() {
-    assert!(gate(filtered("{{ user }}")).filters_rows());
-    assert!(!gate(opa("{{ user }}")).filters_rows());
-    assert!(!gate(lakekeeper("{{ user }}")).filters_rows());
 }

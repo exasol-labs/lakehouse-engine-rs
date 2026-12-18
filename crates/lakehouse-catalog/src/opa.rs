@@ -10,10 +10,9 @@ use futures::future::try_join_all;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// Who asks to read, under the names the policy knows, and the address of its decision.
+/// Who asks to read, under the names the policy knows.
 #[derive(Debug, Clone, Copy)]
 pub struct OpaReadCheck<'a> {
-    pub policy_uri: &'a str,
     pub trino_catalog: &'a str,
     pub trino_user: &'a str,
 }
@@ -52,7 +51,7 @@ pub fn check_opa_uri(field: &str, uri: &str) -> Result<(), UdfError> {
         return Ok(());
     }
     let rule = match field {
-        ROW_FILTERS_FIELD => "rowFilters",
+        OPA_ROW_FILTERS_URI_FIELD => "rowFilters",
         _ => "allow",
     };
     Err(UdfError::User(format!(
@@ -61,10 +60,11 @@ pub fn check_opa_uri(field: &str, uri: &str) -> Result<(), UdfError> {
     )))
 }
 
-/// Asks, as Trino does, for the catalog and for the given columns of each distinct table. A request
-/// that yields no boolean decision is an error, never an allow.
+/// Asks, as Trino does, for the catalog and for the given columns of each distinct table, which OPA
+/// decides at `policy_uri`. A request that yields no boolean decision is an error, never an allow.
 pub async fn opa_read_decisions(
     session: &CatalogSession,
+    policy_uri: &str,
     check: &OpaReadCheck<'_>,
     tables: &[OpaTable<'_>],
     creds: &ConnectionCreds,
@@ -78,8 +78,8 @@ pub async fn opa_read_decisions(
     let decide = |input| {
         ask(
             session,
-            POLICY_FIELD,
-            check.policy_uri,
+            OPA_POLICY_URI_FIELD,
+            policy_uri,
             input,
             creds,
             read_decision,
@@ -115,7 +115,7 @@ pub async fn opa_row_filters(
     let input = get_row_filters(check, table)?;
     ask(
         session,
-        ROW_FILTERS_FIELD,
+        OPA_ROW_FILTERS_URI_FIELD,
         row_filters_uri,
         input,
         creds,
@@ -124,8 +124,8 @@ pub async fn opa_row_filters(
     .await
 }
 
-const POLICY_FIELD: &str = "opa_policy_uri";
-const ROW_FILTERS_FIELD: &str = "opa_row_filters_uri";
+pub const OPA_POLICY_URI_FIELD: &str = "opa_policy_uri";
+pub const OPA_ROW_FILTERS_URI_FIELD: &str = "opa_row_filters_uri";
 
 /// POSTs `input` to the CONNECTION field `field`'s address and reads the answer with `read`.
 async fn ask<T>(

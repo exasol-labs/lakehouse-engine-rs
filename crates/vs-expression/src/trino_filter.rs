@@ -2,7 +2,7 @@
 //! typed expression tree, over a table's declared columns. Anything outside the basic subset is
 //! refused by the name of its construct, never echoed, so a refusal reveals no more of the policy.
 
-use sqlparser::ast::{BinaryOperator, Expr as Ast, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr as Ast, UnaryOperator, Value, ValueWithSpan};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
@@ -139,17 +139,17 @@ impl FilterParser<'_> {
                 op: op @ (UnaryOperator::Minus | UnaryOperator::Plus),
                 expr,
             } => match expr.as_ref() {
-                Ast::Value(value) => match &value.value {
-                    Value::Number(digits, _) => {
-                        let sign = if matches!(op, UnaryOperator::Minus) {
-                            "-"
-                        } else {
-                            ""
-                        };
-                        Ok(number(&format!("{sign}{digits}")))
-                    }
-                    _ => Err(uses(&format!("the operator {op}"))),
-                },
+                Ast::Value(ValueWithSpan {
+                    value: Value::Number(digits, _),
+                    ..
+                }) => {
+                    let sign = if matches!(op, UnaryOperator::Minus) {
+                        "-"
+                    } else {
+                        ""
+                    };
+                    Ok(number(&format!("{sign}{digits}")))
+                }
                 _ => Err(uses(&format!("the operator {op}"))),
             },
             Ast::BinaryOp { op, .. } if compare_op(op).is_none() && !is_junction(op) => {

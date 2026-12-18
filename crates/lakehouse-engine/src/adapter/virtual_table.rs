@@ -99,7 +99,7 @@ impl VirtualTable {
             .iter()
             .map(|column| FilterColumn {
                 name: column.source.source_type.name.clone(),
-                column: Column::new(column.name.to_uppercase()),
+                column: Column::new(column.name.clone()),
                 kind: column.operand_kind(),
             })
             .collect()

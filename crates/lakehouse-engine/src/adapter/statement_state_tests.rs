@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
+use crate::adapter::permission::test_support::{lakekeeper, opa};
 use crate::adapter::permission::{Admission, PolicyFields};
 use crate::adapter::properties::Check;
 use crate::adapter::pushdown::test_support::{
@@ -14,12 +15,7 @@ fn built(value: u32) -> impl FnOnce() -> Result<u32, String> {
 }
 
 fn lakekeeper_settings() -> PermissionSettings {
-    let fields = PolicyFields {
-        permission_check: Some("LAKEKEEPER"),
-        user_mapping: Some("oidc~{{ user }}"),
-        ..PolicyFields::default()
-    };
-    PermissionSettings::parse(fields).unwrap()
+    PermissionSettings::parse(lakekeeper("oidc~{{ user }}")).unwrap()
 }
 
 #[tokio::test]
@@ -89,11 +85,8 @@ async fn a_malformed_identifier_anywhere_in_the_request_is_refused_by_its_kinds_
 async fn a_kind_that_runs_no_check_refuses_a_checked_request() {
     let opa_filtering = || {
         PermissionSettings::parse(PolicyFields {
-            permission_check: Some("OPA_TRINO"),
-            user_mapping: Some("{{ user }}"),
-            opa_policy_uri: Some("http://opa:8181/v1/data/trino/allow"),
             opa_row_filters_uri: Some("http://opa:8181/v1/data/trino/rowFilters"),
-            ..PolicyFields::default()
+            ..opa("{{ user }}")
         })
         .unwrap()
     };

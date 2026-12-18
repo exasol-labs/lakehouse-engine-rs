@@ -38,6 +38,8 @@ pub(super) use sql_builders::render_join_plan;
 pub(super) use sql_builders::{build_pair_fan_out_sql, build_qualified_single_table_fallback_sql};
 pub(super) use where_placement::WherePlacement;
 
+pub(super) use null_padding::padded_sides;
+
 use broadcast_policy::{JoinGraph, WhereConjunct, group_legs};
 use exasol_udf_sdk::udf_log;
 use plan::broadcast_serves_window;
