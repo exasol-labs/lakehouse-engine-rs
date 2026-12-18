@@ -7,9 +7,9 @@ use crate::adapter::virtual_table::VirtualTable;
 use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_ROW_FILTERS_FIELD, OPA_URI_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, OpaReadCheck, OpaRowFilter, OpaTable, TableReadDecision,
-    check_opa_uri, lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions,
-    opa_row_filters, trino_name,
+    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision, check_opa_uri,
+    lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions, opa_row_filters,
+    trino_name,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
 use vs_expression::{Expr, parse_trino_row_filter};
@@ -349,7 +349,9 @@ impl PermissionGate {
     }
 
     /// The `AND` of every row filter OPA keeps for `table` and the mapped user, over `table`'s
-    /// declared columns, or `None` when no filter applies.
+    /// declared columns, or `None` when no filter applies. Trino checks a filter's columns under
+    /// its `identity`, so only the mapped user's own filters apply. A refusal names the construct
+    /// at fault, never the filter, which is policy.
     pub(crate) async fn row_filter(
         &self,
         session: &CatalogSession,
@@ -365,33 +367,8 @@ impl PermissionGate {
             return Ok(None);
         };
         let check = self.opa_check(policy_uri, trino_catalog, creds);
-        let filters =
-            opa_row_filters(session, row_filters_uri, &check, &table.source.name, creds).await?;
-        self.row_filter_of(table, filters)
-    }
-
-    /// Who asks OPA, under the names the policy knows.
-    fn opa_check<'a>(
-        &'a self,
-        policy_uri: &'a str,
-        trino_catalog: &'a Option<String>,
-        creds: &'a ConnectionCreds,
-    ) -> OpaReadCheck<'a> {
-        OpaReadCheck {
-            policy_uri,
-            trino_catalog: trino_catalog.as_deref().unwrap_or(&creds.warehouse),
-            trino_user: &self.principal,
-        }
-    }
-
-    /// Trino checks a filter's columns under its `identity`, so only the mapped user's own
-    /// filters apply. A refusal names the construct at fault, never the filter, which is policy.
-    fn row_filter_of(
-        &self,
-        table: &VirtualTable,
-        filters: Vec<OpaRowFilter>,
-    ) -> Result<Option<Expr>, UdfError> {
         let name = &table.source.name;
+        let filters = opa_row_filters(session, row_filters_uri, &check, name, creds).await?;
         let columns = table.filter_columns();
         let parsed = filters
             .into_iter()
@@ -416,6 +393,20 @@ impl PermissionGate {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Expr::conjoin(parsed))
+    }
+
+    /// Who asks OPA, under the names the policy knows.
+    fn opa_check<'a>(
+        &'a self,
+        policy_uri: &'a str,
+        trino_catalog: &'a Option<String>,
+        creds: &'a ConnectionCreds,
+    ) -> OpaReadCheck<'a> {
+        OpaReadCheck {
+            policy_uri,
+            trino_catalog: trino_catalog.as_deref().unwrap_or(&creds.warehouse),
+            trino_user: &self.principal,
+        }
     }
 
     /// What `decisions` admit of `tables`: Lakekeeper the whole table, OPA the columns it was

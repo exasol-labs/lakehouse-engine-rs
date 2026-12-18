@@ -1,7 +1,5 @@
 use super::*;
-use crate::adapter::pushdown::test_support::{ast, col, compare, is_not_null, str_lit};
 use crate::adapter::virtual_table::test_support::virtual_table;
-use crate::types::exasol_type::ExasolType;
 
 fn user_error<T>(result: Result<T, UdfError>) -> String {
     match result {
@@ -328,94 +326,9 @@ fn filtered(mapping: &str) -> PolicyFields<'_> {
     }
 }
 
-fn orders() -> VirtualTable {
-    virtual_table("ORDERS")
-        .identifier("sales.orders")
-        .columns(&[
-            ("ID", ExasolType::decimal(18, 0)),
-            (
-                "REGION",
-                ExasolType::Varchar {
-                    size: 10,
-                    ascii: false,
-                },
-            ),
-        ])
-        .build()
-}
-
-fn row_filter(expression: &str, identity: Option<&str>) -> OpaRowFilter {
-    OpaRowFilter {
-        expression: expression.to_string(),
-        identity: identity.map(str::to_string),
-    }
-}
-
 #[test]
 fn only_an_opa_check_with_a_row_filter_address_filters_rows() {
     assert!(gate(filtered("{{ user }}")).filters_rows());
     assert!(!gate(opa("{{ user }}")).filters_rows());
     assert!(!gate(lakekeeper("{{ user }}")).filters_rows());
-}
-
-#[test]
-fn the_row_filters_of_a_table_combine_with_and_as_the_querying_user() {
-    let gate = gate(filtered("t~{{ user }}"));
-    let region = ast(&compare("predicate_equal", col("REGION"), str_lit("EU")));
-    let id = ast(&is_not_null(col("ID")));
-
-    for (filters, expected) in [
-        (vec![], None),
-        (
-            vec![row_filter("region = 'EU'", None)],
-            Some(region.clone()),
-        ),
-        (
-            vec![row_filter("region = 'EU'", Some("t~ALICE"))],
-            Some(region.clone()),
-        ),
-        (
-            vec![
-                row_filter("region = 'EU'", None),
-                row_filter("id IS NOT NULL", None),
-            ],
-            Some(vs_expression::Expr::And(vec![region, id])),
-        ),
-    ] {
-        assert_eq!(
-            gate.row_filter_of(&orders(), filters.clone()).unwrap(),
-            expected,
-            "{filters:?}"
-        );
-    }
-}
-
-#[test]
-fn a_row_filter_for_another_identity_is_refused() {
-    let message = user_error(
-        gate(filtered("t~{{ user }}"))
-            .row_filter_of(&orders(), vec![row_filter("region = 'EU'", Some("t~BOB"))]),
-    );
-
-    for part in ["sales.orders", "only as the querying user"] {
-        assert!(message.contains(part), "needs {part}: {message}");
-    }
-}
-
-#[test]
-fn a_row_filter_refusal_names_the_user_the_table_and_the_fault_only() {
-    for (filter, fault) in [
-        ("lower(region) = 'eu'", "a function call"),
-        ("nope = 1", "'nope'"),
-        ("id = 'x'", "not all numeric, all string, or all boolean"),
-    ] {
-        let message = user_error(
-            gate(filtered("t~{{ user }}")).row_filter_of(&orders(), vec![row_filter(filter, None)]),
-        );
-
-        for part in ["'ALICE'", "sales.orders", "opa_row_filters_uri", fault] {
-            assert!(message.contains(part), "{filter} needs {part}: {message}");
-        }
-        assert!(!message.contains(filter), "{filter}: {message}");
-    }
 }

@@ -74,11 +74,7 @@ impl FilterParser<'_> {
                 _ => {
                     let op = compare_op(op).ok_or_else(|| uses(&format!("the operator {op}")))?;
                     let [left, right] = self.same_kind([left.as_ref(), right.as_ref()])?;
-                    Ok(Expr::Compare {
-                        op,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    })
+                    Ok(Expr::compare(op, left, right))
                 }
             },
             Ast::UnaryOp {

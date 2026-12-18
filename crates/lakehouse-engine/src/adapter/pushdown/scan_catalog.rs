@@ -1,11 +1,11 @@
-//! The pushdown face of each catalog kind's client: the identifier rule, the permission check,
-//! and the one scan load that opens a table for its format.
+//! The pushdown face of each catalog kind's client: the identifier rule, the session a permission
+//! check asks on, and the one scan load that opens a table for its format.
 
 use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogClient, CatalogProps, CatalogTable, CatalogTableIdent, ConnectionCreds,
+    CatalogClient, CatalogProps, CatalogSession, CatalogTable, CatalogTableIdent,
     GenericTableFault, GlueCatalogSession, IcebergRestCatalogClient, StorageBackend, TableFormat,
     TableIdentifier, UnityCatalogSession, parse_glue_table_ident, parse_table_ident,
 };
@@ -17,12 +17,9 @@ use super::format::{
 use super::{ConnectionStorage, LoadedTable};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
-use crate::adapter::permission::{Admission, PermissionGate, TableRead};
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
-use crate::adapter::virtual_table::VirtualTable;
 use crate::scan::ObjectLocation;
-use vs_expression::Expr;
 
 #[cfg(test)]
 #[path = "scan_catalog_tests.rs"]
@@ -36,31 +33,15 @@ pub(crate) trait ScanCatalog: CatalogClient {
     /// before any session or store is contacted.
     fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError>;
 
-    /// Checks `tables` under `gate` and returns what it admits of each, by source name. A kind
-    /// that runs no check admits none, so a gated request under it reads no table.
-    fn authorize<'a>(
-        &'a self,
-        _gate: &'a PermissionGate,
-        _tables: &'a [TableRead<'a>],
-        _creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Vec<(String, Admission)>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    /// The row filter `gate` applies to `table`. A kind that runs no check refuses, so a gated
-    /// request under it reads no table unfiltered.
-    fn row_filter<'a>(
-        &'a self,
-        _gate: &'a PermissionGate,
-        table: &'a VirtualTable,
-        _creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Option<Expr>> {
-        Box::pin(async move {
-            Err(UdfError::User(format!(
-                "pushdown: this catalog kind applies no row filter, so the adapter does not read \
-                 table '{}'",
-                table.source.name
-            )))
+    /// The session that a permission check asks on. A kind that runs no check has none, so a
+    /// gated request under it reads no table.
+    fn check_session(&self) -> UdfFuture<'_, &CatalogSession> {
+        Box::pin(async {
+            Err(UdfError::User(
+                "pushdown: this catalog kind runs no permission check, so the adapter reads none \
+                 of its tables"
+                    .into(),
+            ))
         })
     }
 
@@ -77,22 +58,8 @@ impl ScanCatalog for IcebergRestCatalogClient {
         parse_table_ident(table_identifier).map(drop)
     }
 
-    fn authorize<'a>(
-        &'a self,
-        gate: &'a PermissionGate,
-        tables: &'a [TableRead<'a>],
-        creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Vec<(String, Admission)>> {
-        Box::pin(async move { gate.authorize(self.session().await?, tables, creds).await })
-    }
-
-    fn row_filter<'a>(
-        &'a self,
-        gate: &'a PermissionGate,
-        table: &'a VirtualTable,
-        creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Option<Expr>> {
-        Box::pin(async move { gate.row_filter(self.session().await?, table, creds).await })
+    fn check_session(&self) -> UdfFuture<'_, &CatalogSession> {
+        Box::pin(self.session())
     }
 
     fn load_for_scan<'a>(
@@ -124,22 +91,8 @@ impl ScanCatalog for LakekeeperCatalogClient {
         parse_table_ident(table_identifier).map(drop)
     }
 
-    fn authorize<'a>(
-        &'a self,
-        gate: &'a PermissionGate,
-        tables: &'a [TableRead<'a>],
-        creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Vec<(String, Admission)>> {
-        self.iceberg().authorize(gate, tables, creds)
-    }
-
-    fn row_filter<'a>(
-        &'a self,
-        gate: &'a PermissionGate,
-        table: &'a VirtualTable,
-        creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Option<Expr>> {
-        self.iceberg().row_filter(gate, table, creds)
+    fn check_session(&self) -> UdfFuture<'_, &CatalogSession> {
+        self.iceberg().check_session()
     }
 
     fn load_for_scan<'a>(

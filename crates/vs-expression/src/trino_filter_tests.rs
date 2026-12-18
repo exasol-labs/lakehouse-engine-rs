@@ -19,63 +19,62 @@ fn columns() -> Vec<FilterColumn> {
     ]
 }
 
-fn col(name: &str) -> Box<Expr> {
-    Box::new(Expr::Column(Column::new(name.to_uppercase())))
+fn col(name: &str) -> Expr {
+    Expr::Column(Column::new(name.to_uppercase()))
 }
 
-fn lit(literal: Literal) -> Box<Expr> {
-    Box::new(Expr::Literal(literal))
+fn lit(literal: Literal) -> Expr {
+    Expr::Literal(literal)
 }
 
-fn exact(text: &str) -> Box<Expr> {
+fn exact(text: &str) -> Expr {
     lit(Literal::ExactNumeric(text.to_string()))
 }
 
-fn string(text: &str) -> Box<Expr> {
+fn string(text: &str) -> Expr {
     lit(Literal::String(text.to_string()))
 }
 
-fn compare(op: CompareOp, left: Box<Expr>, right: Box<Expr>) -> Expr {
-    Expr::Compare { op, left, right }
-}
-
 fn region_eu() -> Expr {
-    compare(CompareOp::Equal, col("region"), string("EU"))
+    Expr::compare(CompareOp::Equal, col("region"), string("EU"))
 }
 
 #[test]
 fn every_supported_construct_parses_to_its_expression() {
     let in_list = || Expr::InList {
-        expression: col("region"),
-        values: vec![*string("EU"), *string("US")],
+        expression: Box::new(col("region")),
+        values: vec![string("EU"), string("US")],
     };
     let between = || Expr::Between {
-        expression: col("id"),
-        low: exact("1"),
-        high: exact("10"),
+        expression: Box::new(col("id")),
+        low: Box::new(exact("1")),
+        high: Box::new(exact("10")),
     };
     for (filter, expected) in [
         ("region = 'EU'", region_eu()),
         (
             "id <> 1",
-            compare(CompareOp::NotEqual, col("id"), exact("1")),
+            Expr::compare(CompareOp::NotEqual, col("id"), exact("1")),
         ),
-        ("id < 1", compare(CompareOp::Less, col("id"), exact("1"))),
+        (
+            "id < 1",
+            Expr::compare(CompareOp::Less, col("id"), exact("1")),
+        ),
         (
             "id <= 1",
-            compare(CompareOp::LessEqual, col("id"), exact("1")),
+            Expr::compare(CompareOp::LessEqual, col("id"), exact("1")),
         ),
         (
             "id > -1",
-            compare(CompareOp::Greater, col("id"), exact("-1")),
+            Expr::compare(CompareOp::Greater, col("id"), exact("-1")),
         ),
         (
             "id >= 1.5",
-            compare(CompareOp::GreaterEqual, col("id"), exact("1.5")),
+            Expr::compare(CompareOp::GreaterEqual, col("id"), exact("1.5")),
         ),
         (
             "score < 1e3",
-            compare(
+            Expr::compare(
                 CompareOp::Less,
                 col("score"),
                 lit(Literal::Double("1e3".into())),
@@ -83,39 +82,42 @@ fn every_supported_construct_parses_to_its_expression() {
         ),
         (
             "active = TRUE",
-            compare(CompareOp::Equal, col("active"), lit(Literal::Bool(true))),
+            Expr::compare(CompareOp::Equal, col("active"), lit(Literal::Bool(true))),
         ),
-        ("active", *col("active")),
+        ("active", col("active")),
         (
             "region = 'EU' AND id = 1",
             Expr::And(vec![
                 region_eu(),
-                compare(CompareOp::Equal, col("id"), exact("1")),
+                Expr::compare(CompareOp::Equal, col("id"), exact("1")),
             ]),
         ),
         (
             "region = 'EU' OR NOT active",
-            Expr::Or(vec![region_eu(), Expr::Not(col("active"))]),
+            Expr::Or(vec![region_eu(), Expr::Not(Box::new(col("active")))]),
         ),
         ("(region = 'EU')", region_eu()),
         ("region IN ('EU', 'US')", in_list()),
         ("region NOT IN ('EU', 'US')", Expr::Not(Box::new(in_list()))),
         ("id BETWEEN 1 AND 10", between()),
         ("id NOT BETWEEN 1 AND 10", Expr::Not(Box::new(between()))),
-        ("region IS NULL", Expr::IsNull(col("region"))),
-        ("region IS NOT NULL", Expr::IsNotNull(col("region"))),
+        ("region IS NULL", Expr::IsNull(Box::new(col("region")))),
+        (
+            "region IS NOT NULL",
+            Expr::IsNotNull(Box::new(col("region"))),
+        ),
         (
             "region = NULL",
-            compare(CompareOp::Equal, col("region"), lit(Literal::Null)),
+            Expr::compare(CompareOp::Equal, col("region"), lit(Literal::Null)),
         ),
         // Exasol reads '' as NULL, so the filter does too.
         (
             "region = ''",
-            compare(CompareOp::Equal, col("region"), lit(Literal::Null)),
+            Expr::compare(CompareOp::Equal, col("region"), lit(Literal::Null)),
         ),
         (
             "region = 'it''s'",
-            compare(CompareOp::Equal, col("region"), string("it's")),
+            Expr::compare(CompareOp::Equal, col("region"), string("it's")),
         ),
     ] {
         assert_eq!(
@@ -129,7 +131,7 @@ fn every_supported_construct_parses_to_its_expression() {
 #[test]
 fn an_identifier_resolves_without_regard_to_letter_case_quoted_or_not() {
     let secret = vec![declared("secret", Some(OperandKind::String))];
-    let expected = compare(CompareOp::Equal, col("secret"), string("x"));
+    let expected = Expr::compare(CompareOp::Equal, col("secret"), string("x"));
     for filter in [
         "secret = 'x'",
         "SECRET = 'x'",

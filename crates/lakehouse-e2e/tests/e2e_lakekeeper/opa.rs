@@ -720,8 +720,7 @@ fn row_filter_setup() {
 
 /// The ids of `filtered` that `user` reads through `vs`.
 fn filtered_ids(user: ExasolUser, vs: &str) -> Vec<Vec<String>> {
-    let sql = format!("SELECT id FROM {}", virtual_table(vs, OPA_FILTERED));
-    sorted_rows(&mut connect_as(user), &sql)
+    sorted_rows(&mut connect_as(user), &select(&["id"], vs, OPA_FILTERED))
 }
 
 fn ids(ids: &[u32]) -> Vec<Vec<String>> {
@@ -866,23 +865,12 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
 #[test]
 fn an_unsupported_row_filter_refuses_the_query() {
     row_filter_setup();
-    let sql = format!(
-        "SELECT id FROM {}",
-        virtual_table(VS_FILTERED, OPA_FILTERED)
-    );
+    let sql = select(&["id"], VS_FILTERED, OPA_FILTERED);
 
+    // The parser's unit tests cover every construct; these prove that a refusal reaches the user.
     for (filter, fault) in [
         ("lower(region) = 'eu'", "a function call"),
-        ("CAST(id AS VARCHAR) = '1'", "a cast"),
-        ("id + 1 = 2", "the operator +"),
-        ("region LIKE 'E%'", "LIKE"),
-        (
-            "region = DATE '2024-01-01'",
-            "a date, time, or interval literal",
-        ),
         ("nope = 1", "names no declared column 'nope'"),
-        ("id = 'x'", "not all numeric, all string, or all boolean"),
-        ("region = 'EU' AND", "does not parse as one SQL expression"),
     ] {
         set_probe_row_filters(json!([{ "expression": filter }]));
 
@@ -946,10 +934,7 @@ fn a_row_filter_for_another_identity_refuses_the_query() {
     }
 
     set_probe_row_filters(eu(json!(trino_user(ROW_READER))));
-    let sql = format!(
-        "SELECT id FROM {}",
-        virtual_table(VS_FILTERED, OPA_FILTERED)
-    );
+    let sql = select(&["id"], VS_FILTERED, OPA_FILTERED);
     let message = error_text(&connect_as(PROBE).try_execute(&sql), &sql);
     for part in [
         opa_table(OPA_FILTERED).as_str(),

@@ -147,6 +147,17 @@ type SharedLoad = Arc<OnceCell<Arc<dyn LoadedTable>>>;
 /// One identifier's parsed row filter, asked of OPA once per statement.
 type SharedRowFilter = Arc<OnceCell<Option<Expr>>>;
 
+/// The cell of `key` in `cells`, created empty on first use, which every caller for `key` shares.
+fn shared_cell<T>(cells: &Mutex<HashMap<String, Arc<OnceCell<T>>>>, key: &str) -> Arc<OnceCell<T>> {
+    Arc::clone(
+        cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.to_string())
+            .or_default(),
+    )
+}
+
 impl StatementCatalog {
     /// Builds `connection`'s catalog client, which issues no request, with no table admitted or
     /// loaded yet.
@@ -201,8 +212,10 @@ impl StatementCatalog {
         if let PermissionCheck::Enforced(gate) = check
             && !unchecked.is_empty()
         {
-            let creds = &self.connection.creds;
-            let admissions = self.client.authorize(gate, &unchecked, creds).await?;
+            let session = self.client.check_session().await?;
+            let admissions = gate
+                .authorize(session, &unchecked, &self.connection.creds)
+                .await?;
             record_admissions(&mut self.admitted_tables(), admissions);
         }
         Ok(request)
@@ -215,17 +228,14 @@ impl StatementCatalog {
         gate: &PermissionGate,
         table: &VirtualTable,
     ) -> Result<Option<Expr>, UdfError> {
-        let cell = Arc::clone(
-            self.row_filters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(table.source.name.clone())
-                .or_default(),
-        );
-        let creds = &self.connection.creds;
-        cell.get_or_try_init(|| self.client.row_filter(gate, table, creds))
-            .await
-            .cloned()
+        let cell = shared_cell(&self.row_filters, &table.source.name);
+        cell.get_or_try_init(|| async {
+            let session = self.client.check_session().await?;
+            gate.row_filter(session, table, &self.connection.creds)
+                .await
+        })
+        .await
+        .cloned()
     }
 
     fn admitted_tables(&self) -> MutexGuard<'_, HashMap<String, Admitted>> {
@@ -250,13 +260,7 @@ impl StatementCatalog {
             )));
         }
         // Keyed by name alone: generic and Iceberg tables share one identifier space.
-        let cell = Arc::clone(
-            self.loaded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(table.name.clone())
-                .or_default(),
-        );
+        let cell = shared_cell(&self.loaded, &table.name);
         let connection = self.connection.connection_storage();
         cell.get_or_try_init(|| self.client.load_for_scan(table, connection))
             .await

@@ -191,30 +191,6 @@ async fn ask_against(
     opa_read_decisions(&session, &check(&policy_uri), &[orders()], &creds).await
 }
 
-/// Scenario: An OPA request without a boolean decision refuses the query
-#[tokio::test]
-async fn an_answer_that_is_not_a_boolean_decision_is_never_an_allow() {
-    for (status, body, named) in [
-        (401, format!("echo {TOKEN}"), "HTTP 401"),
-        (500, format!("echo {TOKEN}"), "HTTP 500"),
-        (
-            200,
-            format!(r#"{{"result":"true","echo":"{TOKEN}"}}"#),
-            "HTTP 200",
-        ),
-    ] {
-        let message = ask_against(move |_| (status, body.clone()))
-            .await
-            .unwrap_err()
-            .to_string();
-
-        for part in [named, "opa_policy_uri", "/v1/data/trino/allow", "echo"] {
-            assert!(message.contains(part), "needs {part}: {message}");
-        }
-        assert!(!message.contains(TOKEN), "{message}");
-    }
-}
-
 /// Scenario: Every catalog request kind is bounded and retried
 #[tokio::test]
 async fn an_opa_request_answered_503_once_succeeds_at_the_second_attempt() {
@@ -230,39 +206,57 @@ async fn an_opa_request_answered_503_once_succeeds_at_the_second_attempt() {
     assert!(decisions.catalog_allowed && decisions.tables[0].allowed);
 }
 
+/// Scenario: An OPA request without a boolean decision refuses the query
 /// Scenario: A row-filter answer the adapter cannot read refuses the query
 #[tokio::test]
-async fn a_row_filter_answer_the_adapter_cannot_read_names_the_address_and_hides_the_token() {
-    for (status, body, named) in [
-        (401, format!("echo {TOKEN}"), "HTTP 401"),
-        (500, format!("echo {TOKEN}"), "HTTP 500"),
+async fn an_unreadable_opa_answer_names_the_address_and_hides_the_token() {
+    for (field, path, unreadable, defect) in [
         (
-            200,
-            format!(r#"{{"result":"x","echo":"{TOKEN}"}}"#),
+            "opa_policy_uri",
+            "/v1/data/trino/allow",
+            r#""true""#,
+            "HTTP 200",
+        ),
+        (
+            "opa_row_filters_uri",
+            "/v1/data/trino/rowFilters",
+            r#""x""#,
             "HTTP 200 with a result that is neither an array nor null",
         ),
     ] {
-        let (session, creds, uri) = opa_at(move |_| (status, body.clone())).await;
-        let row_filters_uri = format!("{uri}/v1/data/trino/rowFilters");
-        let message = opa_row_filters(
-            &session,
-            &row_filters_uri,
-            &check("unused"),
-            "Sales.EU.Orders",
-            &creds,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-
-        for part in [
-            named,
-            "opa_row_filters_uri",
-            "/v1/data/trino/rowFilters",
-            "echo",
+        for (status, body, named) in [
+            (401, format!("echo {TOKEN}"), "HTTP 401"),
+            (500, format!("echo {TOKEN}"), "HTTP 500"),
+            (
+                200,
+                format!(r#"{{"result":{unreadable},"echo":"{TOKEN}"}}"#),
+                defect,
+            ),
         ] {
-            assert!(message.contains(part), "needs {part}: {message}");
+            let (session, creds, uri) = opa_at(move |_| (status, body.clone())).await;
+            let address = format!("{uri}{path}");
+            let failed = match field {
+                "opa_policy_uri" => {
+                    opa_read_decisions(&session, &check(&address), &[orders()], &creds)
+                        .await
+                        .map(drop)
+                }
+                _ => opa_row_filters(
+                    &session,
+                    &address,
+                    &check("unused"),
+                    "Sales.EU.Orders",
+                    &creds,
+                )
+                .await
+                .map(drop),
+            };
+            let message = failed.unwrap_err().to_string();
+
+            for part in [named, field, path, "echo"] {
+                assert!(message.contains(part), "{field} needs {part}: {message}");
+            }
+            assert!(!message.contains(TOKEN), "{message}");
         }
-        assert!(!message.contains(TOKEN), "{message}");
     }
 }
