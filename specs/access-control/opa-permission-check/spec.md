@@ -1,6 +1,6 @@
 # Feature: OPA Permission Check
 
-The adapter enforces the access policies that a Trino deployment keeps in Open Policy Agent (OPA), without a change to the policy. When the CONNECTION payload of a virtual schema sets `permission_check` to `OPA_TRINO`, the adapter maps the querying Exasol user to a Trino user and asks OPA, with the authorization input that Trino sends for reading a table, whether that user may read each table before the statement first reads it. The whole query is refused unless OPA allows every table.
+The adapter enforces the access policies that a Trino deployment keeps in Open Policy Agent (OPA), without a change to the policy. When the CONNECTION payload of a virtual schema sets `permission_check` to `OPA_TRINO`, the adapter maps the querying Exasol user to a Trino user and asks OPA, with the authorization input that Trino sends for reading a table, whether that user may read the columns that the query reads from each table before the statement first reads them. The whole query is refused unless OPA allows every table.
 
 ## Background
 
@@ -38,53 +38,16 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 
 ### Scenario: The adapter sends Trino's authorization input for reading a table
 
-* *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO`, and a pushdown request of a user that `user_mapping` maps to `alice@corp.net` over the catalog table `Sales.EU.Orders`, whose declared columns are `Id` and `Secret`
+* *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO`, and a pushdown request of a user that `user_mapping` maps to `alice@corp.net` over the catalog table `Sales.EU.Orders`, whose declared columns are `Id`, `Region`, and `Secret`, and the request reads `Id` and `Region`
 * *WHEN* the adapter asks OPA whether the user may read the table
 * *THEN* the adapter SHALL POST `{"input": {"context": {"identity": {"user": "alice@corp.net", "groups": []}}, "action": {"operation": "AccessCatalog", "resource": {"catalog": {"name": "<Trino catalog>"}}}}}` to `opa_policy_uri`
-* *AND* the adapter SHALL POST the same `context` with the operation `SelectFromColumns` and the resource `{"table": {"catalogName": "<Trino catalog>", "schemaName": "sales.eu", "tableName": "orders", "columns": ["id", "secret"]}}`
+* *AND* the adapter SHALL POST the same `context` with the operation `SelectFromColumns` and the resource `{"table": {"catalogName": "<Trino catalog>", "schemaName": "sales.eu", "tableName": "orders", "columns": ["id", "region"]}}`
 * *AND* the adapter SHALL lower-case the schema, table, and column names, because Trino does and a policy compares them by letter case, and SHALL send the Trino catalog name exactly as configured
-* *AND* `columns` SHALL hold every column that the virtual table declares, a refused column included, whatever columns the query reads
-
-### Scenario: OPA decides every table before the statement first reads it
-
-* *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO`, and a statement whose pushdown requests have any shape: row scan, single-group aggregate, grouped aggregate, COUNT(DISTINCT), top-N, a qualified fallback wrapper, or a join, a self-join included
-* *WHEN* OPA allows the catalog and every table that the statement reads
-* *THEN* each pushdown request that reads a table no earlier pushdown of the statement on the virtual schema checked SHALL send one `AccessCatalog` request and one `SelectFromColumns` request per distinct such table, before it reads the metadata of any of those tables
-* *AND* a pushdown request whose tables earlier pushdowns of the statement all checked SHALL send no request to OPA, and no decision SHALL outlive the statement
-* *AND* each request SHALL carry the bearer token of the statement's one catalog session, so the check adds no OAuth2 grant
-* *AND* the pushdown SQL SHALL be byte-identical to the SQL that the same request yields with the check off
+* *AND* `columns` SHALL hold, once each and in the table's declared order, every column of the table that the request references in its select list, filter, `GROUP BY`, `HAVING`, `ORDER BY`, or join conditions, aggregate arguments and every reference of a self-join included; every declared column when the request has no select list, which is how Exasol pushes `SELECT *`; and nothing, as `[]`, when the request references no column of the table, such as for `COUNT(*)`, because Trino sends an empty column set then
 
 ### Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
 
 * *GIVEN* a virtual schema of the `LAKEKEEPER` catalog kind with `permission_check` set to `OPA_TRINO`, over an Iceberg table and a Delta generic table, and an Exasol user whose Lakekeeper principal may read both
 * *WHEN* the user queries each table
 * *THEN* the adapter SHALL ask OPA about the generic table with the same `SelectFromColumns` input as about an Iceberg table, and SHALL NOT ask Lakekeeper itself
-* *AND* under the bridge's decision with an `allow_managed` rule that allows reads that Lakekeeper grants under `generic-table`, both queries SHALL return the table's rows, and the same queries of a user without the grant SHALL receive the denial of "A denial by OPA refuses the whole query"
-
-### Scenario: A denial by OPA refuses the whole query
-
-* *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO` and a pushdown request over one or more tables
-* *WHEN* OPA answers `{"result": false}` for the catalog or for a table
-* *THEN* the adapter SHALL refuse the whole query, and MUST NOT read any table's metadata or return any SQL
-* *AND* the error SHALL name the Exasol user, the Trino user, and every denied table, and MUST NOT name a table that OPA allows
-* *AND* when OPA denies the catalog, the error SHALL name the Trino catalog and count every table that the request checks as denied
-* *AND* the error SHALL state that one denied column denies the whole table, even when the query does not read that column
-
-### Scenario: An OPA request without a boolean decision refuses the query
-
-* *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO` and a pushdown request
-* *WHEN* OPA cannot be reached, stays silent, rejects the token, answers a non-2xx status, or answers a 2xx body whose `result` is absent or not a JSON boolean, such as `{}` or `{"result": {"allow": true}}`
-* *THEN* the adapter SHALL refuse the query and MUST NOT read any table's metadata, so an answer that it cannot read never counts as allowed
-* *AND* the error SHALL name `opa_policy_uri`, the HTTP status, if any, and the redacted answer body, if any
-* *AND* for a 2xx body without `result`, the error SHALL state that `opa_policy_uri` names no decision
-* *AND* no error or log line SHALL contain the CONNECTION's `token`, `client_id`, `client_secret`, `oauth2_server_uri`, or `scope`, or the session's bearer token, even when the answer body echoes them
-
-### Scenario: The OPA policy decides a live Exasol user's query
-
-* *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO` over a Lakekeeper warehouse, an OPA policy that allows what the Lakekeeper OPA bridge allows except reading one column of one table, and an Exasol user whose Lakekeeper principal holds a grant on that table and on a second table, and none on a third
-* *AND* a CONNECTION identity without a Lakekeeper grant that includes `can_read_assignments`, because the bridge asks Lakekeeper with its own client
-* *WHEN* the user queries each table
-* *THEN* the query over the second table SHALL return the table's rows, and the query over the third table SHALL receive the denial of "A denial by OPA refuses the whole query"
-* *AND* every query over the table with the denied column SHALL receive that denial, also one that reads only other columns, which is stricter than Trino (#751)
-* *AND* once the grant on the second table is revoked, the same query over it SHALL receive that denial
-* *AND* a second Exasol user without a grant who queries the first user's view over the second table SHALL receive that denial under the second user's own Trino user name, because the check maps the user who runs the query and not the owner of the view
+* *AND* under the bridge's decision with an `allow_managed` rule that allows reads that Lakekeeper grants under `generic-table`, both queries SHALL return the table's rows, and the same queries of a user without the grant SHALL receive the denial of "A denial by OPA refuses the whole query" in `access-control/opa-permission-decisions`
