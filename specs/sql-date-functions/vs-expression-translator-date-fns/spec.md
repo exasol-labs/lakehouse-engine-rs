@@ -1,6 +1,6 @@
 # Feature: VS Expression Translator, Date and Time Functions
 
-Extends the VS expression translator (`sql-comprehension/vs-expression-translator`) with the Exasol date and time scalar functions that DataFusion can evaluate, so date-valued filters, select-list expressions and group keys run in the node-local scan. `sql-functions/vs-expression-translator-date-diff-fns` covers the `*_BETWEEN` family and the date-arithmetic functions that stay unsupported.
+Extends the VS expression translator (`sql-comprehension/vs-expression-translator`) with the Exasol date and time scalar functions that DataFusion can evaluate, so date-valued filters, select-list expressions and group keys run in the node-local scan. `sql-date-functions/vs-expression-translator-date-diff-fns` covers the `*_BETWEEN` family and the date-arithmetic functions that stay unsupported.
 
 ## Background
 
@@ -35,7 +35,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *WHEN* `render_expression_exasol` processes the node
 * *THEN* the translator SHALL return `EXTRACT(<FIELD> FROM <source_sql>)` with the field name rendered as a bare keyword, NOT single-quoted, and the source rendered recursively in the Exasol dialect
 * *AND* the rendered fragment MUST NOT contain `date_part`, because Exasol has no `DATE_PART` function and the fragment is parsed by Exasol's own core engine (`function or script DATE_PART not found`, SQL code 42000)
-* *AND* the DataFusion-dialect rendering of the same node SHALL follow the preceding scenario, or the scenarios of `sql-functions/vs-expression-translator-second` for a `SECOND` field
+* *AND* the DataFusion-dialect rendering of the same node SHALL follow the preceding scenario, or the scenarios of `sql-date-functions/vs-expression-translator-second` for a `SECOND` field
 
 ### Scenario: Field-shortcut date functions translate to date_part of the matching field
 
@@ -50,7 +50,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *WHEN* `render_expression_exasol` processes the node
 * *THEN* the translator SHALL return `<NAME>(<arg_sql>)` using the function's own uppercased Exasol name, with the argument rendered recursively in the Exasol dialect
 * *AND* the rendered fragment MUST NOT contain `date_part`
-* *AND* the DataFusion-dialect rendering of the same node SHALL follow the preceding scenario, or the scenarios of `sql-functions/vs-expression-translator-second` for `SECOND`
+* *AND* the DataFusion-dialect rendering of the same node SHALL follow the preceding scenario, or the scenarios of `sql-date-functions/vs-expression-translator-second` for `SECOND`
 
 ### Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 
@@ -73,7 +73,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* a VS expression node of type `function_scalar` named `TO_DATE` or `TO_TIMESTAMP` with a string source argument and an optional format argument
 * *WHEN* `render_expression` processes the node
 * *THEN* with one argument the DataFusion dialect SHALL decline the node, because Exasol parses the source by the session's `NLS_DATE_FORMAT` or `NLS_TIMESTAMP_FORMAT` (`pushdown-types/pushdown-planning-scan-text-conversion`)
-* *AND* with a format argument the DataFusion dialect SHALL translate the format or decline the node, as `sql-functions/vs-expression-translator-datetime-format` specifies, and MUST NOT forward an Exasol format model to a DataFusion parser
+* *AND* with a format argument the DataFusion dialect SHALL translate the format or decline the node, as `sql-date-functions/vs-expression-translator-datetime-format` specifies, and MUST NOT forward an Exasol format model to a DataFusion parser
 * *AND* `render_expression_exasol` SHALL render `TO_DATE(<args>)` / `TO_TIMESTAMP(<args>)`, forwarding the format argument unchanged, so Exasol interprets the format model it sent
 
 ### Scenario: WEEK translates to the DataFusion date_part('week') ISO-8601 call
