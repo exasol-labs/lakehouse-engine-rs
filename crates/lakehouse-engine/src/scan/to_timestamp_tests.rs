@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::nanosecond_limit::DATETIME_OVERFLOW;
 use arrow::array::Array;
 use arrow::datatypes::{TimestampMicrosecondType, TimestampNanosecondType};
 

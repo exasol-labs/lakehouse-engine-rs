@@ -1702,10 +1702,6 @@ fn a_date_addition_computes_in_the_unit_that_holds_its_argument() {
             col("TS"),
             format!("vs_add_days({}, 1)", narrowed(r#""TS""#, 6)),
         ),
-        (
-            col("TS9"),
-            r#"vs_add_days(CAST("TS9" AS TIMESTAMP(9)), 1)"#.to_string(),
-        ),
         // Its value holds 1 digit, so it computes in microseconds, not the 7 digits it spells.
         (
             timestamp_lit("2024-01-01 00:00:00.1000000"),
@@ -2066,20 +2062,6 @@ fn overprecise_timestamp_literal_against_a_date_addition_is_floored_to_its_preci
         };
         assert_eq!(scan_sql(&predicate_equal(call, over())), expected, "{name}");
     }
-
-    let nanosecond_call = scalar_fn("ADD_DAYS", [col("TS9"), num_lit(1)]);
-    let nanosecond_literal = timestamp_lit("2024-01-02 00:00:00.000000001");
-    assert_eq!(
-        scan_sql(&predicate_equal(
-            nanosecond_call.clone(),
-            nanosecond_literal.clone()
-        )),
-        format!(
-            "({} = {})",
-            scan_sql(&nanosecond_call),
-            scan_sql(&nanosecond_literal)
-        )
-    );
 }
 
 #[test]
@@ -2175,14 +2157,6 @@ fn to_timestamp_computes_at_the_unit_of_its_digits() {
             Exasol2025,
             scalar_fn("ADD_DAYS", [parsed("YYYY-MM-DD"), num_lit(1)]),
             r#"vs_add_days(CAST(vs_to_timestamp(nullif("S", ''), '%Y-%m-%d', 0) AS TIMESTAMP(6)), 1)"#,
-        ),
-        (
-            Exasol2025,
-            scalar_fn(
-                "ADD_DAYS",
-                [parsed("YYYY-MM-DD HH24:MI:SS.FF9"), num_lit(1)],
-            ),
-            r#"vs_add_days(CAST(vs_to_timestamp(nullif("S", ''), '%Y-%m-%d %H:%M:%S%.f', 9) AS TIMESTAMP(9)), 1)"#,
         ),
         (
             Exasol2025,
@@ -3011,6 +2985,7 @@ fn every_operator_compares_a_nanosecond_column_with_a_coarser_operand_as_counts(
         }
     }
 }
+
 /// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 #[test]
 fn date_trunc_floors_a_nanosecond_source_that_exasol_8_declares_in_milliseconds() {
@@ -3026,5 +3001,52 @@ fn date_trunc_floors_a_nanosecond_source_that_exasol_8_declares_in_milliseconds(
             expected,
             "{unit}"
         );
+    }
+}
+
+/// Scenario: A result with more than 6 fractional digits runs in Exasol
+/// Scenario: The scan reads a TO_TIMESTAMP string as Exasol does
+#[test]
+fn a_date_result_with_more_than_6_digits_runs_in_exasol() {
+    let ff9 = || str_lit("YYYY-MM-DD HH24:MI:SS.FF9");
+    let nanosecond = [
+        scalar_fn("ADD_DAYS", [col("TS9"), num_lit(1)]),
+        scalar_fn("ADD_HOURS", [col("TS7"), col("I")]),
+        scalar_fn(
+            "ADD_WEEKS",
+            [timestamp_lit("2024-01-01 00:00:00.000000001"), col("I")],
+        ),
+        scalar_fn("TO_TIMESTAMP", [col("S"), ff9()]),
+        scalar_fn("ADD", [col("TS9"), num_lit(1)]),
+        scalar_fn("SUB", [col("TS9"), num_lit(1)]),
+    ];
+    for expr in nanosecond {
+        assert!(render(&expr).is_err(), "{expr} must run in Exasol");
+    }
+    // An unknown version takes the digits from the format's FF9.
+    let unknown = ScanTyping::new(&columns(), ExasolVersion::Unknown)
+        .render_expression(&ast(&scalar_fn("TO_TIMESTAMP", [col("S"), ff9()])));
+    assert!(unknown.is_err());
+    // Exasol 8 declares TIMESTAMP(3), so a nanosecond source computes in microseconds.
+    let exasol8 = typed_columns(&[("TSN", ExasolType::timestamp(3))]).with_source_digits("TSN", 9);
+    assert_eq!(
+        render_with(
+            &exasol8,
+            ExasolVersion::Exasol8,
+            &scalar_fn("ADD_DAYS", [col("TSN"), num_lit(1)])
+        )
+        .unwrap(),
+        r#"vs_add_days(CAST("TSN" AS TIMESTAMP(6)), 1)"#
+    );
+    // At most 6 digits the scan's microseconds span Exasol's whole range.
+    for expr in [
+        scalar_fn("ADD_DAYS", [col("TS"), num_lit(1)]),
+        scalar_fn("ADD_MINUTES", [col("D"), col("I")]),
+        scalar_fn(
+            "TO_TIMESTAMP",
+            [col("S"), str_lit("YYYY-MM-DD HH24:MI:SS.FF6")],
+        ),
+    ] {
+        assert!(render(&expr).is_ok(), "{expr}");
     }
 }

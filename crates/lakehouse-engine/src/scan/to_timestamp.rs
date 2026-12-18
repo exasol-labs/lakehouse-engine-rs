@@ -2,7 +2,7 @@
 //! `to_timestamp` parses through nanoseconds, so it fails outside 1677 to 2262, and it fails on
 //! text that ends before its format, where Exasol reads the missing time fields as 0.
 
-use super::datetime_add::DATETIME_OVERFLOW;
+use super::nanosecond_limit::beyond_nanosecond_range;
 use super::raised_failure::RaisedFailure;
 use crate::types::mapping::arrow_time_unit;
 use arrow::array::{ArrayRef, AsArray, TimestampMicrosecondArray, TimestampNanosecondArray};
@@ -77,15 +77,12 @@ fn unit_holding(digits: u8) -> TimeUnit {
 
 /// `value` as a count of `unit` from 1970-01-01.
 fn timestamp_in(value: NaiveDateTime, unit: TimeUnit) -> std::result::Result<i64, String> {
-    let value = value.and_utc();
+    let instant = value.and_utc();
     match unit {
-        TimeUnit::Nanosecond => value.timestamp_nanos_opt().ok_or_else(|| {
-            format!(
-                "{DATETIME_OVERFLOW}; TO_TIMESTAMP of {value} lies outside 1677-09-21 to \
-                 2262-04-11, the nanosecond timestamps the scan computes an FF9 format in"
-            )
+        TimeUnit::Nanosecond => instant.timestamp_nanos_opt().ok_or_else(|| {
+            beyond_nanosecond_range(&format!("TO_TIMESTAMP of {value}"), instant.timestamp() > 0)
         }),
-        _ => Ok(value.timestamp_micros()),
+        _ => Ok(instant.timestamp_micros()),
     }
 }
 
