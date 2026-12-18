@@ -4,6 +4,9 @@
 
 use std::ops::RangeInclusive;
 
+use crate::exasol_type::ExasolType;
+use crate::scan_typing::Partial as Kind;
+
 use crate::scan_sql::{
     ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN, CHECKED_FLOAT_DIV_FN,
 };
@@ -140,6 +143,13 @@ impl AggregateFunction {
 pub(crate) enum ScanForm {
     /// `<name>(<args>)`.
     Call(&'static str),
+    /// `<name>(<a>[, <digits>])`. DataFusion takes the digit count only as a 32-bit integer.
+    Rounding(&'static str),
+    /// `ADD_DAYS(<date>, <count>)`, with the position of the date among the two arguments.
+    DayCount {
+        date: usize,
+        subtracts: bool,
+    },
     /// See [`ExasolForm::Infix`].
     Infix(&'static str),
     /// See [`ExasolForm::Negation`].
@@ -252,12 +262,11 @@ pub(crate) enum ResultRule {
     Number,
     /// An integer over integers, a number over numbers.
     Arithmetic,
-    /// `+` and `-`. Exasol reads a number beside a DATE or TIMESTAMP as a count of days, and the
-    /// result keeps the date's type. Over numbers it is [`Self::Arithmetic`].
-    DayArithmetic,
     /// A number over numbers, never an integer: `SQRT(2)` is not one.
     NumberOverNumbers,
     FirstArgument,
+    /// The type of the argument at this position.
+    Argument(usize),
     /// Exasol brings every argument to one type, as for CASE branches.
     Unified,
     /// `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, `ADD_MINUTES`: over a TIMESTAMP the result keeps
@@ -281,6 +290,140 @@ pub(crate) enum DateResult {
     Timestamp,
 }
 
+/// Matches the type of one argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgType {
+    /// One specific type.
+    Exact(ExasolType),
+    /// Any type of a kind.
+    Kind(Kind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scan {
+    Form(ScanForm),
+    /// Exasol computes the call, for this reason.
+    Exasol(&'static str),
+}
+
+/// What a function returns and how the scan computes it, over arguments of these types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Overload {
+    pub(crate) args: &'static [ArgType],
+    pub(crate) result: ResultRule,
+    pub(crate) scan: Scan,
+}
+
+impl Overload {
+    const fn scan(args: &'static [ArgType], result: ResultRule, form: ScanForm) -> Self {
+        Self {
+            args,
+            result,
+            scan: Scan::Form(form),
+        }
+    }
+
+    const fn exasol(args: &'static [ArgType], result: ResultRule, reason: &'static str) -> Self {
+        Self {
+            args,
+            result,
+            scan: Scan::Exasol(reason),
+        }
+    }
+}
+
+const BOOLEAN: ArgType = ArgType::Exact(ExasolType::Boolean);
+const DATE: ArgType = ArgType::Exact(ExasolType::Date);
+const INTEGER: ArgType = ArgType::Kind(Kind::Integer);
+const NUMBER: ArgType = ArgType::Kind(Kind::Number);
+const TEXT: ArgType = ArgType::Kind(Kind::Text);
+const TIMESTAMP: ArgType = ArgType::Kind(Kind::Timestamp);
+
+macro_rules! whole_number {
+    ($form:expr) => {
+        &[
+            Overload::scan(&[INTEGER], ResultRule::Integer, $form),
+            Overload::scan(&[NUMBER], ResultRule::Number, $form),
+        ]
+    };
+}
+
+macro_rules! rounding {
+    ($form:expr) => {
+        &[
+            Overload::scan(&[INTEGER], ResultRule::Integer, $form),
+            Overload::scan(&[INTEGER, INTEGER], ResultRule::Integer, $form),
+            Overload::scan(&[NUMBER], ResultRule::Number, $form),
+            Overload::scan(&[NUMBER, INTEGER], ResultRule::Number, $form),
+            Overload::exasol(&[DATE], ResultRule::Argument(0), ONLY_NUMBERS),
+            Overload::exasol(&[TIMESTAMP], ResultRule::Argument(0), ONLY_NUMBERS),
+            Overload::exasol(&[DATE, TEXT], ResultRule::Argument(0), NO_FORMAT_MODEL),
+            Overload::exasol(&[TIMESTAMP, TEXT], ResultRule::Argument(0), NO_FORMAT_MODEL),
+        ]
+    };
+}
+
+const ONLY_NUMBERS: &str = "DataFusion truncates and rounds only numbers";
+const NO_FORMAT_MODEL: &str = "DataFusion has no format-model truncation";
+
+const DATE_FIRST: ScanForm = ScanForm::DayCount {
+    date: 0,
+    subtracts: false,
+};
+const DATE_SECOND: ScanForm = ScanForm::DayCount {
+    date: 1,
+    subtracts: false,
+};
+const DATE_MINUS: ScanForm = ScanForm::DayCount {
+    date: 0,
+    subtracts: true,
+};
+
+// Over a TIMESTAMP only a whole count matches: Exasol's handling of a fraction depends on the
+// session's TIMESTAMP_ARITHMETIC_BEHAVIOR.
+const ADD: &[Overload] = &[
+    Overload::scan(
+        &[INTEGER, INTEGER],
+        ResultRule::Integer,
+        ScanForm::Infix("+"),
+    ),
+    Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, ScanForm::Infix("+")),
+    Overload::scan(&[DATE, BOOLEAN], ResultRule::Argument(0), DATE_FIRST),
+    Overload::scan(&[DATE, NUMBER], ResultRule::Argument(0), DATE_FIRST),
+    Overload::scan(&[TIMESTAMP, BOOLEAN], ResultRule::Argument(0), DATE_FIRST),
+    Overload::scan(&[TIMESTAMP, INTEGER], ResultRule::Argument(0), DATE_FIRST),
+    Overload::scan(&[BOOLEAN, DATE], ResultRule::Argument(1), DATE_SECOND),
+    Overload::scan(&[NUMBER, DATE], ResultRule::Argument(1), DATE_SECOND),
+    Overload::scan(&[BOOLEAN, TIMESTAMP], ResultRule::Argument(1), DATE_SECOND),
+    Overload::scan(&[INTEGER, TIMESTAMP], ResultRule::Argument(1), DATE_SECOND),
+];
+const SUB: &[Overload] = &[
+    Overload::scan(
+        &[INTEGER, INTEGER],
+        ResultRule::Integer,
+        ScanForm::Infix("-"),
+    ),
+    Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, ScanForm::Infix("-")),
+    Overload::scan(&[DATE, DATE], ResultRule::Integer, ScanForm::Infix("-")),
+    Overload::scan(&[DATE, BOOLEAN], ResultRule::Argument(0), DATE_MINUS),
+    Overload::scan(&[DATE, NUMBER], ResultRule::Argument(0), DATE_MINUS),
+    Overload::scan(&[TIMESTAMP, BOOLEAN], ResultRule::Argument(0), DATE_MINUS),
+    Overload::scan(&[TIMESTAMP, INTEGER], ResultRule::Argument(0), DATE_MINUS),
+];
+const MULT: &[Overload] = &[
+    Overload::scan(
+        &[INTEGER, INTEGER],
+        ResultRule::Integer,
+        ScanForm::Infix("*"),
+    ),
+    Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, ScanForm::Infix("*")),
+];
+const SQRT: &[Overload] = &[Overload::scan(
+    &[NUMBER],
+    ResultRule::Number,
+    ScanForm::Call("sqrt"),
+)];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScalarFunction {
     /// Uppercase.
@@ -291,6 +434,9 @@ pub(crate) struct ScalarFunction {
     pub(crate) integer_args: &'static [IntegerArg],
     /// Text arguments that are parameters, not values: a format model or a unit.
     pub(crate) parameters: &'static [usize],
+    /// Empty for a function that treats every type alike. The first match wins, and a call that
+    /// matches none runs in Exasol.
+    pub(crate) overloads: &'static [Overload],
     pub(crate) result: ResultRule,
     /// DataFusion returns a NaN or an infinity for an argument outside its domain or for an
     /// overflow, where Exasol raises, so the scan checks its result (#394).
@@ -314,6 +460,7 @@ impl ScalarFunction {
             text_args: TextArgs::Never,
             integer_args: &[],
             parameters: &[],
+            overloads: &[],
             result: ResultRule::Other,
             checks_finite: false,
             min_arguments: *arguments.start(),
@@ -351,6 +498,10 @@ impl ScalarFunction {
         Self { parameters, ..self }
     }
 
+    const fn overloads(self, overloads: &'static [Overload]) -> Self {
+        Self { overloads, ..self }
+    }
+
     const fn checks_finite(self) -> Self {
         Self {
             checks_finite: true,
@@ -379,10 +530,10 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
     use ScanRewrite as W;
     use TextArgs as T;
     &[
-        F::new("ADD", 2..=2, E::Infix("+"), S::Infix("+")).typed(T::Never, R::DayArithmetic),
-        F::new("SUB", 2..=2, E::Infix("-"), S::Infix("-")).typed(T::Never, R::DayArithmetic),
+        F::new("ADD", 2..=2, E::Infix("+"), S::Infix("+")).overloads(ADD),
+        F::new("SUB", 2..=2, E::Infix("-"), S::Infix("-")).overloads(SUB),
         F::new("MULT", 2..=2, E::Infix("*"), S::Infix("*"))
-            .typed(T::Never, R::Arithmetic)
+            .overloads(MULT)
             .checks_finite(),
         F::new(
             "FLOAT_DIV",
@@ -401,10 +552,10 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         // DataFusion's `concat` does once the typed pass reads its empty result as NULL.
         F::new("CONCAT", 1..=MANY, E::Infix("||"), S::Call("concat")).typed(T::All, R::Text),
         F::new("CASE", 2..=MANY, E::InterleavedCase, S::InterleavedCase),
-        F::call("ABS", 1..=1, S::Call("abs")).typed(T::Never, R::Arithmetic),
-        F::call("FLOOR", 1..=1, S::Call("floor")).typed(T::Never, R::NumberOverNumbers),
-        F::call("CEIL", 1..=1, S::Call("ceil")).typed(T::Never, R::NumberOverNumbers),
-        F::call("SQRT", 1..=1, S::Call("sqrt")).typed(T::Never, R::NumberOverNumbers),
+        F::call("ABS", 1..=1, S::Call("abs")).overloads(whole_number!(S::Call("abs"))),
+        F::call("FLOOR", 1..=1, S::Call("floor")).overloads(whole_number!(S::Call("floor"))),
+        F::call("CEIL", 1..=1, S::Call("ceil")).overloads(whole_number!(S::Call("ceil"))),
+        F::call("SQRT", 1..=1, S::Call("sqrt")).overloads(SQRT),
         F::call("EXP", 1..=1, S::Call("exp")).typed(T::Never, R::NumberOverNumbers),
         F::call("LN", 1..=1, S::Call("ln"))
             .typed(T::Never, R::NumberOverNumbers)
@@ -428,8 +579,12 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("COT", 1..=1, S::Call("cot"))
             .typed(T::Never, R::NumberOverNumbers)
             .checks_finite(),
-        F::call("ROUND", 1..=2, S::Call("round")).typed(T::Never, R::NumberOverNumbers),
-        F::call("TRUNC", 1..=2, S::Call("trunc")).typed(T::Never, R::NumberOverNumbers),
+        F::call("ROUND", 1..=2, S::Rounding("round"))
+            .overloads(rounding!(S::Rounding("round")))
+            .parameters(&[1]),
+        F::call("TRUNC", 1..=2, S::Rounding("trunc"))
+            .overloads(rounding!(S::Rounding("trunc")))
+            .parameters(&[1]),
         F::call("LOG", 2..=2, S::Call("log"))
             .typed(T::Never, R::NumberOverNumbers)
             .checks_finite(),

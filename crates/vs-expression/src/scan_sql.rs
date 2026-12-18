@@ -350,9 +350,15 @@ fn strftime_argument(target: FormatTarget, call: &ScalarCall) -> Result<String, 
 }
 
 /// `call` over its rendered arguments, of the count the request parse held the call to.
-pub(crate) fn scalar(call: &ScalarCall, args: &[String]) -> Result<String, UdfError> {
-    Ok(match call.function.scan {
-        ScanForm::Call(function) | ScanForm::DateAddition(function) => {
+pub(crate) fn scalar(
+    call: &ScalarCall,
+    form: ScanForm,
+    args: &[String],
+) -> Result<String, UdfError> {
+    Ok(match form {
+        ScanForm::Call(function)
+        | ScanForm::Rounding(function)
+        | ScanForm::DateAddition(function) => {
             format!("{function}({})", args.join(", "))
         }
         ScanForm::IntegerDiv => format!("{CHECKED_INT_DIV_FN}({})", args.join(", ")),
@@ -362,6 +368,7 @@ pub(crate) fn scalar(call: &ScalarCall, args: &[String]) -> Result<String, UdfEr
         ScanForm::DatePart(field) => format!("date_part('{field}', {})", args[0]),
         ScanForm::DateTrunc => format!("date_trunc({})", args.join(", ")),
         ScanForm::Rewrite(rewrite) => scalar_rewrite(rewrite, call, args)?,
+        ScanForm::DayCount { .. } => format!("{ADD_DAYS_FN}({})", args.join(", ")),
         ScanForm::Folded => return Err(unfolded_clock(call)),
     })
 }

@@ -1051,6 +1051,33 @@ fn write_all_fixtures() {
         decimal_rounding_batch(),
     );
 
+    write_parquet_fixture(
+        &format!("{BASE_DIRECT}spike_num/file1.parquet"),
+        spike_num_batch(),
+    );
+    if std::env::var("SPIKE_PERF").is_ok() {
+        for f in 0..4i64 {
+            let n = 5_000_000i64;
+            let ids = || (f * n)..((f + 1) * n);
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    "I64",
+                    Arc::new(Int64Array::from_iter_values(ids())) as arrow::array::ArrayRef,
+                ),
+                (
+                    "I32",
+                    Arc::new(Int32Array::from_iter_values(ids().map(|i| i as i32))),
+                ),
+                (
+                    "F32",
+                    Arc::new(Float32Array::from_iter_values(ids().map(|i| i as f32))),
+                ),
+            ])
+            .unwrap();
+            write_parquet_fixture(&format!("{BASE_DIRECT}spike_perf/file{f}.parquet"), batch);
+        }
+    }
+
     for file in 0..STATS_FILES {
         write_parquet_fixture(
             &format!("{BASE_DIRECT}stats/part-{file}.parquet"),
@@ -4449,4 +4476,356 @@ fn direct_storage_declares_no_comment() {
     );
     assert_eq!(counts[1][0], serde_json::json!(0), "no table comment");
     assert_eq!(counts[2][0], serde_json::json!(0), "no column comment");
+}
+
+fn spike_num_batch() -> RecordBatch {
+    use arrow::array::*;
+    let dec = |v: Vec<Option<i128>>, p, s| {
+        Arc::new(
+            Decimal128Array::from(v)
+                .with_precision_and_scale(p, s)
+                .unwrap(),
+        ) as ArrayRef
+    };
+    let cols: Vec<(&str, ArrayRef)> = vec![
+        ("ID", Arc::new(Int64Array::from_iter_values(1..=5))),
+        (
+            "I8",
+            Arc::new(Int8Array::from(vec![
+                Some(-128),
+                Some(127),
+                Some(0),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "I16",
+            Arc::new(Int16Array::from(vec![
+                Some(-32768),
+                Some(32767),
+                Some(0),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "I32",
+            Arc::new(Int32Array::from(vec![
+                Some(i32::MIN),
+                Some(i32::MAX),
+                Some(0),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "I64",
+            Arc::new(Int64Array::from(vec![
+                Some(-9007199254740993),
+                Some(9007199254740993),
+                Some(i64::MAX),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "U8",
+            Arc::new(UInt8Array::from(vec![
+                Some(0),
+                Some(255),
+                Some(1),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "U32",
+            Arc::new(UInt32Array::from(vec![
+                Some(0),
+                Some(u32::MAX),
+                Some(1),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "U64",
+            Arc::new(UInt64Array::from(vec![
+                Some(0),
+                Some(u64::MAX),
+                Some(9007199254740993),
+                Some(5),
+                None,
+            ])),
+        ),
+        (
+            "D9",
+            dec(
+                vec![
+                    Some(999_999_999),
+                    Some(-999_999_999),
+                    Some(0),
+                    Some(5),
+                    None,
+                ],
+                9,
+                0,
+            ),
+        ),
+        (
+            "D36",
+            dec(
+                vec![
+                    Some(10i128.pow(36) - 1),
+                    Some(-(10i128.pow(36) - 1)),
+                    Some(0),
+                    Some(5),
+                    None,
+                ],
+                36,
+                0,
+            ),
+        ),
+        (
+            "N22",
+            dec(
+                vec![
+                    Some(9007199254740993),
+                    Some(-9007199254740993),
+                    Some(0),
+                    Some(150),
+                    None,
+                ],
+                22,
+                2,
+            ),
+        ),
+        (
+            "F32",
+            Arc::new(Float32Array::from(vec![
+                Some(0.12f32),
+                Some(-2.5),
+                Some(0.0),
+                Some(16777216.0),
+                None,
+            ])),
+        ),
+        (
+            "F64",
+            Arc::new(Float64Array::from(vec![
+                Some(0.12),
+                Some(-2.5),
+                Some(0.0),
+                Some(1234.5),
+                None,
+            ])),
+        ),
+        (
+            "D",
+            Arc::new(Date32Array::from(vec![
+                Some(0),
+                Some(19000),
+                Some(-1),
+                Some(11016),
+                None,
+            ])),
+        ),
+        (
+            "TS",
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(0),
+                Some(1_700_000_000_123_000),
+                Some(-1_000),
+                Some(951_782_400_000_000),
+                None,
+            ])),
+        ),
+        (
+            "B",
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+            ])),
+        ),
+    ];
+    RecordBatch::try_from_iter_with_nullable(cols.into_iter().map(|(n, a)| (n, a, true))).unwrap()
+}
+
+#[test]
+fn spike_770() {
+    setup();
+    let mut conn = exa_conn();
+    let table = vs_table(VS_DIRECT, "SPIKE_NUM");
+    create_native_copy(
+        &mut conn,
+        &table,
+        "I8, I16, I32, I64, U8, U32, U64, D9, D36, N22, F32, F64, D, TS, B",
+    );
+    let mut exprs: Vec<String> = Vec::new();
+    for c in [
+        "I8", "I16", "I32", "I64", "U8", "U32", "U64", "D9", "N22", "F32", "F64",
+    ] {
+        for f in [
+            "TRUNC({})",
+            "FLOOR({})",
+            "CEIL({})",
+            "ROUND({})",
+            "ROUND({}, -1)",
+            "TRUNC({}, -1)",
+            "ROUND({}, 1)",
+            "ABS({})",
+            "SQRT(ABS({}))",
+            "{} + 1",
+            "{} - 1",
+            "1 - {}",
+            "{} * 3",
+            "{} * 1.5",
+            "{} + F32",
+            "{} - I8",
+        ] {
+            exprs.push(f.replace("{}", c));
+        }
+    }
+    for e in [
+        "ABS(D36)",
+        "TRUNC(D36)",
+        "ROUND(D36, -1)",
+        "D36 - 1",
+        "D36 * 2",
+        "TRUNC(I64 + 1)",
+        "ABS(I8 - 1)",
+        "TRUNC(SQRT(ABS(F32)), 1)",
+        "ABS(NULLIFZERO(I8))",
+        "ABS(ZEROIFNULL(F32)) + 1",
+        "ABS(GREATEST(F32, F32)) + 1",
+        "ABS(GREATEST(I8, I8))",
+        "ABS(CASE WHEN ID > 0 THEN I8 END)",
+        "ABS(CASE WHEN ID > 0 THEN F32 ELSE 0.5 END) + 1",
+        "ABS(LENGTH(CAST(I8 AS VARCHAR(10))))",
+        "ABS(DIV(I64, 2))",
+        "TRUNC(I64 / 2)",
+        "ABS(MOD(I8, 3))",
+        "ABS(-I8)",
+        "CAST(F32 AS DOUBLE) + 1",
+        "ABS(CAST(F32 AS DECIMAL(9,2)))",
+        "CAST(TRUNC(I64) AS VARCHAR(40))",
+        "TRUNC(I32) || 'x'",
+        "ABS(YEAR(D))",
+        "ABS(D - D)",
+        "D + 1",
+        "1 + D",
+        "D - 1",
+        "D + B",
+        "D + F64",
+        "D - N22 * 0",
+        "TS + 1",
+        "TS - I8",
+        "TS + B",
+        "I8 + TS",
+        "D - D",
+        "TS + 1.5",
+        "D + I8",
+        "D - U8",
+        "TRUNC(D)",
+        "TRUNC(TS)",
+        "TRUNC(D, 'MM')",
+        "ROUND(TS, 'HH')",
+        "ROUND(N22, I8)",
+        "TRUNC(F64, ID)",
+        "DATE_TRUNC('month', D)",
+        "B + 1",
+        "ABS(B)",
+    ] {
+        exprs.push(e.to_string());
+    }
+    let cases: Vec<(String, String, &str)> = exprs
+        .iter()
+        .flat_map(|e| {
+            let is_date =
+                (e.contains("D ") || e.contains(" D") || e.contains("TS") || e.contains("(D"))
+                    && !e.contains("D9")
+                    && !e.contains("N22")
+                    && !e.contains("D - D")
+                    && !e.contains("YEAR")
+                    && !e.contains("D36")
+                    && !e.contains("END");
+            let bound = if is_date { "DATE '2000-01-01'" } else { "1" };
+            [
+                (e.clone(), format!("SELECT ID, {e} FROM {{T}}"), "select"),
+                (
+                    e.clone(),
+                    format!("SELECT ID FROM {{T}} WHERE {e} > {bound}"),
+                    "where",
+                ),
+                (
+                    e.clone(),
+                    format!("SELECT {e}, COUNT(*) FROM {{T}} GROUP BY {e}"),
+                    "group",
+                ),
+                (e.clone(), format!("SELECT MAX({e}) FROM {{T}}"), "agg"),
+            ]
+        })
+        .collect();
+    let lines = map_cases(&cases, exa_conn, |conn, (e, query, pos)| {
+        let found = native_copy_mismatch(
+            conn,
+            &table,
+            NATIVE_COPY,
+            query,
+            PathCheck::Unchecked,
+            Expect::Rows,
+        );
+        let native_fails = found
+            .as_ref()
+            .is_some_and(|m| m.contains("native must return"));
+        let verdict = if native_fails {
+            "native-error"
+        } else if found.is_some() {
+            "MISMATCH"
+        } else {
+            "ok"
+        };
+        let plan = if native_fails {
+            String::new()
+        } else {
+            crate::common::e2e_harness::isolated_pushdown_statement(
+                conn,
+                &query.replace("{T}", &table),
+            )
+        };
+        serde_json::json!({"expr": e, "pos": pos, "verdict": verdict, "detail": found, "plan": plan}).to_string()
+    });
+    std::fs::write(std::env::var("SPIKE_OUT").unwrap(), lines.join("\n")).unwrap();
+}
+
+#[test]
+fn spike_perf() {
+    setup();
+    let mut conn = exa_conn();
+    let t = vs_table(VS_DIRECT, "SPIKE_PERF");
+    for q in [
+        "SELECT COUNT(*) FROM {T} WHERE I64 > 19999990",
+        "SELECT COUNT(*) FROM {T} WHERE I64 + 1 > 19999990",
+        "SELECT SUM(I64 + 1) FROM {T}",
+        "SELECT SUM(I64 * 3) FROM {T}",
+        "SELECT SUM(ABS(I32)) FROM {T}",
+        "SELECT COUNT(*) FROM {T} WHERE ABS(I32) > 5",
+        "SELECT SUM(TRUNC(I64)) FROM {T}",
+        "SELECT SUM(F32 * 2) FROM {T}",
+        "SELECT MAX(SQRT(F32)) FROM {T}",
+    ] {
+        let mut ms: Vec<u128> = (0..7)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                conn.query_columns(&q.replace("{T}", &t));
+                at.elapsed().as_millis()
+            })
+            .collect();
+        ms.sort();
+        println!("PERF|{q}|min {}|median {}", ms[0], ms[3]);
+    }
 }

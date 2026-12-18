@@ -9,15 +9,15 @@ use crate::exasol_type::{Decimal, ExasolType, MAX_DECIMAL_PRECISION, MAX_FRACTIO
 use crate::expr::{Column, CompareOp, Expr, JsonValueCall, Literal, ScalarCall};
 use crate::json_value::{ScanJsonValue, returning_type};
 use crate::scalar_functions::{
-    AggregateFunction, DateResult, ExtractField, IntegerArg, ResultRule, ScalarFunction, ScanForm,
-    ScanRewrite, TextArgs,
+    AggregateFunction, ArgType, DateResult, ExtractField, IntegerArg, Overload, ResultRule,
+    ScalarFunction, Scan, ScanForm, ScanRewrite, TextArgs,
 };
 use crate::scan_sql;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::version::ExasolVersion;
 use crate::{
-    ADD_DAYS_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql,
-    is_null_literal, junction_sql, short,
+    aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql, is_null_literal,
+    junction_sql, short,
 };
 
 /// The Exasol type of a `column` node, keyed however the caller binds columns.
@@ -339,7 +339,31 @@ fn to_integer_argument<'e>(
     Ok(operand.with_sql(sql))
 }
 
+impl ArgType {
+    fn matches(self, ty: Inferred) -> bool {
+        match self {
+            Self::Exact(exact) => ty == Inferred::Exact(exact),
+            Self::Kind(Partial::Text) => ty.is_text(),
+            Self::Kind(Partial::Integer) => ty.is_integer(),
+            Self::Kind(Partial::Number) => ty.is_numeric(),
+            Self::Kind(Partial::Timestamp) => ty.is_timestamp(),
+        }
+    }
+}
+
 impl ScalarFunction {
+    /// The first overload that takes arguments of these types.
+    pub(crate) fn overload(&self, types: &[Inferred]) -> Option<&'static Overload> {
+        self.overloads.iter().find(|overload| {
+            overload.args.len() == types.len()
+                && overload
+                    .args
+                    .iter()
+                    .zip(types)
+                    .all(|(arg, ty)| arg.matches(*ty))
+        })
+    }
+
     /// Whether Exasol converts the argument at `position` to text.
     fn takes_text(self, position: usize) -> bool {
         match self.text_args {
@@ -369,11 +393,7 @@ impl ResultRule {
                 Inferred::Exact(ExasolType::decimal(precision, 0))
             }
             ResultRule::Number => partial(Partial::Number),
-            ResultRule::DayArithmetic => match day_operands(args) {
-                Some(DayOperands { date, .. }) => args[date],
-                None if args == [DATE, DATE] => partial(Partial::Integer),
-                None => ResultRule::Arithmetic.result_type(args, version),
-            },
+            ResultRule::Argument(position) => args[position],
             ResultRule::Arithmetic if args.iter().all(|ty| ty.is_integer()) => {
                 partial(Partial::Integer)
             }
@@ -751,7 +771,15 @@ impl<'a> ScanTyping<'a> {
 
     /// Exasol's type of a scalar call over arguments of these types, a one-argument `SECOND` aside.
     fn scalar_type(self, call: &ScalarCall, arguments: &[Inferred]) -> Inferred {
-        let ty = call.function.result.result_type(arguments, self.version);
+        let result = if call.function.overloads.is_empty() {
+            call.function.result
+        } else {
+            match call.function.overload(arguments) {
+                Some(overload) => overload.result,
+                None => return Inferred::Unknown,
+            }
+        };
+        let ty = result.result_type(arguments, self.version);
         match format_digits(call) {
             Some(digits) => ty.holding(digits),
             None => ty,
@@ -1012,7 +1040,21 @@ fn scan_scalar(
     ty: Inferred,
 ) -> Result<String, UdfError> {
     let function = call.function;
+    if function.parameters.iter().any(|i| {
+        call.arguments
+            .get(*i)
+            .is_some_and(|a| a.as_literal().is_none())
+    }) {
+        return Err(decline(format!(
+            "{} needs a literal parameter: {}",
+            function.name,
+            short(node)
+        )));
+    }
     let types = types(&arguments);
+    if !function.overloads.is_empty() {
+        return scan_overload(node, call, arguments, &types);
+    }
     let arguments = convert_arguments(arguments, |i, argument| {
         if function.takes_text(i) {
             to_text(argument)
@@ -1027,16 +1069,10 @@ fn scan_scalar(
     let arguments = sqls(arguments);
     if function.result == ResultRule::Unified {
         let arguments = unify_branches(node, arguments, &types, ty)?;
-        return scan_sql::scalar(call, &arguments);
+        return scan_sql::scalar(call, function.scan, &arguments);
     }
     if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = function.scan {
         return time_difference(node, unit_seconds, arguments, &types);
-    }
-    if function.result == ResultRule::DayArithmetic {
-        if let Some(operands) = day_operands(&types) {
-            return day_arithmetic(node, call, arguments, &types, operands);
-        }
-        refuse_unmatched_day_arithmetic(node, function, &types)?;
     }
     let mut arguments = if let ScanForm::DateAddition(_) = function.scan {
         date_addition(node, call.arguments.get(1), arguments, &types)?
@@ -1055,17 +1091,6 @@ fn scan_scalar(
         arguments
     };
     match function.scan {
-        // DataFusion has no DATE or TIMESTAMP form of TRUNC or ROUND, and takes no DECIMAL digit count.
-        ScanForm::Call("trunc" | "round")
-            if !types.iter().all(|ty| ty.is_numeric())
-                || !call.arguments.get(1).is_none_or(is_i32_literal) =>
-        {
-            return Err(decline(format!(
-                "{} computes over numbers only, with a whole-number literal digit count: {}",
-                function.name,
-                short(node)
-            )));
-        }
         ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types),
         ScanForm::IntegerDiv if !types.iter().all(|ty| ty.is_integer()) => {
             return Err(decline(format!(
@@ -1081,7 +1106,7 @@ fn scan_scalar(
         }
         _ => {}
     }
-    let scalar = scan_sql::scalar(call, &arguments)?;
+    let scalar = scan_sql::scalar(call, function.scan, &arguments)?;
     match function.scan {
         _ if function.result == ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
         _ if may_compute_non_finite(function, &types) => {
@@ -1130,7 +1155,7 @@ fn date_trunc(
         (Some(first_day), Some(p)) if p <= microsecond => {
             scan_sql::cast(&first_day, ExasolType::timestamp(microsecond))
         }
-        (_, Some(_)) => scan_sql::scalar(call, arguments),
+        (_, Some(_)) => scan_sql::scalar(call, call.function.scan, arguments),
         (_, None) => refuse("over a source that is no proven DATE or TIMESTAMP"),
     }
 }
@@ -1139,86 +1164,76 @@ fn date_trunc(
 /// arithmetic over exact numbers raises on overflow itself.
 fn may_compute_non_finite(function: &ScalarFunction, types: &[Inferred]) -> bool {
     function.checks_finite
-        && (function.result != ResultRule::Arithmetic
+        && (!matches!(function.result, ResultRule::Arithmetic | ResultRule::Other)
             || types.iter().all(|ty| ty.is_numeric())
                 && types
                     .iter()
                     .any(|&ty| ty == DOUBLE || ty == Inferred::Partial(Partial::Number)))
 }
 
-/// Where a `+` or `-` that moves a date by a count of days holds each of the two.
-struct DayOperands {
-    date: usize,
-    count: usize,
-}
-
-/// Over a TIMESTAMP the count must be whole by type: under `TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'`,
-/// which no pushdown request states, Exasol adds its fraction of a day instead of rounding it.
-fn day_operands(types: &[Inferred]) -> Option<DayOperands> {
-    let moves = |date: Inferred, count: Inferred| {
-        let is_whole = count == BOOLEAN || count.is_integer();
-        date == DATE && (is_whole || count.is_numeric())
-            || date.timestamp_precision().is_some() && is_whole
-    };
-    match *types {
-        [first, second] if moves(first, second) => Some(DayOperands { date: 0, count: 1 }),
-        [first, second] if moves(second, first) => Some(DayOperands { date: 1, count: 0 }),
-        _ => None,
+/// `operand` in the type Exasol reads it in, so the stored type (`INT8`, 32-bit `FLOAT`) never
+/// reaches the calculation.
+fn at_exasol_type(operand: Operand) -> Result<Operand, UdfError> {
+    if operand.node.as_literal().is_some() {
+        return Ok(operand);
     }
+    let target = match operand.ty {
+        Inferred::Exact(ty @ ExasolType::Decimal(d)) if d.scale() == 0 => ty,
+        Inferred::Exact(ty @ ExasolType::DoublePrecision) => ty,
+        _ => return Ok(operand),
+    };
+    let sql = scan_sql::cast(&operand.sql, target)?;
+    Ok(operand.with_sql(sql))
 }
 
-/// `x + n`, `n + x`, or `x - n` as the `ADD_DAYS` Exasol reads it as: DataFusion adds no number to
-/// a timestamp and no fraction to a date.
-fn day_arithmetic(
+/// The scan SQL of a call whose function lists overloads.
+fn scan_overload(
     node: &Expr,
     call: &ScalarCall,
-    arguments: Vec<String>,
+    arguments: Vec<Operand>,
     types: &[Inferred],
-    DayOperands { date, count }: DayOperands,
 ) -> Result<String, UdfError> {
-    let subtracts = is_subtraction(call.function);
-    if subtracts && date != 0 {
-        return Err(decline(format!(
-            "a date subtracted from a number: {}",
-            short(node)
-        )));
+    let function = call.function;
+    let form = match function.overload(types).map(|overload| overload.scan) {
+        Some(Scan::Form(form)) => form,
+        Some(Scan::Exasol(reason)) => return Err(decline(format!("{reason}: {}", short(node)))),
+        None => {
+            return Err(decline(format!(
+                "{} has no scan form over these types: {}",
+                function.name,
+                short(node)
+            )));
+        }
+    };
+    let mut arguments = sqls(convert_arguments(arguments, |_, a| at_exasol_type(a))?);
+    match form {
+        ScanForm::Rounding(_) if !call.arguments.get(1).is_none_or(is_i32_literal) => {
+            return Err(decline(format!(
+                "{} needs a 32-bit digit count: {}",
+                function.name,
+                short(node)
+            )));
+        }
+        ScanForm::DayCount { date, subtracts } => {
+            let count = 1 - date;
+            arguments = date_addition(
+                node,
+                call.arguments.get(count),
+                vec![arguments[date].clone(), arguments[count].clone()],
+                &[types[date], types[count]],
+            )?;
+            if subtracts {
+                // DataFusion negates no unsigned integer, which a Parquet column can hold.
+                arguments[1] = format!("(0 - ({}))", arguments[1]);
+            }
+        }
+        _ => {}
     }
-    let mut arguments = date_addition(
-        node,
-        call.arguments.get(count),
-        vec![arguments[date].clone(), arguments[count].clone()],
-        &[types[date], types[count]],
-    )?;
-    if subtracts {
-        // DataFusion negates no unsigned integer, which a Parquet column can hold.
-        arguments[1] = format!("(0 - ({}))", arguments[1]);
+    let scalar = scan_sql::scalar(call, form, &arguments)?;
+    if may_compute_non_finite(function, types) {
+        return Ok(scan_sql::checked_finite(&scalar, function.name));
     }
-    Ok(format!("{ADD_DAYS_FN}({})", arguments.join(", ")))
-}
-
-/// Of `+` and `-` that move no date, DataFusion matches Exasol over numbers and over a DATE minus
-/// a DATE. An operand of unknown type passes only where no other operand needs a conversion.
-fn refuse_unmatched_day_arithmetic(
-    node: &Expr,
-    function: &ScalarFunction,
-    types: &[Inferred],
-) -> Result<(), UdfError> {
-    let over_numbers = types
-        .iter()
-        .all(|ty| ty.is_numeric() || *ty == Inferred::Unknown);
-    if over_numbers || is_subtraction(function) && types == [DATE, DATE] {
-        return Ok(());
-    }
-    refuse_implicit_text(node, types)?;
-    Err(decline(format!(
-        "{} over operands that are neither numbers nor a date and a day count the scan can add: {}",
-        function.name,
-        short(node)
-    )))
-}
-
-fn is_subtraction(function: &ScalarFunction) -> bool {
-    function.scan == ScanForm::Infix("-")
+    Ok(scalar)
 }
 
 /// The arguments of an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES`, which the scan
