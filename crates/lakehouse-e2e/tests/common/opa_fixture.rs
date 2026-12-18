@@ -1,19 +1,23 @@
-//! The OPA fixture: four tables of one row shape in namespace `opa` of the `lakehouse_authz`
-//! warehouse, and the virtual schema over them that checks no permission.
+//! The OPA fixture: four tables of one row shape and the row-filtered table `filtered` in
+//! namespace `opa` of the `lakehouse_authz` warehouse, the virtual schema over them that checks no
+//! permission, and the row filters the stack's OPA serves for one probe user.
 //! `lakekeeper_authz` owns their grants, so one reconciliation covers the whole warehouse.
 #![cfg(feature = "lakekeeper-e2e")]
 
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use arrow::array::{Decimal128Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{
+    BooleanArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
 use serde_json::{Value, json};
 
 use super::e2e_harness::{VsProps, create_virtual_schema_with_password, exa_conn};
 use super::lakekeeper::{
-    LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, lakekeeper_connection_password,
+    LAKEKEEPER_CATALOG_URI_INTERNAL, WAREHOUSE_AUTHZ, http_client, lakekeeper_connection_password,
+    opa_port,
 };
 use super::seed::{SeedCatalogAuth, build_seed_catalog_with_auth, create_and_append};
 
@@ -23,13 +27,23 @@ pub const OPA_DENIED: &str = "denied";
 pub const OPA_DENIED_COLUMN: &str = "denied_column";
 /// The policy names this table and its column `Secret` in lower case.
 pub const OPA_DENIED_MIXED: &str = "Denied_Mixed";
-pub const OPA_TABLES: [&str; 4] = [OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED];
+/// `scripts/opa/lakehouse/row_filters.rego` filters this table, and no other.
+pub const OPA_FILTERED: &str = "filtered";
+pub const OPA_TABLES: [&str; 5] = [
+    OPA_ALLOWED,
+    OPA_DENIED,
+    OPA_DENIED_COLUMN,
+    OPA_DENIED_MIXED,
+    OPA_FILTERED,
+];
 
 pub const VS_OPA: &str = "LK_OPA_LAKEHOUSE";
 pub const CONN_OPA: &str = "LK_OPA_CATALOG_CREDS";
 
 /// The decision of `scripts/opa/lakehouse/policy.rego`, as the adapter reaches it.
 pub const OPA_POLICY_URI_INTERNAL: &str = "http://opa:8181/v1/data/lakehouse/allow";
+/// The row filters of `scripts/opa/lakehouse/row_filters.rego`, as the adapter reaches them.
+pub const OPA_ROW_FILTERS_URI_INTERNAL: &str = "http://opa:8181/v1/data/lakehouse/rowFilters";
 /// The decision that Trino uses: the bridge with `scripts/opa/lakehouse/allow_managed.rego`.
 pub const OPA_BRIDGE_POLICY_URI_INTERNAL: &str = "http://opa:8181/v1/data/trino/allow";
 
@@ -43,6 +57,69 @@ pub fn opa_rows() -> Vec<Vec<Value>> {
         vec![json!("3"), Value::Null, json!("1000"), json!("s-3")],
         vec![json!("4"), json!("delta"), Value::Null, json!("s-4")],
     ]
+}
+
+fn filtered_schema() -> Result<IcebergSchema> {
+    let optional =
+        |id, name, primitive| NestedField::optional(id, name, Type::Primitive(primitive));
+    Ok(IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            optional(2, "region", PrimitiveType::String).into(),
+            optional(3, "score", PrimitiveType::Double).into(),
+            optional(4, "active", PrimitiveType::Boolean).into(),
+            optional(5, "secret", PrimitiveType::String).into(),
+        ])
+        .build()?)
+}
+
+fn filtered_batch() -> Result<RecordBatch> {
+    let schema = ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("score", DataType::Float64, true),
+        Field::new("active", DataType::Boolean, true),
+        Field::new("secret", DataType::Utf8, true),
+    ]);
+    Ok(RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])),
+            Arc::new(StringArray::from(vec![
+                Some("EU"),
+                Some("EU"),
+                Some("US"),
+                None,
+                Some("EU"),
+                Some(""),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                Some(2.5),
+                Some(10.0),
+                Some(-1.0),
+                None,
+                Some(3.0),
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                None,
+                Some(true),
+                Some(false),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("s-1"),
+                None,
+                Some("s-3"),
+                Some("x"),
+                Some("s-5"),
+                Some("s-6"),
+            ])),
+        ],
+    )?)
 }
 
 fn secret_column(table: &str) -> &'static str {
@@ -115,14 +192,11 @@ pub async fn seed_opa_tables(catalog_url: &str, auth: SeedCatalogAuth) -> Result
         build_seed_catalog_with_auth(catalog_url, WAREHOUSE_AUTHZ, "lakehouse-e2e-opa", auth)
             .await?;
     for table in OPA_TABLES {
-        create_and_append(
-            &catalog,
-            OPA_NAMESPACE,
-            table,
-            opa_schema(table)?,
-            [opa_batch(table)?],
-        )
-        .await?;
+        let (schema, batch) = match table {
+            OPA_FILTERED => (filtered_schema()?, filtered_batch()?),
+            _ => (opa_schema(table)?, opa_batch(table)?),
+        };
+        create_and_append(&catalog, OPA_NAMESPACE, table, schema, [batch]).await?;
     }
     Ok(())
 }
@@ -138,7 +212,27 @@ pub fn ensure_opa_virtual_schema() {
             LAKEKEEPER_CATALOG_URI_INTERNAL,
             &lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
                 .with_field("opa_policy_uri", "http://user@127.0.0.1:1/allow")
+                .with_field("opa_row_filters_uri", "http://user@127.0.0.1:1/rowFilters")
                 .with_field("opa_trino_catalog", "unused"),
         );
     });
+}
+
+/// Sets the row filters that the stack's OPA answers for the probe user, as the JSON value of the
+/// answer's `result`: a list of filters, or `null`.
+pub fn set_probe_row_filters(result: Value) {
+    let url = format!(
+        "http://localhost:{}/v1/data/lakehouse_e2e/probe_filters",
+        opa_port()
+    );
+    let response = http_client()
+        .put(&url)
+        .json(&result)
+        .send()
+        .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+    assert!(
+        response.status().is_success(),
+        "PUT {url} answered {}",
+        response.status()
+    );
 }

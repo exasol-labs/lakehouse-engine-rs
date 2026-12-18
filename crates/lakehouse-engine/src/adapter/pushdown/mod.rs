@@ -142,7 +142,7 @@ pub(crate) async fn handle_pushdown(
         &col_types,
     )?;
     let projection = project_columns(&pushdown, scan, &emitted)?;
-    let placement = WherePlacement::single_scan(scan, &pushdown);
+    let placement = WherePlacement::single_scan(scan, &pushdown, table.row_filter.as_ref())?;
     let base = context.common_spec(&resolved)?;
 
     if resolved.files.is_empty() {

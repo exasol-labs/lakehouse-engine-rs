@@ -33,6 +33,14 @@ impl AdapterRequest {
         })
     }
 
+    /// This request with `filters[i]` as the row filter of its `i`th involved table.
+    pub(crate) fn with_row_filters(mut self, filters: Vec<Option<Expr>>) -> Self {
+        for (table, filter) in self.involved_tables.iter_mut().zip(filters) {
+            table.row_filter = filter;
+        }
+        self
+    }
+
     pub(crate) fn pushdown(&self) -> &PushdownRequest {
         &self.pushdown
     }
@@ -46,9 +54,10 @@ impl AdapterRequest {
         self.involved_tables.iter().find(|table| table.name == name)
     }
 
-    /// The source names of `table`'s columns that a clause of the request names, or every one for
-    /// `SELECT *`, once each in declared order. A join's column belongs to the table its
-    /// `tableName` names, ASCII case ignored as join planning compares it; a self-join reads both.
+    /// The source names of `table`'s columns that a clause of the request or the table's row
+    /// filter names, or every one for `SELECT *`, once each in declared order. A join's column
+    /// belongs to the table its `tableName` names, ASCII case ignored as join planning compares
+    /// it; a self-join reads both.
     pub(crate) fn read_columns<'t>(&self, table: &'t VirtualTable) -> Vec<&'t str> {
         let single_table = self.involved_tables.len() == 1;
         let named: HashSet<String> = self
@@ -63,6 +72,7 @@ impl AdapterRequest {
                         .as_deref()
                         .is_some_and(|name| name.eq_ignore_ascii_case(&table.name))
             })
+            .chain(table.row_filter.iter().flat_map(Expr::columns))
             .map(Column::upper_name)
             .collect();
         let whole_row = matches!(self.pushdown.output, OutputContract::WholeRow);

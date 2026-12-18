@@ -4,7 +4,7 @@
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::TableIdentifier;
-use vs_expression::InvolvedTable;
+use vs_expression::{Column, Expr, FilterColumn, InvolvedTable, OperandKind};
 
 use crate::adapter::column_notes::{ColumnDeclaration, DeclaredSchema};
 use crate::adapter::table_identity::read_identifier;
@@ -18,6 +18,29 @@ pub(crate) struct VirtualTable {
     /// In the catalog, from the identifier note.
     pub source: TableIdentifier,
     pub columns: Vec<VirtualColumn>,
+    /// The `AND` of the OPA row filters the querying user reads it under, over the columns'
+    /// upper-cased Exasol names. Every scan of the table applies it.
+    pub row_filter: Option<Expr>,
+}
+
+impl VirtualColumn {
+    fn operand_kind(&self) -> Option<OperandKind> {
+        let field = &self.source.source_type;
+        if self.source.refused.is_some() {
+            return None;
+        }
+        match self.exa_type {
+            ExasolType::Boolean => Some(OperandKind::Boolean),
+            ExasolType::Decimal(_) | ExasolType::DoublePrecision => Some(OperandKind::Numeric),
+            ExasolType::Char { .. } | ExasolType::Varchar { .. }
+                if field.nested.is_none()
+                    && matches!(field.arrow_type.as_str(), "utf8" | "large_utf8") =>
+            {
+                Some(OperandKind::String)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One column of a [`VirtualTable`].
@@ -54,6 +77,7 @@ impl VirtualTable {
             name: table.name,
             source,
             columns,
+            row_filter: None,
         };
         read.declared_schema().ensure_scannable()?;
         Ok(read)
@@ -69,6 +93,20 @@ impl VirtualTable {
         self.columns
             .iter()
             .find(|column| column.name.to_uppercase() == upper_name)
+    }
+
+    /// The columns a Trino row filter may name, by source name, as Trino names them. Only a
+    /// readable numeric, text, or boolean column has a kind: binary and nested columns declare
+    /// Exasol text but hold no Trino `varchar`.
+    pub(crate) fn filter_columns(&self) -> Vec<FilterColumn> {
+        self.columns
+            .iter()
+            .map(|column| FilterColumn {
+                name: column.source.source_type.name.clone(),
+                column: Column::new(column.name.to_uppercase()),
+                kind: column.operand_kind(),
+            })
+            .collect()
     }
 }
 

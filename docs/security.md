@@ -192,7 +192,7 @@ If Lakekeeper is unreachable or does not answer within 30 seconds, retries inclu
 
 ### Out of scope
 
-The check does not provide row-level or column-level authorization. The [OPA permission check](#opa-permission-check) decides on the columns a query reads, but masks no value and filters no row. The check does not cover other catalog kinds, and it does not scope storage credentials per user.
+The check does not provide row-level or column-level authorization. The [OPA permission check](#opa-permission-check) decides on the columns a query reads and can apply the policy's [row filters](#opa-row-filters), but masks no value. The check does not cover other catalog kinds, and it does not scope storage credentials per user.
 
 ## OPA permission check
 
@@ -205,11 +205,13 @@ The check needs the Iceberg REST or the `LAKEKEEPER` catalog kind and a CONNECTI
 ```json
 "permission_check":  "OPA_TRINO",
 "opa_policy_uri":    "https://opa.internal:8181/v1/data/trino/allow",
+"opa_row_filters_uri": "https://opa.internal:8181/v1/data/trino/rowFilters",
 "opa_trino_catalog": "lake_prod",
 "user_mapping":      "{{ user|lower }}@corp.net"
 ```
 
 - **`opa_policy_uri`** is the address of the decision that Trino uses, the value of its `opa.policy.uri`. It must be an absolute `http` or `https` URL without user information. Errors show it to querying users, so put no secret in it.
+- **`opa_row_filters_uri`** is optional: the address of the row-filter decision, the value of Trino's `opa.policy.row-filters-uri`. With it set, the adapter applies the [row filters](#opa-row-filters) of the policy. It follows the rules of `opa_policy_uri`.
 - **`opa_trino_catalog`** is the name of the Trino catalog in the policy. It is sent exactly as written and defaults to `warehouse`.
 - **`user_mapping`** follows the [user_mapping](#user_mapping) rules and yields the Trino user name. For the Lakekeeper OPA bridge, leave out the `oidc~` prefix, because the bridge adds it.
 
@@ -254,7 +256,7 @@ Each pushdown request that reads a table with a column set that no earlier reque
     "columns": ["id", "secret"]}}}}}
 ```
 
-Schema, table, and column names are lower-cased, as Trino lower-cases them. `columns` holds the columns of the table that the request names in its select list, filter, `GROUP BY`, `HAVING`, `ORDER BY`, or join conditions, once each and in the table's declared order. `SELECT *` sends every column. A query that reads no column of the table, such as `SELECT COUNT(*)` or `SELECT 1`, sends `"columns": []`, as Trino does, so it runs on a table whose policy denies one of its columns.
+Schema, table, and column names are lower-cased, as Trino lower-cases them. `columns` holds the columns of the table that the request names in its select list, filter, `GROUP BY`, `HAVING`, `ORDER BY`, or join conditions, and the columns of the table's [row filters](#opa-row-filters), once each and in the table's declared order. `SELECT *` sends every column. A query that reads no column of the table, such as `SELECT COUNT(*)` or `SELECT 1`, sends `"columns": []`, as Trino does, so it runs on a table whose policy denies one of its columns.
 
 Within one statement, a pushdown request that reads exactly a column set that OPA allowed for the table asks nothing again. Any other column set, a subset of an allowed one included, is asked about whole, so a rule over a combination of columns holds. No decision outlives the statement.
 
@@ -264,17 +266,49 @@ The query is refused when OPA answers `false` for the catalog or for any table. 
 the OPA permission check refuses the query: Exasol user 'LK_OPA_READER', mapped by 'user_mapping' to the Trino user 'lk.opa_reader@lakehouse.test', may not read opa.denied_column (columns id, secret). The policy at opa_policy_uri 'http://opa:8181/v1/data/lakehouse/allow' denies SelectFromColumns on each in the Trino catalog 'lakehouse_authz'
 ```
 
+### OPA row filters
+
+With `opa_row_filters_uri` set, the adapter asks OPA for the row filters of each table a statement reads, once per table per statement, before it asks `AccessCatalog` and `SelectFromColumns`. The input is the one Trino sends, with no `columns`:
+
+```json
+{"input": {
+  "context": {"identity": {"user": "alice@corp.net", "groups": []}},
+  "action": {"operation": "GetRowFilters", "resource": {"table": {
+    "catalogName": "lake_prod", "schemaName": "sales.eu", "tableName": "orders"}}}}}
+```
+
+OPA answers a list such as `{"result": [{"expression": "region = 'EU'"}]}`. Every scan of the table applies every expression of the list, combined with `AND`, before any aggregate, `DISTINCT`, `ORDER BY`, `LIMIT`, or join, so the user sees only the rows the policy keeps. A column that only a row filter reads does not appear in the result. `{"result": []}`, `{"result": null}`, and `{}` filter nothing, as Trino reads them.
+
+The columns of a row filter join the table's `columns` in its `SelectFromColumns` request, as Trino adds them: under the filter `secret = 'x'`, `SELECT id` asks about `["id", "secret"]` and `SELECT COUNT(*)` about `["secret"]`. A policy that denies a user a column that the user's own row filter reads therefore refuses every query of that user over the table, as Trino does.
+
+A row filter may use only these constructs:
+
+- column references, unquoted or in double quotes, matched to the declared columns without regard to letter case
+- string, exact numeric, approximate numeric, boolean, and `NULL` literals
+- `=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, and parentheses
+- `IN` and `NOT IN` lists, `BETWEEN` and `NOT BETWEEN`, `IS NULL` and `IS NOT NULL`
+
+The operands of one comparison, `IN`, or `BETWEEN` must be all numeric, all string, or all boolean, and a filter may read only numeric, string, and boolean columns. Any other construct, such as a function call, a cast, arithmetic, `LIKE`, `CASE`, a subquery, or a date, time, or interval literal, refuses every query over the table. So does a name that matches no declared column or two of them. The error names the Exasol user, the table, and the construct or column at fault, never the whole filter. Keep the filters of a policy inside this list.
+
+A row filter runs with Exasol semantics, where a stored empty string or NaN reads as NULL. `region IS NULL` therefore also keeps the rows that store `''`, which Trino would not keep, and the literal `''` reads as NULL.
+
+An element may set `identity`, under which Trino checks the filter's columns. The adapter applies an element whose `identity` is absent, `null`, or the mapped Trino user, and refuses the query for any other identity.
+
+A query is refused when the row-filter address is unreachable, answers an error status, or answers a body that is not one of the shapes above. If the address is down, every query on the virtual schema is refused.
+
+After install, and after every change of the policy, query a filtered table as a user whose filter you know and confirm that only the expected rows return.
+
 ### Limits of the OPA check
 
 The limits in [What the check does not enforce](#what-the-check-does-not-enforce) and [Editing the policy](#editing-the-policy) hold here too. In addition:
 
 - **The check sees only the columns Exasol pushes.** In `SELECT id FROM (SELECT id, secret FROM t)`, Exasol pushes only `id`, so the query runs where the policy denies `secret`. A clause of the subquery that reads `secret`, such as `WHERE secret IS NOT NULL`, is pushed and refused.
 - **A virtual schema without `SELECTLIST_PROJECTION` asks about every column.** When `EXCLUDED_CAPABILITIES` withdraws it, Exasol pushes no select list, so `SELECT id FROM t` asks about every column of `t` and is refused where the policy denies one of them.
-- **Row filters and column masks are not applied.** A user whom OPA allows a table sees every row and every value, also where Trino would filter or mask them.
+- **Column masks are not applied.** A user whom OPA allows a column sees every value of it, also where Trino would mask it. Without `opa_row_filters_uri`, the user also sees every row.
 - **Group rules do not apply.** The adapter sends an empty `groups` list, so a rule that allows by group refuses the user, and a rule that denies by group is skipped. The input also carries no `softwareStack` and no `queryId`.
 - **A renamed source column needs a refresh.** The adapter sends the column names of the last create or refresh, so a rule on the new name does not match. Run `ALTER VIRTUAL SCHEMA <vs> REFRESH` after a rename.
 - **Plain HTTP is accepted.** With an `http` address the catalog's bearer token travels unencrypted, and anyone who can forge the answer can allow a read. Use `https` outside a trusted network.
-- **`opa_policy_uri` alone checks nothing.** Without `"permission_check": "OPA_TRINO"` the adapter ignores `opa_policy_uri` and `opa_trino_catalog` and reports no error.
+- **`opa_policy_uri` alone checks nothing.** Without `"permission_check": "OPA_TRINO"` the adapter ignores `opa_policy_uri`, `opa_row_filters_uri`, and `opa_trino_catalog` and reports no error.
 
 ## Sealed vended-credential envelope
 

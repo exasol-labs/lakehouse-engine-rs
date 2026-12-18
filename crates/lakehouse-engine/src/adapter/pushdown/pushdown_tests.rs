@@ -754,7 +754,8 @@ fn dispatch_planned(
         request,
         projection,
         col_types,
-        WherePlacement::single_scan(scan_for(col_types, &pushdown), &pushdown),
+        WherePlacement::single_scan(scan_for(col_types, &pushdown), &pushdown, None)
+            .expect("no row filter declines"),
         pushdown.limit(),
         logical_schema,
         scan_storage,

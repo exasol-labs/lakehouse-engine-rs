@@ -653,6 +653,23 @@ fn alter_connection_rotates_the_secret_and_keeps_the_grants() {
             "field 'opa_policy_uri' must be a JSON string",
         ),
         (
+            opa.clone()
+                .with_field("opa_row_filters_uri", "ftp://opa.invalid/rowFilters"),
+            "field 'opa_row_filters_uri' must be an absolute http or https URL",
+        ),
+        (
+            opa.clone().with_field(
+                "opa_row_filters_uri",
+                format!("http://svc:{WRONG_SECRET_KEY}@opa.invalid/rowFilters"),
+            ),
+            "field 'opa_row_filters_uri' must be an absolute http or https URL without user \
+             information",
+        ),
+        (
+            opa.clone().with_field("opa_row_filters_uri", 1),
+            "field 'opa_row_filters_uri' must be a JSON string",
+        ),
+        (
             opa.clone().with_field("opa_trino_catalog", true),
             "field 'opa_trino_catalog' must be a JSON string",
         ),

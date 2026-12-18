@@ -60,7 +60,12 @@ pub(in super::super) fn render_join_plan(
     context: &PushdownContext<'_>,
 ) -> Result<Option<String>, UdfError> {
     let legs = join.legs();
-    let conditions = place_conditions(pushdown.filter(), &join.nodes, &legs, plan);
+    let row_filters: Vec<Option<Expr>> = sides
+        .iter()
+        .enumerate()
+        .map(|(leg, side)| side.table.row_filter.as_ref().map(|f| legs.bind(f, leg)))
+        .collect();
+    let conditions = place_conditions(pushdown.filter(), &join.nodes, &legs, plan, &row_filters);
     let placement = WherePlacement::of_plan(&conditions, plan, &legs, sides, context)?;
     if let Some(rendered) = render_in_shards(
         pushdown,

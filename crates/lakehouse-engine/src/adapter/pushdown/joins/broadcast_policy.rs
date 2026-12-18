@@ -138,7 +138,8 @@ fn dimension_reads(graph: &JoinGraph<'_>, plan: &JoinPlan, dimension: usize) -> 
         return graph.columns[dimension].narrowed(|_| true);
     }
     let filter = Expr::conjoin(graph.conjuncts.iter().map(|c| c.tree.clone()).collect());
-    let placed = place_conditions(filter.as_ref(), graph.nodes, graph.legs, plan);
+    // Row filters run in the scans or the pair's condition, so Exasol reads none of their columns.
+    let placed = place_conditions(filter.as_ref(), graph.nodes, graph.legs, plan, &[]);
     let declined = graph
         .conjuncts
         .iter()

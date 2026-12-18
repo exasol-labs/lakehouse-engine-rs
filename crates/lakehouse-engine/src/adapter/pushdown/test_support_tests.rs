@@ -125,7 +125,9 @@ pub(crate) fn scan_distribute_shards<E>(files: Vec<Vec<E>>) -> Shards<E> {
 
 /// The scan's typed filter SQL, `None` when it declines.
 pub(crate) fn scan_filter_sql(filter: &impl Tree, col_types: &ColumnTypes) -> Option<String> {
-    WherePlacement::single_scan(scan_over(col_types), &filter_only_request(filter)).scan_filter(0)
+    WherePlacement::single_scan(scan_over(col_types), &filter_only_request(filter), None)
+        .expect("no row filter declines")
+        .scan_filter(0)
 }
 
 /// A `pushdownRequest` object, parsed as [`AdapterRequest::parse`] parses it.
@@ -882,7 +884,8 @@ pub(super) fn whole_request_emission(
 
 /// The placement production gives `request`'s WHERE over its first table.
 pub(super) fn single_scan_placement(request: &Json) -> WherePlacement {
-    WherePlacement::single_scan(scan_of(request), &parsed_pushdown(request))
+    WherePlacement::single_scan(scan_of(request), &parsed_pushdown(request), None)
+        .expect("no row filter declines")
 }
 
 /// The `sql` member of a pushdown response.
@@ -898,7 +901,8 @@ pub(crate) fn response_sql(response: &Json) -> String {
 /// since a fixture whose filter renders would assert nothing.
 pub(crate) fn declined_filter_wrapper_sql(request: &Json) -> String {
     let pushdown = parsed_pushdown(request);
-    let placement = WherePlacement::single_scan(scan_of(request), &pushdown);
+    let placement = WherePlacement::single_scan(scan_of(request), &pushdown, None)
+        .expect("no row filter declines");
     assert!(
         placement.scan_filter(0).is_none() && placement.wrapper().is_some(),
         "fixture precondition: the filter must decline, got {placement:?}"

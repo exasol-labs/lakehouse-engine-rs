@@ -77,6 +77,7 @@ The catalog URI goes in the `TO` clause of the CONNECTION. Every credential fiel
 | `permission_check` | no | `LAKEKEEPER` turns on the [Lakekeeper permission check](security.md#lakekeeper-permission-check), and `OPA_TRINO` the [OPA permission check](security.md#opa-permission-check), in any letter case |
 | `user_mapping` | with `permission_check` | The template that maps the querying Exasol user to a Lakekeeper principal or a Trino user; see [user_mapping](security.md#user_mapping) |
 | `opa_policy_uri` | with `permission_check` set to `OPA_TRINO`; otherwise ignored | The address of the OPA decision that Trino uses, an absolute `http` or `https` URL without user information |
+| `opa_row_filters_uri` | no; ignored unless `permission_check` is `OPA_TRINO` | The address of the OPA row-filter decision that Trino uses, an absolute `http` or `https` URL without user information. Turns on the [OPA row filters](security.md#opa-row-filters) |
 | `opa_trino_catalog` | no, default `warehouse` | The Trino catalog name that the OPA policy knows the warehouse by. A wrong name can allow every table; see [OPA setup](security.md#opa-setup) |
 
 The field names are a closed set, the same under every catalog kind. The adapter and the export refuse a CONNECTION whose password holds any other field name, with one error that names each unknown field and, for a close misspelling, the nearest known name: `unknown field 'Warehouse' (did you mean 'warehouse'?)`. Field names are case-sensitive. The error names no field value.

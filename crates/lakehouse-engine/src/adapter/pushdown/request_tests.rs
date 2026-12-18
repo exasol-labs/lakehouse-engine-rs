@@ -1,8 +1,8 @@
 use super::*;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::pushdown::test_support::{
-    adapter_request, is_not_null, nullable_field, order_by_element, parse_pushdown, table_col,
-    table_ref,
+    adapter_request, ast, col, is_not_null, nullable_field, order_by_element, parse_pushdown,
+    table_col, table_ref,
 };
 use crate::adapter::virtual_table::test_support::virtual_table;
 use crate::types::exasol_type::exasol_type_to_json;
@@ -122,6 +122,59 @@ fn the_read_columns_of_a_table_are_the_columns_its_clauses_reference() {
     ] {
         let request = adapter_request(&request);
         let table = request.involved_table("SALES").expect("an involved table");
+
+        assert_eq!(request.read_columns(table), expected, "{case}");
+    }
+}
+
+#[test]
+fn a_row_filters_columns_join_the_read_columns_once_each_in_declared_order() {
+    let text = ExasolType::WIDEST_VARCHAR;
+    let orders =
+        virtual_table("ORDERS").columns(&[("ID", text), ("REGION", text), ("SECRET", text)]);
+    let typed = |count: usize| vec![exasol_type_to_json(&text); count];
+    let secret = ast(&is_not_null(col("SECRET")));
+    let over_orders = |pushdown: Json| {
+        json!({
+            "involvedTables": [orders.involved_json()],
+            "pushdownRequest": with(json!({"type": "select", "from": table_ref("ORDERS")}), pushdown),
+        })
+    };
+
+    for (case, request, filter, expected) in [
+        (
+            "SELECT id under a filter on secret",
+            over_orders(json!({
+                "selectList": [table_col("ORDERS", "ID")],
+                "selectListDataTypes": typed(1),
+            })),
+            Some(secret.clone()),
+            &["id", "secret"][..],
+        ),
+        (
+            "SELECT secret, id under a filter on secret",
+            over_orders(json!({
+                "selectList": [table_col("ORDERS", "SECRET"), table_col("ORDERS", "ID")],
+                "selectListDataTypes": typed(2),
+            })),
+            Some(secret.clone()),
+            &["id", "secret"],
+        ),
+        (
+            "no column, as COUNT(*) reads, under a filter on secret",
+            over_orders(json!({"selectList": [], "selectListDataTypes": []})),
+            Some(secret),
+            &["secret"],
+        ),
+        (
+            "no column and no filter",
+            over_orders(json!({"selectList": [], "selectListDataTypes": []})),
+            None,
+            &[],
+        ),
+    ] {
+        let request = adapter_request(&request).with_row_filters(vec![filter]);
+        let table = request.involved_table("ORDERS").expect("an involved table");
 
         assert_eq!(request.read_columns(table), expected, "{case}");
     }

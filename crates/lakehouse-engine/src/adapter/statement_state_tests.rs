@@ -65,7 +65,7 @@ async fn a_malformed_identifier_anywhere_in_the_request_is_refused_by_its_kinds_
             .check_for(|| Some("ALICE".into()))
             .unwrap();
         let err = statement
-            .admit(&adapter_request(&request), &check)
+            .admit(adapter_request(&request), &check)
             .await
             .err()
             .unwrap_or_else(|| panic!("{kind:?}: a malformed identifier must be refused"));
@@ -108,7 +108,7 @@ async fn a_kind_that_runs_no_check_admits_no_table_so_none_is_read() {
         .check_for(|| Some("ALICE".into()))
         .unwrap();
     statement
-        .admit(&adapter_request(&request), &check)
+        .admit(adapter_request(&request), &check)
         .await
         .unwrap();
 
@@ -121,6 +121,49 @@ async fn a_kind_that_runs_no_check_admits_no_table_so_none_is_read() {
     assert!(
         err.to_string().contains("did not cover table 'events'"),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_kind_that_applies_no_row_filter_refuses_a_row_filtered_check() {
+    let opa = || {
+        PermissionSettings::parse(PolicyFields {
+            permission_check: Some("OPA_TRINO"),
+            user_mapping: Some("{{ user }}"),
+            opa_policy_uri: Some("http://opa:8181/v1/data/trino/allow"),
+            opa_row_filters_uri: Some("http://opa:8181/v1/data/trino/rowFilters"),
+            ..PolicyFields::default()
+        })
+        .unwrap()
+    };
+    let mut connection = resolved_connection(
+        CatalogKind::DirectStorage,
+        "s3://warehouse",
+        endpoint_storage(UNREACHABLE_CATALOG),
+        unauthenticated_creds(),
+    );
+    connection.permission = opa();
+    let props = VsProperties::parse(&Json::Null, Check::Lenient).unwrap();
+    let statement = StatementCatalog::open(connection, &props, None).unwrap();
+    let id = [("ID", ExasolType::decimal(18, 0))];
+    let request = with_identifier_notes(
+        serde_json::json!({
+            "involvedTables": [involved_table_json("EVENTS", &id)],
+            "pushdownRequest": {"selectListDataTypes": []},
+        }),
+        &[("EVENTS", "events")],
+    );
+    let check = opa().check_for(|| Some("ALICE".into())).unwrap();
+
+    let err = statement
+        .admit(adapter_request(&request), &check)
+        .await
+        .expect_err("a kind without row filters must not read a row-filtered table");
+
+    let message = err.to_string();
+    assert!(
+        message.contains("applies no row filter") && message.contains("'events'"),
+        "{message}"
     );
 }
 

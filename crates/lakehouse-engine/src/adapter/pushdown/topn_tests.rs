@@ -26,7 +26,8 @@ fn plan_scan_sql(request: &Json, files: Vec<(String, u64)>, cluster_nodes: usize
     let limit = pushdown.limit();
     let has_order_by = !pushdown.order_by().is_empty();
     // Covers only the no-decline half; a declining fixture belongs on `build_dispatch_sql`.
-    let placement = WherePlacement::single_scan(scan, &pushdown);
+    let placement =
+        WherePlacement::single_scan(scan, &pushdown, None).expect("no row filter declines");
     let filter = placement.scan_filter(0);
     assert!(
         placement.wrapper().is_none(),

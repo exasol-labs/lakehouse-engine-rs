@@ -4,14 +4,15 @@
 
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::virtual_table::VirtualTable;
-use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_URI_FIELD};
+use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_ROW_FILTERS_FIELD, OPA_URI_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision,
-    check_opa_policy_uri, lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions,
-    trino_name,
+    CatalogSession, ConnectionCreds, OpaReadCheck, OpaRowFilter, OpaTable, TableReadDecision,
+    check_opa_uri, lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions,
+    opa_row_filters, trino_name,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
+use vs_expression::{Expr, parse_trino_row_filter};
 
 const LAKEKEEPER: &str = "LAKEKEEPER";
 const OPA_TRINO: &str = "OPA_TRINO";
@@ -24,6 +25,7 @@ pub(crate) struct PolicyFields<'a> {
     pub(crate) permission_check: Option<&'a str>,
     pub(crate) user_mapping: Option<&'a str>,
     pub(crate) opa_policy_uri: Option<&'a str>,
+    pub(crate) opa_row_filters_uri: Option<&'a str>,
     pub(crate) opa_trino_catalog: Option<&'a str>,
 }
 
@@ -44,6 +46,8 @@ pub(crate) enum PolicySource {
     Lakekeeper,
     Opa {
         policy_uri: String,
+        /// Absent means no table is filtered.
+        row_filters_uri: Option<String>,
         /// Absent means the CONNECTION's `warehouse`.
         trino_catalog: Option<String>,
     },
@@ -89,9 +93,13 @@ impl PermissionSettings {
                      the OPA decision that the Trino deployment uses"
                 ))
             })?;
-            check_opa_policy_uri(policy_uri)?;
+            check_opa_uri(OPA_URI_FIELD, policy_uri)?;
+            if let Some(row_filters_uri) = fields.opa_row_filters_uri {
+                check_opa_uri(OPA_ROW_FILTERS_FIELD, row_filters_uri)?;
+            }
             PolicySource::Opa {
                 policy_uri: policy_uri.to_string(),
+                row_filters_uri: fields.opa_row_filters_uri.map(str::to_string),
                 trino_catalog: fields.opa_trino_catalog.map(str::to_string),
             }
         } else {
@@ -302,13 +310,10 @@ impl PermissionGate {
             PolicySource::Opa {
                 policy_uri,
                 trino_catalog,
+                ..
             } => {
-                let trino_catalog = trino_catalog.as_deref().unwrap_or(&creds.warehouse);
-                let check = OpaReadCheck {
-                    policy_uri,
-                    trino_catalog,
-                    trino_user: principal,
-                };
+                let check = self.opa_check(policy_uri, trino_catalog, creds);
+                let trino_catalog = check.trino_catalog;
                 let opa_tables: Vec<_> = tables
                     .iter()
                     .map(|read| OpaTable {
@@ -330,6 +335,87 @@ impl PermissionGate {
             }
         };
         self.admissions(tables, &decisions, &explanation)
+    }
+
+    /// Whether this check applies row filters: only OPA, and only with a row-filter address.
+    pub(crate) fn filters_rows(&self) -> bool {
+        matches!(
+            self.policy,
+            PolicySource::Opa {
+                row_filters_uri: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// The `AND` of every row filter OPA keeps for `table` and the mapped user, over `table`'s
+    /// declared columns, or `None` when no filter applies.
+    pub(crate) async fn row_filter(
+        &self,
+        session: &CatalogSession,
+        table: &VirtualTable,
+        creds: &ConnectionCreds,
+    ) -> Result<Option<Expr>, UdfError> {
+        let PolicySource::Opa {
+            policy_uri,
+            row_filters_uri: Some(row_filters_uri),
+            trino_catalog,
+        } = &self.policy
+        else {
+            return Ok(None);
+        };
+        let check = self.opa_check(policy_uri, trino_catalog, creds);
+        let filters =
+            opa_row_filters(session, row_filters_uri, &check, &table.source.name, creds).await?;
+        self.row_filter_of(table, filters)
+    }
+
+    /// Who asks OPA, under the names the policy knows.
+    fn opa_check<'a>(
+        &'a self,
+        policy_uri: &'a str,
+        trino_catalog: &'a Option<String>,
+        creds: &'a ConnectionCreds,
+    ) -> OpaReadCheck<'a> {
+        OpaReadCheck {
+            policy_uri,
+            trino_catalog: trino_catalog.as_deref().unwrap_or(&creds.warehouse),
+            trino_user: &self.principal,
+        }
+    }
+
+    /// Trino checks a filter's columns under its `identity`, so only the mapped user's own
+    /// filters apply. A refusal names the construct at fault, never the filter, which is policy.
+    fn row_filter_of(
+        &self,
+        table: &VirtualTable,
+        filters: Vec<OpaRowFilter>,
+    ) -> Result<Option<Expr>, UdfError> {
+        let name = &table.source.name;
+        let columns = table.filter_columns();
+        let parsed = filters
+            .into_iter()
+            .map(|filter| {
+                if filter
+                    .identity
+                    .is_some_and(|identity| identity != self.principal)
+                {
+                    return Err(UdfError::User(format!(
+                        "the OPA row filter at {OPA_ROW_FILTERS_FIELD} for table '{name}' names \
+                         another identity, and the adapter applies a row filter only as the \
+                         querying user"
+                    )));
+                }
+                parse_trino_row_filter(&filter.expression, &columns).map_err(|reason| {
+                    UdfError::User(format!(
+                        "the OPA row filter at {OPA_ROW_FILTERS_FIELD} for table '{name}' and \
+                         Exasol user '{}' refuses the query: the filter {reason}",
+                        self.user
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Expr::conjoin(parsed))
     }
 
     /// What `decisions` admit of `tables`: Lakekeeper the whole table, OPA the columns it was

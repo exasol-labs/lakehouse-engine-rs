@@ -1087,7 +1087,7 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
     let conditions = inner_chain([customer_orders.clone(), orders_lineitem.clone()]);
 
     let pair = JoinPlan::broadcasting(3, &LegGroup::pair(2, 1));
-    let placement = place_conditions(Some(&filter), &conditions, &legs, &pair);
+    let placement = place_conditions(Some(&filter), &conditions, &legs, &pair, &[]);
     assert_eq!(placement.pair_condition, Some(orders_lineitem.clone()));
     assert_eq!(placement.on, [vec![], vec![customer_orders.clone()]]);
     assert_eq!(
@@ -1104,7 +1104,7 @@ fn placement_puts_each_conjunct_in_exactly_one_fan_out_or_the_residual() {
     );
     assert_eq!(placement.residual, Some(across.clone()));
 
-    let n_scan = place_conditions(Some(&filter), &conditions, &legs, &JoinPlan::n_scan(3));
+    let n_scan = place_conditions(Some(&filter), &conditions, &legs, &JoinPlan::n_scan(3), &[]);
     assert_eq!(n_scan.pair_condition, None);
     assert_eq!(
         n_scan.on,
@@ -1155,7 +1155,7 @@ fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
     let filter = Some(&orders_unmatched);
 
     let pair = JoinPlan::broadcasting(3, &LegGroup::left_outer_pair(0, 1));
-    let broadcast = place_conditions(filter, &nodes, &legs, &pair);
+    let broadcast = place_conditions(filter, &nodes, &legs, &pair, &[]);
     assert_eq!(broadcast.layout, JoinLayout::Tree);
     assert_eq!(broadcast.pair_condition, Some(customer_orders.clone()));
     assert_eq!(broadcast.on, [vec![], vec![orders_lineitem.clone()]]);
@@ -1163,7 +1163,7 @@ fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
     assert_eq!(broadcast.on_local, [None, None]);
     assert_eq!(broadcast.residual, None);
 
-    let n_scan = place_conditions(filter, &nodes, &legs, &JoinPlan::n_scan(3));
+    let n_scan = place_conditions(filter, &nodes, &legs, &JoinPlan::n_scan(3), &[]);
     assert_eq!(n_scan.pair_condition, None);
     assert_eq!(
         n_scan.on,
@@ -1172,4 +1172,77 @@ fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
     assert_eq!(n_scan.local, [None, None, None]);
     assert_eq!(n_scan.on_local, [None, Some(ast(&recent_orders)), None]);
     assert_eq!(n_scan.residual, Some(orders_unmatched));
+}
+
+/// `(CUSTOMER LEFT JOIN ORDERS) JOIN LINEITEM`, each leg under a row filter. A row filter runs in
+/// its leg's fan-out scan, except the one of the leg a broadcast pair NULL-pads: the pair's filter
+/// runs after its join, so that leg's row filter joins the pair's condition instead.
+#[test]
+fn a_row_filter_runs_in_its_legs_scan_or_in_the_condition_of_the_pair_that_pads_it() {
+    let customer_orders = ast(&equi_condition());
+    let orders_lineitem = ast(&orders_lineitem_condition());
+    let [customer_row, orders_row, lineitem_row] = [
+        string_equal("CUSTOMER", "C_NAME", "ACME"),
+        compare(
+            "predicate_greater",
+            table_col("ORDERS", "O_ORDERKEY"),
+            num_lit(5),
+        ),
+        compare(
+            "predicate_less",
+            table_col("LINEITEM", "L_ORDERKEY"),
+            num_lit(9),
+        ),
+    ]
+    .map(|node| ast(&node));
+    let row_filters = [
+        Some(customer_row.clone()),
+        Some(orders_row.clone()),
+        Some(lineitem_row.clone()),
+    ];
+    let three_legs = parsed(&three_table_join_request());
+    let placed = |kinds: [JoinKind; 2], plan: &JoinPlan| {
+        let nodes = left_deep([
+            (kinds[0], customer_orders.clone()),
+            (kinds[1], orders_lineitem.clone()),
+        ]);
+        let legs = DetectedJoin {
+            tables: three_legs.join().tables,
+            nodes: nodes.clone(),
+        }
+        .legs();
+        place_conditions(None, &nodes, &legs, plan, &row_filters)
+    };
+    let outer = [JoinKind::LeftOuter, JoinKind::Inner];
+    let inner = [JoinKind::Inner, JoinKind::Inner];
+
+    let padded = placed(
+        outer,
+        &JoinPlan::broadcasting(3, &LegGroup::left_outer_pair(0, 1)),
+    );
+    assert_eq!(
+        padded.pair_condition,
+        Some(Expr::And(vec![customer_orders.clone(), orders_row.clone()]))
+    );
+    assert_eq!(
+        padded.row_filters,
+        [Some(customer_row.clone()), Some(lineitem_row.clone())]
+    );
+
+    let n_scan = placed(outer, &JoinPlan::n_scan(3));
+    assert_eq!(n_scan.pair_condition, None);
+    assert_eq!(
+        n_scan.row_filters, row_filters,
+        "a NULL-padded plain fan-out filters itself"
+    );
+
+    let inner_pair = placed(inner, &JoinPlan::broadcasting(3, &LegGroup::pair(2, 1)));
+    assert_eq!(inner_pair.pair_condition, Some(orders_lineitem.clone()));
+    assert_eq!(
+        inner_pair.row_filters,
+        [
+            Some(customer_row),
+            Some(Expr::And(vec![orders_row, lineitem_row]))
+        ]
+    );
 }

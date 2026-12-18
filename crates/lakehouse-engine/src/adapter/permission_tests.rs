@@ -1,5 +1,7 @@
 use super::*;
+use crate::adapter::pushdown::test_support::{ast, col, compare, is_not_null, str_lit};
 use crate::adapter::virtual_table::test_support::virtual_table;
+use crate::types::exasol_type::ExasolType;
 
 fn user_error<T>(result: Result<T, UdfError>) -> String {
     match result {
@@ -102,6 +104,7 @@ fn an_absent_permission_check_is_off_and_compiles_nothing() {
     let settings = parsed(PolicyFields {
         permission_check: None,
         opa_policy_uri: Some("not a url"),
+        opa_row_filters_uri: Some("not a url"),
         ..lakekeeper("{{ user ")
     });
 
@@ -115,6 +118,7 @@ fn the_mode_matches_in_any_letter_case_and_lakekeeper_ignores_the_opa_fields() {
     let lakekeeper = PolicyFields {
         permission_check: Some("lakeKeeper"),
         opa_policy_uri: Some("not a url"),
+        opa_row_filters_uri: Some("not a url"),
         ..lakekeeper("{{ user }}")
     };
     let opa = PolicyFields {
@@ -140,6 +144,10 @@ fn invalid_permission_fields_are_rejected_naming_the_field() {
         opa_policy_uri,
         ..opa("{{ user }}")
     };
+    let row_filters_at = |opa_row_filters_uri| PolicyFields {
+        opa_row_filters_uri,
+        ..opa("{{ user }}")
+    };
     for (fields, parts) in [
         (
             unrecognized,
@@ -151,6 +159,11 @@ fn invalid_permission_fields_are_rejected_naming_the_field() {
         (opa("{{ user "), &["'user_mapping'", "line 1"]),
         (at(None), &["'opa_policy_uri'"]),
         (at(Some("opa:8181/allow")), &["'opa_policy_uri'"]),
+        (row_filters_at(Some("ftp://x")), &["'opa_row_filters_uri'"]),
+        (
+            row_filters_at(Some("http://svc@opa/rowFilters")),
+            &["'opa_row_filters_uri'"],
+        ),
     ] {
         let message = user_error(PermissionSettings::parse(fields));
         for part in parts {
@@ -304,4 +317,105 @@ fn an_allowed_check_admits_what_its_policy_decided() {
         ],
         "OPA admits the columns it was asked about, spelled as the source spells them"
     );
+}
+
+const ROW_FILTERS_URI: &str = "http://opa:8181/v1/data/trino/rowFilters";
+
+fn filtered(mapping: &str) -> PolicyFields<'_> {
+    PolicyFields {
+        opa_row_filters_uri: Some(ROW_FILTERS_URI),
+        ..opa(mapping)
+    }
+}
+
+fn orders() -> VirtualTable {
+    virtual_table("ORDERS")
+        .identifier("sales.orders")
+        .columns(&[
+            ("ID", ExasolType::decimal(18, 0)),
+            (
+                "REGION",
+                ExasolType::Varchar {
+                    size: 10,
+                    ascii: false,
+                },
+            ),
+        ])
+        .build()
+}
+
+fn row_filter(expression: &str, identity: Option<&str>) -> OpaRowFilter {
+    OpaRowFilter {
+        expression: expression.to_string(),
+        identity: identity.map(str::to_string),
+    }
+}
+
+#[test]
+fn only_an_opa_check_with_a_row_filter_address_filters_rows() {
+    assert!(gate(filtered("{{ user }}")).filters_rows());
+    assert!(!gate(opa("{{ user }}")).filters_rows());
+    assert!(!gate(lakekeeper("{{ user }}")).filters_rows());
+}
+
+#[test]
+fn the_row_filters_of_a_table_combine_with_and_as_the_querying_user() {
+    let gate = gate(filtered("t~{{ user }}"));
+    let region = ast(&compare("predicate_equal", col("REGION"), str_lit("EU")));
+    let id = ast(&is_not_null(col("ID")));
+
+    for (filters, expected) in [
+        (vec![], None),
+        (
+            vec![row_filter("region = 'EU'", None)],
+            Some(region.clone()),
+        ),
+        (
+            vec![row_filter("region = 'EU'", Some("t~ALICE"))],
+            Some(region.clone()),
+        ),
+        (
+            vec![
+                row_filter("region = 'EU'", None),
+                row_filter("id IS NOT NULL", None),
+            ],
+            Some(vs_expression::Expr::And(vec![region, id])),
+        ),
+    ] {
+        assert_eq!(
+            gate.row_filter_of(&orders(), filters.clone()).unwrap(),
+            expected,
+            "{filters:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_filter_for_another_identity_is_refused() {
+    let message = user_error(
+        gate(filtered("t~{{ user }}"))
+            .row_filter_of(&orders(), vec![row_filter("region = 'EU'", Some("t~BOB"))]),
+    );
+
+    for part in ["sales.orders", "only as the querying user"] {
+        assert!(message.contains(part), "needs {part}: {message}");
+    }
+}
+
+#[test]
+fn a_row_filter_refusal_names_the_user_the_table_and_the_fault_only() {
+    for (filter, fault) in [
+        ("lower(region) = 'eu'", "a function call"),
+        ("nope = 1", "'nope'"),
+        ("id = 'x'", "not all numeric, all string, or all boolean"),
+    ] {
+        let message = user_error(
+            gate(filtered("t~{{ user }}")).row_filter_of(&orders(), vec![row_filter(filter, None)]),
+        );
+
+        for part in ["'ALICE'", "sales.orders", "opa_row_filters_uri", fault] {
+            assert!(message.contains(part), "{filter} needs {part}: {message}");
+        }
+        assert!(!message.contains(filter), "{filter}: {message}");
+    }
 }

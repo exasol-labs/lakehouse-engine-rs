@@ -1,6 +1,6 @@
 # Served at /v1/data/lakehouse/allow. Allows what the Lakekeeper bridge allows, except the catalog
-# for one user and reading the column `secret` of two tables. The bridge ORs its allow rules, so a
-# deny needs this wrapper above it.
+# for one user and reading the column `secret` of two tables, and of `filtered` for one user. The
+# bridge ORs its allow rules, so a deny needs this wrapper above it.
 # The column rule denies reads only: `secret` stays listed in column metadata.
 package lakehouse
 
@@ -30,4 +30,15 @@ reads_denied_column if {
 	table.schemaName == "opa"
 	table.tableName in {"denied_column", "denied_mixed"}
 	"secret" in table.columns
+}
+
+# This user's row filter reads `secret`, so every read of `filtered` asks about it.
+reads_denied_column if {
+	input.action.operation == "SelectFromColumns"
+	table := input.action.resource.table
+	table.catalogName == "lakehouse_authz"
+	table.schemaName == "opa"
+	table.tableName == "filtered"
+	"secret" in table.columns
+	input.context.identity.user == "lk.opa_secret_filtered@lakehouse.test"
 }

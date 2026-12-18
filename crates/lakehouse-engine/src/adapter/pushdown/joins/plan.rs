@@ -57,6 +57,11 @@ impl LegGroup {
     pub(in super::super) fn is_plain(&self) -> bool {
         self.broadcast.is_empty()
     }
+
+    /// Whether the scan's own join NULL-pads `leg`: a broadcast leg of a left outer pair.
+    pub(in super::super) fn pads(&self, leg: usize) -> bool {
+        self.join_type == JoinType::LeftOuter && self.broadcast.contains(&leg)
+    }
 }
 
 /// Every leg in exactly one fan-out. The fan-outs are in FROM-tree order, each at the position of
