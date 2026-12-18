@@ -1,6 +1,6 @@
 # Feature: VS Expression Translator, Scalar Operations
 
-Extends the VS expression translator (`sql-comprehension/vs-expression-translator`) with arithmetic operators and the safe entry points. CAST targets are in `sql-comprehension/vs-expression-translator-cast`, named scalar functions in `sql-functions/vs-expression-translator-scalar-fns`, date/time functions in `sql-functions/vs-expression-translator-date-fns`, and floating-point division (`FLOAT_DIV`) in `sql-comprehension/vs-expression-translator-float-div`.
+Extends the VS expression translator (`sql-comprehension/vs-expression-translator`) with arithmetic operators and the safe entry points. CAST targets are in `sql-comprehension/vs-expression-translator-cast`, named scalar functions in `sql-functions/vs-expression-translator-scalar-fns`, date/time functions in `sql-date-functions/vs-expression-translator-date-fns`, and floating-point division (`FLOAT_DIV`) in `sql-comprehension/vs-expression-translator-float-div`.
 
 ## Background
 
@@ -16,7 +16,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* a pushed `ADD`, `SUB`, `MULT`, or `NEG` node over operands the adapter renders, such as `L_EXTENDEDPRICE * L_DISCOUNT`
 * *WHEN* the adapter renders it for the scan or for an Exasol wrapper
 * *THEN* it SHALL render `(<left> + <right>)`, `(<left> - <right>)`, `(<left> * <right>)`, or `(-<operand>)`, with the same text for the scan and for the wrapper, also over an operand whose type the typed pass does not derive
-* *AND* an `ADD` or `SUB` with a DATE or TIMESTAMP operand SHALL render for the scan as `sql-functions/vs-expression-translator-date-add-fns` states, and one with a BOOLEAN operand as "Addition and subtraction over a BOOLEAN run in Exasol" states
+* *AND* an `ADD` or `SUB` with a DATE or TIMESTAMP operand SHALL render for the scan as `sql-date-functions/vs-expression-translator-date-add-fns` states, and one with a BOOLEAN operand as "Addition and subtraction over a BOOLEAN run in Exasol" states
 * *AND* the scan SHALL render a `MULT` over a DOUBLE operand wrapped as `vs_checked_finite((<left> * <right>), 'MULT')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* unary negation SHALL compose inside an aggregate argument, such as `SUM(-<operand>)`
 
