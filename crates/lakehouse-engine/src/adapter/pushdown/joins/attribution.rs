@@ -102,17 +102,6 @@ impl JoinLegs {
             .map(|key| key.leg)
     }
 
-    /// `expr` over leg `leg`'s bare column names, each column named as the request names that
-    /// leg's, so every leg lookup binds it to `leg`.
-    pub(super) fn bind(&self, expr: &Expr, leg: usize) -> Expr {
-        let key = &self.keys[leg];
-        expr.map_columns(&mut |column| Column {
-            name: column.name.clone(),
-            table_name: Some(key.table_name.clone()),
-            table_alias: key.table_alias.clone(),
-        })
-    }
-
     /// The legs whose columns `expr` reads, empty for an expression that reads no column.
     pub(super) fn legs_referenced(&self, expr: &Expr) -> BTreeSet<usize> {
         expr.columns()

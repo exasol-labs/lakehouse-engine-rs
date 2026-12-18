@@ -4,7 +4,7 @@
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::TableIdentifier;
-use vs_expression::{Column, Expr, FilterColumn, InvolvedTable, OperandKind};
+use vs_expression::{Column, FilterColumn, InvolvedTable, OperandKind};
 
 use crate::adapter::column_notes::{ColumnDeclaration, DeclaredSchema};
 use crate::adapter::table_identity::read_identifier;
@@ -18,9 +18,6 @@ pub(crate) struct VirtualTable {
     /// In the catalog, from the identifier note.
     pub source: TableIdentifier,
     pub columns: Vec<VirtualColumn>,
-    /// The `AND` of the OPA row filters the querying user reads it under, over the columns'
-    /// upper-cased Exasol names. Every scan of the table applies it.
-    pub row_filter: Option<Expr>,
 }
 
 impl VirtualColumn {
@@ -77,7 +74,6 @@ impl VirtualTable {
             name: table.name,
             source,
             columns,
-            row_filter: None,
         };
         read.declared_schema().ensure_scannable()?;
         Ok(read)

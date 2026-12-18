@@ -189,43 +189,26 @@ pub(super) struct ConditionPlacement {
     pub on_local: Vec<Option<Expr>>,
     /// The WHERE conjuncts no fan-out holds, which Exasol's WHERE runs.
     pub residual: Option<Expr>,
-    /// Per fan-out, the row filters its scan's filter applies: every leg's but the one its own
-    /// join NULL-pads, whose row filter joins `pair_condition`.
-    pub row_filters: Vec<Option<Expr>>,
 }
 
 /// In an all-inner join a condition that holds a pair key and something else splits, and the
 /// rest keeps its own join point. Every other condition stays whole, so the N-scan renders each
 /// as written. Beside an outer join every condition stays whole on its node
-/// ([`tree_conditions`]). `row_filters` holds each leg's row filter, raw as the request names its
-/// columns; a leg past its end has none.
+/// ([`tree_conditions`]).
 pub(super) fn place_conditions(
     filter: Option<&Expr>,
     nodes: &[JoinNode],
     legs: &JoinLegs,
     plan: &JoinPlan,
-    row_filters: &[Option<Expr>],
 ) -> ConditionPlacement {
     let layout = match has_outer_join(nodes) {
         true => JoinLayout::Tree,
         false => JoinLayout::Chain,
     };
-    let (mut pair_condition, on, unattached) = match layout {
+    let (pair_condition, on, unattached) = match layout {
         JoinLayout::Tree => tree_conditions(nodes, plan),
         JoinLayout::Chain => chain_conditions(nodes, legs, plan),
     };
-    let row_filter = |leg: usize| row_filters.get(leg).cloned().flatten();
-    let mut scan_row_filters = Vec::with_capacity(plan.fan_outs().len());
-    for fan_out in plan.fan_outs() {
-        let (padded, scanned): (Vec<usize>, Vec<usize>) = fan_out
-            .legs()
-            .into_iter()
-            .partition(|&leg| fan_out.pads(leg));
-        pair_condition.extend(padded.into_iter().filter_map(row_filter));
-        scan_row_filters.push(Expr::conjoin(
-            scanned.into_iter().filter_map(row_filter).collect(),
-        ));
-    }
 
     let local = plan
         .fan_outs()
@@ -257,7 +240,6 @@ pub(super) fn place_conditions(
         local,
         on_local,
         residual: conjoin_filters(structural, Expr::conjoin(unattached)),
-        row_filters: scan_row_filters,
     }
 }
 

@@ -277,7 +277,7 @@ With `opa_row_filters_uri` set, the adapter asks OPA for the row filters of each
     "catalogName": "lake_prod", "schemaName": "sales.eu", "tableName": "orders"}}}}}
 ```
 
-OPA answers a list such as `{"result": [{"expression": "region = 'EU'"}]}`. Every scan of the table applies every expression of the list, combined with `AND`, before any aggregate, `DISTINCT`, `ORDER BY`, `LIMIT`, or join, so the user sees only the rows the policy keeps. A column that only a row filter reads does not appear in the result. `{"result": []}`, `{"result": null}`, and `{}` filter nothing, as Trino reads them.
+OPA answers a list such as `{"result": [{"expression": "region = 'EU'"}]}`. The adapter applies every expression of the list, combined with `AND`, to the table before any join, as Trino does, and so before any aggregate, `DISTINCT`, `ORDER BY`, or `LIMIT`. In a left outer join, a filter on the NULL-padded table drops that table's rows before the join, so the preserved table keeps all its visible rows. The user sees only the rows the policy keeps. A column that only a row filter reads does not appear in the result. `{"result": []}`, `{"result": null}`, and `{}` filter nothing, as Trino reads them.
 
 The columns of a row filter join the table's `columns` in its `SelectFromColumns` request, as Trino adds them: under the filter `secret = 'x'`, `SELECT id` asks about `["id", "secret"]` and `SELECT COUNT(*)` about `["secret"]`. A policy that denies a user a column that the user's own row filter reads therefore refuses every query of that user over the table, as Trino does.
 

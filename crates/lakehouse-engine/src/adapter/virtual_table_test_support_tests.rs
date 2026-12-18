@@ -186,7 +186,6 @@ impl VirtualTableBuilder {
                     source: declaration.clone(),
                 })
                 .collect(),
-            row_filter: None,
         }
     }
 }

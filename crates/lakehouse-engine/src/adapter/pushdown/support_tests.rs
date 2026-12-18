@@ -962,8 +962,7 @@ fn multi_count_distinct_declines_to_qualified_wrapper() {
         count_distinct_base_spec().common,
         &column_types(&all_cols),
         &unqualified_shards(vec![vec![("s3://warehouse/f0.parquet".to_string(), 1u64)]]),
-        &WherePlacement::single_scan(scan_of(&request), &pushdown, None)
-            .expect("no row filter declines"),
+        &WherePlacement::single_scan(scan_of(&request), &pushdown),
         &test_context(),
     )
     .expect("Case 2/3 qualified wrapper must build");

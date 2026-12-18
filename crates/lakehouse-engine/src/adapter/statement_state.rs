@@ -187,7 +187,7 @@ impl StatementCatalog {
                 let tables = request.involved_tables().iter();
                 let filters =
                     try_join_all(tables.map(|table| self.row_filter(gate, table))).await?;
-                request.with_row_filters(filters)
+                request.with_row_filters(filters)?
             }
             _ => request,
         };

@@ -775,7 +775,7 @@ fn opa_row_filters_restrict_every_query_shape() {
         let pushdown = explain_virtual_sql(&mut connect_as(ROW_READER), &checked);
         assert!(
             pushdown.contains("''EU''"),
-            "{shape}: the row filter is in the scan spec: {pushdown}"
+            "{shape}: the row filter is in the pushdown SQL: {pushdown}"
         );
     }
 }

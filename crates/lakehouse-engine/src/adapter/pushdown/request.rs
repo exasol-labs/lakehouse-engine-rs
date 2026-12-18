@@ -6,7 +6,7 @@ use crate::adapter::virtual_table::VirtualTable;
 use crate::types::exasol_type::ExasolType;
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 pub(super) use vs_expression::AggregationType;
 use vs_expression::{Column, Expr, Literal, ParsedPushdown, ParsedRequest, parse_request};
 pub(crate) use vs_expression::{FromClause, JoinKind, SortElement};
@@ -33,12 +33,33 @@ impl AdapterRequest {
         })
     }
 
-    /// This request with `filters[i]` as the row filter of its `i`th involved table.
-    pub(crate) fn with_row_filters(mut self, filters: Vec<Option<Expr>>) -> Self {
-        for (table, filter) in self.involved_tables.iter_mut().zip(filters) {
-            table.row_filter = filter;
+    /// This request with `filters[i]`, the row filter of its `i`th involved table, applied to
+    /// every reference of that table as Trino applies it, on the table before any join: in the
+    /// condition of the innermost join that NULL-pads the reference, otherwise in the WHERE.
+    pub(crate) fn with_row_filters(mut self, filters: Vec<Option<Expr>>) -> Result<Self, UdfError> {
+        let filters: HashMap<String, Expr> = self
+            .involved_tables
+            .iter()
+            .zip(filters)
+            .filter_map(|(table, filter)| Some((table.name.clone(), filter?)))
+            .collect();
+        if filters.is_empty() {
+            return Ok(self);
         }
-        self
+        let mut from = self.pushdown.from.clone().ok_or_else(|| {
+            UdfError::User("the pushdown request names no FROM for its row filters".into())
+        })?;
+        let unpadded = apply_row_filters(&mut from, &filters)?;
+        let filter = Expr::conjoin(
+            self.pushdown
+                .filter
+                .iter()
+                .cloned()
+                .chain(unpadded)
+                .collect(),
+        );
+        self.pushdown = self.pushdown.with_from_and_filter(from, filter);
+        Ok(self)
     }
 
     pub(crate) fn pushdown(&self) -> &PushdownRequest {
@@ -54,10 +75,10 @@ impl AdapterRequest {
         self.involved_tables.iter().find(|table| table.name == name)
     }
 
-    /// The source names of `table`'s columns that a clause of the request or the table's row
-    /// filter names, or every one for `SELECT *`, once each in declared order. A join's column
-    /// belongs to the table its `tableName` names, ASCII case ignored as join planning compares
-    /// it; a self-join reads both.
+    /// The source names of `table`'s columns that a clause of the request names, row filters
+    /// included, or every one for `SELECT *`, once each in declared order. A join's column belongs
+    /// to the table its `tableName` names, ASCII case ignored as join planning compares it; a
+    /// self-join reads both.
     pub(crate) fn read_columns<'t>(&self, table: &'t VirtualTable) -> Vec<&'t str> {
         let single_table = self.involved_tables.len() == 1;
         let named: HashSet<String> = self
@@ -72,7 +93,6 @@ impl AdapterRequest {
                         .as_deref()
                         .is_some_and(|name| name.eq_ignore_ascii_case(&table.name))
             })
-            .chain(table.row_filter.iter().flat_map(Expr::columns))
             .map(Column::upper_name)
             .collect();
         let whole_row = matches!(self.pushdown.output, OutputContract::WholeRow);
@@ -82,6 +102,55 @@ impl AdapterRequest {
             .filter(|column| whole_row || named.contains(&column.name.to_uppercase()))
             .map(|column| column.source.source_type.name.as_str())
             .collect()
+    }
+}
+
+/// Binds each table reference in `from` to its row filter, ANDs the filters of the references a
+/// join NULL-pads into that join's condition, and returns the others for the WHERE. A condition
+/// filters the padded side before the join only for a left outer join, so another outer join
+/// over a filtered table is refused; Exasol sends none, because the adapter advertises none.
+fn apply_row_filters(
+    from: &mut FromClause,
+    filters: &HashMap<String, Expr>,
+) -> Result<Vec<Expr>, UdfError> {
+    match from {
+        FromClause::Table { name, alias } => Ok(filters
+            .get(name.as_str())
+            .map(|filter| {
+                filter.map_columns(&mut |column| Column {
+                    name: column.name.clone(),
+                    table_name: Some(name.clone()),
+                    table_alias: alias.clone(),
+                })
+            })
+            .into_iter()
+            .collect()),
+        FromClause::Join {
+            kind,
+            left,
+            right,
+            condition,
+        } => {
+            let mut unpadded = apply_row_filters(left, filters)?;
+            let padded = apply_row_filters(right, filters)?;
+            match kind {
+                JoinKind::Inner => unpadded.extend(padded),
+                JoinKind::LeftOuter if !padded.is_empty() => {
+                    *condition = Expr::And([condition.clone()].into_iter().chain(padded).collect());
+                }
+                JoinKind::LeftOuter => {}
+                JoinKind::RightOuter | JoinKind::FullOuter
+                    if unpadded.is_empty() && padded.is_empty() => {}
+                JoinKind::RightOuter | JoinKind::FullOuter => {
+                    return Err(UdfError::User(
+                        "pushdown: the adapter applies an OPA row filter only beside inner and \
+                         left outer joins"
+                            .into(),
+                    ));
+                }
+            }
+            Ok(unpadded)
+        }
     }
 }
 

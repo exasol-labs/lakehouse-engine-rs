@@ -255,8 +255,7 @@ fn dispatch_sql_wrapped(request: &Json) -> String {
         projection,
         &emitted,
         scan_for(&columns, &pushdown),
-        WherePlacement::single_scan(scan_for(&columns, &pushdown), &pushdown, None)
-            .expect("no row filter declines"),
+        WherePlacement::single_scan(scan_for(&columns, &pushdown), &pushdown),
         None,
     )
 }
@@ -278,8 +277,7 @@ fn dispatch_sql_with_pushdown_req(
         RowProjection::Direct(projected_columns(&proj_cols, &proj_types)),
         &golden_emission(request, pushdown, &columns),
         scan_for(&columns, pushdown),
-        WherePlacement::single_scan(scan_for(&columns, pushdown), pushdown, None)
-            .expect("no row filter declines"),
+        WherePlacement::single_scan(scan_for(&columns, pushdown), pushdown),
         limit,
     )
 }
@@ -296,7 +294,7 @@ fn dispatch_sql_placing_filter(request: &Json) -> String {
         RowProjection::Direct(Vec::new()),
         &golden_emission(request, &pushdown, &columns),
         scan,
-        WherePlacement::single_scan(scan, &pushdown, None).expect("no row filter declines"),
+        WherePlacement::single_scan(scan, &pushdown),
         None,
     )
 }

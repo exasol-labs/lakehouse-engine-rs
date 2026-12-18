@@ -262,7 +262,7 @@ pub(super) fn rendered_pair(request: &Json) -> Option<RenderedJoinPushdown> {
     let sides = &fixture.fileless_sides();
     let legs = join.legs();
     let plan = JoinPlan::broadcasting(2, &LegGroup::pair(1, 0));
-    let conditions = rendering::place_conditions(pushdown.filter(), &join.nodes, &legs, &plan, &[]);
+    let conditions = rendering::place_conditions(pushdown.filter(), &join.nodes, &legs, &plan);
     let placement = WherePlacement::of_plan(&conditions, &plan, &legs, sides, &context)
         .expect("a well-formed request places its WHERE");
     sql_builders::render_in_shards(
