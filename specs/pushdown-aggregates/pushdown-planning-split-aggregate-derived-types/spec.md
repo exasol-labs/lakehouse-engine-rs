@@ -13,7 +13,7 @@ A split aggregate types a date, timestamp, or date-part expression with the exac
 
 * *GIVEN* a split aggregate whose nested aggregate argument or unprojected group key is `TO_TIMESTAMP`, `ADD_HOURS` or `ADD_MINUTES` over a DATE, `SECOND` over a DATE, a TIMESTAMP literal with other than 3 fractional digits, or a CASE or `GREATEST` over a DATE and a TIMESTAMP
 * *WHEN* the adapter plans the request on Exasol 8 or Exasol 2025
-* *THEN* the argument or key SHALL take the type that version gives it (`sql-functions/vs-expression-translator-date-add-fns`, `sql-functions/vs-expression-translator-second`)
+* *THEN* the argument or key SHALL take the type that version gives it (`sql-date-functions/vs-expression-translator-date-add-fns`, `sql-date-functions/vs-expression-translator-second`)
 * *AND* the request SHALL keep the split path
 * *AND* the result SHALL equal native Exasol over the same rows, including sub-millisecond and pre-1970 values
 

@@ -14,7 +14,7 @@ A pushed-down filter that compares a DATE or TIMESTAMP operand with a literal fi
 ### Scenario: A timestamp filter compares at full precision
 
 * *GIVEN* an operand of Exasol type `TIMESTAMP(p)`, and a timestamp literal with more than `p` significant fractional digits
-* *AND* the operand's values and the literal lie anywhere from 0001-01-01 to 9999-12-31, also outside 1677-09-21 to 2262-04-11, unless the operand itself fails there (`sql-functions/vs-expression-translator-date-fns`)
+* *AND* the operand's values and the literal lie anywhere from 0001-01-01 to 9999-12-31, also outside 1677-09-21 to 2262-04-11, unless the operand itself fails there (`sql-date-functions/vs-expression-translator-date-fns`)
 * *AND* the operand is a column declared with the `p` fractional digits of its source unit, a CAST, a date addition, `DATE_TRUNC`, `NULLIF`, or a CASE, `COALESCE`, `GREATEST`, or `LEAST`
 * *WHEN* a filter compares the operand with the literal through `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`, with the literal on either side, under `NOT`, or inside `OR`
 * *THEN* the query SHALL return the rows native Exasol returns for the same values
@@ -28,4 +28,4 @@ A pushed-down filter that compares a DATE or TIMESTAMP operand with a literal fi
 * *AND* a value lies inside 0001-01-01 to 9999-12-31 but outside 1677-09-21 to 2262-04-11
 * *WHEN* the scan computes the expression in a filter, the select list, or a broadcast join condition
 * *THEN* the query SHALL return the rows native Exasol returns
-* *AND* the typed pass SHALL cast each DATE to the TIMESTAMP at the unit holding the most fractional digits the operands hold, except in a branch form that Exasol 8 brings to a DATE, where it casts each TIMESTAMP to DATE (`sql-functions/vs-expression-translator-date-add-fns`)
+* *AND* the typed pass SHALL cast each DATE to the TIMESTAMP at the unit holding the most fractional digits the operands hold, except in a branch form that Exasol 8 brings to a DATE, where it casts each TIMESTAMP to DATE (`sql-date-functions/vs-expression-translator-date-add-fns`)
