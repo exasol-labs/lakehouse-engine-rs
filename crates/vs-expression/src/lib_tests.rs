@@ -956,10 +956,16 @@ fn renders_math_scalar_functions() {
     assert_eq!(render_expression(&expr).unwrap(), r#"atan2("Y", "X")"#);
 
     let expr = scalar_fn("ROUND", [col("v"), num_lit(2)]);
-    assert_eq!(typed_scan(&expr).unwrap(), r#"round("V", 2)"#);
+    assert_eq!(
+        typed_scan(&expr).unwrap(),
+        r#"round(CAST("V" AS DECIMAL(18,0)), 2)"#
+    );
 
     let expr = scalar_fn("TRUNC", [col("v")]);
-    assert_eq!(typed_scan(&expr).unwrap(), r#"trunc("V")"#);
+    assert_eq!(
+        typed_scan(&expr).unwrap(),
+        r#"trunc(CAST("V" AS DECIMAL(18,0)))"#
+    );
 
     let expr = scalar_fn("ABS", [col("x"), col("y")]);
     assert!(render_expression(&expr).is_err());
@@ -1669,14 +1675,15 @@ fn renders_math_family_verbatim_in_exasol_dialect() {
         );
     }
 
+    let decimal = r#"CAST("V" AS DECIMAL(18,0))"#;
     let two_arg = [
-        ("ROUND", "round"),
-        ("TRUNC", "trunc"),
-        ("LOG", "log"),
-        ("POWER", "power"),
-        ("ATAN2", "atan2"),
+        ("ROUND", "round", decimal),
+        ("TRUNC", "trunc", decimal),
+        ("LOG", "log", r#""V""#),
+        ("POWER", "power", r#""V""#),
+        ("ATAN2", "atan2", r#""V""#),
     ];
-    for (exasol_name, df_name) in two_arg {
+    for (exasol_name, df_name, value) in two_arg {
         let expr = scalar_fn(exasol_name, [col("v"), num_lit(2)]);
         assert_eq!(
             render_expression_exasol(&expr),
@@ -1685,7 +1692,7 @@ fn renders_math_family_verbatim_in_exasol_dialect() {
         );
         assert_eq!(
             typed_scan(&expr).unwrap(),
-            scan_math(exasol_name, format!(r#"{df_name}("V", 2)"#)),
+            scan_math(exasol_name, format!("{df_name}({value}, 2)")),
             "the DataFusion dialect must stay unchanged for {exasol_name}"
         );
     }

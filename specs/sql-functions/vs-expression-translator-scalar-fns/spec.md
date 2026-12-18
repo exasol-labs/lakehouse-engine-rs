@@ -125,3 +125,19 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *WHEN* the adapter parses a pushdown request that carries the node
 * *THEN* the adapter SHALL fail the request as `sql-comprehension/vs-expression-translator` states for a function call the adapter does not translate
 * *AND* the adapter SHALL NOT advertise `FN_PRED_REGEXP_LIKE`, `FN_REGEXP_REPLACE`, `FN_REGEXP_SUBSTR`, `FN_REGEXP_INSTR`, or `FN_REGEXP_COUNT`, so Exasol evaluates each of them
+
+### Scenario: TRUNC and ROUND run in the scan only with a whole-number literal digit count
+
+* *GIVEN* a `TRUNC` or `ROUND` call over a DECIMAL or DOUBLE value, as Exasol sends it after it folds constants
+* *WHEN* the DataFusion dialect renders the node
+* *THEN* it SHALL render the call when the digit count is omitted or is an exact-numeric literal that is a whole number from -36 to 36, such as `ROUND(n, 2)` or `TRUNC(n, -2)`
+* *AND* it SHALL decline the node for any other digit count, such as a column, `CAST(i AS INTEGER)`, the `1.5` of `ROUND(x, 1.5)` over a DOUBLE `x`, or the `400` of `ROUND(x, 400)`, which fails over a DOUBLE in native Exasol, so Exasol computes the call
+* *AND* a query applying `TRUNC(x, i)` or `ROUND(x, i)` in the select list, `WHERE`, `GROUP BY`, or an aggregate argument SHALL match native Exasol, with `i` a DECIMAL column or that column cast to `INTEGER`
+
+### Scenario: TRUNC, ROUND, FLOOR, and CEIL over an integer compute exactly in the scan
+
+* *GIVEN* a `TRUNC`, `ROUND`, `FLOOR`, or `CEIL` call that the scan computes, whose first argument the typed pass derives as an integer, such as `TRUNC(order_id)` over a BIGINT or `ROUND(cnt, -1)` over an INT
+* *WHEN* the DataFusion dialect renders the node
+* *THEN* it SHALL cast the first argument to a DECIMAL of the argument's precision and scale 0, or of precision 36 when the typed pass does not derive the precision
+* *AND* the typed pass SHALL derive the result as an integer, as native Exasol does
+* *AND* a query using the call in the select list, `WHERE`, `GROUP BY`, or an aggregate argument SHALL match native Exasol, so `TRUNC(1796502611123456789)` keeps every digit and `ROUND(2147483647, -1)` over an INT is `2147483650`
