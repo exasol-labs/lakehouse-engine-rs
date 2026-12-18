@@ -1,4 +1,3 @@
-use super::super::super::support::collect_all_column_names;
 use super::super::plan::{JoinPlan, LegGroup};
 use super::super::planning::DetectedJoin;
 use super::super::sql_builders::{build_pair_fan_out_sql, build_side_fan_out_sql};
@@ -783,31 +782,6 @@ fn a_fan_out_over_several_legs_emits_one_placeholder_for_all_of_them() {
             "{case}"
         );
     }
-}
-
-#[test]
-fn column_collectors_keep_divergent_case_folding() {
-    let expr = table_col("CUSTOMER", "straße");
-
-    let mut unicode_folded = std::collections::HashSet::new();
-    collect_all_column_names(&ast(&expr), &mut unicode_folded);
-    assert_eq!(
-        unicode_folded,
-        std::collections::HashSet::from(["STRASSE".to_string()]),
-        "collect_all_column_names folds ß to SS via Unicode to_uppercase"
-    );
-
-    let ascii_folded = possible_side_column_names(&filter_only_request(&expr), "CUSTOMER");
-    assert_eq!(
-        ascii_folded,
-        std::collections::HashSet::from(["STRAßE".to_string()]),
-        "the joins module's walks leave ß untouched via to_ascii_uppercase"
-    );
-
-    assert_ne!(
-        unicode_folded, ascii_folded,
-        "the two folds are NOT interchangeable and MUST NOT be unified"
-    );
 }
 
 #[test]

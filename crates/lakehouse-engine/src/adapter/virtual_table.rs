@@ -64,17 +64,6 @@ impl VirtualTable {
         DeclaredSchema::of(&self.name, self.columns.iter().map(|column| &column.source))
     }
 
-    /// Every column by its source name, the readable ones first: lower-casing the upper-cased
-    /// name Exasol holds does not always give it back.
-    pub(crate) fn source_column_names(&self) -> Vec<String> {
-        let declared = self.declared_schema();
-        let readable = declared.logical_schema.into_iter().map(|field| field.name);
-        let refused = declared.refused_columns.into_iter();
-        readable
-            .chain(refused.map(|column| column.column_name))
-            .collect()
-    }
-
     /// The column a request names by `upper_name`, its upper-cased Exasol name.
     pub(crate) fn column(&self, upper_name: &str) -> Option<&VirtualColumn> {
         self.columns

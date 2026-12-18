@@ -7,8 +7,8 @@ use vs_expression::Expr;
 
 use super::context::PushdownContext;
 use super::empty_result::empty_result_sql;
-use super::refused_columns::ensure_no_touched_column_is_refused;
-use super::request::{AdapterRequest, Clause, OutputContract, PushdownRequest};
+use super::refused_columns::ensure_no_refused_column_referenced;
+use super::request::{AdapterRequest, Clause, PushdownRequest};
 use super::scan_resolution::TableScanResolver;
 use super::support::ScanTranslator;
 use super::support::{ColumnTypes, project_columns, pushdown_response};
@@ -44,9 +44,7 @@ use plan::broadcast_serves_window;
 #[cfg(test)]
 pub(super) use planning::JoinWindowPlan;
 use planning::resolve_one_join_side;
-use rendering::{
-    leg_column_types, leg_pruning_filter, possible_side_column_names, screen_pair_filter,
-};
+use rendering::{leg_column_types, leg_pruning_filter, screen_pair_filter};
 use sql_builders::ShardAggregate;
 use sql_builders::qualified_emission;
 use statistics::{statistics_columns, statistics_line};
@@ -68,24 +66,16 @@ pub(crate) fn ensure_columns_declared(
 }
 
 /// Attribution is per side: a name refused on one side must not refuse a query reading only
-/// the other side's same-named column. `SELECT *` names no column, so it charges every one.
+/// the other side's same-named column.
 fn ensure_no_side_refuses_a_referenced_column(
     request: &AdapterRequest,
-    output: &OutputContract,
     sides: &[ResolvedJoinSide<'_>],
 ) -> Result<(), UdfError> {
     for side in sides {
-        let mut touched = possible_side_column_names(request.pushdown(), &side.table.name);
-        match output {
-            OutputContract::WholeRow => touched.extend(
-                side.scan
-                    .refused_columns
-                    .iter()
-                    .map(|column| column.column_name.to_uppercase()),
-            ),
-            OutputContract::AnyOneColumn | OutputContract::Items(_) => {}
-        }
-        ensure_no_touched_column_is_refused(&touched, &side.scan.refused_columns)?;
+        ensure_no_refused_column_referenced(
+            &request.read_columns(side.table),
+            &side.scan.refused_columns,
+        )?;
     }
     Ok(())
 }
@@ -194,7 +184,7 @@ pub(super) async fn plan_join(
 
     // Both before the zero-files return: a refused column must error, never yield an empty
     // result.
-    ensure_no_side_refuses_a_referenced_column(request, pushdown.output(), &sides)?;
+    ensure_no_side_refuses_a_referenced_column(request, &sides)?;
 
     if empties_join(&sides, &legs) {
         return empty_join_sql(pushdown, join, &sides, context);

@@ -1,5 +1,11 @@
 use super::*;
-use crate::adapter::pushdown::test_support::{adapter_request, parse_pushdown};
+use crate::adapter::column_notes::ColumnDeclaration;
+use crate::adapter::pushdown::test_support::{
+    adapter_request, is_not_null, nullable_field, order_by_element, parse_pushdown, table_col,
+    table_ref,
+};
+use crate::adapter::virtual_table::test_support::virtual_table;
+use crate::types::exasol_type::exasol_type_to_json;
 use lakehouse_catalog::TableIdentifier;
 use serde_json::json;
 
@@ -65,4 +71,58 @@ fn the_entry_is_chosen_by_name_not_by_position() {
         source("CUSTOMER"),
         Some(TableIdentifier::iceberg("lh.customer"))
     );
+}
+
+#[test]
+fn the_read_columns_of_a_table_are_the_columns_its_clauses_reference() {
+    let text = ExasolType::WIDEST_VARCHAR;
+    let declared = |source: &str, refused: Option<&str>| ColumnDeclaration {
+        source_type: nullable_field(source, "utf8"),
+        partition: None,
+        refused: refused.map(str::to_string),
+    };
+    let sales = virtual_table("SALES")
+        .declaration("ID", text, declared("id", None))
+        .declaration("SHAPE", text, declared("Shape", Some("not read")))
+        .declaration("STRASSE", text, declared("Straße", None))
+        .declaration("NAME", text, declared("name", None));
+    let sales_col = |name: &str| table_col("SALES", name);
+    let typed = |count: usize| vec![exasol_type_to_json(&text); count];
+    let over_sales = |pushdown: Json| {
+        json!({
+            "involvedTables": [sales.involved_json()],
+            "pushdownRequest": with(json!({"type": "select", "from": table_ref("SALES")}), pushdown),
+        })
+    };
+
+    for (case, request, expected) in [
+        (
+            "declared order, each once, the source name of a folded name",
+            over_sales(json!({
+                "selectList": [sales_col("STRASSE"), sales_col("ID"), sales_col("ID")],
+                "selectListDataTypes": typed(3),
+            })),
+            &["id", "Straße"][..],
+        ),
+        (
+            "a refused column in the filter, a column in ORDER BY",
+            over_sales(json!({
+                "selectList": [sales_col("ID")],
+                "selectListDataTypes": typed(1),
+                "filter": is_not_null(sales_col("SHAPE")),
+                "orderBy": [order_by_element(sales_col("NAME"), true, true)],
+            })),
+            &["id", "Shape", "name"],
+        ),
+        (
+            "SELECT * reads every declared column",
+            over_sales(json!({"selectListDataTypes": typed(4)})),
+            &["id", "Shape", "Straße", "name"],
+        ),
+    ] {
+        let request = adapter_request(&request);
+        let table = request.involved_table("SALES").expect("an involved table");
+
+        assert_eq!(request.read_columns(table), expected, "{case}");
+    }
 }

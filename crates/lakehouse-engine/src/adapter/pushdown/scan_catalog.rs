@@ -17,10 +17,9 @@ use super::format::{
 use super::{ConnectionStorage, LoadedTable};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
-use crate::adapter::permission::PermissionGate;
+use crate::adapter::permission::{Admission, PermissionGate, TableRead};
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
-use crate::adapter::virtual_table::VirtualTable;
 use crate::scan::ObjectLocation;
 
 #[cfg(test)]
@@ -35,14 +34,14 @@ pub(crate) trait ScanCatalog: CatalogClient {
     /// before any session or store is contacted.
     fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError>;
 
-    /// Checks `tables` under `gate` and returns the identifiers it admits. A kind that runs no
-    /// check admits none, so a gated request under it reads no table.
+    /// Checks `tables` under `gate` and returns what it admits of each, by source name. A kind
+    /// that runs no check admits none, so a gated request under it reads no table.
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _tables: &'a [&'a VirtualTable],
+        _tables: &'a [TableRead<'a>],
         _creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Vec<String>> {
+    ) -> UdfFuture<'a, Vec<(String, Admission)>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -62,16 +61,10 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        tables: &'a [&'a VirtualTable],
+        tables: &'a [TableRead<'a>],
         creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Vec<String>> {
-        Box::pin(async move {
-            gate.authorize(self.session().await?, tables, creds).await?;
-            Ok(tables
-                .iter()
-                .map(|table| table.source.name.clone())
-                .collect())
-        })
+    ) -> UdfFuture<'a, Vec<(String, Admission)>> {
+        Box::pin(async move { gate.authorize(self.session().await?, tables, creds).await })
     }
 
     fn load_for_scan<'a>(
@@ -106,9 +99,9 @@ impl ScanCatalog for LakekeeperCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        tables: &'a [&'a VirtualTable],
+        tables: &'a [TableRead<'a>],
         creds: &'a ConnectionCreds,
-    ) -> UdfFuture<'a, Vec<String>> {
+    ) -> UdfFuture<'a, Vec<(String, Admission)>> {
         self.iceberg().authorize(gate, tables, creds)
     }
 

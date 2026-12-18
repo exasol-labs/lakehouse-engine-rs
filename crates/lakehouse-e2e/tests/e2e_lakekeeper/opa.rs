@@ -128,10 +128,23 @@ fn swap_connection(password: &CatalogConnectionPassword) {
     ));
 }
 
-/// Runs `sql` as `user`, which the check must refuse for each table in `denied` and no other.
-fn assert_refused(user: ExasolUser, sql: &str, denied: &[&str]) -> String {
-    let tables: Vec<String> = denied.iter().map(|table| opa_table(table)).collect();
+/// Runs `sql` as `user`, which the check must refuse for each table in `denied`, with the
+/// columns its request asked about, and no other.
+fn assert_refused(user: ExasolUser, sql: &str, denied: &[(&str, &[&str])]) -> String {
+    let tables: Vec<String> = denied
+        .iter()
+        .map(|(table, columns)| denial(&opa_table(table), columns))
+        .collect();
     assert_refused_for(user, sql, &tables.join(", "))
+}
+
+/// How the error names `table` and the columns its request asked about.
+fn denial(table: &str, columns: &[&str]) -> String {
+    if columns.is_empty() {
+        format!("{table} (no column)")
+    } else {
+        format!("{table} (columns {})", columns.join(", "))
+    }
 }
 
 /// [`assert_refused`] for tables outside the OPA namespace, as the message lists them.
@@ -145,7 +158,6 @@ fn assert_refused_for(user: ExasolUser, sql: &str, denied: &str) -> String {
         &format!("Exasol user '{}'", user.0),
         &format!("the Trino user '{}'", trino_user(user)),
         &format!("may not read {denied}. "),
-        "One denied column denies the whole table, even when the query does not read that column",
     ] {
         assert!(message.contains(part), "{sql}: needs {part:?}: {message}");
     }
@@ -217,17 +229,24 @@ fn the_opa_policy_decides_each_fixture_tables_query() {
         connect_as(REVOKED).query_columns(&allowed),
         seeded(&OPA_COLUMNS)
     );
+    assert_eq!(
+        connect_as(REVOKED).query_columns(&select(&["id", "name"], VS_CHECKED, OPA_DENIED_COLUMN)),
+        seeded(&["id", "name"])
+    );
     for (columns, table) in [
         (&OPA_COLUMNS[..], OPA_DENIED),
         (&["id", "secret"], OPA_DENIED_COLUMN),
-        (&["id", "name"], OPA_DENIED_COLUMN),
     ] {
-        assert_refused(REVOKED, &select(columns, VS_CHECKED, table), &[table]);
+        assert_refused(
+            REVOKED,
+            &select(columns, VS_CHECKED, table),
+            &[(table, columns)],
+        );
     }
 
     grant_only(REVOKED, &[select_table(OPA_DENIED_COLUMN)]);
 
-    assert_refused(REVOKED, &allowed, &[OPA_ALLOWED]);
+    assert_refused(REVOKED, &allowed, &[(OPA_ALLOWED, &OPA_COLUMNS)]);
 }
 
 /// Scenario: The adapter sends Trino's authorization input for reading a table
@@ -236,10 +255,11 @@ fn opa_check_applies_a_lower_case_rule_to_a_mixed_case_table() {
     opa_setup();
 
     // The reader holds a grant on the table, so only the policy's lower-case rule refuses it.
+    // OPA receives the column `Secret` as `secret`, and the error names it so.
     assert_refused(
         READER,
-        &select(&["id"], VS_CHECKED, OPA_DENIED_MIXED),
-        &[OPA_DENIED_MIXED],
+        &select(&["id", "secret"], VS_CHECKED, OPA_DENIED_MIXED),
+        &[(OPA_DENIED_MIXED, &["id", "secret"])],
     );
 }
 
@@ -256,7 +276,7 @@ fn opa_check_sends_the_configured_trino_catalog_name() {
     let message = assert_refused(
         READER,
         &select(&["id"], VS_SWAPPED, OPA_ALLOWED),
-        &[OPA_ALLOWED],
+        &[(OPA_ALLOWED, &["id"])],
     );
 
     assert!(
@@ -278,12 +298,14 @@ fn opa_check_refuses_a_join_with_a_denied_table_and_a_denied_catalog() {
         )
     };
 
-    for (left, right) in [(OPA_ALLOWED, OPA_DENIED), (OPA_DENIED, OPA_ALLOWED)] {
-        let message = assert_refused(READER, &join(left, right), &[OPA_DENIED]);
+    // `a` reads `id`, `b` reads `id` and `name`.
+    let (a, b): (&[&str], &[&str]) = (&["id"], &["id", "name"]);
+    for (left, right, denied) in [(OPA_ALLOWED, OPA_DENIED, b), (OPA_DENIED, OPA_ALLOWED, a)] {
+        let message = assert_refused(READER, &join(left, right), &[(OPA_DENIED, denied)]);
         assert!(!message.contains(&opa_table(OPA_ALLOWED)), "{message}");
         assert!(message.contains("denies SelectFromColumns"), "{message}");
 
-        let message = assert_refused(CATALOG_DENIED, &join(left, right), &[left, right]);
+        let message = assert_refused(CATALOG_DENIED, &join(left, right), &[(left, a), (right, b)]);
         assert!(
             message.contains("denies AccessCatalog")
                 && message.contains("the Trino catalog 'lakehouse_authz'"),
@@ -293,21 +315,42 @@ fn opa_check_refuses_a_join_with_a_denied_table_and_a_denied_catalog() {
 }
 
 /// Scenario: OPA decides every table before the statement first reads it
+/// Scenario: OPA decides the columns that a query reads
 #[test]
 fn opa_check_decides_every_query_shape() {
     opa_setup();
-    let shapes = [
-        "SELECT id, name FROM {denied} WHERE id > 1",
-        "SELECT COUNT(*), SUM(amount) FROM {denied}",
-        "SELECT name, COUNT(*) FROM {denied} GROUP BY name",
-        "SELECT COUNT(DISTINCT name) FROM {denied}",
-        "SELECT id, name FROM {denied} ORDER BY name DESC, id LIMIT 2",
-        "SELECT COUNT(DISTINCT name), COUNT(DISTINCT secret) FROM {denied}",
-        "SELECT a.id, b.name FROM {allowed} a JOIN {denied} b ON a.id = b.id",
-        "SELECT a.id, b.name FROM {denied} a JOIN {denied} b ON a.id = b.id",
+    // Each shape with the columns it reads from `denied`.
+    let shapes: [(&str, &[&str]); 9] = [
+        (
+            "SELECT id, name FROM {denied} WHERE id > 1",
+            &["id", "name"],
+        ),
+        ("SELECT COUNT(*), SUM(amount) FROM {denied}", &["amount"]),
+        ("SELECT COUNT(*) FROM {denied}", &[]),
+        (
+            "SELECT name, COUNT(*) FROM {denied} GROUP BY name",
+            &["name"],
+        ),
+        ("SELECT COUNT(DISTINCT name) FROM {denied}", &["name"]),
+        (
+            "SELECT id, name FROM {denied} ORDER BY name DESC, id LIMIT 2",
+            &["id", "name"],
+        ),
+        (
+            "SELECT COUNT(DISTINCT name), COUNT(DISTINCT secret) FROM {denied}",
+            &["name", "secret"],
+        ),
+        (
+            "SELECT a.id, b.name FROM {allowed} a JOIN {denied} b ON a.id = b.id",
+            &["id", "name"],
+        ),
+        (
+            "SELECT a.id, b.name FROM {denied} a JOIN {denied} b ON a.id = b.id",
+            &["id", "name"],
+        ),
     ];
 
-    for shape in shapes {
+    for (shape, read) in shapes {
         let over = |vs: &str| {
             shape
                 .replace("{allowed}", &virtual_table(vs, OPA_ALLOWED))
@@ -326,7 +369,104 @@ fn opa_check_decides_every_query_shape() {
         let expected = sorted_rows(&mut exa_conn(), &unchecked);
         assert!(!expected.is_empty(), "{shape}");
         assert_eq!(sorted_rows(&mut reader, &checked), expected, "{shape}");
-        assert_refused(READER, &checked, &[OPA_DENIED]);
+        assert_refused(READER, &checked, &[(OPA_DENIED, read)]);
+    }
+}
+
+/// Scenario: OPA decides the columns that a query reads
+#[test]
+fn opa_check_decides_the_columns_a_query_reads() {
+    opa_setup();
+    for table in [OPA_DENIED_COLUMN, OPA_DENIED_MIXED] {
+        let over = |vs: &str, shape: &str| {
+            shape
+                .replace("{allowed}", &virtual_table(vs, OPA_ALLOWED))
+                .replace("{t}", &virtual_table(vs, table))
+        };
+        let mut reader = connect_as(READER);
+        for shape in [
+            "SELECT id, name, amount FROM {t}",
+            "SELECT COUNT(*) FROM {t}",
+            "SELECT 1 FROM {t}",
+        ] {
+            let checked = over(VS_CHECKED, shape);
+            let expected = sorted_rows(&mut exa_conn(), &over(VS_OPA, shape));
+            assert!(!expected.is_empty(), "{checked}");
+            assert_eq!(sorted_rows(&mut reader, &checked), expected, "{checked}");
+        }
+        assert_eq!(
+            reader.query_columns(&over(VS_CHECKED, "SELECT COUNT(*) FROM {t}")),
+            [[Value::from(4)]],
+            "{table}"
+        );
+
+        // Each refused shape with the columns it reads, and a part of the unchecked schema's
+        // pushdown SQL that shows its clause is pushed, not only its select list.
+        let refused: [(&str, &[&str], Option<&str>); 10] = [
+            ("SELECT secret FROM {t}", &["secret"], None),
+            (
+                "SELECT id FROM {t} WHERE secret IS NULL",
+                &["id", "secret"],
+                Some("IS NULL"),
+            ),
+            (
+                "SELECT secret, COUNT(*) FROM {t} GROUP BY secret",
+                &["secret"],
+                Some("GROUP BY"),
+            ),
+            (
+                "SELECT id FROM {t} ORDER BY secret LIMIT 2",
+                &["id", "secret"],
+                Some("ORDER BY"),
+            ),
+            ("SELECT MAX(secret) FROM {t}", &["secret"], Some("MAX(")),
+            (
+                "SELECT a.id FROM {allowed} a JOIN {t} b ON a.name = b.secret",
+                &["secret"],
+                Some("JOIN"),
+            ),
+            ("SELECT * FROM {t}", &OPA_COLUMNS, None),
+            (
+                "SELECT name FROM {t} GROUP BY name HAVING MAX(secret) IS NULL",
+                &["name", "secret"],
+                Some("HAVING"),
+            ),
+            (
+                "SELECT a.id, b.secret FROM {t} a JOIN {t} b ON a.id = b.id",
+                &["id", "secret"],
+                None,
+            ),
+            (
+                "SELECT secret, id, secret FROM {t}",
+                &["id", "secret"],
+                None,
+            ),
+        ];
+        for (shape, read, pushed) in refused {
+            if let Some(pushed) = pushed {
+                let pushdown = explain_virtual_sql(&mut exa_conn(), &over(VS_OPA, shape));
+                assert!(
+                    pushdown.contains(pushed),
+                    "{shape}: the pushdown carries {pushed:?}: {pushdown}"
+                );
+            }
+            assert_refused(READER, &over(VS_CHECKED, shape), &[(table, read)]);
+        }
+    }
+}
+
+/// Scenario: A later pushdown reuses a decision only for the same column set
+#[test]
+fn a_later_pushdown_asks_opa_about_its_whole_column_set() {
+    opa_setup();
+    let t = virtual_table(VS_CHECKED, OPA_DENIED_COLUMN);
+    // Each branch filters its own rows, so every branch is a pushdown of its own.
+    let allowed = format!("SELECT name FROM {t} WHERE id <= 1");
+    let denied = format!("SELECT secret FROM {t} WHERE id > 2");
+
+    for branches in [[&allowed, &denied], [&denied, &allowed]] {
+        let sql = format!("{} UNION ALL {}", branches[0], branches[1]);
+        assert_refused(READER, &sql, &[(OPA_DENIED_COLUMN, &["id", "secret"])]);
     }
 }
 
@@ -400,10 +540,11 @@ fn opa_check_sees_the_user_who_queries_a_view_not_its_owner() {
     let query = format!("SELECT id FROM {view} ORDER BY id");
 
     assert_eq!(owner.query_columns(&query), seeded(&["id"]));
-    assert_refused(VIEW_READER, &query, &[OPA_ALLOWED]);
+    assert_refused(VIEW_READER, &query, &[(OPA_ALLOWED, &["id"])]);
 }
 
 /// Scenario: OPA decides every table before the statement first reads it
+/// Scenario: A later pushdown reuses a decision only for the same column set
 #[test]
 fn an_opa_checked_statement_asks_once_per_new_table() {
     opa_setup();
@@ -426,10 +567,16 @@ fn an_opa_checked_statement_asks_once_per_new_table() {
     // Each branch filters its own rows, so every branch is a pushdown of its own.
     let first = format!("SELECT 1 FROM {allowed} WHERE ID <= 1");
     let again = format!("SELECT 1 FROM {allowed} WHERE ID > 2");
+    // Reads `[id]`, and `[id, name]` with the one row that `first` does not return.
+    let by_id = format!("SELECT ID FROM {allowed} WHERE ID <= 1");
+    let by_name = format!("SELECT ID FROM {allowed} WHERE ID > 3 AND NAME IS NOT NULL");
 
     for (branches, expected_rows, expected_decisions) in [
         (vec![&first, &again], 3, 2),
         (vec![&first, &further, &again], 7, 4),
+        // A subset of an allowed column set is asked about again, in either order.
+        (vec![&by_id, &by_name], 2, 4),
+        (vec![&by_name, &by_id], 2, 4),
     ] {
         let branches: Vec<&str> = branches.into_iter().map(String::as_str).collect();
         let sql = branches.join(" UNION ALL ");
@@ -445,7 +592,7 @@ fn an_opa_checked_statement_asks_once_per_new_table() {
             counts,
             [1, expected_decisions],
             "{sql}: one token POST, and one AccessCatalog and one SelectFromColumns POST for each \
-             table that no earlier pushdown checked"
+             table whose column set no earlier pushdown was allowed"
         );
     }
 }
@@ -495,7 +642,8 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
     assert_eq!(reader.query_scalar_i64(&iceberg), SEED_TOTAL_ROWS as i64);
     assert_eq!(reader.query_scalar_i64(&generic), 6);
     for (sql, table) in [(&iceberg, &iceberg_name), (&generic, &generic_name)] {
-        let message = assert_refused_for(WIDE_READER, sql, table);
+        // `COUNT(*)` reads no column.
+        let message = assert_refused_for(WIDE_READER, sql, &denial(table, &[]));
         assert!(message.contains("denies SelectFromColumns"), "{message}");
     }
 }
