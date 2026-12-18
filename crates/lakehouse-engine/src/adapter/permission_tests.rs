@@ -1,3 +1,4 @@
+use super::test_support::{lakekeeper, opa};
 use super::*;
 use crate::adapter::virtual_table::test_support::virtual_table;
 
@@ -11,24 +12,6 @@ fn user_error<T>(result: Result<T, UdfError>) -> String {
 
 fn principal(template: &str, user: &str) -> Result<String, String> {
     UserMapping::compile(template).unwrap().principal_for(user)
-}
-
-const OPA_URI: &str = "http://opa:8181/v1/data/trino/allow";
-
-fn lakekeeper(mapping: &str) -> PolicyFields<'_> {
-    PolicyFields {
-        permission_check: Some("LAKEKEEPER"),
-        user_mapping: Some(mapping),
-        ..PolicyFields::default()
-    }
-}
-
-fn opa(mapping: &str) -> PolicyFields<'_> {
-    PolicyFields {
-        permission_check: Some("OPA_TRINO"),
-        opa_policy_uri: Some(OPA_URI),
-        ..lakekeeper(mapping)
-    }
 }
 
 fn parsed(fields: PolicyFields<'_>) -> PermissionSettings {
@@ -102,6 +85,7 @@ fn an_absent_permission_check_is_off_and_compiles_nothing() {
     let settings = parsed(PolicyFields {
         permission_check: None,
         opa_policy_uri: Some("not a url"),
+        opa_row_filters_uri: Some("not a url"),
         ..lakekeeper("{{ user ")
     });
 
@@ -115,6 +99,7 @@ fn the_mode_matches_in_any_letter_case_and_lakekeeper_ignores_the_opa_fields() {
     let lakekeeper = PolicyFields {
         permission_check: Some("lakeKeeper"),
         opa_policy_uri: Some("not a url"),
+        opa_row_filters_uri: Some("not a url"),
         ..lakekeeper("{{ user }}")
     };
     let opa = PolicyFields {

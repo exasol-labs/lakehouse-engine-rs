@@ -7,7 +7,7 @@ use super::super::request::{FromClause, JoinKind};
 use super::planning::JoinNode;
 
 /// Whether a join of `kind` NULL-pads its (left, right) side.
-fn padded_sides(kind: JoinKind) -> (bool, bool) {
+pub(in crate::adapter::pushdown) fn padded_sides(kind: JoinKind) -> (bool, bool) {
     match kind {
         JoinKind::Inner => (false, false),
         JoinKind::LeftOuter => (false, true),

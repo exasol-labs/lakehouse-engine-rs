@@ -24,6 +24,9 @@ parquet = { version = "60.2.0", features = ["async"] }
 
 datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "sql"] }
 datafusion-datasource = { version = "56.0.0", default-features = false }
+# The version datafusion resolves, so the `.so` links one copy. Only vs-expression uses it, to parse
+# Trino row filters.
+sqlparser = { version = "0.63.0", default-features = false, features = ["std"] }
 
 object_store = { version = "0.14.2", features = ["aws"] }
 

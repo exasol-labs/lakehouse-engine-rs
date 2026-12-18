@@ -457,7 +457,12 @@ fn export_refuses_unwritable_connections_and_column_names() {
         local_stack_connection_password().with_permission_check("oidc~{{ user }}");
     let opa_uri = "http://opa.invalid/v1/data/trino/allow";
     let opa_checked = local_stack_connection_password().with_opa_check("{{ user }}", opa_uri);
-    let opa_uri_alone = local_stack_connection_password().with_field("opa_policy_uri", opa_uri);
+    let opa_uri_alone = local_stack_connection_password()
+        .with_field("opa_policy_uri", opa_uri)
+        .with_field(
+            "opa_row_filters_uri",
+            "http://opa.invalid/v1/data/trino/rowFilters",
+        );
     let azure_role = CatalogConnectionPassword {
         aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/export-e2e".to_string()),
         ..azure_connection_password()
@@ -578,7 +583,7 @@ fn export_refuses_unwritable_connections_and_column_names() {
     assert_eq!(
         exported_rows(&mut sys, &route.export(&source, &new_table(), "")),
         10,
-        "opa_policy_uri without permission_check is ignored"
+        "opa_policy_uri and opa_row_filters_uri without permission_check are ignored"
     );
 }
 

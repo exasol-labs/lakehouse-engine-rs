@@ -16,6 +16,7 @@ mod scalar_functions;
 mod scan_sql;
 mod scan_typing;
 pub mod timestamp;
+mod trino_filter;
 mod version;
 use exasol_type::ExasolType;
 pub use expr::{
@@ -37,6 +38,7 @@ pub use scan_sql::{
 pub use scan_typing::{ColumnTypeLookup, ScanTyping, is_session_free_integer_text};
 use scan_typing::{Inferred, null_like_as_null};
 use timestamp::TimestampLiteral;
+pub use trino_filter::{FilterColumn, OperandKind, parse_trino_row_filter};
 pub use version::ExasolVersion;
 
 pub(crate) fn sql_escape(s: &str) -> String {

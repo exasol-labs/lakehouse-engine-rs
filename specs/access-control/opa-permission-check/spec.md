@@ -1,10 +1,10 @@
 # Feature: OPA Permission Check
 
-The adapter enforces the access policies that a Trino deployment keeps in Open Policy Agent (OPA), without a change to the policy. When the CONNECTION payload of a virtual schema sets `permission_check` to `OPA_TRINO`, the adapter maps the querying Exasol user to a Trino user and asks OPA, with the authorization input that Trino sends for reading a table, whether that user may read the columns that the query reads from each table before the statement first reads them. The whole query is refused unless OPA allows every table.
+The adapter enforces the access policies that a Trino deployment keeps in Open Policy Agent (OPA), without a change to the policy. When the CONNECTION payload of a virtual schema sets `permission_check` to `OPA_TRINO`, the adapter maps the querying Exasol user to a Trino user and asks OPA, with the authorization input that Trino sends for reading a table, whether that user may read the columns that the query reads from each table before the statement first reads them. The whole query is refused unless OPA allows every table. With `opa_row_filters_uri` set, the adapter also applies the policy's row filters (`access-control/opa-row-filters`).
 
 ## Background
 
-* `permission_check`, `opa_policy_uri`, `opa_trino_catalog`, and `user_mapping` are fields of the CONNECTION payload (`connection/connection-credentials`). `OPA_TRINO` matches in any letter case. An empty field counts as absent.
+* `permission_check`, `opa_policy_uri`, `opa_row_filters_uri`, `opa_trino_catalog`, and `user_mapping` are fields of the CONNECTION payload (`connection/connection-credentials`). `OPA_TRINO` matches in any letter case. An empty field counts as absent.
 * `opa_policy_uri` is the address of one OPA decision, such as `https://opa.internal:8181/v1/data/trino/allow`. `opa_trino_catalog` is the Trino catalog name that the policy knows the warehouse by, and defaults to the CONNECTION's `warehouse`.
 * `user_mapping` follows the template rules of `access-control/lakekeeper-permission-check`. Its output is the Trino user name, so it carries no `oidc~` prefix: the Lakekeeper OPA bridge adds that prefix itself.
 * OPA answers HTTP 200 with `{"result": true}` or `{"result": false}`, and HTTP 200 with `{}` when the address names no decision.
@@ -15,7 +15,7 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 
 ### Scenario: Unusable OPA fields are rejected before any request
 
-* *GIVEN* a CONNECTION payload that sets `permission_check` to `OPA_TRINO` and has one defect: an absent `opa_policy_uri`, one that is not an absolute `http` or `https` URL, or one that holds user information; an `opa_policy_uri` or `opa_trino_catalog` that is not a JSON string; an absent `user_mapping` or one that does not compile; or neither a `token` nor a `client_id` and `client_secret` pair
+* *GIVEN* a CONNECTION payload that sets `permission_check` to `OPA_TRINO` and has one defect: an absent `opa_policy_uri`, one that is not an absolute `http` or `https` URL, or one that holds user information; an `opa_row_filters_uri` that is not an absolute `http` or `https` URL or that holds user information; an `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` that is not a JSON string; an absent `user_mapping` or one that does not compile; or neither a `token` nor a `client_id` and `client_secret` pair
 * *WHEN* the adapter handles a createVirtualSchema, refresh, setProperties, or pushdown request through that CONNECTION
 * *THEN* the adapter SHALL return an error that names the CONNECTION and the field at fault, without contacting OPA, AWS STS, or the catalog, and MUST NOT fall back to running with the check off
 * *AND* under any catalog kind other than Iceberg REST and Lakekeeper, the adapter SHALL return the error `permission_check = 'OPA_TRINO' requires the Iceberg REST or the LAKEKEEPER catalog kind` in the same way
@@ -24,10 +24,10 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 
 ### Scenario: OPA fields without OPA_TRINO have no effect
 
-* *GIVEN* a virtual schema whose CONNECTION payload holds string values in `opa_policy_uri` and `opa_trino_catalog`, and whose `permission_check` is absent, empty, or `LAKEKEEPER`
+* *GIVEN* a virtual schema whose CONNECTION payload holds string values in `opa_policy_uri`, `opa_row_filters_uri`, and `opa_trino_catalog`, and whose `permission_check` is absent, empty, or `LAKEKEEPER`
 * *WHEN* the adapter handles a createVirtualSchema, refresh, setProperties, or pushdown request
-* *THEN* the adapter MUST NOT contact OPA and SHALL NOT validate the address
-* *AND* the request SHALL behave as it does through a CONNECTION whose payload omits both fields
+* *THEN* the adapter MUST NOT contact OPA and SHALL NOT validate either address
+* *AND* the request SHALL behave as it does through a CONNECTION whose payload omits all three fields
 
 ### Scenario: A user that user_mapping cannot map to a Trino user is refused before any request
 
@@ -43,7 +43,7 @@ The adapter enforces the access policies that a Trino deployment keeps in Open P
 * *THEN* the adapter SHALL POST `{"input": {"context": {"identity": {"user": "alice@corp.net", "groups": []}}, "action": {"operation": "AccessCatalog", "resource": {"catalog": {"name": "<Trino catalog>"}}}}}` to `opa_policy_uri`
 * *AND* the adapter SHALL POST the same `context` with the operation `SelectFromColumns` and the resource `{"table": {"catalogName": "<Trino catalog>", "schemaName": "sales.eu", "tableName": "orders", "columns": ["id", "region"]}}`
 * *AND* the adapter SHALL lower-case the schema, table, and column names, because Trino does and a policy compares them by letter case, and SHALL send the Trino catalog name exactly as configured
-* *AND* `columns` SHALL hold, once each and in the table's declared order, every column of the table that the request references in its select list, filter, `GROUP BY`, `HAVING`, `ORDER BY`, or join conditions, aggregate arguments and every reference of a self-join included; every declared column when the request has no select list, which is how Exasol pushes `SELECT *`; and nothing, as `[]`, when the request references no column of the table, such as for `COUNT(*)`, because Trino sends an empty column set then
+* *AND* `columns` SHALL hold, once each and in the table's declared order, every column of the table that the request references in its select list, filter, `GROUP BY`, `HAVING`, `ORDER BY`, or join conditions, aggregate arguments and every reference of a self-join included; every declared column when the request has no select list, which is how Exasol pushes `SELECT *`; every column of the table's row filters (`access-control/opa-row-filters`); and nothing, as `[]`, when the request references no column of the table and no row filter applies, such as for `COUNT(*)`, because Trino sends an empty column set then
 
 ### Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
 

@@ -356,13 +356,12 @@ async fn handle_pushdown_request(
 ) -> Result<Json, UdfError> {
     let config = statement.connection();
     let request = AdapterRequest::parse(request)?;
-    let table = request
-        .involved_tables()
-        .first()
-        .ok_or_else(|| UdfError::User("pushdown request missing involvedTables[0].name".into()))?;
 
     async {
-        statement.admit(&request, permission).await?;
+        let request = statement.admit(request, permission).await?;
+        let table = request.involved_tables().first().ok_or_else(|| {
+            UdfError::User("pushdown request missing involvedTables[0].name".into())
+        })?;
         handle_pushdown(&request, statement, table, context).await
     }
     .await

@@ -56,7 +56,8 @@ pub use lakekeeper::{
 pub use namespace::parse_table_ident;
 pub use object_storage::{StoreFor, object_file_io, root_of};
 pub use opa::{
-    OpaReadCheck, OpaReadDecisions, OpaTable, check_opa_policy_uri, opa_read_decisions, trino_name,
+    OPA_POLICY_URI_FIELD, OPA_ROW_FILTERS_URI_FIELD, OpaReadCheck, OpaReadDecisions, OpaRowFilter,
+    OpaTable, check_opa_uri, opa_read_decisions, opa_row_filters, trino_name,
 };
 pub use redaction::{redact_credentials, redact_error_text, redact_secret_values};
 pub use session::{

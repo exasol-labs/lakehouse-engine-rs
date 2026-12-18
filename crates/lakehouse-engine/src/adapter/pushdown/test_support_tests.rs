@@ -718,17 +718,21 @@ pub(crate) fn table_ref_as(name: &str, alias: Option<&str>) -> Json {
     leaf
 }
 
-pub(crate) fn inner_join(left: Json, right: Json, condition: Json) -> Json {
+/// A join of `join_type`, as Exasol spells it: `inner`, `left_outer`, `right_outer`, or
+/// `full_outer`.
+pub(crate) fn join(join_type: &str, left: Json, right: Json, condition: Json) -> Json {
     serde_json::json!({
-        "type": "join", "join_type": "inner", "left": left, "right": right, "condition": condition
+        "type": "join", "join_type": join_type, "left": left, "right": right, "condition": condition
     })
 }
 
-/// [`inner_join`] as a left outer join: `left` is preserved and `right` is NULL-padded.
+pub(crate) fn inner_join(left: Json, right: Json, condition: Json) -> Json {
+    join("inner", left, right, condition)
+}
+
+/// `left` is preserved and `right` is NULL-padded.
 pub(crate) fn left_outer_join(left: Json, right: Json, condition: Json) -> Json {
-    let mut join = inner_join(left, right, condition);
-    join["join_type"] = "left_outer".into();
-    join
+    join("left_outer", left, right, condition)
 }
 
 pub(crate) fn customer_orders_join() -> Json {
