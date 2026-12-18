@@ -6,8 +6,9 @@ use crate::adapter::virtual_table::VirtualTable;
 use crate::types::exasol_type::ExasolType;
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
+use std::collections::HashSet;
 pub(super) use vs_expression::AggregationType;
-use vs_expression::{Expr, Literal, ParsedPushdown, ParsedRequest, parse_request};
+use vs_expression::{Column, Expr, Literal, ParsedPushdown, ParsedRequest, parse_request};
 pub(crate) use vs_expression::{FromClause, JoinKind, SortElement};
 
 /// The pushdown request with the tables it involves, each read once.
@@ -43,6 +44,34 @@ impl AdapterRequest {
     /// The involved table named `name`, as a join leaf or the FROM table names it.
     pub(crate) fn involved_table(&self, name: &str) -> Option<&VirtualTable> {
         self.involved_tables.iter().find(|table| table.name == name)
+    }
+
+    /// The source names of `table`'s columns that a clause of the request names, or every one for
+    /// `SELECT *`, once each in declared order. A join's column belongs to the table its
+    /// `tableName` names, ASCII case ignored as join planning compares it; a self-join reads both.
+    pub(crate) fn read_columns<'t>(&self, table: &'t VirtualTable) -> Vec<&'t str> {
+        let single_table = self.involved_tables.len() == 1;
+        let named: HashSet<String> = self
+            .pushdown
+            .expressions(&Clause::ALL)
+            .into_iter()
+            .flat_map(Expr::columns)
+            .filter(|column| {
+                single_table
+                    || column
+                        .table_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&table.name))
+            })
+            .map(Column::upper_name)
+            .collect();
+        let whole_row = matches!(self.pushdown.output, OutputContract::WholeRow);
+        table
+            .columns
+            .iter()
+            .filter(|column| whole_row || named.contains(&column.name.to_uppercase()))
+            .map(|column| column.source.source_type.name.as_str())
+            .collect()
     }
 }
 

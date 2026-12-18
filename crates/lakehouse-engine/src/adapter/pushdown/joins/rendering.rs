@@ -4,7 +4,7 @@ use exasol_udf_sdk::error::UdfError;
 use vs_expression::{Column, ColumnTypeLookup, Expr, ScanTyping, render_expression_exasol};
 
 use super::super::context::PushdownContext;
-use super::super::request::{Clause, OutputContract, PushdownRequest};
+use super::super::request::OutputContract;
 use super::super::support::{ColumnTypes, Emitted, ScanTranslator, quote_ident};
 use super::attribution::JoinLegs;
 use super::condition_filters::{join_key_legs, null_supplying_leg_filter};
@@ -368,26 +368,6 @@ fn collect_leg_column_names(
             .filter(|column| legs.leg(column) == leg)
             .map(Column::ascii_upper_name),
     );
-}
-
-/// Keyed on table name, not leg: its caller checks format-reader refusals, which belong to
-/// the table. Over-charging every occurrence is the fail-safe direction.
-pub(super) fn possible_side_column_names(
-    pushdown: &PushdownRequest,
-    table_name: &str,
-) -> std::collections::HashSet<String> {
-    pushdown
-        .expressions(&Clause::ALL)
-        .into_iter()
-        .flat_map(Expr::columns)
-        .filter(|column| {
-            column
-                .table_name
-                .as_deref()
-                .is_some_and(|tn| tn.eq_ignore_ascii_case(table_name))
-        })
-        .map(Column::ascii_upper_name)
-        .collect()
 }
 
 /// Leg `leg`'s columns that `values` name, in declaration order. CROSS-FOLD: `full_cols` is

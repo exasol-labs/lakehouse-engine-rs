@@ -1,8 +1,5 @@
 use super::*;
-use crate::adapter::column_notes::ColumnDeclaration;
-use crate::adapter::pushdown::test_support::nullable_field;
 use crate::adapter::virtual_table::test_support::virtual_table;
-use crate::types::exasol_type::ExasolType;
 
 fn user_error<T>(result: Result<T, UdfError>) -> String {
     match result {
@@ -218,51 +215,93 @@ fn an_absent_current_user_is_refused() {
     }
 }
 
+/// The virtual tables `a.t`, `b.u`, and `c.v`.
+fn tables() -> [VirtualTable; 3] {
+    ["a.t", "b.u", "c.v"].map(|source| {
+        virtual_table(&source.replace('.', "_").to_uppercase())
+            .identifier(source)
+            .build()
+    })
+}
+
+fn decisions(allowed: &[(&str, bool)]) -> Vec<TableReadDecision> {
+    allowed
+        .iter()
+        .map(|(table, allowed)| TableReadDecision {
+            table: table.to_string(),
+            allowed: *allowed,
+        })
+        .collect()
+}
+
 /// Scenario: A denied table refuses the whole query
 #[test]
 fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
-    let decisions = [
-        TableReadDecision {
-            table: "a.t".into(),
-            allowed: true,
-        },
-        TableReadDecision {
-            table: "b.u".into(),
-            allowed: false,
-        },
+    let [t, u, v] = tables();
+    let read = |table, columns: &[&'static str]| TableRead {
+        table,
+        columns: columns.to_vec(),
+    };
+    let asked = [
+        read(&t, &["Id"]),
+        read(&u, &["Id", "Secret"]),
+        read(&u, &["Id", "Secret"]),
+        read(&v, &[]),
     ];
+    let decided = decisions(&[("a.t", true), ("b.u", false)]);
 
-    for (fields, identity) in [
+    for (fields, identity, denied) in [
         (
             lakekeeper("lk~{{ user }}"),
             "the Lakekeeper principal 'lk~ALICE'",
+            "may not read b.u, c.v. Why.",
         ),
-        (opa("lk~{{ user }}"), "the Trino user 'lk~ALICE'"),
+        (
+            opa("lk~{{ user }}"),
+            "the Trino user 'lk~ALICE'",
+            "may not read b.u (columns id, secret), c.v (no column). Why.",
+        ),
     ] {
-        let verdict = gate(fields).verdict(&["a.t", "b.u", "b.u", "c.v"], &decisions, "Why.");
-        let message = user_error(verdict);
+        let message = user_error(gate(fields).admissions(&asked, &decided, "Why."));
 
-        for part in ["'ALICE'", identity, "may not read b.u, c.v. Why."] {
+        for part in ["'ALICE'", identity, denied] {
             assert!(message.contains(part), "needs {part}: {message}");
         }
     }
 }
 
 #[test]
-fn opa_is_asked_about_every_column_by_its_source_name() {
-    let note = |name: &str, refused: Option<&str>| ColumnDeclaration {
-        source_type: nullable_field(name, "utf8"),
-        partition: None,
-        refused: refused.map(str::to_string),
-    };
-    let table = virtual_table("SALES")
-        .declaration(
-            "SHAPE",
-            ExasolType::WIDEST_VARCHAR,
-            note("Shape", Some("not read")),
-        )
-        .declaration("STRASSE", ExasolType::WIDEST_VARCHAR, note("Straße", None))
-        .build();
+fn an_allowed_check_admits_what_its_policy_decided() {
+    let [t, u, _] = tables();
+    let asked = [
+        TableRead {
+            table: &t,
+            columns: vec!["Id", "Secret"],
+        },
+        TableRead {
+            table: &u,
+            columns: vec![],
+        },
+    ];
+    let decided = decisions(&[("a.t", true), ("b.u", true)]);
+    let admitted = |fields| gate(fields).admissions(&asked, &decided, "Why.").unwrap();
 
-    assert_eq!(table.source_column_names(), ["Straße", "Shape"]);
+    assert_eq!(
+        admitted(lakekeeper("{{ user }}")),
+        [
+            ("a.t".to_string(), Admission::WholeTable),
+            ("b.u".to_string(), Admission::WholeTable),
+        ]
+    );
+    assert_eq!(
+        admitted(opa("{{ user }}")),
+        [
+            (
+                "a.t".to_string(),
+                Admission::Columns(vec!["Id".to_string(), "Secret".to_string()])
+            ),
+            ("b.u".to_string(), Admission::Columns(vec![])),
+        ],
+        "OPA admits the columns it was asked about, spelled as the source spells them"
+    );
 }

@@ -1601,6 +1601,7 @@ fn a_statement_sends_one_token_request_and_one_batch_check_per_new_table() {
     let first = format!("SELECT 1 FROM {events} WHERE ID <= 5");
     let again = format!("SELECT 1 FROM {events} WHERE ID > 15");
     let further = format!("SELECT 1 FROM {dim}");
+    let other_columns = format!("SELECT 1 FROM {events} WHERE ID > 15 AND NAME IS NOT NULL");
     let prefix = lakekeeper::warehouse_prefix(WAREHOUSE_AUTHZ);
     let loads_events = events_load_table_get(&prefix);
     assert_eq!(
@@ -1617,6 +1618,13 @@ fn a_statement_sends_one_token_request_and_one_batch_check_per_new_table() {
             vec![&first, &further, &again],
             10 + DIM_CUSTOMER_ROWS as i64,
             2,
+        ),
+        // Lakekeeper admits a table whole, so another column set asks nothing.
+        (
+            "one table read with two column sets",
+            vec![&first, &other_columns],
+            10,
+            1,
         ),
     ];
 

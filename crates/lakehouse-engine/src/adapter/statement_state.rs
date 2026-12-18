@@ -1,5 +1,5 @@
 //! The adapter's pushdown state for the statement its VM serves: per virtual schema, the catalog
-//! client, the tables the statement's permission checks admitted, and the tables it loaded.
+//! client, what the statement's permission checks admitted of each table, and the tables it loaded.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -9,7 +9,7 @@ use exasol_udf_sdk::error::UdfError;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
-use crate::adapter::permission::{PermissionCheck, PermissionSettings};
+use crate::adapter::permission::{Admission, PermissionCheck, PermissionSettings, TableRead};
 use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
@@ -89,8 +89,49 @@ impl VirtualSchemaState {
 pub(crate) struct StatementCatalog {
     connection: ResolvedConnectionConfig,
     client: Box<dyn ScanCatalog>,
-    admitted: Mutex<HashSet<String>>,
+    admitted: Mutex<HashMap<String, Admitted>>,
     loaded: Mutex<HashMap<String, SharedLoad>>,
+}
+
+/// What the statement's permission checks admitted of one table, by source name.
+#[derive(Debug)]
+enum Admitted {
+    WholeTable,
+    /// Each column set that OPA allowed, as the request read it.
+    ColumnSets(HashSet<Vec<String>>),
+}
+
+/// Reusing a decision only for the identical set keeps a policy over a combination of columns
+/// whole: no union of allowed sets is ever read without OPA judging it.
+fn needs_check(admitted: Option<&Admitted>, read: &[&str]) -> bool {
+    match admitted {
+        None => true,
+        Some(Admitted::WholeTable) => false,
+        Some(Admitted::ColumnSets(sets)) => !sets
+            .iter()
+            .any(|set| set.iter().map(String::as_str).eq(read.iter().copied())),
+    }
+}
+
+fn record_admissions(
+    admitted: &mut HashMap<String, Admitted>,
+    admissions: Vec<(String, Admission)>,
+) {
+    for (table, admission) in admissions {
+        match admission {
+            Admission::WholeTable => {
+                admitted.insert(table, Admitted::WholeTable);
+            }
+            Admission::Columns(columns) => {
+                let entry = admitted
+                    .entry(table)
+                    .or_insert_with(|| Admitted::ColumnSets(HashSet::new()));
+                if let Admitted::ColumnSets(sets) = entry {
+                    sets.insert(columns);
+                }
+            }
+        }
+    }
 }
 
 /// One identifier's load, which every reference to the table awaits.
@@ -119,30 +160,32 @@ impl StatementCatalog {
 
     /// Runs right after a request is parsed, before it is planned. Every involved table's identifier
     /// passes its kind's rule before any request, so a malformed one surfaces its own error. An
-    /// enforced `check` then asks once for the tables no earlier request of the statement asked for.
+    /// enforced `check` then asks once about each table whose read columns no earlier request of
+    /// the statement was admitted for.
     pub(crate) async fn admit(
         &self,
         request: &AdapterRequest,
         check: &PermissionCheck,
     ) -> Result<(), UdfError> {
-        let mut unchecked = Vec::new();
+        let mut unchecked: Vec<TableRead> = Vec::new();
         for table in request.involved_tables() {
             self.client.check_identifier(&table.source.name)?;
-            if !self.admitted_tables().contains(&table.source.name) {
-                unchecked.push(table);
+            let columns = request.read_columns(table);
+            if needs_check(self.admitted_tables().get(&table.source.name), &columns) {
+                unchecked.push(TableRead { table, columns });
             }
         }
         if let PermissionCheck::Enforced(gate) = check
             && !unchecked.is_empty()
         {
             let creds = &self.connection.creds;
-            let admitted = self.client.authorize(gate, &unchecked, creds).await?;
-            self.admitted_tables().extend(admitted);
+            let admissions = self.client.authorize(gate, &unchecked, creds).await?;
+            record_admissions(&mut self.admitted_tables(), admissions);
         }
         Ok(())
     }
 
-    fn admitted_tables(&self) -> MutexGuard<'_, HashSet<String>> {
+    fn admitted_tables(&self) -> MutexGuard<'_, HashMap<String, Admitted>> {
         self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -155,7 +198,7 @@ impl StatementCatalog {
         table: &TableIdentifier,
     ) -> Result<Arc<dyn LoadedTable>, UdfError> {
         if !matches!(self.connection.permission, PermissionSettings::Off)
-            && !self.admitted_tables().contains(&table.name)
+            && !self.admitted_tables().contains_key(&table.name)
         {
             return Err(UdfError::User(format!(
                 "pushdown: the permission check did not cover table '{}', so the adapter does \

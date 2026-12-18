@@ -1,6 +1,6 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::adapter::permission::PolicyFields;
+use crate::adapter::permission::{Admission, PolicyFields};
 use crate::adapter::properties::Check;
 use crate::adapter::pushdown::test_support::{
     UNREACHABLE_CATALOG, adapter_request, endpoint_storage, involved_table_json,
@@ -149,4 +149,41 @@ fn a_failed_build_is_not_kept() {
 
     assert_eq!(failed, Err("unreachable catalog".to_string()));
     assert_eq!(*retried, 5, "the lookup after a failed build builds again");
+}
+
+#[test]
+fn a_pushdown_reuses_only_an_identical_allowed_column_set() {
+    let columns =
+        |names: &[&str]| Admission::Columns(names.iter().map(|n| n.to_string()).collect());
+    let mut admitted = HashMap::new();
+    record_admissions(
+        &mut admitted,
+        vec![
+            ("a.cols".into(), columns(&["id", "name"])),
+            ("a.none".into(), columns(&[])),
+            ("a.whole".into(), Admission::WholeTable),
+        ],
+    );
+    record_admissions(&mut admitted, vec![("a.cols".into(), columns(&["amount"]))]);
+
+    for (table, read, expected) in [
+        ("a.new", &[][..], true),
+        ("a.new", &["id"], true),
+        ("a.cols", &["id", "name"], false),
+        ("a.cols", &["amount"], false),
+        ("a.cols", &["id"], true),
+        ("a.cols", &["id", "name", "secret"], true),
+        ("a.cols", &["name", "secret"], true),
+        ("a.cols", &[], true),
+        ("a.none", &[], false),
+        ("a.none", &["id"], true),
+        ("a.whole", &[], false),
+        ("a.whole", &["id", "secret"], false),
+    ] {
+        assert_eq!(
+            needs_check(admitted.get(table), read),
+            expected,
+            "{table} read {read:?}"
+        );
+    }
 }

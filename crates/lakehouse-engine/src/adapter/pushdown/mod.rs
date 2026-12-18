@@ -133,7 +133,7 @@ pub(crate) async fn handle_pushdown(
     )?;
     // Before the zero-files early return: a refused column must error, never yield an empty
     // result.
-    ensure_no_refused_column_referenced(&pushdown, &resolved.refused_columns)?;
+    ensure_no_refused_column_referenced(&request.read_columns(table), &resolved.refused_columns)?;
     // Every column the request names, the row scan's projection and sort keys among them.
     let emitted = single_table_emission(
         request,

@@ -5,7 +5,7 @@ The adapter rejects a `pushdown` request whose types or columns Exasol does not 
 ## Background
 
 * The Background of `pushdown/pushdown-planning` applies: Exasol validates the pushed query's result positionally, and the `selectList` takes one of three forms.
-* The adapter fails a malformed request before any catalog request. While the CONNECTION payload sets `permission_check`, the permission check of `access-control/lakekeeper-permission-decisions` or `access-control/opa-permission-check` runs before the columns are checked, so a user who may not read a table gets its refusal first.
+* The adapter fails a malformed request before any catalog request. While the CONNECTION payload sets `permission_check`, the permission check of `access-control/lakekeeper-permission-decisions` or `access-control/opa-permission-decisions` runs before the columns are checked, so a user who may not read a table gets its refusal first.
 
 ## Scenarios
 

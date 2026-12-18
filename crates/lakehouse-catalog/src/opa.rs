@@ -18,7 +18,7 @@ pub struct OpaReadCheck<'a> {
     pub trino_user: &'a str,
 }
 
-/// A table and all its columns, spelled as the source spells them.
+/// A table and the columns a request reads from it, spelled as the source spells them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaTable<'a> {
     pub table: &'a str,
@@ -49,7 +49,7 @@ pub fn check_opa_policy_uri(policy_uri: &str) -> Result<(), UdfError> {
     ))
 }
 
-/// Asks, as Trino does, for the catalog and for every column of each distinct table. A request
+/// Asks, as Trino does, for the catalog and for the given columns of each distinct table. A request
 /// that yields no boolean decision is an error, never an allow.
 pub async fn opa_read_decisions(
     session: &CatalogSession,
@@ -121,17 +121,22 @@ fn access_catalog(check: &OpaReadCheck<'_>) -> Value {
     )
 }
 
-/// Trino lower-cases schema, table, and column names, and a policy compares them by letter case.
+/// A schema, table, or column name as OPA receives it: Trino lower-cases each, and a policy
+/// compares them by letter case.
+pub fn trino_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
 fn select_from_columns(check: &OpaReadCheck<'_>, table: &OpaTable<'_>) -> Result<Value, UdfError> {
     let (namespace, name) = parse_table_ident(table.table)?;
-    let columns: Vec<String> = table.columns.iter().map(|c| c.to_lowercase()).collect();
+    let columns: Vec<String> = table.columns.iter().map(|c| trino_name(c)).collect();
     Ok(input(
         check,
         "SelectFromColumns",
         json!({"table": {
             "catalogName": check.trino_catalog,
-            "schemaName": namespace.inner().join(".").to_lowercase(),
-            "tableName": name.to_lowercase(),
+            "schemaName": trino_name(&namespace.inner().join(".")),
+            "tableName": trino_name(&name),
             "columns": columns,
         }}),
     ))
