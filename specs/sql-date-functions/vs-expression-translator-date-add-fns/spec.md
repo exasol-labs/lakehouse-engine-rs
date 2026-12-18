@@ -65,7 +65,8 @@ The scan computes Exasol's `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTE
 
 * *GIVEN* an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES` call, or a day count added to or subtracted from a date, whose first argument's values hold more than 6 fractional digits, such as a `TIMESTAMP(9)` column on Exasol 2025 or a literal with 7 to 9 significant fractional digits
 * *WHEN* `ScanTyping::render_expression` processes the node
-* *THEN* the typed pass SHALL decline it, so Exasol computes it through the path's fallback, because a nanosecond timestamp spans only 1677-09-21 to 2262-04-11
+* *THEN* the typed pass SHALL decline it as a select-list item, a GROUP BY key, or an operand of another function, so Exasol computes it through the path's fallback, because a nanosecond timestamp spans only 1677-09-21 to 2262-04-11
+* *AND* a comparison over it SHALL run in the scan as an exact nanosecond count (`pushdown-types/pushdown-planning-timestamp-literal-precision`)
 * *AND* a query that uses it in a select list, a WHERE filter, or a GROUP BY key SHALL return the rows native Exasol returns, also for a result after 2262-04-11
 
 ### Scenario: A date before 1582-10-15 follows the proleptic Gregorian calendar in the scan

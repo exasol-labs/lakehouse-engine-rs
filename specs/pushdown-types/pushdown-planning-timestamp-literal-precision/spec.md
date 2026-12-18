@@ -43,6 +43,15 @@ One rule of the typed pass decides the unit in which the scan computes each DATE
 * *AND* a NULL operand SHALL keep the comparison NULL, so a comparison under `NOT` returns native Exasol's rows
 * *AND* the comparison SHALL stay in the scan, and a join on such keys SHALL stay an equi-join that the scan computes as a hash join
 
+### Scenario: A comparison over a result with more than 6 fractional digits runs in the scan
+
+* *GIVEN* an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES` call, a day count added to or subtracted from a date, or a `TO_TIMESTAMP`, whose result holds more than 6 fractional digits, such as `ADD_DAYS(ts_ns, 100000)`, whose result lies after 2262-04-11
+* *WHEN* the scan compares it with a DATE or TIMESTAMP operand through `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, or `BETWEEN`, as a filter or under `NOT`
+* *THEN* the query SHALL return the rows native Exasol returns and MUST NOT fail on a result anywhere from 0001-01-01 to 9999-12-31
+* *AND* the scan SHALL compute the result as its exact DECIMAL count of nanoseconds since 1970-01-01, in the count form of its scan function (`vs_add_*_ns_count` or `vs_to_timestamp_ns_count`), and compare it with the other operand's count, so the filter runs in the scan
+* *AND* the count form SHALL fail where Exasol fails, such as on a result after 9999-12-31
+* *AND* a comparison whose other operand the scan cannot count, such as a literal with more than 6 significant fractional digits outside 1677-09-21 to 2262-04-11, or whose result is itself an operand of another function, SHALL decline
+
 ### Scenario: A comparison with a nanosecond column keeps statistics pruning
 
 * *GIVEN* a filter that compares a nanosecond column with a timestamp literal through `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`
@@ -89,5 +98,5 @@ One rule of the typed pass decides the unit in which the scan computes each DATE
 * *WHEN* the scan fails the query
 * *THEN* the message SHALL start with `data exception - datetime field overflow` for a value after the range and `data exception - datetime field underflow` for one before it
 * *AND* it SHALL name the Exasol function and the value, state the exact bound the value passes, and state that the scan computes `TIMESTAMP(7)` to `TIMESTAMP(9)` in nanoseconds
-* *AND* this state SHALL be unreachable for SQL the typed pass renders, which declines a date addition or a parse whose result holds more than 6 fractional digits
+* *AND* this state SHALL be unreachable for SQL the typed pass renders, which declines a date addition or a parse whose result holds more than 6 fractional digits, or compares its count
 * *AND* the guard's refusal (scenario "The scan refuses a plan that converts a coarser value to nanoseconds"), which has no row value, SHALL come from the same message builder: it SHALL start with `data exception - datetime field overflow`, name the converted expression, state both bounds of the range, and state that the scan computes `TIMESTAMP(7)` to `TIMESTAMP(9)` in nanoseconds

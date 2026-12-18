@@ -25,10 +25,14 @@ use datafusion::logical_expr::{
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use vs_expression::ExasolVersion;
-use vs_expression::{ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN};
+use vs_expression::{
+    ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN, NANOSECOND_COUNT_SUFFIX,
+};
 
 const TIMESTAMP_MICROS: DataType = DataType::Timestamp(TimeUnit::Microsecond, None);
 const TIMESTAMP_NANOS: DataType = DataType::Timestamp(TimeUnit::Nanosecond, None);
+/// Exasol's range in nanoseconds needs 21 digits.
+const NANOSECOND_COUNT: DataType = DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0);
 const NANOS_PER_MICRO: i128 = 1_000;
 const NANOS_PER_MILLI: i128 = 1_000_000;
 const NANOS_PER_MINUTE: i128 = 60_000_000_000;
@@ -349,15 +353,26 @@ impl Counts {
 struct DatetimeAddUdf {
     unit: Unit,
     arithmetic: CountArithmetic,
+    /// Returns the exact count of nanoseconds from 1970-01-01 in place of the timestamp.
+    counts: bool,
+    name: String,
     signature: Signature,
     raised: Arc<RaisedFailure>,
 }
 
 impl DatetimeAddUdf {
-    fn new(unit: Unit, arithmetic: CountArithmetic, raised: Arc<RaisedFailure>) -> Self {
+    fn new(
+        unit: Unit,
+        arithmetic: CountArithmetic,
+        counts: bool,
+        raised: Arc<RaisedFailure>,
+    ) -> Self {
+        let suffix = if counts { NANOSECOND_COUNT_SUFFIX } else { "" };
         Self {
             unit,
             arithmetic,
+            counts,
+            name: format!("{}{suffix}", unit.scan_name()),
             signature: Signature::any(2, Volatility::Immutable),
             raised,
         }
@@ -378,19 +393,27 @@ impl DatetimeAddUdf {
                     let count = self.unit.whole_count(count, self.arithmetic)?;
                     let result = self.unit.add(nanos, count)?;
                     Some(match result_unit {
+                        _ if self.counts => result,
                         TimeUnit::Nanosecond => {
-                            self.unit.nanosecond_result(nanos, count, result)?
+                            i128::from(self.unit.nanosecond_result(nanos, count, result)?)
                         }
                         // Exact: the argument holds whole microseconds, and a count whole minutes.
-                        _ => (result / NANOS_PER_MICRO) as i64,
+                        _ => result / NANOS_PER_MICRO,
                     })
                 }
                 None => None,
             });
         }
+        // Each value fits: a nanosecond result was checked, and a microsecond one lies in Exasol's range.
+        let narrowed = || shifted.iter().map(|value| value.map(|value| value as i64));
         Ok(match result_unit {
-            TimeUnit::Nanosecond => Arc::new(TimestampNanosecondArray::from(shifted)),
-            _ => Arc::new(TimestampMicrosecondArray::from(shifted)),
+            _ if self.counts => Arc::new(
+                Decimal128Array::from(shifted.clone())
+                    .with_precision_and_scale(DECIMAL128_MAX_PRECISION, 0)
+                    .map_err(|e| e.to_string())?,
+            ),
+            TimeUnit::Nanosecond => Arc::new(TimestampNanosecondArray::from_iter(narrowed())),
+            _ => Arc::new(TimestampMicrosecondArray::from_iter(narrowed())),
         })
     }
 }
@@ -400,6 +423,7 @@ impl PartialEq for DatetimeAddUdf {
     fn eq(&self, other: &Self) -> bool {
         self.unit == other.unit
             && self.arithmetic == other.arithmetic
+            && self.counts == other.counts
             && self.signature == other.signature
     }
 }
@@ -410,13 +434,14 @@ impl Hash for DatetimeAddUdf {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.unit.hash(state);
         self.arithmetic.hash(state);
+        self.counts.hash(state);
         self.signature.hash(state);
     }
 }
 
 impl ScalarUDFImpl for DatetimeAddUdf {
     fn name(&self) -> &str {
-        self.unit.scan_name()
+        &self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -424,7 +449,12 @@ impl ScalarUDFImpl for DatetimeAddUdf {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.unit.result_type(arg_types)
+        let result = self.unit.result_type(arg_types)?;
+        Ok(if self.counts {
+            NANOSECOND_COUNT
+        } else {
+            result
+        })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -484,11 +514,14 @@ pub(super) fn register_datetime_add_udfs(
     raised: Arc<RaisedFailure>,
 ) {
     for unit in Unit::ALL {
-        ctx.register_udf(ScalarUDF::from(DatetimeAddUdf::new(
-            unit,
-            arithmetic,
-            raised.clone(),
-        )));
+        for counts in [false, true] {
+            ctx.register_udf(ScalarUDF::from(DatetimeAddUdf::new(
+                unit,
+                arithmetic,
+                counts,
+                raised.clone(),
+            )));
+        }
     }
 }
 

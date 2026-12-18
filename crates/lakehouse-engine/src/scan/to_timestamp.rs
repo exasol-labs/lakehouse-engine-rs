@@ -5,9 +5,11 @@
 use super::nanosecond_limit::beyond_nanosecond_range;
 use super::raised_failure::RaisedFailure;
 use crate::types::mapping::arrow_time_unit;
-use arrow::array::{ArrayRef, AsArray, TimestampMicrosecondArray, TimestampNanosecondArray};
+use arrow::array::{
+    ArrayRef, AsArray, Decimal128Array, TimestampMicrosecondArray, TimestampNanosecondArray,
+};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field, FieldRef, TimeUnit};
 use chrono::format::{Item, ParseErrorKind, Parsed, StrftimeItems, parse};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use datafusion::common::{Result, ScalarValue, exec_err, internal_err, plan_err};
@@ -19,8 +21,8 @@ use datafusion::logical_expr::{
 };
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use vs_expression::TO_TIMESTAMP_FN;
 use vs_expression::timestamp::TimestampUnit;
+use vs_expression::{NANOSECOND_COUNT_SUFFIX, TO_TIMESTAMP_FN};
 
 const NANOSECOND_DIGITS: u32 = TimestampUnit::Nanosecond.digits() as u32;
 const INVALID_VALUE: &str = "data exception - invalid value";
@@ -90,6 +92,9 @@ fn timestamp_in(value: NaiveDateTime, unit: TimeUnit) -> std::result::Result<i64
 /// each failure is also recorded on the session.
 #[derive(Debug)]
 struct ToTimestampUdf {
+    /// Returns the exact count of nanoseconds from 1970-01-01 in place of the timestamp.
+    counts: bool,
+    name: String,
     signature: Signature,
     raised: Arc<RaisedFailure>,
 }
@@ -97,7 +102,7 @@ struct ToTimestampUdf {
 /// The recorded failure is session state, not identity, so it is excluded from plan comparison.
 impl PartialEq for ToTimestampUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.signature == other.signature
+        self.counts == other.counts && self.signature == other.signature
     }
 }
 
@@ -105,6 +110,7 @@ impl Eq for ToTimestampUdf {}
 
 impl Hash for ToTimestampUdf {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.counts.hash(state);
         self.signature.hash(state);
     }
 }
@@ -129,7 +135,32 @@ fn literal_pattern(value: &ColumnarValue) -> Result<String> {
     }
 }
 
+/// `value` as its exact count of nanoseconds from 1970-01-01.
+fn nanosecond_count(value: NaiveDateTime) -> i128 {
+    let instant = value.and_utc();
+    i128::from(instant.timestamp()) * 1_000_000_000 + i128::from(instant.timestamp_subsec_nanos())
+}
+
 impl ToTimestampUdf {
+    /// [`Self::convert`] to nanosecond counts.
+    fn count(texts: &ArrayRef, pattern: &str, digits: u8) -> std::result::Result<ArrayRef, String> {
+        let items = StrftimeItems::new(pattern)
+            .parse()
+            .map_err(|e| format!("{INVALID_VALUE}; pattern '{pattern}': {e}"))?;
+        let texts = cast(texts, &DataType::Utf8).map_err(|e| e.to_string())?;
+        let counts = texts
+            .as_string::<i32>()
+            .iter()
+            .map(|text| {
+                text.map(|text| parse_timestamp(text, &items, digits).map(nanosecond_count))
+                    .transpose()
+            })
+            .collect::<std::result::Result<Decimal128Array, String>>()?
+            .with_precision_and_scale(DECIMAL128_MAX_PRECISION, 0)
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(counts))
+    }
+
     fn convert(
         texts: &ArrayRef,
         pattern: &str,
@@ -157,7 +188,7 @@ impl ToTimestampUdf {
 
 impl ScalarUDFImpl for ToTimestampUdf {
     fn name(&self) -> &str {
-        TO_TIMESTAMP_FN
+        &self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -176,11 +207,11 @@ impl ScalarUDFImpl for ToTimestampUdf {
             );
         };
         let unit = unit_holding(literal_digits(*digits)?);
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Timestamp(unit, None),
-            true,
-        )))
+        let result = match self.counts {
+            true => DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0),
+            false => DataType::Timestamp(unit, None),
+        };
+        Ok(Arc::new(Field::new(self.name(), result, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -197,7 +228,12 @@ impl ScalarUDFImpl for ToTimestampUdf {
             }
         };
         let texts = text.to_array(args.number_rows)?;
-        Self::convert(&texts, &literal_pattern(pattern)?, digits)
+        let convert = if self.counts {
+            Self::count
+        } else {
+            Self::convert
+        };
+        convert(&texts, &literal_pattern(pattern)?, digits)
             .map(ColumnarValue::Array)
             .map_err(|failure| {
                 self.raised.record(failure.clone());
@@ -209,10 +245,15 @@ impl ScalarUDFImpl for ToTimestampUdf {
 /// Registered unconditionally once per session, as every scan path splices the same rendered
 /// expressions.
 pub(super) fn register_to_timestamp_udf(ctx: &SessionContext, raised: Arc<RaisedFailure>) {
-    ctx.register_udf(ScalarUDF::from(ToTimestampUdf {
-        signature: Signature::any(3, Volatility::Immutable),
-        raised,
-    }));
+    for counts in [false, true] {
+        let suffix = if counts { NANOSECOND_COUNT_SUFFIX } else { "" };
+        ctx.register_udf(ScalarUDF::from(ToTimestampUdf {
+            counts,
+            name: format!("{TO_TIMESTAMP_FN}{suffix}"),
+            signature: Signature::any(3, Volatility::Immutable),
+            raised: raised.clone(),
+        }));
+    }
 }
 
 #[cfg(test)]

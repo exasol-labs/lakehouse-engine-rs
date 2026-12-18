@@ -279,6 +279,8 @@ struct Operand<'e> {
     node: &'e Expr,
     sql: String,
     ty: Inferred,
+    /// The SQL is the exact DECIMAL count of nanoseconds from 1970-01-01, not the value.
+    counted: bool,
 }
 
 impl Operand<'_> {
@@ -434,7 +436,7 @@ fn cast_to_text(
     size: u32,
     is_char: bool,
 ) -> Result<String, UdfError> {
-    let Operand { node, sql, ty } = source;
+    let Operand { node, sql, ty, .. } = source;
     let refuse = |why: &str| {
         Err(decline(format!(
             "CAST of {} to {target} {why}",
@@ -487,11 +489,35 @@ fn cast_from_text(source: &Expr, ty: Inferred, target: ExasolType) -> Result<(),
 pub struct ScanTyping<'a> {
     columns: &'a dyn ColumnTypeLookup,
     version: ExasolVersion,
+    /// The node being typed renders a date result of more than 6 fractional digits as its exact
+    /// DECIMAL count of nanoseconds, which a comparison takes. Its children never do.
+    counts: bool,
 }
 
 impl<'a> ScanTyping<'a> {
     pub fn new(columns: &'a dyn ColumnTypeLookup, version: ExasolVersion) -> Self {
-        Self { columns, version }
+        Self {
+            columns,
+            version,
+            counts: false,
+        }
+    }
+
+    /// Whether `node` is a date addition or a `TO_TIMESTAMP` whose result holds more than 6
+    /// fractional digits, which an Arrow nanosecond timestamp holds only from 1677 to 2262.
+    fn nanosecond_result(self, node: &Expr) -> bool {
+        let Expr::Scalar(call) = node else {
+            return false;
+        };
+        let computes_a_date = matches!(
+            call.function.scan,
+            ScanForm::DateAddition(_) | ScanForm::Rewrite(ScanRewrite::ToTimestamp)
+        ) || call.function.result == ResultRule::DayArithmetic;
+        computes_a_date
+            && self
+                .infer_type(node)
+                .value_digits()
+                .is_some_and(|digits| digits > TimestampUnit::Microsecond.digits())
     }
 
     /// The type Exasol gives `node`, where the typed pass proves it. `None` leaves the type to Exasol.
@@ -554,8 +580,12 @@ impl<'a> ScanTyping<'a> {
         let bare = self.bare_form(node, position);
         // A bare form reads the null-like values of its columns as NULL itself.
         let wraps_columns = bare.is_none();
+        let children = Self {
+            counts: false,
+            ..self
+        };
         let operand = |child: &'e Expr| -> Result<Operand<'e>, UdfError> {
-            let (sql, ty) = self.type_at(child, Position::Value)?;
+            let (sql, ty) = children.type_at(child, Position::Value)?;
             let sql = if wraps_columns {
                 null_like_as_null(child, sql, ty)
             } else {
@@ -565,10 +595,31 @@ impl<'a> ScanTyping<'a> {
                 node: child,
                 sql,
                 ty,
+                counted: false,
             })
         };
         let operands = |children: &'e [Expr]| -> Result<Vec<Operand<'e>>, UdfError> {
             children.iter().map(&operand).collect()
+        };
+        // A comparison takes a nanosecond date result as its count, which spans Exasol's range.
+        let compared = |child: &'e Expr| -> Result<Operand<'e>, UdfError> {
+            if !self.nanosecond_result(child) {
+                return operand(child);
+            }
+            let counting = Self {
+                counts: true,
+                ..self
+            };
+            let (sql, ty) = counting.type_at(child, Position::Value)?;
+            Ok(Operand {
+                node: child,
+                sql,
+                ty,
+                counted: true,
+            })
+        };
+        let compared_all = |children: &'e [Expr]| -> Result<Vec<Operand<'e>>, UdfError> {
+            children.iter().map(&compared).collect()
         };
         if let Some((argument, extract)) = second_argument(node) {
             let argument = operand(argument)?;
@@ -599,7 +650,7 @@ impl<'a> ScanTyping<'a> {
             Expr::IsNull(inner) => (format!("({} IS NULL)", operand(inner)?.sql), BOOLEAN),
             Expr::IsNotNull(inner) => (format!("({} IS NOT NULL)", operand(inner)?.sql), BOOLEAN),
             Expr::Compare { op, left, right } => {
-                let (left, right) = (operand(left)?, operand(right)?);
+                let (left, right) = (compared(left)?, compared(right)?);
                 let comparison = Comparison::of(node, &left, std::slice::from_ref(&right))?;
                 let (left, right) = (comparison.coerce(left)?, comparison.coerce(right)?);
                 (self.compared(*op, &left, &right)?, BOOLEAN)
@@ -609,8 +660,8 @@ impl<'a> ScanTyping<'a> {
                 low,
                 high,
             } => {
-                let expression = operand(expression)?;
-                let bounds = [operand(low)?, operand(high)?];
+                let expression = compared(expression)?;
+                let bounds = [compared(low)?, compared(high)?];
                 let comparison = Comparison::of(node, &expression, &bounds)?;
                 let [low, high] = bounds;
                 let (low, high) = (comparison.coerce(low)?, comparison.coerce(high)?);
@@ -626,8 +677,8 @@ impl<'a> ScanTyping<'a> {
                 (sql, BOOLEAN)
             }
             Expr::InList { expression, values } => {
-                let values = operands(values)?;
-                let expression = operand(expression)?;
+                let values = compared_all(values)?;
+                let expression = compared(expression)?;
                 let comparison = Comparison::of(node, &expression, &values)?;
                 // A multi-value IN over a BOOLEAN converts its numbers to BOOLEAN instead, and
                 // fails on any but 0 and 1.
@@ -727,7 +778,10 @@ impl<'a> ScanTyping<'a> {
                     .get(1)
                     .and_then(Expr::as_column)
                     .and_then(|column| self.columns.source_digits(column));
-                (scan_scalar(node, call, arguments, ty, source_digits)?, ty)
+                (
+                    scan_scalar(node, call, arguments, ty, source_digits, self.counts)?,
+                    ty,
+                )
             }
             Expr::Aggregate(call) => {
                 let arguments = operands(&call.arguments)?;
@@ -776,6 +830,13 @@ impl<'a> ScanTyping<'a> {
     /// coarser one as exact counts of nanoseconds, because a coarser value outside 1677 to 2262
     /// has no nanosecond form.
     fn compared(self, op: CompareOp, left: &Operand, right: &Operand) -> Result<String, UdfError> {
+        if left.counted || right.counted {
+            return Ok(compare_sql(
+                op,
+                &self.count_of(left)?,
+                &self.count_of(right)?,
+            ));
+        }
         let plain = || compare_sql(op, &left.sql, &right.sql);
         let (Some(a), Some(b)) = (self.temporal(left), self.temporal(right)) else {
             return Ok(plain());
@@ -848,6 +909,27 @@ impl<'a> ScanTyping<'a> {
                 ))
             }
         }
+    }
+
+    /// The exact DECIMAL count of nanoseconds from 1970-01-01 of `operand`, which meets a counted
+    /// date result.
+    fn count_of(self, operand: &Operand) -> Result<String, UdfError> {
+        if operand.counted || is_null_literal(operand.node) {
+            return Ok(operand.sql.clone());
+        }
+        match self.temporal(operand) {
+            Some(Temporal::Literal(literal)) if !literal.is_representable() => {}
+            Some(
+                temporal @ (Temporal::Date | Temporal::Timestamp { .. } | Temporal::Literal(_)),
+            ) => {
+                return nanosecond_count(temporal, operand);
+            }
+            _ => {}
+        }
+        Err(decline(format!(
+            "a date result with more than 6 fractional digits compared with an operand the scan cannot count in nanoseconds: {}",
+            short(operand.node)
+        )))
     }
 
     /// [`Self::compared`] for `subject` against each operand of `pairs`, or `None` when every
@@ -1181,6 +1263,7 @@ fn scan_scalar(
     arguments: Vec<Operand>,
     ty: Inferred,
     source_digits: Option<u8>,
+    counts: bool,
 ) -> Result<String, UdfError> {
     let function = call.function;
     let types = types(&arguments);
@@ -1205,12 +1288,12 @@ fn scan_scalar(
     }
     if function.result == ResultRule::DayArithmetic {
         if let Some(operands) = day_operands(&types) {
-            return day_arithmetic(node, call, arguments, &types, operands);
+            return day_arithmetic(node, call, arguments, &types, operands, counts);
         }
         refuse_unmatched_day_arithmetic(node, function, &types)?;
     }
     let mut arguments = if let ScanForm::DateAddition(_) = function.scan {
-        date_addition(node, call.arguments.get(1), arguments, &types)?
+        date_addition(node, call.arguments.get(1), arguments, &types, counts)?
     } else {
         let converted: Vec<Inferred> = types
             .iter()
@@ -1256,7 +1339,9 @@ fn scan_scalar(
         // An unknown version proves no digits, so the format's own `FFn` gives them.
         ScanForm::Rewrite(ScanRewrite::ToTimestamp) => {
             let digits = ty.value_digits().or_else(|| format_digits(call));
-            if let Some(digits @ 7..) = digits {
+            if let Some(digits @ 7..) = digits
+                && !counts
+            {
                 return Err(beyond_microseconds(node, digits));
             }
             arguments.extend(digits.map(|digits| digits.to_string()));
@@ -1264,6 +1349,9 @@ fn scan_scalar(
         _ => {}
     }
     let scalar = scan_sql::scalar(call, &arguments)?;
+    if counts {
+        return Ok(scan_sql::nanosecond_count_call(&scalar));
+    }
     match function.scan {
         _ if function.result == ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
         _ if may_compute_non_finite(function, &types) => {
@@ -1378,6 +1466,7 @@ fn day_arithmetic(
     arguments: Vec<String>,
     types: &[Inferred],
     DayOperands { date, count }: DayOperands,
+    counts: bool,
 ) -> Result<String, UdfError> {
     let subtracts = is_subtraction(call.function);
     if subtracts && date != 0 {
@@ -1391,12 +1480,17 @@ fn day_arithmetic(
         call.arguments.get(count),
         vec![arguments[date].clone(), arguments[count].clone()],
         &[types[date], types[count]],
+        counts,
     )?;
     if subtracts {
         // DataFusion negates no unsigned integer, which a Parquet column can hold.
         arguments[1] = format!("(0 - ({}))", arguments[1]);
     }
-    Ok(format!("{ADD_DAYS_FN}({})", arguments.join(", ")))
+    let call = format!("{ADD_DAYS_FN}({})", arguments.join(", "));
+    Ok(match counts {
+        true => scan_sql::nanosecond_count_call(&call),
+        false => call,
+    })
 }
 
 /// Of `+` and `-` that move no date, DataFusion matches Exasol over numbers and over a DATE minus
@@ -1433,6 +1527,7 @@ fn date_addition(
     count_node: Option<&Expr>,
     arguments: Vec<String>,
     types: &[Inferred],
+    counts: bool,
 ) -> Result<Vec<String>, UdfError> {
     let (Ok([first, count]), &[first_type, count_type]) =
         (<[String; 2]>::try_from(arguments), types)
@@ -1447,7 +1542,10 @@ fn date_addition(
     let cast_target = if first_type == DATE {
         ExasolType::Date
     } else if let Some(digits @ 7..) = first_type.value_digits() {
-        return Err(beyond_microseconds(node, digits));
+        if !counts {
+            return Err(beyond_microseconds(node, digits));
+        }
+        ExasolType::timestamp(TimestampUnit::Nanosecond.digits())
     } else if first_type.value_digits().is_some() {
         ExasolType::timestamp(TimestampUnit::Microsecond.digits())
     } else {
@@ -1471,7 +1569,8 @@ fn date_addition(
 }
 
 /// A date result with more than 6 fractional digits would need a nanosecond timestamp, which ends
-/// at 2262-04-11, so a result past that span that native Exasol returns would fail in the scan.
+/// at 2262-04-11, so a result past that span that native Exasol returns would fail in the scan. A
+/// comparison takes it as a count instead.
 fn beyond_microseconds(node: &Expr, digits: u8) -> UdfError {
     decline(format!(
         "a date result with {digits} fractional digits, which the scan holds only from 1677-09-21 to 2262-04-11: {}",
@@ -1665,7 +1764,12 @@ impl Comparison {
     }
 
     fn coerce<'e>(self, operand: Operand<'e>) -> Result<Operand<'e>, UdfError> {
-        let Operand { node, sql, ty } = operand;
+        let Operand {
+            node,
+            sql,
+            ty,
+            counted,
+        } = operand;
         let sql = match node.as_string_literal() {
             Some(digits) if self.digits_as_numbers => integer_literal(digits),
             _ => sql,
@@ -1674,7 +1778,12 @@ impl Comparison {
             BOOLEAN if self.booleans_as_numbers => scan_sql::boolean_number(&sql),
             _ => sql,
         };
-        Ok(Operand { node, sql, ty })
+        Ok(Operand {
+            node,
+            sql,
+            ty,
+            counted,
+        })
     }
 
     fn coerce_all<'e>(self, operands: Vec<Operand<'e>>) -> Result<Vec<Operand<'e>>, UdfError> {
