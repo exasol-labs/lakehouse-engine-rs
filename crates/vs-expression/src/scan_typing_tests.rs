@@ -1411,37 +1411,22 @@ fn timestamp_branches_cast_to_the_unit_holding_their_unified_precision() {
 /// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 #[test]
 fn date_trunc_computes_on_calendar_fields() {
-    let first_of = |source: &str, month: &str| {
-        format!(r#"make_date(date_part('year', "{source}"), {month}, 1)"#)
-    };
-    let month = |source: &str| format!(r#"date_part('month', "{source}")"#);
-    let quarter = format!("CAST({m} - ({m} - 1) % 3 AS INT)", m = month("D"));
+    let trunc = |unit: &str, source: &str| format!("vs_date_trunc('{unit}', {source})");
     let cases = [
         ("day", "D", r#""D""#.to_string()),
         ("MICROSECONDS", "D", r#""D""#.to_string()),
-        ("month", "D", first_of("D", &month("D"))),
-        ("Mon", "D", first_of("D", &month("D"))),
-        ("quarter", "D", first_of("D", &quarter)),
-        ("YEAR", "D", first_of("D", "1")),
+        ("month", "D", trunc("month", r#""D""#)),
+        ("Mon", "D", trunc("month", r#""D""#)),
+        ("quarter", "D", trunc("quarter", r#""D""#)),
+        ("YEAR", "D", trunc("year", r#""D""#)),
         ("hour", "TS", r#"date_trunc('hour', "TS")"#.to_string()),
         ("day", "TS0", r#"date_trunc('day', "TS0")"#.to_string()),
-        (
-            "month",
-            "TS",
-            format!("CAST({} AS TIMESTAMP(6))", first_of("TS", &month("TS"))),
-        ),
-        (
-            "year",
-            "TS3",
-            format!("CAST({} AS TIMESTAMP(6))", first_of("TS3", "1")),
-        ),
+        ("month", "TS", trunc("month", r#""TS""#)),
+        ("year", "TS3", trunc("year", r#""TS3""#)),
         (
             "month",
             "TS9",
-            format!(
-                "CAST(make_date(date_part('year', {floor}), date_part('month', {floor}), 1) AS TIMESTAMP(6))",
-                floor = scan_sql::microsecond_floor(r#""TS9""#)
-            ),
+            trunc("month", &scan_sql::microsecond_floor(r#""TS9""#)),
         ),
     ];
     for (unit, source, expected) in cases {
@@ -1454,10 +1439,7 @@ fn date_trunc_computes_on_calendar_fields() {
     // A TIMESTAMP(9) whose values hold no fraction computes below nanoseconds.
     let coarse = scalar_fn("TO_TIMESTAMP", [col("S"), str_lit("YYYY-MM-DD")]);
     let sql = render(&scalar_fn("DATE_TRUNC", [str_lit("month"), coarse])).unwrap();
-    assert!(
-        sql.starts_with("CAST(make_date(") && sql.ends_with(" AS TIMESTAMP(6))"),
-        "{sql}"
-    );
+    assert!(sql.starts_with("vs_date_trunc('month', "), "{sql}");
 }
 
 /// Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
@@ -2776,6 +2758,29 @@ fn the_unit_rule_places_every_meeting() {
     for (expr, expected) in cases {
         assert_eq!(scan_sql(&expr), expected, "{expr}");
     }
+    let ns = |sql: &str| format!("CAST({sql} AS TIMESTAMP(9))");
+    let in_range = [
+        (
+            scalar_fn("GREATEST", [date_lit("2020-01-01"), col("TS9")]),
+            format!(
+                r#"greatest({}, {})"#,
+                ns(&nano_literal("2020-01-01 00:00:00")),
+                ns(r#""TS9""#)
+            ),
+        ),
+        (
+            case_when([col("B")], [col("TS9"), timestamp_lit(near)]),
+            format!(
+                r#"(CASE WHEN "B" THEN {} ELSE {} END)"#,
+                ns(r#""TS9""#),
+                ns(&nano_literal(near))
+            ),
+        ),
+    ];
+    for (expr, expected) in in_range {
+        let sql = scan_sql(&expr);
+        assert!(sql.contains(&expected), "{expr}: {sql}");
+    }
     for branches in [
         case_when([col("B")], [col("TS"), col("TS9")]),
         case_when([col("B")], [col("TS9"), col("D")]),
@@ -2785,6 +2790,9 @@ fn the_unit_rule_places_every_meeting() {
             [col("B")],
             [col("TS9"), timestamp_lit("9999-12-31 00:00:00.500000001")],
         ),
+        scalar_fn("GREATEST", [col("TS9"), timestamp_lit(far)]),
+        scalar_fn("LEAST", [col("TS9"), date_lit("9999-12-31")]),
+        scalar_fn("LEAST", [col("TS9"), date_lit("1677-09-21")]),
     ] {
         assert!(render(&branches).is_err(), "{branches} must decline");
     }
@@ -2943,12 +2951,7 @@ fn date_trunc_over_nanoseconds_meets_a_nanosecond_operand_by_the_unit_rule() {
     assert_eq!(scan_sql(&day), format!("date_trunc('day', {floored})"));
     assert_eq!(type_of(&day), coarse(9, 6));
     let month = scan_sql(&scalar_fn("DATE_TRUNC", [str_lit("month"), col("TS9")]));
-    assert_eq!(
-        month,
-        format!(
-            "CAST(make_date(date_part('year', {floored}), date_part('month', {floored}), 1) AS TIMESTAMP(6))"
-        )
-    );
+    assert_eq!(month, format!("vs_date_trunc('month', {floored})"));
     assert_eq!(
         scan_sql(&predicate_equal(day.clone(), col("TS9"))),
         format!(
@@ -2972,26 +2975,16 @@ fn a_nanosecond_literal_outside_the_range_declines_wherever_it_is_not_floored() 
     assert!(render(&timestamp_lit("2300-01-01 00:00:00.5")).is_ok());
 }
 
-/// Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 #[test]
-fn a_calendar_date_trunc_over_another_one_runs_in_exasol() {
+fn a_calendar_date_trunc_over_another_one_writes_its_source_once() {
     let trunc = |unit: &str, source: Json| scalar_fn("DATE_TRUNC", [str_lit(unit), source]);
     for source in ["TS", "TS9", "D"] {
-        let once = trunc("quarter", col(source));
-        assert!(render(&once).is_ok(), "{once}");
-        // Month, quarter, and year copy their source, so each nested level would multiply it.
-        for nested in [
-            trunc("quarter", once.clone()),
-            trunc("year", trunc("month", col(source))),
-            trunc(
-                "month",
-                scalar_fn("ADD_DAYS", [trunc("quarter", col(source)), num_lit(1)]),
-            ),
-        ] {
-            assert!(render(&nested).is_err(), "{nested}");
-        }
-        let day = trunc("day", trunc("quarter", col(source)));
-        assert!(render(&day).is_ok(), "{day}: day copies nothing");
+        let once = render(&trunc("month", col(source))).unwrap();
+        let nested = render(&trunc("year", trunc("month", col(source)))).unwrap();
+        assert_eq!(nested, format!("vs_date_trunc('year', {once})"));
+        let twice = trunc("quarter", trunc("quarter", trunc("year", col(source))));
+        assert!(render(&twice).is_ok(), "{twice}");
     }
 }
 
@@ -3029,10 +3022,7 @@ fn date_trunc_floors_a_nanosecond_source_that_exasol_8_declares_in_milliseconds(
     let floor = scan_sql::microsecond_floor(r#""TSN""#);
     for (unit, expected) in [
         ("day", format!("date_trunc('day', {floor})")),
-        (
-            "year",
-            format!("CAST(make_date(date_part('year', {floor}), 1, 1) AS TIMESTAMP(6))"),
-        ),
+        ("year", format!("vs_date_trunc('year', {floor})")),
     ] {
         let expr = scalar_fn("DATE_TRUNC", [str_lit(unit), col("TSN")]);
         assert_eq!(

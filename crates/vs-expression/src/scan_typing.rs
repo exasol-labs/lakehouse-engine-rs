@@ -16,8 +16,8 @@ use crate::scan_sql;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::version::ExasolVersion;
 use crate::{
-    ADD_DAYS_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql,
-    is_null_literal, junction_sql, short,
+    ADD_DAYS_FN, DATE_TRUNC_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql,
+    in_list_sql, is_null_literal, junction_sql, short,
 };
 
 /// The Exasol type of a `column` node, keyed however the caller binds columns.
@@ -1283,21 +1283,6 @@ fn is_scan_digit_count(expr: &Expr) -> bool {
 
 /// `DATE_TRUNC` on calendar fields, because DataFusion's `date_trunc` passes a DATE, and a
 /// TIMESTAMP truncated to `week` or coarser, through nanoseconds, which span only 1677 to 2262.
-/// A DATE_TRUNC to a month, quarter, or year, which renders its source more than once.
-fn copies_its_source(node: &Expr) -> bool {
-    let Expr::Scalar(call) = node else {
-        return false;
-    };
-    let unit = call.arguments.first().and_then(Expr::as_string_literal);
-    call.function.scan == ScanForm::DateTrunc
-        && unit.is_some_and(|unit| {
-            matches!(
-                unit.to_lowercase().as_str(),
-                "month" | "mon" | "quarter" | "year"
-            )
-        })
-}
-
 fn date_trunc(
     node: &Expr,
     call: &ScalarCall,
@@ -1326,13 +1311,11 @@ fn date_trunc(
         _ => source_type,
     };
     let arguments = [unit_sql.clone(), source.clone()];
-    let month = format!("date_part('month', {source})");
-    let first_month = match unit.to_lowercase().as_str() {
+    let calendar = match unit.to_lowercase().as_str() {
         "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" => None,
-        "month" | "mon" => Some(month),
-        // make_date refuses the DECIMAL the scan types integer arithmetic as.
-        "quarter" => Some(format!("CAST({month} - ({month} - 1) % 3 AS INT)")),
-        "year" => Some("1".to_string()),
+        "month" | "mon" => Some("month"),
+        "quarter" => Some("quarter"),
+        "year" => Some("year"),
         // `week` starts on the session's NLS_FIRST_DAY_OF_WEEK, which the adapter cannot see.
         _ => {
             return refuse(&format!(
@@ -1340,18 +1323,13 @@ fn date_trunc(
             ));
         }
     };
-    // These units copy their source, so a nested one would multiply the SQL per level.
-    if first_month.is_some() && call.arguments[1].any(&copies_its_source) {
-        return refuse("to a calendar unit over another such DATE_TRUNC");
-    }
-    let first_day = first_month.map(|m| format!("make_date(date_part('year', {source}), {m}, 1)"));
-    match (first_day, source_type.value_digits()) {
+    match (calendar, source_type.value_digits()) {
         (None, _) if source_type == DATE => Ok(source.clone()),
-        (Some(first_day), _) if source_type == DATE => Ok(first_day),
-        (Some(first_day), Some(p)) if p <= microsecond => {
-            scan_sql::cast(&first_day, ExasolType::timestamp(microsecond))
+        (Some(calendar), _) if source_type == DATE => {
+            Ok(format!("{DATE_TRUNC_FN}('{calendar}', {source})"))
         }
-        (_, Some(_)) => scan_sql::scalar(call, &arguments),
+        (Some(calendar), Some(_)) => Ok(format!("{DATE_TRUNC_FN}('{calendar}', {source})")),
+        (None, Some(_)) => scan_sql::scalar(call, &arguments),
         (_, None) => refuse("over a source that is no proven DATE or TIMESTAMP"),
     }
 }
@@ -1879,7 +1857,7 @@ fn refuse_text_among_others(node: &Expr, types: &[Inferred]) -> Result<(), UdfEr
 /// results, `GREATEST`, `LEAST`). DATE and TIMESTAMP branches each get a CAST to the unit holding
 /// the most digits among them, or to DATE where Exasol 8 brings a TIMESTAMP after a DATE to the
 /// DATE. A nanosecond branch among coarser ones declines, because a coarser value outside 1677 to
-/// 2262 has no nanosecond form.
+/// 2262 has no nanosecond form, unless each coarser one is a literal inside that range.
 fn unify_branches(
     node: &Expr,
     nodes: &[Expr],
@@ -1918,7 +1896,10 @@ fn unify_branches(
             return Ok(branches);
         };
         let nanosecond = |digits: u8| TimestampUnit::holding(digits) == TimestampUnit::Nanosecond;
-        let coarser = types.contains(&DATE) || digits.iter().flatten().any(|d| !nanosecond(*d));
+        let coarser = nodes.iter().zip(types).any(|(branch, ty)| {
+            (*ty == DATE || ty.value_digits().is_some_and(|d| !nanosecond(d)))
+                && nanosecond_literal(branch).is_none()
+        });
         if nanosecond(finest) && coarser {
             return refuse("a branch form that mixes nanoseconds with a coarser DATE or TIMESTAMP");
         }
@@ -1927,10 +1908,18 @@ fn unify_branches(
             |ty| ty != Inferred::Null,
         )
     };
+    let nanosecond_target = matches!(target, ExasolType::Timestamp { precision } if TimestampUnit::holding(precision) == TimestampUnit::Nanosecond);
     branches
         .into_iter()
         .zip(types)
-        .map(|(branch, ty)| {
+        .zip(nodes)
+        .map(|((branch, ty), node)| {
+            let branch = match nanosecond_literal(node) {
+                Some(value) if nanosecond_target => {
+                    scan_sql::timestamp_literal_in(&value, TimestampUnit::Nanosecond)
+                }
+                _ => branch,
+            };
             if casts(*ty) {
                 scan_sql::cast(&branch, target)
             } else {
@@ -1938,6 +1927,18 @@ fn unify_branches(
             }
         })
         .collect()
+}
+
+/// The value of a DATE or TIMESTAMP literal `node` inside the range a nanosecond value spans.
+fn nanosecond_literal(node: &Expr) -> Option<String> {
+    let value = match node.as_literal()? {
+        Literal::Timestamp(value) => value.clone(),
+        Literal::Date(value) => format!("{value} 00:00:00"),
+        _ => return None,
+    };
+    TimestampLiteral(&value)
+        .in_nanosecond_range()
+        .then_some(value)
 }
 
 fn union_of(branches: &[Inferred], version: ExasolVersion) -> Inferred {

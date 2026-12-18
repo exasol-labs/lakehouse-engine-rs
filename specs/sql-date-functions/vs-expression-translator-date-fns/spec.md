@@ -60,16 +60,16 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *THEN* the result SHALL match native Exasol for every value Exasol holds, `0001-01-01` and `9999-12-31` included
 * *AND* over a value with more than 6 fractional digits, which includes a column with a nanosecond source type on Exasol 8, where it is declared `TIMESTAMP(3)`, the scan SHALL first floor it to whole microseconds and truncate that, because every listed unit drops the digits below a microsecond, so a result before 1677-09-21 00:12:43.145224192, such as the day of `1677-09-21 00:12:43.145224193`, MUST NOT fail the query
 * *AND* over such a value the typed pass SHALL derive `TIMESTAMP(p)` whose values hold 6 fractional digits, so a comparison or branch form that meets the result with a nanosecond operand follows the unit rule (`pushdown-types/pushdown-planning-timestamp-literal-precision`)
+* *AND* the scan SHALL compute `month`, `mon`, `quarter`, and `year` in one scan function that renders its source once, so a nested calendar `DATE_TRUNC` such as `DATE_TRUNC('year', DATE_TRUNC('month', d))` runs in the scan
 * *AND* the call SHALL return a DATE over a DATE and a `TIMESTAMP(p)` over a `TIMESTAMP(p)`
 * *AND* `render_expression_exasol` SHALL return `DATE_TRUNC(<unit_sql>, <source_sql>)`, forwarding the unit Exasol sent
 
 ### Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
 
-* *GIVEN* `DATE_TRUNC(<unit>, x)` whose unit is `week`, `decade`, `century`, `millennium`, any other text, or no string literal, whose `x` is neither a DATE nor a TIMESTAMP in the typed scan pass, or whose unit is `month`, `mon`, `quarter`, or `year` and whose `x` contains a `DATE_TRUNC` to one of those units
+* *GIVEN* `DATE_TRUNC(<unit>, x)` whose unit is `week`, `decade`, `century`, `millennium`, any other text, or no string literal, or whose `x` is neither a DATE nor a TIMESTAMP in the typed scan pass
 * *WHEN* the DataFusion dialect renders the node
 * *THEN* it SHALL decline the node, so Exasol computes the call
 * *AND* a query over `DATE_TRUNC('week', x)` SHALL match native Exasol under every `NLS_FIRST_DAY_OF_WEEK`, because the adapter does not receive the session's first day of the week
-* *AND* the scan SQL of a calendar `DATE_TRUNC` SHALL render its source at most a fixed number of times, so nesting cannot grow it exponentially
 
 ### Scenario: TO_DATE and TO_TIMESTAMP translate to DataFusion conversion calls
 

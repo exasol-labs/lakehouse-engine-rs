@@ -53,10 +53,11 @@ One rule of the typed pass decides the unit in which the scan computes each DATE
 
 ### Scenario: A branch form that mixes nanoseconds with a coarser value runs in Exasol
 
-* *GIVEN* a CASE result, `COALESCE`, `GREATEST`, or `LEAST` over an operand whose values hold more than 6 fractional digits and a coarser DATE or TIMESTAMP operand, such as `GREATEST(ts, ts_ns)`, `CASE ... THEN ts ELSE ts_ns END`, or `COALESCE(ts_ns, TIMESTAMP '9999-12-31 00:00:00.500000001')`
+* *GIVEN* a CASE result, `COALESCE`, `GREATEST`, or `LEAST` over an operand whose values hold more than 6 fractional digits and a coarser DATE or TIMESTAMP operand that is not a literal inside 1677-09-21 to 2262-04-11, such as `GREATEST(ts, ts_ns)`, `CASE ... THEN ts ELSE ts_ns END`, or `COALESCE(ts_ns, TIMESTAMP '9999-12-31 00:00:00.500000001')`
 * *WHEN* the typed pass renders it for the scan
 * *THEN* the typed pass SHALL decline it, so Exasol computes it through the path's fallback, because a coarser value outside 1677-09-21 to 2262-04-11 has no nanosecond form
 * *AND* the query SHALL return the rows native Exasol returns, also when no row needs the coarser value
+* *AND* a coarser DATE or TIMESTAMP literal inside 1677-09-21 to 2262-04-11 SHALL render as its nanosecond value, so `COALESCE(ts_ns, TIMESTAMP '2020-01-01 00:00:00')` runs in the scan
 * *AND* on Exasol 8, an operand whose source unit is finer than its declared precision SHALL compute at the unit of its declared precision in a branch form, so a branch form over such operands stays in the scan
 
 ### Scenario: An expression the rule cannot place runs in Exasol

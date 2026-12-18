@@ -232,6 +232,25 @@ fn branch_forms_mixing_nanoseconds_run_in_exasol_like_native() {
             ),
         });
     }
+    // A coarser literal inside the range has an exact nanosecond form.
+    cases.extend([
+        (
+            "SELECT ID, COALESCE(TS_NS, TIMESTAMP '2020-01-01 00:00:00') FROM {T}.TS_UNIT_PROBE"
+                .to_string(),
+            PathCheck::Has("\"expr\""),
+            Expect::Rows,
+        ),
+        (
+            unit_filter("GREATEST(TS_NS, DATE '2020-01-01') > TIMESTAMP '2024-01-01 00:00:00'"),
+            PathCheck::Has("\"filter\""),
+            Expect::Rows,
+        ),
+        (
+            "SELECT ID, LEAST(TS_NS, DATE '9999-12-31') FROM {T}.TS_UNIT_PROBE".to_string(),
+            path("\"expr\""),
+            Expect::Rows,
+        ),
+    ]);
     if nanosecond {
         // A literal of more than 6 digits outside the range has no nanosecond form.
         cases.push((
@@ -1216,7 +1235,7 @@ fn date_truncation_matches_a_native_copy() {
             let in_scan = match (unit, source.contains("DATE '")) {
                 ("day", false) => PathCheck::Has("date_trunc"),
                 ("day", true) => PathCheck::Lacks("date_trunc"),
-                _ => PathCheck::Has("make_date"),
+                _ => PathCheck::Has("vs_date_trunc"),
             };
             cases.extend([
                 (
@@ -1277,13 +1296,17 @@ fn date_truncation_matches_a_native_copy() {
             ),
         ]);
     }
-    // A calendar truncation over another one runs in Exasol, so its SQL cannot grow per level.
-    cases.push((
-        "SELECT ID, DATE_TRUNC('quarter', DATE_TRUNC('quarter', DATE_TRUNC('month', TS))) FROM {T}"
-            .into(),
-        PathCheck::Unchecked,
-        Expect::Rows,
-    ));
+    // A calendar truncation writes its source once, so a nested one stays in the scan.
+    for nested in [
+        "DATE_TRUNC('quarter', DATE_TRUNC('quarter', DATE_TRUNC('month', TS)))",
+        "DATE_TRUNC('year', DATE_TRUNC('month', CAST(TS AS DATE)))",
+    ] {
+        cases.push((
+            format!("SELECT ID, {nested} FROM {{T}}"),
+            PathCheck::Has("vs_date_trunc"),
+            Expect::Rows,
+        ));
+    }
     cases.push((
         "SELECT DATE_TRUNC('month', TS), COUNT(*) FROM {T} GROUP BY DATE_TRUNC('month', TS)".into(),
         PathCheck::Split,
