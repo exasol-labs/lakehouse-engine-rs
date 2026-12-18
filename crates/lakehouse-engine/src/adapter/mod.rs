@@ -24,6 +24,7 @@ pub mod table_identity;
 pub mod tables;
 mod time_zone;
 mod tuning;
+mod virtual_table;
 
 use crate::adapter::capabilities::get_capabilities_response;
 use crate::adapter::catalog_kind::CatalogKind;
@@ -41,7 +42,7 @@ use crate::adapter::scoped_refresh::{RequestedTables, ScopedRefresh};
 use crate::adapter::skipped_tables::{SkippedTables, insert_skipped_tables, skip_kind_and_reason};
 use crate::adapter::statement_state::{STATEMENT_STATES, StatementCatalog, VirtualSchemaState};
 use crate::adapter::table_filter::TableFilter;
-use crate::adapter::table_identity::{encode_identifier_note, read_identifier};
+use crate::adapter::table_identity::encode_identifier_note;
 use crate::adapter::tables::{
     catalog_identifier_string, flatten_table_name, reject_name_collisions,
 };
@@ -55,7 +56,7 @@ use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::udf_log;
 use lakehouse_catalog::{
     CatalogClient, CatalogListing, CatalogTableIdent, GlueCatalogSession, IcebergRestCatalogClient,
-    SkippedTable, TableIdentifier, UnityCatalogSession, resolve_aws_identity,
+    SkippedTable, UnityCatalogSession, resolve_aws_identity,
 };
 use serde_json::{Value as Json, json};
 use std::num::NonZeroUsize;
@@ -358,11 +359,14 @@ async fn handle_pushdown_request(
 ) -> Result<Json, UdfError> {
     let config = statement.connection();
     let request = AdapterRequest::parse(request)?;
-    let table = resolve_pushdown_identifier(&request)?;
+    let table = request
+        .involved_tables()
+        .first()
+        .ok_or_else(|| UdfError::User("pushdown request missing involvedTables[0].name".into()))?;
 
     async {
         statement.admit(&request, permission).await?;
-        handle_pushdown(&request, statement, &table, context).await
+        handle_pushdown(&request, statement, table, context).await
     }
     .await
     .map_err(|e| redact_error(&config.storage, e))
@@ -562,16 +566,6 @@ fn declared_comment(source: Option<&str>) -> Option<String> {
             .take(MAX_COMMENT_CHARS)
             .collect()
     })
-}
-
-fn resolve_pushdown_identifier(request: &AdapterRequest) -> Result<TableIdentifier, UdfError> {
-    let involved_table_name = request
-        .involved_tables()
-        .first()
-        .map(|table| table.name.as_str())
-        .ok_or_else(|| UdfError::User("pushdown request missing involvedTables[0].name".into()))?;
-
-    read_identifier(request, involved_table_name)
 }
 
 /// Exasol rejects a raw-object adapterNotes, so it is a JSON string; pre-existing notes are merged.

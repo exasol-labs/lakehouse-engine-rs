@@ -2,6 +2,7 @@ use super::*;
 use crate::adapter::properties::PROP_DF_BATCH_SIZE;
 use crate::adapter::pushdown::test_support::{
     NO_COLUMNS, adapter_request, customer_orders_join, pushdown_request, table_col,
+    without_identifier_note,
 };
 use crate::adapter::pushdown::test_support::{
     named_table, with_delta_notes, with_iceberg_notes, with_identifier_notes,
@@ -543,15 +544,10 @@ fn pushdown_request_involving(involved: &str) -> Json {
 /// Scenario: Pushdown derives the scanned Iceberg table from the involved virtual table
 #[test]
 fn pushdown_without_an_identifier_note_fails_naming_refresh() {
-    let mut request = pushdown_request_involving("UNKNOWN_TABLE");
-    request["involvedTables"][0]
-        .as_object_mut()
-        .expect("an involved table")
-        .remove("adapterNotes");
+    let request =
+        without_identifier_note(pushdown_request_involving("UNKNOWN_TABLE"), "UNKNOWN_TABLE");
 
-    let message = resolve_pushdown_identifier(&adapter_request(&request))
-        .unwrap_err()
-        .to_string();
+    let message = AdapterRequest::parse(&request).unwrap_err().to_string();
     assert!(
         message.contains("UNKNOWN_TABLE") && message.contains("ALTER VIRTUAL SCHEMA ... REFRESH"),
         "error must name the table and the refresh: {message}"
@@ -566,9 +562,7 @@ fn pushdown_known_involved_table_resolves_identifier() {
     );
 
     assert_eq!(
-        resolve_pushdown_identifier(&adapter_request(&request))
-            .unwrap()
-            .name,
+        first_identifier(&adapter_request(&request)),
         "prod.finance.orders",
         "ORDERS must resolve to prod.finance.orders"
     );
@@ -593,12 +587,15 @@ fn the_identifier_note_records_the_bare_directory_name_and_round_trips() {
     .unwrap();
 
     assert_eq!(
-        resolve_pushdown_identifier(&pushdown_over(&tables, "ORDERS"))
-            .unwrap()
-            .name,
+        first_identifier(&pushdown_over(&tables, "ORDERS")),
         "Orders",
         "the recorded bare directory name round-trips through pushdown resolution"
     );
+}
+
+/// The catalog identifier of the table a single-table pushdown of `request` scans.
+fn first_identifier(request: &AdapterRequest) -> &str {
+    &request.involved_tables()[0].source.name
 }
 
 /// A pushdown request over the one listed virtual table named `name`.
@@ -653,15 +650,11 @@ fn create_vs_records_the_multi_level_identifier_in_the_table_note() {
     .unwrap();
 
     assert_eq!(
-        resolve_pushdown_identifier(&pushdown_over(&tables, "ORDERS"))
-            .unwrap()
-            .name,
+        first_identifier(&pushdown_over(&tables, "ORDERS")),
         "prod.finance.orders"
     );
     assert_eq!(
-        read_identifier(&pushdown_over(&tables, "EU__ORDERS"), "EU__ORDERS")
-            .unwrap()
-            .name,
+        first_identifier(&pushdown_over(&tables, "EU__ORDERS")),
         "prod.finance.eu.orders"
     );
 }

@@ -1,15 +1,13 @@
 use super::*;
 use crate::adapter::pushdown::test_support::{assert_mentions, nullable_field, user_message};
 
+/// The checked declared schema of the virtual table `SALES` whose columns carry `columns`' notes.
 fn declared_schema(columns: Vec<(&str, Option<String>)>) -> Result<DeclaredSchema, UdfError> {
-    TableNotes {
-        table: "SALES",
-        columns: columns
-            .iter()
-            .map(|(name, note)| (*name, note.as_deref()))
-            .collect(),
-    }
-    .declared_schema()
+    let declarations = columns
+        .iter()
+        .map(|(name, note)| ColumnDeclaration::read("SALES", name, note.as_deref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    DeclaredSchema::checked("SALES", &declarations)
 }
 
 /// The encoded note of the `utf8` column `name`, at `partition` and refused for `refused`.

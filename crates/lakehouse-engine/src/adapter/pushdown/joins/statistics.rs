@@ -14,7 +14,7 @@ mod tests;
 /// Per leg, the upper-cased columns that a join condition or `filter` reads: the join keys,
 /// the filters of each `ON`, and every WHERE conjunct.
 pub(super) fn statistics_columns(
-    join: &DetectedJoin,
+    join: &DetectedJoin<'_>,
     filter: Option<&Expr>,
 ) -> Vec<BTreeSet<String>> {
     let legs = join.legs();
@@ -28,7 +28,7 @@ pub(super) fn statistics_columns(
 /// Leg `leg`'s debug line: its relation alias, its virtual table, and each statistics column
 /// with its count.
 pub(super) fn statistics_line(
-    join: &DetectedJoin,
+    join: &DetectedJoin<'_>,
     leg: usize,
     columns: &BTreeSet<String>,
     counts: &[Option<u64>],
@@ -36,7 +36,7 @@ pub(super) fn statistics_line(
     let mut line = format!(
         "LHJOINSTATS relation={} table={}",
         join.legs().leg_alias(leg),
-        join.tables[leg].table_name
+        join.tables[leg].table.name
     );
     for (column, count) in columns.iter().zip(counts) {
         match count {

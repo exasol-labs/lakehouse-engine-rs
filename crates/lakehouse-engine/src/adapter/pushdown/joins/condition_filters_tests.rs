@@ -3,24 +3,12 @@ use super::super::attribution::JoinLegs;
 use super::super::planning::{DetectedJoin, JoinLeaf, JoinNode};
 use super::*;
 use crate::adapter::pushdown::test_support::{
-    aliased_col, and, ast, compare, num_lit, or, parse_pushdown, predicate_equal, scalar_fn,
-    str_lit, table_col, table_ref, table_ref_as,
+    aliased_col, and, ast, compare, involving, num_lit, or, parse_pushdown, predicate_equal,
+    scalar_fn, str_lit, table_col, table_ref, table_ref_as,
 };
-use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
-fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
-    JoinLeaf {
-        table_name: table_name.to_string(),
-        table_alias: table_alias.map(str::to_string),
-        table_identifier: TableIdentifier::iceberg(format!(
-            "lh.{}",
-            table_name.to_ascii_lowercase()
-        )),
-    }
-}
-
-fn legs(leaves: &[JoinLeaf]) -> JoinLegs {
+fn legs(leaves: &[JoinLeaf<'_>]) -> JoinLegs {
     DetectedJoin {
         tables: leaves.to_vec(),
         nodes: Vec::new(),
@@ -30,12 +18,18 @@ fn legs(leaves: &[JoinLeaf]) -> JoinLegs {
 
 /// Legs 0, 1, 2: `A`, `B`, `C`.
 fn three_legs() -> JoinLegs {
-    legs(&[leaf("A", None), leaf("B", None), leaf("C", None)])
+    let fixture = involving(&["A", "B", "C"]);
+    legs(&[
+        fixture.leaf("A", None),
+        fixture.leaf("B", None),
+        fixture.leaf("C", None),
+    ])
 }
 
 /// One table joined to itself as `X` (leg 0) and `Y` (leg 1).
 fn self_join() -> JoinLegs {
-    legs(&[leaf("T", Some("X")), leaf("T", Some("Y"))])
+    let fixture = involving(&["T"]);
+    legs(&[fixture.leaf("T", Some("X")), fixture.leaf("T", Some("Y"))])
 }
 
 fn plus(left: Json, right: Json) -> Json {

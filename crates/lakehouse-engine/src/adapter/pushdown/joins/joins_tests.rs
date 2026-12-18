@@ -2,14 +2,13 @@ use super::attribution::JoinLegs;
 use super::planning::JoinNode;
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
+use crate::adapter::pushdown::ScanUdfs;
 use crate::adapter::pushdown::request::JoinKind;
 use crate::adapter::pushdown::support::RowProjection;
 use crate::adapter::pushdown::test_support::*;
-use crate::adapter::pushdown::{ResolvedScan, ScanUdfs};
-use crate::scan::spec::{FileEntry, LogicalField};
+use crate::adapter::virtual_table::VirtualTable;
 use crate::types::exasol_type::ExasolType;
 use futures::FutureExt;
-use lakehouse_catalog::TableIdentifier;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -261,11 +260,8 @@ pub(super) fn rendered_pair(
     request: &Json,
     sides: &[ResolvedJoinSide],
 ) -> Option<RenderedJoinPushdown> {
-    let (pushdown, join, context) = (
-        parsed_pushdown(request),
-        detected_join(request),
-        test_context(),
-    );
+    let fixture = parsed(request);
+    let (pushdown, join, context) = (parsed_pushdown(request), fixture.join(), test_context());
     let legs = join.legs();
     let plan = JoinPlan::broadcasting(2, &LegGroup::pair(1, 0));
     let conditions = rendering::place_conditions(pushdown.filter(), &join.nodes, &legs, &plan);
@@ -285,18 +281,19 @@ pub(super) fn rendered_pair(
 
 /// The legs production binds for `request`: its join's legs, or its one table's.
 pub(super) fn request_legs(request: &Json) -> JoinLegs {
-    match join_shape(request) {
+    let fixture = parsed(request);
+    match fixture.join_shape() {
         JoinShape::Join(join) => join.legs(),
-        JoinShape::NotAJoin => JoinLegs::for_single_scan(&adapter_request(request)),
+        JoinShape::NotAJoin => JoinLegs::for_single_scan(fixture.request()),
     }
 }
 
 /// The select list projected as the in-shard pair scan projects it: every column qualified
 /// through the leg binding and typed by its own leg's universe.
 pub(super) fn broadcast_projection(request: &Json) -> RowProjection {
-    let join = detected_join(request);
-    let legs = join.legs();
-    let sides = request_sides(request, &join);
+    let fixture = parsed(request);
+    let legs = fixture.join().legs();
+    let sides = fixture.fileless_sides();
     let leg_types = ColumnTypes::per_relation(
         sides
             .iter()
@@ -310,7 +307,7 @@ pub(super) fn broadcast_projection(request: &Json) -> RowProjection {
 
 /// Derived through [`DetectedJoin::legs`], the only multi-leg constructor; conditions play
 /// no part in leg identity.
-pub(super) fn legs_from_leaves(leaves: Vec<JoinLeaf>) -> JoinLegs {
+pub(super) fn legs_from_leaves(leaves: Vec<JoinLeaf<'_>>) -> JoinLegs {
     DetectedJoin {
         tables: leaves,
         nodes: Vec::new(),
@@ -320,15 +317,11 @@ pub(super) fn legs_from_leaves(leaves: Vec<JoinLeaf>) -> JoinLegs {
 
 /// One unaliased leg per name, in FROM-tree order.
 pub(super) fn legs_of(names: &[&str]) -> JoinLegs {
-    let leaves: Vec<JoinLeaf> = names
+    let tables: Vec<VirtualTable> = names
         .iter()
-        .map(|name| JoinLeaf {
-            table_name: (*name).to_string(),
-            table_alias: None,
-            table_identifier: TableIdentifier::iceberg(format!("lh.{}", name.to_lowercase())),
-        })
+        .map(|name| virtual_table(name).build())
         .collect();
-    legs_from_leaves(leaves)
+    legs_from_leaves(tables.iter().map(|table| join_leaf(table, None)).collect())
 }
 
 /// A left-deep join tree: join `i` joins the legs before it to leg `i + 1`.
@@ -360,10 +353,11 @@ pub(super) fn customer_orders_legs() -> JoinLegs {
 
 /// CUSTOMER (leg 0) and ORDERS (leg 1) joined by a join of `join_type`, such as `left_outer`.
 pub(super) fn customer_orders_legs_joined(join_type: &str) -> JoinLegs {
-    detected_join(&join_request(
+    parsed(&join_request(
         serde_json::json!({"join_type": join_type}),
         equi_condition(),
     ))
+    .join()
     .legs()
 }
 
@@ -371,77 +365,42 @@ pub(super) fn customer_orders_legs_joined(join_type: &str) -> JoinLegs {
 #[test]
 fn only_an_empty_unpadded_side_empties_the_join() {
     let legs = customer_orders_legs_joined("left_outer");
-    let customer = || resolved_side("CUSTOMER", vec![("c.parquet", 10)]);
-    let orders = || resolved_side("ORDERS", vec![("o.parquet", 10)]);
+    let (customer_table, orders_table) = (
+        virtual_table("CUSTOMER").build(),
+        virtual_table("ORDERS").build(),
+    );
+    let customer = || resolved_side(&customer_table, vec![("c.parquet", 10)]);
+    let orders = || resolved_side(&orders_table, vec![("o.parquet", 10)]);
 
     assert!(!empties_join(&[customer(), orders()], &legs));
     assert!(!empties_join(
-        &[customer(), resolved_side("ORDERS", Vec::new())],
+        &[customer(), resolved_side(&orders_table, Vec::new())],
         &legs
     ));
     assert!(empties_join(
-        &[resolved_side("CUSTOMER", Vec::new()), orders()],
+        &[resolved_side(&customer_table, Vec::new()), orders()],
         &legs
     ));
 }
 
 pub(super) fn self_join_legs() -> JoinLegs {
+    let fact_orders = virtual_table("FACT_ORDERS").build();
     legs_from_leaves(vec![
-        JoinLeaf {
-            table_name: "FACT_ORDERS".to_string(),
-            table_alias: Some("A".to_string()),
-            table_identifier: TableIdentifier::iceberg("lh.fact_orders"),
-        },
-        JoinLeaf {
-            table_name: "FACT_ORDERS".to_string(),
-            table_alias: Some("B".to_string()),
-            table_identifier: TableIdentifier::iceberg("lh.fact_orders"),
-        },
+        join_leaf(&fact_orders, Some("A")),
+        join_leaf(&fact_orders, Some("B")),
     ])
 }
 
-pub(super) fn resolved_side(table_name: &str, files: Vec<(&str, u64)>) -> ResolvedJoinSide {
-    let lower = table_name.to_lowercase();
-    ResolvedJoinSide::new(
-        table_name.to_string(),
-        format!("lh.{lower}"),
-        ResolvedScan {
-            files: files
-                .into_iter()
-                .map(|(p, s)| FileEntry::new(p, s))
-                .collect(),
-            effective_storage: sample_storage(),
-            logical_schema: vec![LogicalField {
-                field_id: Some(1),
-                name: format!("{table_name}_KEY"),
-                arrow_type: "int64".to_string(),
-                nullable: false,
-                initial_default: None,
-                nested: None,
-                physical_name: None,
-            }],
-            table_root: format!("s3://warehouse/lh/{lower}"),
-            name_mapping: Vec::new(),
-            partition_columns: Vec::new(),
-            refused_columns: Vec::new(),
-        },
-        column_types(NO_COLUMNS),
-    )
-}
-
-/// One CUSTOMER and one ORDERS file of the given sizes, typed as `request` declares the tables.
+/// One CUSTOMER and one ORDERS file of the given sizes, typed as `fixture` declares the tables.
 pub(super) fn customer_orders_sides(
-    request: &Json,
+    fixture: &ParsedFixture,
     customer_bytes: u64,
     orders_bytes: u64,
-) -> Vec<ResolvedJoinSide> {
-    request_typed(
-        request,
-        &[
-            resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", customer_bytes)]),
-            resolved_side("ORDERS", vec![("s3://w/o-0.parquet", orders_bytes)]),
-        ],
-    )
+) -> Vec<ResolvedJoinSide<'_>> {
+    fixture.sides(&[
+        vec![("s3://w/c-0.parquet", customer_bytes)],
+        vec![("s3://w/o-0.parquet", orders_bytes)],
+    ])
 }
 
 /// [`test_context`] over UDFs named `SCAN` and `DISTRIBUTE`.
@@ -690,13 +649,14 @@ fn an_empty_join_reads_a_shared_column_name_from_the_leg_the_request_names() {
         )
         .column(table_col("ORDERS", "X")),
     );
-    let mut customer = resolved_side("CUSTOMER", Vec::new());
-    customer.scan.refused_columns = vec![unread_refused("Parquet", "x", None, "geometry")];
-    let sides = request_typed(&request, &[customer, resolved_side("ORDERS", Vec::new())]);
+    let refusal = unread_refused("Parquet", "x", None, "geometry");
+    let request = with_notes(request, "CUSTOMER", &[refused_note("X", &refusal)]);
+    let fixture = parsed(&request);
+    let sides = fixture.sides(&[Vec::new(), Vec::new()]);
 
     let response = empty_join_sql(
         &parsed_pushdown(&request),
-        &detected_join(&request),
+        &fixture.join(),
         &sides,
         &test_context(),
     )

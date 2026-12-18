@@ -3,10 +3,13 @@
 
 use super::shard_paths::relativize_shards_to_root;
 use super::*;
-use crate::adapter::column_notes::TableNotes;
 use crate::adapter::properties::{Check, VsProperties};
 use crate::adapter::table_identity::tests::iceberg_note;
 use crate::adapter::tuning::Tuning;
+use crate::adapter::virtual_table::VirtualTable;
+pub(crate) use crate::adapter::virtual_table::test_support::{
+    VirtualTableBuilder, declaring, read_involved, virtual_table,
+};
 use crate::adapter::{ResolvedConnectionConfig, get_properties};
 use crate::scan::sealed::{SealedStorageKey, derive_sealed_storage_key};
 use crate::scan::spec::ProjectionItem;
@@ -18,7 +21,6 @@ use crate::scan::test_support::WithFiles;
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 use futures::FutureExt;
 use futures::future::{self, BoxFuture};
-use lakehouse_catalog::TableIdentifier;
 use lakehouse_catalog::{
     CatalogColumn, CatalogTable, CatalogTableIdent, CatalogTableType, ColumnSourceType, TableFormat,
 };
@@ -210,7 +212,7 @@ pub(crate) const AGGREGATED: [(&str, ExasolType); 12] = [
 /// own. Panics on a request that names a column it does not declare.
 pub(crate) fn scan_of(request: &Json) -> ScanTranslator<'static> {
     scan_for(
-        Box::leak(Box::new(first_table_column_types(request))),
+        Box::leak(Box::new(parsed(request).first_table_types())),
         &parsed_pushdown(request),
     )
 }
@@ -282,18 +284,15 @@ pub(crate) fn order_by_element(expression: Json, ascending: bool, nulls_last: bo
     })
 }
 
-/// An involved-table column entry, typed as Exasol declares it.
+/// An involved-table column entry, typed as Exasol declares it, with the default note.
 pub(crate) fn involved_column_json(name: &str, exa_type: ExasolType) -> Json {
-    serde_json::json!({"name": name, "dataType": exasol_type_to_json(&exa_type)})
+    virtual_table("T").column(name, exa_type).involved_json()["columns"][0].clone()
 }
 
-/// An `involvedTables` entry with its typed `columns`.
+/// An `involvedTables` entry with its typed `columns`, each with the default note, and the
+/// table's identifier note.
 pub(crate) fn involved_table_json<N: AsRef<str>>(name: &str, columns: &[(N, ExasolType)]) -> Json {
-    let columns: Vec<Json> = columns
-        .iter()
-        .map(|(column, exa_type)| involved_column_json(column.as_ref(), *exa_type))
-        .collect();
-    serde_json::json!({"name": name, "columns": columns})
+    virtual_table(name).columns(columns).involved_json()
 }
 
 type RecordedRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -521,105 +520,211 @@ pub(crate) fn glue_column(name: &str, hive_type: &str) -> CatalogColumn {
     )
 }
 
-/// The per-column type map the planner builds for one table that declares no binary column.
+/// The per-column type map the planner builds for one table whose `columns` carry the default
+/// declaration.
 pub(crate) fn column_types<N: AsRef<str>>(columns: &[(N, ExasolType)]) -> ColumnTypes {
-    declared_column_types(columns, &[])
+    virtual_table("T").columns(columns).column_types()
 }
 
-/// [`column_types`], binary where a column's `declared` field is.
-pub(crate) fn declared_column_types<N: AsRef<str>>(
-    columns: &[(N, ExasolType)],
-    declared: &[LogicalField],
-) -> ColumnTypes {
-    column_types_under(columns, declared, false)
-}
+impl VirtualTableBuilder {
+    /// The per-column type map the planner builds for the table.
+    pub(crate) fn column_types(&self) -> ColumnTypes {
+        self.column_types_under(false)
+    }
 
-/// [`column_types`] for a virtual schema that sets `BINARY_AS_STRING` as given.
-pub(crate) fn column_types_under<N: AsRef<str>>(
-    columns: &[(N, ExasolType)],
-    declared: &[LogicalField],
-    binary_as_string: bool,
-) -> ColumnTypes {
-    ColumnTypes::of(&involved_of(columns), declared, &[], binary_as_string)
-}
-
-/// [`column_types`] with each column `refused` names marked as one the reader refuses.
-pub(crate) fn refusing_column_types<N: AsRef<str>>(
-    columns: &[(N, ExasolType)],
-    refused: &[RefusedColumn],
-) -> ColumnTypes {
-    ColumnTypes::of(&involved_of(columns), &[], refused, false)
-}
-
-fn involved_of<N: AsRef<str>>(columns: &[(N, ExasolType)]) -> support::InvolvedColumns<'static> {
-    support::InvolvedColumns {
-        types: columns
-            .iter()
-            .map(|(name, exa_type)| (name.as_ref().to_string(), *exa_type))
-            .collect(),
-        notes: TableNotes::default(),
+    /// [`Self::column_types`] for a virtual schema that sets `BINARY_AS_STRING` as given.
+    pub(crate) fn column_types_under(&self, binary_as_string: bool) -> ColumnTypes {
+        ColumnTypes::of(&self.build_unchecked(), binary_as_string)
     }
 }
 
-/// The map `handle_pushdown` builds for `request`'s first involved table, which declares no binary
-/// column.
-pub(crate) fn first_table_column_types(request: &Json) -> ColumnTypes {
-    column_types(
-        &support::involved_columns(adapter_request(request).involved_tables().first()).types,
+/// A request fixture parsed as `handle_pushdown_request` parses it, which owns the virtual tables
+/// that its join leaves and resolved sides borrow.
+pub(crate) struct ParsedFixture {
+    json: Json,
+    request: AdapterRequest,
+}
+
+/// A request that involves the tables `names`, each with no column, for a test of leg binding
+/// alone, which reads no clause.
+pub(crate) fn involving(names: &[&str]) -> ParsedFixture {
+    let (first, rest) = names.split_first().expect("a request involves a table");
+    let request = rest
+        .iter()
+        .fold(pushdown_request(first, NO_COLUMNS), |request, name| {
+            request.table(name, NO_COLUMNS)
+        })
+        .build_unchecked()
+        .0;
+    parsed(&request)
+}
+
+/// `request` parsed. Panics on a fixture that does not parse.
+pub(crate) fn parsed(request: &Json) -> ParsedFixture {
+    ParsedFixture {
+        json: request.clone(),
+        request: adapter_request(request),
+    }
+}
+
+impl ParsedFixture {
+    pub(crate) fn request(&self) -> &AdapterRequest {
+        &self.request
+    }
+
+    /// The request's first involved table, the one a single-table request reads.
+    pub(crate) fn first_table(&self) -> &VirtualTable {
+        self.request
+            .involved_tables()
+            .first()
+            .expect("the fixture involves a table")
+    }
+
+    /// The map `handle_pushdown` builds for the first involved table.
+    pub(crate) fn first_table_types(&self) -> ColumnTypes {
+        ColumnTypes::of(self.first_table(), false)
+    }
+
+    /// The map the resolver builds for the involved table `name`.
+    pub(crate) fn table_types(&self, name: &str) -> ColumnTypes {
+        ColumnTypes::of(self.table(name), false)
+    }
+
+    /// The involved table `name`.
+    pub(crate) fn table(&self, name: &str) -> &VirtualTable {
+        self.request
+            .involved_table(name)
+            .unwrap_or_else(|| panic!("the fixture involves no table {name}"))
+    }
+
+    /// The join shape `handle_pushdown` detects.
+    pub(crate) fn join_shape(&self) -> JoinShape<'_> {
+        detect_join(&self.request, &parsed_pushdown(&self.json))
+            .expect("every leaf names an involved table")
+    }
+
+    /// The join `handle_pushdown` detects, which must be one.
+    pub(crate) fn join(&self) -> DetectedJoin<'_> {
+        match self.join_shape() {
+            JoinShape::Join(join) => join,
+            JoinShape::NotAJoin => panic!("expected a join, got a single-table request"),
+        }
+    }
+
+    /// The leaf over the involved table `name` with `alias`.
+    pub(crate) fn leaf(&self, name: &str, alias: Option<&str>) -> joins::JoinLeaf<'_> {
+        join_leaf(self.table(name), alias)
+    }
+
+    /// One side per leg of the join, leg `i` holding the files `files[i]` of `(path, size)`.
+    pub(crate) fn sides(&self, files: &[Vec<(&str, u64)>]) -> Vec<joins::ResolvedJoinSide<'_>> {
+        let join = self.join();
+        assert_eq!(files.len(), join.tables.len(), "one file list per leg");
+        join.tables
+            .iter()
+            .zip(files)
+            .map(|(leaf, files)| resolved_side(leaf.table, files.clone()))
+            .collect()
+    }
+
+    /// One fileless side per leg of the join: the only side state the broadcast render reads.
+    pub(crate) fn fileless_sides(&self) -> Vec<joins::ResolvedJoinSide<'_>> {
+        self.join()
+            .tables
+            .iter()
+            .map(|leaf| fileless_side(leaf.table))
+            .collect()
+    }
+}
+
+/// The leaf over `table` with `alias`, for a leg binding that needs no request.
+pub(crate) fn join_leaf<'r>(table: &'r VirtualTable, alias: Option<&str>) -> joins::JoinLeaf<'r> {
+    joins::JoinLeaf {
+        table_alias: alias.map(str::to_string),
+        table,
+    }
+}
+
+/// The note CREATE writes for the column `column` that declares the source field `field`, for
+/// [`with_notes`].
+pub(crate) fn declared_note(column: &str, field: LogicalField) -> (String, String) {
+    (column.to_string(), declaring(field).encode())
+}
+
+/// The note CREATE writes for the column `column` that a reader refuses with `refusal`, for
+/// [`with_notes`].
+pub(crate) fn refused_note(column: &str, refusal: &RefusedColumn) -> (String, String) {
+    let declaration = crate::adapter::column_notes::ColumnDeclaration {
+        refused: Some(refusal.reason.clone()),
+        ..declaring(nullable_field(&refusal.column_name, "utf8"))
+    };
+    (column.to_string(), declaration.encode())
+}
+
+/// A side over `table` with `files` of `(path, size)`, typed as `table` declares its columns, as
+/// the resolver types it.
+pub(crate) fn resolved_side<'r>(
+    table: &'r VirtualTable,
+    files: Vec<(&str, u64)>,
+) -> joins::ResolvedJoinSide<'r> {
+    let lower = table.name.to_lowercase();
+    joins::ResolvedJoinSide::new(
+        table,
+        ResolvedScan {
+            files: files
+                .into_iter()
+                .map(|(path, size)| FileEntry::new(path, size))
+                .collect(),
+            effective_storage: sample_storage(),
+            logical_schema: vec![LogicalField {
+                field_id: Some(1),
+                name: format!("{}_KEY", table.name),
+                arrow_type: "int64".to_string(),
+                nullable: false,
+                initial_default: None,
+                nested: None,
+                physical_name: None,
+            }],
+            table_root: format!("s3://warehouse/lh/{lower}"),
+            name_mapping: Vec::new(),
+            partition_columns: Vec::new(),
+            refused_columns: table.declared_schema().refused_columns,
+        },
+        ColumnTypes::of(table, false),
     )
 }
 
-/// `sides` with each side's map built, as the resolver builds it, from the columns `request`
-/// declares for the side's table and the side's declared schema.
-pub(crate) fn request_typed(
-    request: &Json,
-    sides: &[joins::ResolvedJoinSide],
-) -> Vec<joins::ResolvedJoinSide> {
-    let request = adapter_request(request);
-    sides
-        .iter()
-        .map(|side| {
-            let involved = joins::involved_table(&request, &side.table_name);
-            joins::ResolvedJoinSide {
-                column_types: ColumnTypes::of(
-                    &involved,
-                    &side.scan.logical_schema,
-                    &side.scan.refused_columns,
-                    false,
-                ),
-                ..side.clone()
-            }
-        })
-        .collect()
+/// A side over `table` with no file and no logical schema, typed as `table` declares its columns.
+pub(crate) fn fileless_side(table: &VirtualTable) -> joins::ResolvedJoinSide<'_> {
+    joins::ResolvedJoinSide::new(
+        table,
+        ResolvedScan {
+            table_root: String::new(),
+            files: Vec::new(),
+            logical_schema: Vec::new(),
+            name_mapping: Vec::new(),
+            effective_storage: sample_storage(),
+            partition_columns: Vec::new(),
+            refused_columns: table.declared_schema().refused_columns,
+        },
+        ColumnTypes::of(table, false),
+    )
 }
 
-/// One fileless side per leg of `join`, typed by the columns `request` declares for its table: the
-/// only side state the broadcast render reads.
-pub(crate) fn request_sides(
-    request: &Json,
-    join: &joins::DetectedJoin,
-) -> Vec<joins::ResolvedJoinSide> {
-    let sides: Vec<_> = join
-        .tables
-        .iter()
-        .map(|leaf| joins::ResolvedJoinSide {
-            table_name: leaf.table_name.clone(),
-            table_identifier: leaf.table_identifier.name.clone(),
-            scan: ResolvedScan {
-                table_root: String::new(),
-                files: Vec::new(),
-                logical_schema: Vec::new(),
-                name_mapping: Vec::new(),
-                effective_storage: sample_storage(),
-                partition_columns: Vec::new(),
-                refused_columns: Vec::new(),
-            },
-            total_bytes: 0,
-            // Typed by `request_typed` below.
-            column_types: column_types(NO_COLUMNS),
-        })
-        .collect();
-    request_typed(request, &sides)
+/// `request` without the identifier note of its involved table `table`.
+pub(crate) fn without_identifier_note(mut request: Json, table: &str) -> Json {
+    for involved in request["involvedTables"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if involved["name"] == table {
+            involved
+                .as_object_mut()
+                .map(|involved| involved.remove("adapterNotes"));
+        }
+    }
+    request
 }
 
 pub(crate) fn table_ref(name: &str) -> Json {
@@ -661,11 +766,11 @@ pub(crate) fn customer_orders_join() -> Json {
 
 /// The two legs of a broadcast pair in leg order, beside the pair whose dimension is leg
 /// `dimension_leg`.
-pub(super) fn broadcast_sides(
-    fact: joins::ResolvedJoinSide,
-    dimension: joins::ResolvedJoinSide,
+pub(super) fn broadcast_sides<'r>(
+    fact: joins::ResolvedJoinSide<'r>,
+    dimension: joins::ResolvedJoinSide<'r>,
     dimension_leg: usize,
-) -> (Vec<joins::ResolvedJoinSide>, joins::LegGroup) {
+) -> (Vec<joins::ResolvedJoinSide<'r>>, joins::LegGroup) {
     let fact_leg = 1 - dimension_leg;
     let sides = match dimension_leg {
         0 => vec![dimension, fact],
@@ -782,20 +887,6 @@ pub(crate) fn agg_plan(item: &Json, scan: ScanTranslator<'_>) -> Option<Aggregat
     super::scalar_over_agg::parse_agg_item(&ast(item), scan)
 }
 
-/// The join shape `handle_pushdown` detects in `request`.
-pub(crate) fn join_shape(request: &Json) -> JoinShape {
-    detect_join(&adapter_request(request), &parsed_pushdown(request))
-        .expect("every leg carries an identifier note")
-}
-
-/// The join `handle_pushdown` detects in `request`, which must be one.
-pub(crate) fn detected_join(request: &Json) -> DetectedJoin {
-    match join_shape(request) {
-        JoinShape::Join(join) => join,
-        JoinShape::NotAJoin => panic!("expected a join, got a single-table request"),
-    }
-}
-
 /// Every column `pushdown` names, its whole WHERE included, as the single-table dispatch
 /// derives the columns its row scan projects from.
 pub(super) fn whole_request_emission(
@@ -833,7 +924,7 @@ pub(crate) fn declined_filter_wrapper_sql(request: &Json) -> String {
             storage: ScanStorage::Inline(sample_storage()),
             ..Default::default()
         },
-        &first_table_column_types(request),
+        &parsed(request).first_table_types(),
         &unqualified_shards(vec![vec![("s3://warehouse/f0.parquet".to_string(), 1u64)]]),
         &placement,
         &test_context(),
@@ -848,7 +939,7 @@ pub(super) fn project_first_table(
 ) -> Result<RowProjection, UdfError> {
     project_row(
         &parse_pushdown(pushdown_req)?,
-        &first_table_column_types(request),
+        &parsed(request).first_table_types(),
     )
 }
 
@@ -1043,28 +1134,51 @@ pub(crate) fn unread_refused(
     }
 }
 
-/// `notes` as the columns of the involved table `table` in a pushdown request.
-pub(crate) fn involved_notes<'a>(table: &'a str, notes: &'a [(String, String)]) -> TableNotes<'a> {
-    TableNotes {
-        table,
-        columns: notes
-            .iter()
-            .map(|(column, note)| (column.as_str(), Some(note.as_str())))
-            .collect(),
-    }
+/// The virtual table `table` whose columns carry `notes`, `None` where a column carries none, as
+/// the request model reads it.
+pub(crate) fn read_with_notes<'n>(
+    table: &str,
+    notes: impl IntoIterator<Item = (&'n str, Option<&'n str>)>,
+) -> Result<VirtualTable, UdfError> {
+    let mut involved = virtual_table(table).involved_json();
+    involved["columns"] = notes
+        .into_iter()
+        .map(|(column, note)| {
+            let mut entry = serde_json::json!({
+                "name": column,
+                "dataType": exasol_type_to_json(&ExasolType::WIDEST_VARCHAR),
+            });
+            if let Some(note) = note {
+                entry["adapterNotes"] = note.into();
+            }
+            entry
+        })
+        .collect();
+    read_involved(involved)
 }
 
-/// What the resolver answers over the table `notes` declare, in the resolver's order: the one
-/// parse, then `load`, then the loaded table's files pruned for that declaration, then the one
-/// assembly.
+/// The virtual table `table` whose every column carries the note `notes` holds for it.
+pub(crate) fn involved_notes(
+    table: &str,
+    notes: &[(String, String)],
+) -> Result<VirtualTable, UdfError> {
+    read_with_notes(
+        table,
+        notes
+            .iter()
+            .map(|(column, note)| (column.as_str(), Some(note.as_str()))),
+    )
+}
+
+/// What the resolver answers over `table`, in the resolver's order: `load`, then the loaded
+/// table's files pruned for the table's declaration, then the one assembly.
 pub(crate) async fn resolve_from_notes<L: LoadedTable>(
     load: impl Future<Output = Result<L, UdfError>>,
-    notes: &TableNotes<'_>,
+    table: &VirtualTable,
     filter_json: Option<&Json>,
 ) -> Result<ResolvedScan, UdfError> {
-    let declared = notes.declared_schema()?;
     let filter = filter_json.map(ast);
-    ResolvedScan::resolve(&load.await?, declared, filter.as_ref()).await
+    ResolvedScan::resolve(&load.await?, table.declared_schema(), filter.as_ref()).await
 }
 
 /// [`resolve_from_notes`] over the notes CREATE records for `table`, involved as `name`.
@@ -1075,7 +1189,7 @@ pub(crate) async fn resolve_declared<L: LoadedTable>(
     filter_json: Option<&Json>,
 ) -> Result<ResolvedScan, UdfError> {
     let notes = declared_notes(table);
-    resolve_from_notes(load, &involved_notes(name, &notes), filter_json).await
+    resolve_from_notes(load, &involved_notes(name, &notes)?, filter_json).await
 }
 
 /// `request` with the note CREATE writes on every involved column for an optional Iceberg `long`
@@ -1448,7 +1562,7 @@ pub(crate) async fn delta_pushdown(
 }
 
 /// Plans `request` as the first pushdown of its statement, over an unauthenticated `kind`
-/// CONNECTION at `catalog_uri`, and over `table` when it is no join.
+/// CONNECTION at `catalog_uri`, and over the catalog table `table` when it is no join.
 pub(crate) async fn pushdown_over(
     request: &Json,
     kind: CatalogKind,
@@ -1460,7 +1574,16 @@ pub(crate) async fn pushdown_over(
     let connection = resolved_connection(kind, catalog_uri, storage, unauthenticated_creds());
     let props = VsProperties::parse(&get_properties(request), Check::Lenient)?;
     let statement = StatementCatalog::open(connection, &props, None)?;
-    let table = TableIdentifier::iceberg(table);
+    let request = match request["pushdownRequest"]["from"]["type"].as_str() {
+        Some("join") => request.clone(),
+        _ => {
+            let name = request["involvedTables"][0]["name"]
+                .as_str()
+                .unwrap_or_default();
+            with_identifier_notes(request.clone(), &[(name, table)])
+        }
+    };
+    let request = AdapterRequest::parse(&request)?;
     let base = test_context();
     let context = PushdownContext {
         connection: statement.connection(),
@@ -1477,13 +1600,11 @@ pub(crate) async fn pushdown_over(
         binary_as_string: props.checked.binary_as_string,
         ..base
     };
-    handle_pushdown(
-        &AdapterRequest::parse(request)?,
-        &statement,
-        &table,
-        &context,
-    )
-    .await
+    let table = request
+        .involved_tables()
+        .first()
+        .expect("the request involves a table");
+    handle_pushdown(&request, &statement, table, &context).await
 }
 
 /// The state of a statement's first pushdown over `catalog_uri`, with an unauthenticated
@@ -1736,24 +1857,12 @@ pub(crate) fn request_check(request: &Json) -> Result<(), UdfError> {
     let pushdown = request.pushdown();
     let (join, declared) = match detect_join(&request, pushdown)? {
         JoinShape::Join(join) => {
-            let declared = join
-                .tables
-                .iter()
-                .map(|leaf| joins::involved_table(&request, &leaf.table_name))
-                .collect::<Vec<_>>();
+            let declared: Vec<&VirtualTable> = join.tables.iter().map(|leaf| leaf.table).collect();
             (Some(join), declared)
         }
-        JoinShape::NotAJoin => (
-            None,
-            vec![support::involved_columns(request.involved_tables().first())],
-        ),
+        JoinShape::NotAJoin => (None, request.involved_tables().iter().take(1).collect()),
     };
-    ensure_columns_declared(
-        &request,
-        pushdown,
-        join.as_ref(),
-        &declared.iter().collect::<Vec<_>>(),
-    )
+    ensure_columns_declared(&request, pushdown, join.as_ref(), &declared)
 }
 
 /// A pushdown request as Exasol sends it, started by [`pushdown_request`]: each involved table with
@@ -1761,7 +1870,7 @@ pub(crate) fn request_check(request: &Json) -> Result<(), UdfError> {
 /// `exasol_type_to_json` from the types [`build`](Self::build) also returns.
 #[derive(Debug, Clone)]
 pub(crate) struct PushdownRequestBuilder {
-    tables: Vec<(String, Vec<(String, ExasolType)>)>,
+    tables: Vec<VirtualTableBuilder>,
     select_list: Option<Vec<(Json, ExasolType)>>,
     fields: serde_json::Map<String, Json>,
     request_fields: serde_json::Map<String, Json>,
@@ -1819,27 +1928,22 @@ fn stamp_table_name(node: &mut Json, table: &str) {
 }
 
 impl PushdownRequestBuilder {
-    /// More columns of the last involved table.
+    /// More columns of the last involved table, each with the default note.
     pub(crate) fn declare<N: AsRef<str>>(mut self, columns: &[(N, ExasolType)]) -> Self {
-        let (_, declared) = self
-            .tables
-            .last_mut()
-            .expect("a request has an involved table");
-        declared.extend(
-            columns
-                .iter()
-                .map(|(column, exa_type)| (column.as_ref().to_string(), *exa_type)),
-        );
+        let last = self.tables.pop().expect("a request has an involved table");
+        self.tables.push(last.columns(columns));
         self
     }
 
-    /// Another involved table, as a join involves.
-    pub(crate) fn table<N: AsRef<str>>(mut self, name: &str, columns: &[(N, ExasolType)]) -> Self {
-        let columns = columns
-            .iter()
-            .map(|(column, exa_type)| (column.as_ref().to_string(), *exa_type))
-            .collect();
-        self.tables.push((name.to_string(), columns));
+    /// Another involved table, as a join involves, each column with the default note.
+    pub(crate) fn table<N: AsRef<str>>(self, name: &str, columns: &[(N, ExasolType)]) -> Self {
+        self.virtual_table(virtual_table(name).columns(columns))
+    }
+
+    /// Another involved table whose columns carry the declarations `table` gives them, such as a
+    /// binary, refused, or partition column.
+    pub(crate) fn virtual_table(mut self, table: VirtualTableBuilder) -> Self {
+        self.tables.push(table);
         self
     }
 
@@ -1935,7 +2039,7 @@ impl PushdownRequestBuilder {
             None => self
                 .tables
                 .iter()
-                .flat_map(|(_, columns)| columns.iter().map(|(_, exa_type)| *exa_type))
+                .flat_map(VirtualTableBuilder::column_types_in_order)
                 .collect(),
         };
         let mut pushdown = self.fields;
@@ -1952,26 +2056,20 @@ impl PushdownRequestBuilder {
         pushdown
             .entry("type")
             .or_insert_with(|| Json::String("select".into()));
-        if let [(table, _)] = self.tables.as_slice() {
-            pushdown.entry("from").or_insert_with(|| table_ref(table));
+        if let [table] = self.tables.as_slice() {
+            pushdown
+                .entry("from")
+                .or_insert_with(|| table_ref(table.name()));
         }
         let mut pushdown = Json::Object(pushdown);
-        if let [(table, _)] = self.tables.as_slice() {
-            stamp_table_name(&mut pushdown, table);
+        if let [table] = self.tables.as_slice() {
+            stamp_table_name(&mut pushdown, table.name());
         }
-        // CREATE writes every virtual table an identifier note, so each table carries one.
+        // CREATE writes every virtual table and column a note, so each carries one.
         let involved_tables: Vec<Json> = self
             .tables
             .iter()
-            .map(|(name, columns)| {
-                let mut table = involved_table_json(name, columns);
-                table["adapterNotes"] = iceberg_note(&CatalogTableIdent {
-                    name: name.to_lowercase(),
-                    namespace: vec!["lh".to_string()],
-                })
-                .into();
-                table
-            })
+            .map(VirtualTableBuilder::involved_json)
             .collect();
         let mut request = self.request_fields;
         request.insert("involvedTables".into(), Json::Array(involved_tables));
@@ -2008,10 +2106,8 @@ impl PushdownRequestBuilder {
             .find_map(|key| node.get(*key).and_then(Json::as_str));
         self.tables
             .iter()
-            .filter(|(table_name, _)| table.is_none_or(|t| t.eq_ignore_ascii_case(table_name)))
-            .flat_map(|(_, columns)| columns)
-            .find(|(column, _)| column.eq_ignore_ascii_case(name))
-            .map(|(_, exa_type)| *exa_type)
+            .filter(|builder| table.is_none_or(|t| t.eq_ignore_ascii_case(builder.name())))
+            .find_map(|builder| builder.column_type(name))
     }
 }
 

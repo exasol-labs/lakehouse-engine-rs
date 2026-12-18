@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::null_padding::null_padded_legs;
 use super::planning::{DetectedJoin, JoinLeaf};
 use crate::adapter::pushdown::request::{AdapterRequest, Clause, PushdownRequest};
-use crate::adapter::pushdown::support::InvolvedColumns;
+use crate::adapter::virtual_table::VirtualTable;
 use crate::scan::spec::relation_alias;
 use exasol_udf_sdk::error::UdfError;
 use vs_expression::{Column, Expr};
@@ -36,13 +36,13 @@ pub(super) struct JoinLegs {
 impl JoinLegs {
     /// Private: [`DetectedJoin::legs`] is the only production constructor of a multi-leg
     /// binding, so legs cannot be bound to another request's leaves.
-    fn from_leaves(leaves: &[JoinLeaf], null_padded: &[bool]) -> Self {
+    fn from_leaves(leaves: &[JoinLeaf<'_>], null_padded: &[bool]) -> Self {
         let keys = leaves
             .iter()
             .zip(null_padded)
             .enumerate()
             .map(|(leg, (leaf, &null_padded))| LegKey {
-                table_name: leaf.table_name.clone(),
+                table_name: leaf.table.name.clone(),
                 table_alias: leaf.table_alias.clone(),
                 leg,
                 null_padded,
@@ -139,7 +139,7 @@ impl JoinLegs {
     pub(super) fn ensure_columns_declared(
         &self,
         pushdown: &PushdownRequest,
-        declared: &[&InvolvedColumns<'_>],
+        declared: &[&VirtualTable],
     ) -> Result<(), UdfError> {
         let failure = pushdown
             .expressions(&Clause::ALL)
@@ -149,7 +149,11 @@ impl JoinLegs {
                 let name = column.upper_name();
                 match self.leg_of(column) {
                     None => Some(unbound_column_error(column)),
-                    Some(leg) if !declared.get(leg).is_some_and(|table| table.declares(&name)) => {
+                    Some(leg)
+                        if !declared
+                            .get(leg)
+                            .is_some_and(|table| table.column(&name).is_some()) =>
+                    {
                         Some(undeclared_column_error(&name))
                     }
                     Some(_) => None,
@@ -182,7 +186,7 @@ fn undeclared_column_error(name: &str) -> UdfError {
 }
 
 /// Leg binding is derived here, in the module owning leg identity, so it has one owner.
-impl DetectedJoin {
+impl DetectedJoin<'_> {
     /// One leg per FROM-tree leaf in left-to-right order, so a self-join's occurrences stay
     /// distinct legs.
     pub(super) fn legs(&self) -> JoinLegs {

@@ -1902,21 +1902,21 @@ fn selectlist_like_inside_case_over_decimal_routes_to_the_wrapper() {
 }
 
 #[test]
-fn a_column_type_resolves_unicode_folded_list_and_misses_ascii_folded_list() {
+fn a_column_type_resolves_the_unicode_folded_name() {
     let node = ast(&col("STRAßE"));
     let column = node.as_column().expect("a column");
     let unicode_folded = [("STRASSE".to_string(), ExasolType::WIDEST_VARCHAR)];
-    let ascii_folded = [("STRAßE".to_string(), ExasolType::WIDEST_VARCHAR)];
+    let mixed_case = [("Straße".to_string(), ExasolType::WIDEST_VARCHAR)];
 
     assert_eq!(
         column_types(&unicode_folded).column_type(column),
         Some(ExasolType::WIDEST_VARCHAR),
-        "`STRAßE`.to_uppercase() is `STRASSE`, the key `involved_columns` builds"
+        "`STRAßE`.to_uppercase() is `STRASSE`, the key the type map builds"
     );
     assert_eq!(
-        column_types(&ascii_folded).column_type(column),
-        None,
-        "`to_ascii_uppercase` leaves `STRAßE`, which the Unicode fold cannot match"
+        column_types(&mixed_case).column_type(column),
+        Some(ExasolType::WIDEST_VARCHAR),
+        "the type map keys `Straße` by its Unicode fold `STRASSE`, which an ASCII fold would miss"
     );
 }
 
@@ -2216,23 +2216,14 @@ fn the_column_type_map_takes_each_binary_layout_from_the_declared_field() {
     let hex = ExasolType::WIDEST_VARCHAR;
     let fixed_hex = ExasolType::varchar(4);
     let number = ExasolType::decimal(20, 0);
-    let involved = InvolvedColumns {
-        types: vec![
-            ("B".to_string(), hex),
-            ("U".to_string(), fixed_hex),
-            ("S".to_string(), hex),
-            ("N".to_string(), number),
-        ],
-        ..InvolvedColumns::default()
-    };
-    let declared = [
-        nullable_field("b", "binary"),
-        nullable_field("u", "fixed_size_binary(2)"),
-        nullable_field("s", "utf8"),
-    ];
+    let table = virtual_table("T")
+        .declared("B", hex, nullable_field("b", "binary"))
+        .declared("U", fixed_hex, nullable_field("u", "fixed_size_binary(2)"))
+        .declared("S", hex, nullable_field("s", "utf8"))
+        .column("N", number);
 
     assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &declared, &[], false)),
+        layouts_of(&table.column_types_under(false)),
         vec![
             ("B", hex, Some(BinaryLayout::Variable)),
             ("U", fixed_hex, Some(BinaryLayout::Fixed(2))),
@@ -2242,7 +2233,7 @@ fn the_column_type_map_takes_each_binary_layout_from_the_declared_field() {
         "the request's types in declaration order; a column no field declares binary reads as text"
     );
     assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &declared, &[], true)),
+        layouts_of(&table.column_types_under(true)),
         vec![
             ("B", hex, None),
             ("U", fixed_hex, Some(BinaryLayout::Fixed(2))),
@@ -2250,26 +2241,6 @@ fn the_column_type_map_takes_each_binary_layout_from_the_declared_field() {
             ("N", number, None),
         ],
         "BINARY_AS_STRING reads a variable-length column as text and keeps a fixed one as bytes"
-    );
-}
-
-#[test]
-fn the_column_type_map_takes_the_first_declared_field_of_a_case_folded_name() {
-    let hex = ExasolType::WIDEST_VARCHAR;
-    let involved = InvolvedColumns {
-        types: vec![("B".to_string(), hex)],
-        ..InvolvedColumns::default()
-    };
-    let binary_first = [nullable_field("b", "binary"), nullable_field("B", "utf8")];
-    let text_first = [nullable_field("B", "utf8"), nullable_field("b", "binary")];
-
-    assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &binary_first, &[], false)),
-        vec![("B", hex, Some(BinaryLayout::Variable))]
-    );
-    assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &text_first, &[], false)),
-        vec![("B", hex, None)]
     );
 }
 

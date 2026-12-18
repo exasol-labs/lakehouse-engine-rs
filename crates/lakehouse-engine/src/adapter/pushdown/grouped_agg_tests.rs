@@ -1529,16 +1529,16 @@ fn grouped_undecomposable_falls_back_to_qualified_wrapper() {
         "a nested COUNT(DISTINCT) must decline the grouped partial/merge path"
     );
 
-    let parsed = adapter_request(&request);
+    let fixture = parsed(&request);
     let fan_out_spec = CommonScanSpec {
         storage: ScanStorage::Inline(sample_storage()),
         ..Default::default()
     };
     let sql = build_qualified_single_table_fallback_sql(
-        &parsed,
+        fixture.request(),
         &pushdown,
         fan_out_spec,
-        &first_table_column_types(&request),
+        &fixture.first_table_types(),
         &unqualified_shards(vec![vec![("s3://wh/f0.parquet".to_string(), 1u64)]]),
         &single_scan_placement(&request),
         &test_context(),

@@ -760,7 +760,7 @@ fn dispatch_sql_for_body(request: PushdownRequestBuilder) -> String {
     let (request, _) = request.build();
     let result = dispatch_planned(
         &request,
-        &first_table_column_types(&request),
+        &parsed(&request).first_table_types(),
         Vec::new(),
         &sample_scan_storage(),
     )
@@ -1427,36 +1427,15 @@ fn resolved_partition_columns_reach_the_common_spec_and_the_join_spec() {
         "the resolved partition columns must reach CommonScanSpec: {common}"
     );
 
-    let fact = ResolvedJoinSide {
-        table_name: "ORDERS".to_string(),
-        table_identifier: "cat.sch.orders".to_string(),
-        scan: ResolvedScan {
-            table_root: "s3://warehouse/lh/orders".to_string(),
-            files: vec![FileEntry::new("s3://w/o-0.parquet", 100)],
-            logical_schema: Vec::new(),
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
-            partition_columns: Vec::new(),
-            refused_columns: Vec::new(),
-        },
-        total_bytes: 100,
-        column_types: column_types(NO_COLUMNS),
-    };
-    let dimension = ResolvedJoinSide {
-        table_name: "CUSTOMER".to_string(),
-        table_identifier: "cat.sch.customer".to_string(),
-        scan: ResolvedScan {
-            table_root: "s3://warehouse/lh/customer".to_string(),
-            files: vec![FileEntry::new("s3://w/c-0.parquet", 10)],
-            logical_schema: Vec::new(),
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
-            partition_columns: vec!["REGION".to_string()],
-            refused_columns: Vec::new(),
-        },
-        total_bytes: 10,
-        column_types: column_types(NO_COLUMNS),
-    };
+    let orders = virtual_table("ORDERS").identifier("cat.sch.orders").build();
+    let customer = virtual_table("CUSTOMER")
+        .identifier("cat.sch.customer")
+        .build();
+    let mut fact = resolved_side(&orders, vec![("s3://w/o-0.parquet", 100)]);
+    fact.scan.logical_schema = Vec::new();
+    let mut dimension = resolved_side(&customer, vec![("s3://w/c-0.parquet", 10)]);
+    dimension.scan.logical_schema = Vec::new();
+    dimension.scan.partition_columns = vec!["REGION".to_string()];
     let (sides, pair) = broadcast_sides(fact, dimension, 1);
     let rendered = rendered_join(
         "\"LHS_T0\".\"CUSTOMER_KEY\" = \"LHS_T1\".\"CUSTOMER_KEY\"",

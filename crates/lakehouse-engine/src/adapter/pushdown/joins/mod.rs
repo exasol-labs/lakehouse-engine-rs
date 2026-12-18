@@ -1,4 +1,5 @@
 use crate::adapter::statement_state::StatementCatalog;
+use crate::adapter::virtual_table::VirtualTable;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
 use serde_json::Value as Json;
@@ -10,7 +11,7 @@ use super::refused_columns::ensure_no_touched_column_is_refused;
 use super::request::{AdapterRequest, Clause, OutputContract, PushdownRequest};
 use super::scan_resolution::TableScanResolver;
 use super::support::ScanTranslator;
-use super::support::{ColumnTypes, InvolvedColumns, project_columns, pushdown_response};
+use super::support::{ColumnTypes, project_columns, pushdown_response};
 
 mod attribution;
 mod broadcast_policy;
@@ -41,7 +42,6 @@ use exasol_udf_sdk::udf_log;
 use plan::broadcast_serves_window;
 #[cfg(test)]
 pub(super) use planning::JoinWindowPlan;
-pub(super) use planning::involved_table;
 use planning::resolve_one_join_side;
 use rendering::{
     leg_column_types, leg_pruning_filter, possible_side_column_names, screen_pair_filter,
@@ -52,13 +52,12 @@ use statistics::{statistics_columns, statistics_line};
 
 /// Fails the request unless every `column` node of `pushdown` binds one table of the query, a
 /// leg of `join` or the request's one table, and that table declares it (#615). `declared` holds
-/// each leg's columns in leg order, as the caller already read them from `involvedTables`. Both
-/// planners run it before they load a table.
+/// each leg's table in leg order. Both planners run it before they load a table.
 pub(crate) fn ensure_columns_declared(
     request: &AdapterRequest,
     pushdown: &PushdownRequest,
-    join: Option<&DetectedJoin>,
-    declared: &[&InvolvedColumns<'_>],
+    join: Option<&DetectedJoin<'_>>,
+    declared: &[&VirtualTable],
 ) -> Result<(), UdfError> {
     let legs = match join {
         Some(join) => join.legs(),
@@ -72,10 +71,10 @@ pub(crate) fn ensure_columns_declared(
 fn ensure_no_side_refuses_a_referenced_column(
     request: &AdapterRequest,
     output: &OutputContract,
-    sides: &[ResolvedJoinSide],
+    sides: &[ResolvedJoinSide<'_>],
 ) -> Result<(), UdfError> {
     for side in sides {
-        let mut touched = possible_side_column_names(request.pushdown(), &side.table_name);
+        let mut touched = possible_side_column_names(request.pushdown(), &side.table.name);
         match output {
             OutputContract::WholeRow => touched.extend(
                 side.scan
@@ -139,24 +138,15 @@ fn empty_join_sql(
 pub(super) async fn plan_join(
     request: &AdapterRequest,
     pushdown: &PushdownRequest,
-    join: &DetectedJoin,
+    join: &DetectedJoin<'_>,
     statement: &StatementCatalog,
     context: &PushdownContext<'_>,
 ) -> Result<Json, UdfError> {
     // Legs are indexed positionally, not by tableName, which a self-join's occurrences share.
     let legs = join.legs();
-    let involved = join
-        .tables
-        .iter()
-        .map(|leaf| involved_table(request, &leaf.table_name))
-        .collect::<Vec<_>>();
+    let declared: Vec<&VirtualTable> = join.tables.iter().map(|leaf| leaf.table).collect();
     // Before the move, whose leg lookups rely on every column binding a leg.
-    ensure_columns_declared(
-        request,
-        pushdown,
-        Some(join),
-        &involved.iter().collect::<Vec<_>>(),
-    )?;
+    ensure_columns_declared(request, pushdown, Some(join), &declared)?;
     let moved = match condition_filters::move_condition_filters(pushdown, &legs) {
         Some(moved) => {
             let JoinShape::Join(moved_join) = detect_join(request, &moved)? else {
@@ -182,17 +172,9 @@ pub(super) async fn plan_join(
         join.tables
             .iter()
             .zip(&side_filters)
-            .zip(&involved)
             .zip(&statistics_columns)
-            .map(|(((leaf, side_filter), involved), columns)| {
-                resolve_one_join_side(
-                    &leaf.table_name,
-                    &leaf.table_identifier,
-                    &resolver,
-                    side_filter.as_ref(),
-                    involved,
-                    columns,
-                )
+            .map(|((leaf, side_filter), columns)| {
+                resolve_one_join_side(leaf.table, &resolver, side_filter.as_ref(), columns)
             }),
     )
     .await?

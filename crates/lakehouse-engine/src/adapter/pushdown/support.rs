@@ -1,26 +1,24 @@
 use super::grouped_agg::is_literal_selectlist_item;
 use super::scalar_over_agg::with_stat_grand_means;
 use super::single_group_agg::{DistinctCount, SingleGroupItem};
-use crate::adapter::column_notes::TableNotes;
 use crate::adapter::connection::ConnectionCreds;
+use crate::adapter::virtual_table::VirtualTable;
 use crate::scan::sealed::{SealedStorageKey, seal_storage};
 use crate::scan::spec::{
-    AggregatePlan, ColumnRef, CommonScanSpec, FileEntry, LogicalField, ProjectionItem, ScanSpec,
-    ScanStorage, StorageBackend, render_order_by_clause,
+    AggregatePlan, ColumnRef, CommonScanSpec, FileEntry, ProjectionItem, ScanSpec, ScanStorage,
+    StorageBackend, render_order_by_clause,
 };
 use crate::types::exasol_type::ExasolType;
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
-use std::collections::{HashMap, HashSet};
 use vs_expression::{
     Column, ColumnTypeLookup, CompareOp, ExasolVersion, Expr, ScanTyping, SqlFragment,
     conjoin_scan_filters,
 };
 
-use super::RefusedColumn;
 use super::binary_filter::{BinaryLayout, compare_binary_bytes};
 use super::context::Shards;
-use super::request::{InvolvedTable, OutputContract, PushdownRequest};
+use super::request::{OutputContract, PushdownRequest};
 
 pub(super) const SCAN_UDF_NAME: &str = "LAKEHOUSE_SCAN";
 
@@ -326,46 +324,6 @@ pub fn build_fan_out_inner<E: Clone + Into<FileEntry>>(
     )
 }
 
-/// One involved table's columns as the pushdown request declares them.
-#[derive(Default)]
-pub(crate) struct InvolvedColumns<'r> {
-    /// `(uppercased name, Exasol type)` in declaration order.
-    pub(super) types: Vec<(String, ExasolType)>,
-    /// The table's raw column notes, in the same order.
-    pub(crate) notes: TableNotes<'r>,
-}
-
-impl InvolvedColumns<'_> {
-    /// Whether the table declares the column of this uppercased name.
-    pub(super) fn declares(&self, upper_name: &str) -> bool {
-        self.types.iter().any(|(name, _)| name == upper_name)
-    }
-}
-
-/// One involved table's columns in declaration order, with their notes. No table declares none.
-pub(crate) fn involved_columns(table: Option<&InvolvedTable>) -> InvolvedColumns<'_> {
-    let Some(table) = table else {
-        return InvolvedColumns::default();
-    };
-    let (types, columns) = table
-        .columns
-        .iter()
-        .map(|column| {
-            (
-                (column.name.to_uppercase(), column.data_type),
-                (column.name.as_str(), column.adapter_notes.as_deref()),
-            )
-        })
-        .unzip();
-    InvolvedColumns {
-        types,
-        notes: TableNotes {
-            table: &table.name,
-            columns,
-        },
-    }
-}
-
 /// The (relation alias, column) pair a `column` node names.
 pub(super) fn column_ref(column: &Column) -> ColumnRef {
     ColumnRef {
@@ -448,38 +406,27 @@ fn projected((column, column_type): &(ColumnRef, ColumnType)) -> ProjectedColumn
 }
 
 impl ColumnTypes {
-    /// `involved`'s columns in declaration order, binary where their `declared` field is and
-    /// refused where `refused` names them.
-    pub(super) fn of(
-        involved: &InvolvedColumns<'_>,
-        declared: &[LogicalField],
-        refused: &[RefusedColumn],
-        binary_as_string: bool,
-    ) -> Self {
-        let mut declared_by_name: HashMap<String, &LogicalField> = HashMap::new();
-        for field in declared {
-            declared_by_name
-                .entry(field.name.to_uppercase())
-                .or_insert(field);
-        }
-        let refused_names: HashSet<String> = refused
+    /// `table`'s columns in declaration order, each keyed by its upper-cased Exasol name and
+    /// typed by its own declaration.
+    pub(super) fn of(table: &VirtualTable, binary_as_string: bool) -> Self {
+        let columns = table
+            .columns
             .iter()
-            .map(|column| column.column_name.to_uppercase())
-            .collect();
-        let columns = involved
-            .types
-            .iter()
-            .map(|(name, exa_type)| {
-                let binary = declared_by_name
-                    .get(name)
-                    .copied()
-                    .and_then(|field| BinaryLayout::of(field, binary_as_string));
+            .map(|column| {
+                let declaration = &column.source;
                 let column_type = ColumnType {
-                    exa_type: *exa_type,
-                    binary,
-                    refused: refused_names.contains(name),
+                    exa_type: column.exa_type,
+                    binary: declaration
+                        .refused
+                        .is_none()
+                        .then(|| BinaryLayout::of(&declaration.source_type, binary_as_string))
+                        .flatten(),
+                    refused: declaration.refused.is_some(),
                 };
-                (ColumnRef::from(name.as_str()), column_type)
+                (
+                    ColumnRef::from(column.name.to_uppercase().as_str()),
+                    column_type,
+                )
             })
             .collect();
         Self { columns }
