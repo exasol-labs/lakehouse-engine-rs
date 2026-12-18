@@ -23,6 +23,12 @@ use crate::{
 /// The Exasol type of a `column` node, keyed however the caller binds columns.
 pub trait ColumnTypeLookup {
     fn column_type(&self, column: &Column) -> Option<ExasolType>;
+
+    /// The fractional digits of a timestamp column's source unit, which exceed its declared
+    /// precision on Exasol 8. `None` takes the digits from the declared type.
+    fn source_digits(&self, _column: &Column) -> Option<u8> {
+        None
+    }
 }
 
 /// What the typed pass knows of a node's Exasol type.
@@ -525,7 +531,7 @@ impl<'a> ScanTyping<'a> {
             Expr::Extract { field, .. } => self.extract_type(*field),
             Expr::Case(case) => union_of(&types(&case.results), self.version),
             Expr::JsonValue(call) => Inferred::Exact(returning_type(call)),
-            Expr::Cast { target, .. } => Inferred::Exact(*target),
+            Expr::Cast { target, argument } => cast_type(*target, self.infer_type(argument)),
             Expr::Scalar(call) => self.scalar_type(call, &types(&call.arguments)),
             Expr::Aggregate(call) => aggregate_type(call.function, &types(&call.arguments)),
         }
@@ -534,12 +540,12 @@ impl<'a> ScanTyping<'a> {
     /// The DataFusion SQL of `node` and its type, post-order. Text passes only where Exasol takes
     /// text; elsewhere Exasol converts it by the session's NLS settings.
     pub(crate) fn type_scan_tree(self, node: &Expr) -> Result<Typed, UdfError> {
-        self.type_at(node, Position::Value)
+        refuse_nanosecond_overflow(node, self.type_at(node, Position::Value)?)
     }
 
     /// [`Self::type_scan_tree`] for the root of a filter or of a join condition.
     pub(crate) fn type_scan_filter(self, node: &Expr) -> Result<Typed, UdfError> {
-        self.type_at(node, Position::Filter)
+        refuse_nanosecond_overflow(node, self.type_at(node, Position::Filter)?)
     }
 
     /// Types the children of `node`, declines what the scan cannot compute as Exasol does, and
@@ -596,7 +602,7 @@ impl<'a> ScanTyping<'a> {
                 let (left, right) = (operand(left)?, operand(right)?);
                 let comparison = Comparison::of(node, &left, std::slice::from_ref(&right))?;
                 let (left, right) = (comparison.coerce(left)?, comparison.coerce(right)?);
-                (floored_compare(*op, &left, &right), BOOLEAN)
+                (self.compared(*op, &left, &right)?, BOOLEAN)
             }
             Expr::Between {
                 expression,
@@ -609,7 +615,15 @@ impl<'a> ScanTyping<'a> {
                 let [low, high] = bounds;
                 let (low, high) = (comparison.coerce(low)?, comparison.coerce(high)?);
                 let expression = comparison.coerce(expression)?;
-                (floored_between(&expression, &low, &high), BOOLEAN)
+                let pairs = [
+                    (CompareOp::GreaterEqual, &low),
+                    (CompareOp::LessEqual, &high),
+                ];
+                let sql = match self.compared_each(&expression, &pairs)? {
+                    Some(bounds) => junction_sql(bounds, " AND ", "TRUE"),
+                    None => between_sql(&expression.sql, &low.sql, &high.sql),
+                };
+                (sql, BOOLEAN)
             }
             Expr::InList { expression, values } => {
                 let values = operands(values)?;
@@ -625,7 +639,19 @@ impl<'a> ScanTyping<'a> {
                 }
                 let values = comparison.coerce_all(values)?;
                 let expression = comparison.coerce(expression)?;
-                (floored_in_list(&expression, &values), BOOLEAN)
+                let pairs: Vec<_> = values.iter().map(|v| (CompareOp::Equal, v)).collect();
+                let sql = match self.compared_each(&expression, &pairs)? {
+                    Some(equalities) => junction_sql(equalities, " OR ", "FALSE"),
+                    None => {
+                        let values: Vec<String> = values
+                            .iter()
+                            .filter(|value| !is_null_literal(value.node))
+                            .map(|value| value.sql.clone())
+                            .collect();
+                        in_list_sql(&expression.sql, &values)
+                    }
+                };
+                (sql, BOOLEAN)
             }
             Expr::Like {
                 expression,
@@ -660,15 +686,22 @@ impl<'a> ScanTyping<'a> {
                     // A simple CASE compares its basis with each WHEN value.
                     Some(basis) => {
                         let comparison = Comparison::of(node, &basis, &whens)?;
-                        let whens = sqls(comparison.coerce_all(whens)?);
-                        (Some(comparison.coerce(basis)?.sql), whens)
+                        let whens = comparison.coerce_all(whens)?;
+                        let basis = comparison.coerce(basis)?;
+                        let pairs: Vec<_> = whens.iter().map(|w| (CompareOp::Equal, w)).collect();
+                        // Units that meet only through the unit rule turn it into a searched CASE.
+                        match self.compared_each(&basis, &pairs)? {
+                            Some(conditions) => (None, conditions),
+                            None => (Some(basis.sql), sqls(whens)),
+                        }
                     }
                     None => {
                         refuse_implicit_text(node, &types(&whens))?;
                         (None, sqls(whens))
                     }
                 };
-                let results = unify_branches(node, sqls(results), &result_types, ty)?;
+                let results =
+                    unify_branches(node, &case.results, sqls(results), &result_types, ty)?;
                 (case_sql(basis.as_deref(), &whens, &results), ty)
             }
             Expr::JsonValue(call) => {
@@ -680,10 +713,11 @@ impl<'a> ScanTyping<'a> {
                     Inferred::Exact(returning_type(call)),
                 )
             }
-            Expr::Cast { target, argument } => (
-                scan_cast(*target, operand(argument)?)?,
-                Inferred::Exact(*target),
-            ),
+            Expr::Cast { target, argument } => {
+                let argument = operand(argument)?;
+                let ty = cast_type(*target, argument.ty);
+                (scan_cast(*target, argument)?, ty)
+            }
             Expr::Scalar(call) => {
                 let arguments = operands(&call.arguments)?;
                 let ty = self.scalar_type(call, &types(&arguments));
@@ -703,6 +737,129 @@ impl<'a> ScanTyping<'a> {
             Some(bare) => (bare.apply(sql), ty),
             None => (sql, ty),
         })
+    }
+
+    /// How the unit rule places `operand` where it meets another DATE or TIMESTAMP. `None` for an
+    /// operand of any other type.
+    fn temporal<'e>(self, operand: &Operand<'e>) -> Option<Temporal<'e>> {
+        if operand.ty == DATE {
+            return Some(Temporal::Date);
+        }
+        if let Some(Literal::Timestamp(value)) = operand.node.as_literal() {
+            let literal = TimestampLiteral(value);
+            let spelled = literal.type_precision() <= usize::from(MAX_FRACTIONAL_DIGITS);
+            return Some(match spelled {
+                true => Temporal::Literal(literal),
+                false => Temporal::Unplaced,
+            });
+        }
+        if operand.ty == Inferred::Partial(Partial::Timestamp) {
+            return Some(Temporal::Unplaced);
+        }
+        let source = operand
+            .node
+            .as_column()
+            .and_then(|column| self.columns.source_digits(column));
+        source
+            .or(operand.ty.value_digits())
+            .map(|digits| Temporal::Timestamp { digits })
+    }
+
+    /// The unit rule for `left <op> right`: a column of fewer digits floors a finer literal,
+    /// operands without nanoseconds meet at the finer unit, and a nanosecond operand meets a
+    /// coarser one as exact counts of nanoseconds, because a coarser value outside 1677 to 2262
+    /// has no nanosecond form.
+    fn compared(self, op: CompareOp, left: &Operand, right: &Operand) -> Result<String, UdfError> {
+        let plain = || compare_sql(op, &left.sql, &right.sql);
+        let (Some(a), Some(b)) = (self.temporal(left), self.temporal(right)) else {
+            return Ok(plain());
+        };
+        match (a, b) {
+            (Temporal::Timestamp { digits }, Temporal::Literal(literal))
+                if literal.floor(digits).is_some() =>
+            {
+                return Ok(floored_comparison(op, &left.sql, right, digits));
+            }
+            (Temporal::Literal(literal), Temporal::Timestamp { digits })
+                if literal.floor(digits).is_some() =>
+            {
+                return Ok(floored_comparison(op.mirrored(), &right.sql, left, digits));
+            }
+            _ => {}
+        }
+        // A literal stays a literal so a column can floor it, but on a version of unknown
+        // precision its own type is partial, so outside a floor it declines.
+        let unplaced = [(a, left), (b, right)]
+            .into_iter()
+            .any(|(temporal, operand)| {
+                matches!(temporal, Temporal::Unplaced)
+                    || operand.ty == Inferred::Partial(Partial::Timestamp)
+                    || matches!(temporal, Temporal::Literal(literal) if !literal.is_representable())
+            });
+        if unplaced {
+            return Err(decline(format!(
+                "a DATE or TIMESTAMP operand whose unit the scan cannot place, or a literal with more than 6 fractional digits outside 1677-09-21 to 2262-04-11: {}",
+                short(left.node)
+            )));
+        }
+        match (a.is_nanosecond(), b.is_nanosecond()) {
+            (true, true) => Ok(plain()),
+            (false, false) => {
+                let target = TimestampUnit::holding(a.digits().max(b.digits()));
+                let at_target = |temporal: Temporal, operand: &Operand| match temporal {
+                    Temporal::Date => {
+                        scan_sql::cast(&operand.sql, ExasolType::timestamp(target.digits()))
+                    }
+                    Temporal::Timestamp { digits } if TimestampUnit::holding(digits) != target => {
+                        scan_sql::cast(&operand.sql, ExasolType::timestamp(target.digits()))
+                    }
+                    _ => Ok(operand.sql.clone()),
+                };
+                if matches!((a, b), (Temporal::Date, Temporal::Date)) {
+                    return Ok(plain());
+                }
+                Ok(compare_sql(op, &at_target(a, left)?, &at_target(b, right)?))
+            }
+            (left_nanos, _) => {
+                let (coarser, timestamp) = if left_nanos { (b, a) } else { (a, b) };
+                // A literal inside the range compares with nanosecond values directly, so
+                // statistics still prune.
+                if let (Temporal::Literal(literal), Temporal::Timestamp { .. }) =
+                    (coarser, timestamp)
+                    && literal.in_nanosecond_range()
+                {
+                    let nanos =
+                        scan_sql::timestamp_literal_in(literal.0, TimestampUnit::Nanosecond);
+                    return Ok(match left_nanos {
+                        true => compare_sql(op, &left.sql, &nanos),
+                        false => compare_sql(op, &nanos, &right.sql),
+                    });
+                }
+                Ok(compare_sql(
+                    op,
+                    &nanosecond_count(a, left)?,
+                    &nanosecond_count(b, right)?,
+                ))
+            }
+        }
+    }
+
+    /// [`Self::compared`] for `subject` against each operand of `pairs`, or `None` when every
+    /// comparison renders as written, so the caller keeps its own form.
+    fn compared_each(
+        self,
+        subject: &Operand,
+        pairs: &[(CompareOp, &Operand)],
+    ) -> Result<Option<Vec<String>>, UdfError> {
+        let compared: Vec<String> = pairs
+            .iter()
+            .map(|(op, other)| self.compared(*op, subject, other))
+            .collect::<Result<_, _>>()?;
+        let as_written = pairs
+            .iter()
+            .zip(&compared)
+            .all(|((op, other), sql)| *sql == compare_sql(*op, &subject.sql, &other.sql));
+        Ok((!as_written).then_some(compared))
     }
 
     /// The `AND` or `OR` of `items`, which sit at its position.
@@ -752,8 +909,14 @@ impl<'a> ScanTyping<'a> {
     /// Exasol's type of a scalar call over arguments of these types, a one-argument `SECOND` aside.
     fn scalar_type(self, call: &ScalarCall, arguments: &[Inferred]) -> Inferred {
         let ty = call.function.result.result_type(arguments, self.version);
+        let truncates_nanoseconds = call.function.scan == ScanForm::DateTrunc
+            && arguments
+                .get(1)
+                .and_then(|source| source.value_digits())
+                .is_some_and(|digits| digits > TimestampUnit::Microsecond.digits());
         match format_digits(call) {
             Some(digits) => ty.holding(digits),
+            None if truncates_nanoseconds => ty.holding(TimestampUnit::Microsecond.digits()),
             None => ty,
         }
     }
@@ -1026,11 +1189,11 @@ fn scan_scalar(
     })?;
     let arguments = sqls(arguments);
     if function.result == ResultRule::Unified {
-        let arguments = unify_branches(node, arguments, &types, ty)?;
+        let arguments = unify_branches(node, &call.arguments, arguments, &types, ty)?;
         return scan_sql::scalar(call, &arguments);
     }
     if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = function.scan {
-        return time_difference(node, unit_seconds, arguments, &types);
+        return time_difference(node, unit_seconds, &call.arguments, arguments, &types);
     }
     if function.result == ResultRule::DayArithmetic {
         if let Some(operands) = day_operands(&types) {
@@ -1112,6 +1275,21 @@ fn is_scan_digit_count(expr: &Expr) -> bool {
 
 /// `DATE_TRUNC` on calendar fields, because DataFusion's `date_trunc` passes a DATE, and a
 /// TIMESTAMP truncated to `week` or coarser, through nanoseconds, which span only 1677 to 2262.
+/// A DATE_TRUNC to a month, quarter, or year, which renders its source more than once.
+fn copies_its_source(node: &Expr) -> bool {
+    let Expr::Scalar(call) = node else {
+        return false;
+    };
+    let unit = call.arguments.first().and_then(Expr::as_string_literal);
+    call.function.scan == ScanForm::DateTrunc
+        && unit.is_some_and(|unit| {
+            matches!(
+                unit.to_lowercase().as_str(),
+                "month" | "mon" | "quarter" | "year"
+            )
+        })
+}
+
 fn date_trunc(
     node: &Expr,
     call: &ScalarCall,
@@ -1120,9 +1298,20 @@ fn date_trunc(
 ) -> Result<String, UdfError> {
     let refuse = |why: &str| Err(decline(format!("DATE_TRUNC {why}: {}", short(node))));
     let unit = call.arguments.first().and_then(Expr::as_string_literal);
-    let (Some(unit), [_, source], &[_, source_type]) = (unit, arguments, types) else {
+    let (Some(unit), [unit_sql, source], &[_, source_type]) = (unit, arguments, types) else {
         return refuse("over a unit that is not a literal");
     };
+    let microsecond = TimestampUnit::Microsecond.digits();
+    // Every unit drops the digits below a microsecond, and a microsecond value spans Exasol's
+    // whole range, so a nanosecond source truncates from its microsecond floor.
+    let (source, source_type) = match source_type.value_digits() {
+        Some(digits) if digits > microsecond => (
+            &scan_sql::microsecond_floor(source),
+            source_type.holding(microsecond),
+        ),
+        _ => (source, source_type),
+    };
+    let arguments = [unit_sql.clone(), source.clone()];
     let month = format!("date_part('month', {source})");
     let first_month = match unit.to_lowercase().as_str() {
         "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" => None,
@@ -1137,15 +1326,18 @@ fn date_trunc(
             ));
         }
     };
+    // These units copy their source, so a nested one would multiply the SQL per level.
+    if first_month.is_some() && call.arguments[1].any(&copies_its_source) {
+        return refuse("to a calendar unit over another such DATE_TRUNC");
+    }
     let first_day = first_month.map(|m| format!("make_date(date_part('year', {source}), {m}, 1)"));
-    let microsecond = TimestampUnit::Microsecond.digits();
     match (first_day, source_type.value_digits()) {
         (None, _) if source_type == DATE => Ok(source.clone()),
         (Some(first_day), _) if source_type == DATE => Ok(first_day),
         (Some(first_day), Some(p)) if p <= microsecond => {
             scan_sql::cast(&first_day, ExasolType::timestamp(microsecond))
         }
-        (_, Some(_)) => scan_sql::scalar(call, arguments),
+        (_, Some(_)) => scan_sql::scalar(call, &arguments),
         (_, None) => refuse("over a source that is no proven DATE or TIMESTAMP"),
     }
 }
@@ -1290,10 +1482,20 @@ fn date_addition(
 fn time_difference(
     node: &Expr,
     unit_seconds: u32,
+    nodes: &[Expr],
     arguments: Vec<String>,
     types: &[Inferred],
 ) -> Result<String, UdfError> {
     refuse_implicit_text(node, types)?;
+    let unrepresentable = nodes.iter().any(|argument| {
+        matches!(argument.as_literal(), Some(Literal::Timestamp(value)) if !TimestampLiteral(value).is_representable())
+    });
+    if unrepresentable {
+        return Err(decline(format!(
+            "a time difference over a literal with more than 6 fractional digits outside 1677-09-21 to 2262-04-11: {}",
+            short(node)
+        )));
+    }
     let (Ok([first, second]), &[first_type, second_type]) =
         (<[String; 2]>::try_from(arguments), types)
     else {
@@ -1320,10 +1522,6 @@ fn time_difference(
             "a time difference over a value without a known DATE or TIMESTAMP precision: {}",
             short(node)
         )));
-    };
-    let at_own_unit = |sql: &str, digits: u8| -> Result<(String, u8), UdfError> {
-        let unit = TimestampUnit::holding(digits).digits();
-        Ok((scan_sql::cast(sql, ExasolType::timestamp(unit))?, unit))
     };
     let first = at_own_unit(&first, first_digits)?;
     let second = at_own_unit(&second, second_digits)?;
@@ -1446,8 +1644,6 @@ pub fn is_session_free_integer_text(node: &Expr, precision: u8) -> bool {
 struct Comparison {
     /// A digits-only text literal compared with integers renders as that number.
     digits_as_numbers: bool,
-    /// The TIMESTAMP a DATE compared with a TIMESTAMP gets a CAST to ([`common_timestamp`]).
-    dates_as: Option<ExasolType>,
     /// Exasol compares a BOOLEAN with a number as 1 or 0.
     booleans_as_numbers: bool,
 }
@@ -1461,7 +1657,6 @@ impl Comparison {
             .any(|ty| ty.is_numeric() && *ty != Inferred::Null);
         Ok(Self {
             digits_as_numbers: compares_digits_as_numbers(node, &operands)?,
-            dates_as: common_timestamp(&types),
             booleans_as_numbers: has_number && types.contains(&BOOLEAN),
         })
     }
@@ -1472,9 +1667,8 @@ impl Comparison {
             Some(digits) if self.digits_as_numbers => integer_literal(digits),
             _ => sql,
         };
-        let sql = match self.dates_as {
-            Some(target) if ty == DATE => scan_sql::cast(&sql, target)?,
-            _ if self.booleans_as_numbers && ty == BOOLEAN => scan_sql::boolean_number(&sql),
+        let sql = match ty {
+            BOOLEAN if self.booleans_as_numbers => scan_sql::boolean_number(&sql),
             _ => sql,
         };
         Ok(Operand { node, sql, ty })
@@ -1524,65 +1718,6 @@ fn compares_digits_as_numbers(node: &Expr, operands: &[&Operand]) -> Result<bool
     Ok(true)
 }
 
-/// DataFusion compares a TIMESTAMP with a finer literal at nanoseconds, failing outside 1677-2262,
-/// so the literal is floored to the operand's unit. A DATE compares at the literal's unit instead.
-fn floored_compare(op: CompareOp, left: &Operand, right: &Operand) -> String {
-    if let Some(p) = left.ty.value_digits()
-        && floored_literal(right.node, p).is_some()
-    {
-        floored_comparison(op, &left.sql, right, p)
-    } else if let Some(p) = right.ty.value_digits()
-        && floored_literal(left.node, p).is_some()
-    {
-        floored_comparison(op.mirrored(), &right.sql, left, p)
-    } else {
-        compare_sql(op, &left.sql, &right.sql)
-    }
-}
-
-/// [`floored_compare`] for a BETWEEN.
-fn floored_between(expression: &Operand, low: &Operand, high: &Operand) -> String {
-    let finer = |p: u8| {
-        [low, high]
-            .iter()
-            .any(|bound| floored_literal(bound.node, p).is_some())
-    };
-    match expression.ty.value_digits() {
-        Some(p) if finer(p) => {
-            let low = floored_comparison(CompareOp::GreaterEqual, &expression.sql, low, p);
-            let high = floored_comparison(CompareOp::LessEqual, &expression.sql, high, p);
-            junction_sql(vec![low, high], " AND ", "TRUE")
-        }
-        _ => between_sql(&expression.sql, &low.sql, &high.sql),
-    }
-}
-
-/// [`floored_compare`] for an IN list.
-fn floored_in_list(expression: &Operand, values: &[Operand]) -> String {
-    let finer = |p: u8| {
-        values
-            .iter()
-            .any(|value| floored_literal(value.node, p).is_some())
-    };
-    match expression.ty.value_digits() {
-        Some(p) if finer(p) => {
-            let equalities = values
-                .iter()
-                .map(|value| floored_comparison(CompareOp::Equal, &expression.sql, value, p))
-                .collect();
-            junction_sql(equalities, " OR ", "FALSE")
-        }
-        _ => {
-            let values: Vec<String> = values
-                .iter()
-                .filter(|value| !is_null_literal(value.node))
-                .map(|value| value.sql.clone())
-                .collect();
-            in_list_sql(&expression.sql, &values)
-        }
-    }
-}
-
 /// The SQL of timestamp literal `node` cut to `precision` fractional digits. `None` for any other
 /// node, and for a literal no finer.
 fn floored_literal(node: &Expr, precision: u8) -> Option<String> {
@@ -1606,6 +1741,68 @@ fn floored_comparison(op: CompareOp, operand: &str, literal: &Operand, precision
         _ => (CompareOp::Greater, floor.as_str()),
     };
     compare_sql(op, operand, right)
+}
+
+/// A DATE or TIMESTAMP operand where two meet, by what fixes the unit the scan computes it in.
+#[derive(Clone, Copy)]
+enum Temporal<'e> {
+    Date,
+    /// A value whose values hold `digits` fractional digits.
+    Timestamp {
+        digits: u8,
+    },
+    /// A timestamp literal, which holds its significant digits.
+    Literal(TimestampLiteral<'e>),
+    /// A TIMESTAMP whose digits the typed pass does not know.
+    Unplaced,
+}
+
+impl Temporal<'_> {
+    fn digits(self) -> u8 {
+        match self {
+            Self::Timestamp { digits } => digits,
+            Self::Literal(literal) => u8::try_from(literal.significant_digits()).unwrap_or(u8::MAX),
+            Self::Date | Self::Unplaced => 0,
+        }
+    }
+
+    fn is_nanosecond(self) -> bool {
+        TimestampUnit::holding(self.digits()) == TimestampUnit::Nanosecond
+    }
+}
+
+/// The exact DECIMAL count of nanoseconds since 1970-01-01 of `operand`, placed as `temporal`.
+fn nanosecond_count(temporal: Temporal, operand: &Operand) -> Result<String, UdfError> {
+    let (sql, unit) = at_own_unit(&operand.sql, temporal.digits())?;
+    Ok(scan_sql::scaled_count(
+        &sql,
+        unit,
+        TimestampUnit::Nanosecond.digits(),
+    ))
+}
+
+/// `sql`, a DATE or a TIMESTAMP whose values hold `digits` fractional digits, at the unit holding
+/// them, and that unit's digits. Comparisons and the time differences count from it.
+fn at_own_unit(sql: &str, digits: u8) -> Result<(String, u8), UdfError> {
+    let unit = TimestampUnit::holding(digits).digits();
+    Ok((scan_sql::cast(sql, ExasolType::timestamp(unit))?, unit))
+}
+
+/// Declines `typed` when its SQL still holds a literal of more than 6 fractional digits outside
+/// 1677 to 2262 in nanoseconds, which fails to plan. A column of fewer digits floors one instead.
+fn refuse_nanosecond_overflow(node: &Expr, typed: Typed) -> Result<Typed, UdfError> {
+    let overflows = node.any(&|child| {
+        matches!(child.as_literal(), Some(Literal::Timestamp(value))
+            if !TimestampLiteral(value).is_representable()
+                && typed.0.contains(&scan_sql::timestamp_literal(value)))
+    });
+    if overflows {
+        return Err(decline(format!(
+            "a literal with more than 6 fractional digits outside 1677-09-21 to 2262-04-11: {}",
+            short(node)
+        )));
+    }
+    Ok(typed)
 }
 
 /// The number a digits-only text literal reads as.
@@ -1664,24 +1861,58 @@ fn refuse_text_among_others(node: &Expr, types: &[Inferred]) -> Result<(), UdfEr
     Ok(())
 }
 
-/// `branches` brought to the type Exasol brings them to (CASE results, `GREATEST`, `LEAST`).
-/// Branches of DATEs and TIMESTAMPs each get a CAST to their [`common_timestamp`], or to DATE where
-/// Exasol 8 brings a TIMESTAMP after a DATE to the DATE.
+/// `branches`, whose request nodes are `nodes`, brought to the type Exasol brings them to (CASE
+/// results, `GREATEST`, `LEAST`). DATE and TIMESTAMP branches each get a CAST to the unit holding
+/// the most digits among them, or to DATE where Exasol 8 brings a TIMESTAMP after a DATE to the
+/// DATE. A nanosecond branch among coarser ones declines, because a coarser value outside 1677 to
+/// 2262 has no nanosecond form.
 fn unify_branches(
     node: &Expr,
+    nodes: &[Expr],
     branches: Vec<String>,
     types: &[Inferred],
     unified: Inferred,
 ) -> Result<Vec<String>, UdfError> {
     refuse_text_among_others(node, types)?;
-    let (target, casts): (ExasolType, fn(Inferred) -> bool) =
-        if unified.exact() == Some(ExasolType::Date) {
-            (ExasolType::Date, Inferred::is_timestamp)
-        } else if let Some(target) = common_timestamp(types) {
-            (target, |ty| ty != Inferred::Null)
-        } else {
+    let refuse = |why: &str| Err(decline(format!("{why}: {}", short(node))));
+    let (target, casts): (ExasolType, fn(Inferred) -> bool) = if unified.exact()
+        == Some(ExasolType::Date)
+    {
+        (ExasolType::Date, Inferred::is_timestamp)
+    } else {
+        let dated = types.iter().filter(|ty| **ty == DATE || ty.is_timestamp());
+        if dated.count() > 1 && types.contains(&Inferred::Partial(Partial::Timestamp)) {
+            return refuse("a branch form over a TIMESTAMP whose digits the scan does not know");
+        }
+        let unrepresentable = nodes.iter().any(|branch| {
+            matches!(branch.as_literal(), Some(Literal::Timestamp(value)) if !TimestampLiteral(value).is_representable())
+        });
+        if unrepresentable {
+            return refuse(
+                "a branch form over a literal with more than 6 fractional digits outside 1677-09-21 to 2262-04-11",
+            );
+        }
+        let digits: Option<Vec<u8>> = types
+            .iter()
+            .filter(|ty| !matches!(**ty, Inferred::Null | DATE))
+            .map(|ty| ty.value_digits())
+            .collect();
+        let Some(finest) = digits
+            .as_ref()
+            .and_then(|digits| digits.iter().max().copied())
+        else {
             return Ok(branches);
         };
+        let nanosecond = |digits: u8| TimestampUnit::holding(digits) == TimestampUnit::Nanosecond;
+        let coarser = types.contains(&DATE) || digits.iter().flatten().any(|d| !nanosecond(*d));
+        if nanosecond(finest) && coarser {
+            return refuse("a branch form that mixes nanoseconds with a coarser DATE or TIMESTAMP");
+        }
+        (
+            ExasolType::timestamp(TimestampUnit::holding(finest).digits()),
+            |ty| ty != Inferred::Null,
+        )
+    };
     branches
         .into_iter()
         .zip(types)
@@ -1693,21 +1924,6 @@ fn unify_branches(
             }
         })
         .collect()
-}
-
-/// The TIMESTAMP at the unit holding the finest `TIMESTAMP(p)` among `types`, when all others
-/// are DATE or NULL. DataFusion otherwise brings a DATE and a TIMESTAMP to nanoseconds, which
-/// span only 1677 to 2262 (#642), and two TIMESTAMPs to the finer unit of their two.
-fn common_timestamp(types: &[Inferred]) -> Option<ExasolType> {
-    let finest = types
-        .iter()
-        .filter(|ty| !matches!(**ty, Inferred::Null | DATE))
-        .try_fold(None, |finest: Option<u8>, ty| {
-            Some(finest.max(Some(ty.value_digits()?)))
-        })??;
-    Some(ExasolType::timestamp(
-        TimestampUnit::holding(finest).digits(),
-    ))
 }
 
 fn union_of(branches: &[Inferred], version: ExasolVersion) -> Inferred {
@@ -1735,10 +1951,32 @@ fn scan_cast(target: ExasolType, argument: Operand) -> Result<String, UdfError> 
         }
         _ => {
             cast_from_text(argument.node, source, target)?;
+            // A CAST to more digits than the values hold keeps their unit, so a coarser value
+            // outside 1677 to 2262 never reaches nanoseconds.
+            if let Inferred::CoarseTimestamp { digits, .. } = cast_type(target, source) {
+                // Declines a target the scan cannot represent, such as TIMESTAMP(7).
+                scan_sql::cast(&argument.sql, target)?;
+                let unit = TimestampUnit::holding(digits).digits();
+                return scan_sql::cast(&argument.sql, ExasolType::timestamp(unit));
+            }
             argument.sql
         }
     };
     scan_sql::cast(&inner, target)
+}
+
+/// The type of a CAST to `target` over a `source` value: a CAST to more fractional digits than a
+/// DATE's or TIMESTAMP's values hold changes only the declared type.
+fn cast_type(target: ExasolType, source: Inferred) -> Inferred {
+    let held = if source == DATE {
+        Some(0)
+    } else {
+        source.value_digits()
+    };
+    match held {
+        Some(digits) => Inferred::Exact(target).holding(digits),
+        None => Inferred::Exact(target),
+    }
 }
 
 #[cfg(test)]

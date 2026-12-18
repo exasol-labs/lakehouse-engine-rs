@@ -8,9 +8,10 @@ use crate::parse::parse_expression;
 use crate::{Column, ColumnTypeLookup, Expr, Literal};
 use serde_json::{Map, Value as Json, json};
 
-/// Column types by name, matched case-insensitively. The default knows no column.
+/// Column types by name, matched case-insensitively, and the source digits of timestamp columns
+/// whose source unit differs from their declaration. The default knows no column.
 #[derive(Debug, Default)]
-pub struct TypedColumns(Vec<(String, ExasolType)>);
+pub struct TypedColumns(Vec<(String, ExasolType)>, Vec<(String, u8)>);
 
 pub fn typed_columns<N: AsRef<str>>(columns: &[(N, ExasolType)]) -> TypedColumns {
     TypedColumns(
@@ -18,7 +19,16 @@ pub fn typed_columns<N: AsRef<str>>(columns: &[(N, ExasolType)]) -> TypedColumns
             .iter()
             .map(|(name, exa_type)| (name.as_ref().to_uppercase(), *exa_type))
             .collect(),
+        Vec::new(),
     )
+}
+
+impl TypedColumns {
+    /// `self` with column `name` read from a source unit that holds `digits` fractional digits.
+    pub fn with_source_digits(mut self, name: &str, digits: u8) -> Self {
+        self.1.push((name.to_uppercase(), digits));
+        self
+    }
 }
 
 /// `VARCHAR(size) ASCII`.
@@ -30,6 +40,11 @@ impl ColumnTypeLookup for TypedColumns {
     fn column_type(&self, column: &Column) -> Option<ExasolType> {
         let name = column.name.to_uppercase();
         self.0.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+    }
+
+    fn source_digits(&self, column: &Column) -> Option<u8> {
+        let name = column.name.to_uppercase();
+        self.1.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
     }
 }
 

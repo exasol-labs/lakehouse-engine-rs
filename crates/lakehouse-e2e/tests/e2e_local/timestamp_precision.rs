@@ -5,9 +5,10 @@
 use crate::common::e2e_harness::*;
 use crate::common::exasol_ws::ExaConn;
 use crate::common::seed::{
-    E2E_ALL_TYPES_TABLE, E2E_TSPRECISION_NAMESPACE, E2E_TSPRECISION_TABLE, TSPRECISION_COL_TS,
-    TSPRECISION_COL_TS_NS, TSPRECISION_COL_TSTZ, TSPRECISION_MICROS, TSPRECISION_NANOS,
-    seed_timestamp_precision_probe,
+    E2E_ALL_TYPES_TABLE, E2E_TSPRECISION_NAMESPACE, E2E_TSPRECISION_TABLE, E2E_TSUNIT_KEYS_TABLE,
+    E2E_TSUNIT_TABLE, TSPRECISION_COL_TS, TSPRECISION_COL_TS_NS, TSPRECISION_COL_TSTZ,
+    TSPRECISION_MICROS, TSPRECISION_NANOS, seed_timestamp_precision_probe,
+    seed_timestamp_unit_tables,
 };
 use crate::common::stack::iceberg_catalog_url;
 use crate::common::timestamp_precision::{
@@ -34,11 +35,239 @@ fn setup() {
                 "s3://warehouse/",
             ))
             .expect("seed timestamp-precision probe table");
-        create_virtual_schema(
-            &mut exa_conn(),
-            &VsProps::new(VS_NAME, E2E_TSPRECISION_NAMESPACE),
-        );
+        runtime()
+            .block_on(seed_timestamp_unit_tables(
+                &iceberg_catalog_url(),
+                "s3://warehouse/",
+            ))
+            .expect("seed timestamp-unit tables");
+        let mut conn = exa_conn();
+        create_virtual_schema(&mut conn, &VsProps::new(VS_NAME, E2E_TSPRECISION_NAMESPACE));
+        // The oracle is a native copy of both unit tables, so a join compares native to native.
+        conn.execute(&format!("CREATE SCHEMA IF NOT EXISTS {UNIT_ORACLE}"));
+        for table in [E2E_TSUNIT_TABLE, E2E_TSUNIT_KEYS_TABLE] {
+            conn.execute(&format!(
+                "CREATE OR REPLACE TABLE {} AS SELECT * FROM {}",
+                vs_table(UNIT_ORACLE, table),
+                vs_table(VS_NAME, table)
+            ));
+        }
     });
+}
+
+const UNIT_ORACLE: &str = "TS_UNIT_ORACLE";
+
+/// `query` names the schema of the unit tables `{T}`: the virtual schema, then the oracle.
+fn unit_table_mismatches(cases: &[NativeCase]) -> Vec<String> {
+    case_failures(cases, exa_conn, |conn, (query, path, expect)| {
+        native_copy_mismatch(conn, VS_NAME, UNIT_ORACLE, query, *path, *expect)
+    })
+}
+
+fn assert_unit_cases_match(what: &str, cases: &[NativeCase]) {
+    let failures = unit_table_mismatches(cases);
+    assert!(
+        failures.is_empty(),
+        "{} of {} {what} cases differ from native Exasol:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+/// `predicate` as a filter, under NOT, and as a select item, each over the unit probe.
+fn in_three_positions(predicate: &str) -> [String; 3] {
+    [
+        format!("SELECT ID FROM {{T}}.TS_UNIT_PROBE WHERE {predicate}"),
+        format!("SELECT ID FROM {{T}}.TS_UNIT_PROBE WHERE NOT ({predicate})"),
+        format!("SELECT ID, {predicate} FROM {{T}}.TS_UNIT_PROBE"),
+    ]
+}
+
+/// The scan's exact nanosecond count of an operand, which only the count comparison and the
+/// time differences render.
+const NANOSECOND_COUNT: &str = "AS BIGINT) AS DECIMAL(19,0))";
+
+/// `predicate` as a filter over the unit probe.
+fn unit_filter(predicate: &str) -> String {
+    format!("SELECT ID FROM {{T}}.TS_UNIT_PROBE WHERE {predicate}")
+}
+
+/// The renderer tests cover each operator against each unit. These cases cover each operand kind
+/// against native Exasol over the fixture's sentinel, limit, and NULL rows.
+/// Scenario: Operands without nanoseconds meet at the finer unit
+#[test]
+fn operands_without_nanoseconds_meet_at_the_finer_unit_like_native() {
+    setup();
+    let finer = PathCheck::Has("AS TIMESTAMP(6))");
+    let mut cases: Vec<NativeCase> = in_three_positions("TS < D")
+        .map(|query| (query, finer, Expect::Rows))
+        .into();
+    for predicate in [
+        "TS IN (D, TIMESTAMP '9999-12-31 23:59:59.999999')",
+        "TS BETWEEN D AND TIMESTAMP '9999-12-31 23:59:59.999999'",
+        "COALESCE(TS, D) <> TIMESTAMP '2000-01-01 00:00:00'",
+    ] {
+        cases.push((unit_filter(predicate), finer, Expect::Rows));
+    }
+    assert_unit_cases_match("finer-unit", &cases);
+}
+
+/// Scenario: A nanosecond operand compares with a coarser operand as exact counts
+/// Scenario: A comparison reads each column's unit from its source type
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+#[test]
+fn nanosecond_comparisons_match_a_native_copy() {
+    setup();
+    let counts = PathCheck::Has(NANOSECOND_COUNT);
+    let mut cases: Vec<NativeCase> = in_three_positions("TS_NS < TS")
+        .map(|query| (query, counts, Expect::Rows))
+        .into();
+    for predicate in [
+        "TS_NS >= D",
+        "TS_NS < TIMESTAMP '9999-12-31 00:00:00'",
+        "TS_NS > TIMESTAMP '1000-01-01 00:00:00.5'",
+        "TS_NS IN (TS, TIMESTAMP '9999-12-31 00:00:00')",
+        "NOT (TS_NS BETWEEN D AND TS)",
+        // DATE_TRUNC floors a nanosecond value to microseconds, which span Exasol's whole range.
+        "DATE_TRUNC('day', TS_NS) < TS_NS",
+    ] {
+        cases.push((unit_filter(predicate), counts, Expect::Rows));
+    }
+    let direct = PathCheck::Lacks(NANOSECOND_COUNT);
+    cases.extend([
+        // A literal inside the range compares in nanoseconds, so statistics still prune.
+        (
+            unit_filter("TS_NS > TIMESTAMP '2024-01-01 12:00:00.5'"),
+            direct,
+            Expect::Rows,
+        ),
+        // Its microsecond result meets a DATE at the finer unit, without counts.
+        (unit_filter("DATE_TRUNC('month', TS_NS) = D"), direct, Expect::Rows),
+        (
+            "SELECT ID, TO_CHAR(DATE_TRUNC('day', TS_NS), 'YYYY-MM-DD HH24:MI:SS.FF9') FROM {T}.TS_UNIT_PROBE"
+                .to_string(),
+            PathCheck::Unchecked,
+            Expect::Rows,
+        ),
+    ]);
+    assert_unit_cases_match("nanosecond comparison", &cases);
+}
+
+/// Scenario: A nanosecond operand compares with a coarser operand as exact counts
+#[test]
+fn a_join_on_microsecond_and_nanosecond_keys_matches_native() {
+    setup();
+    let mut cases: Vec<NativeCase> = Vec::new();
+    for join in ["JOIN", "LEFT JOIN"] {
+        for key in ["TS", "D"] {
+            cases.push((
+                format!(
+                    "SELECT p.ID, k.ID FROM {{T}}.TS_UNIT_PROBE p {join} {{T}}.TS_UNIT_KEYS k \
+                     ON p.TS_NS = k.{key}"
+                ),
+                PathCheck::Has(NANOSECOND_COUNT),
+                Expect::Rows,
+            ));
+        }
+    }
+    assert_unit_cases_match("join", &cases);
+}
+
+/// Scenario: A branch form that mixes nanoseconds with a coarser value runs in Exasol
+#[test]
+fn branch_forms_mixing_nanoseconds_run_in_exasol_like_native() {
+    setup();
+    let mut conn = exa_conn();
+    // Exasol 8 declares every column with 3 digits, so the branches narrow in the scan.
+    let nanosecond = engine_honors_declared_precision(&mut conn);
+    let mut cases: Vec<NativeCase> = Vec::new();
+    // The scan computes an expression only as a projected `expr` or as its `filter`.
+    let path = |marker| {
+        if nanosecond {
+            PathCheck::Lacks(marker)
+        } else {
+            PathCheck::Has(marker)
+        }
+    };
+    // Each form in one position: a select item the scan would project, or a filter.
+    for (form, in_filter) in [
+        ("GREATEST(TS, TS_NS)", false),
+        ("LEAST(D, TS_NS)", true),
+        ("COALESCE(TS, TS_NS)", false),
+        ("CASE WHEN ID > 3 THEN TS ELSE TS_NS END", true),
+    ] {
+        cases.push(match in_filter {
+            true => (
+                unit_filter(&format!("{form} > TIMESTAMP '2024-01-01 00:00:00'")),
+                path("\"filter\""),
+                Expect::Rows,
+            ),
+            false => (
+                format!("SELECT ID, {form} FROM {{T}}.TS_UNIT_PROBE"),
+                path("\"expr\""),
+                Expect::Rows,
+            ),
+        });
+    }
+    if nanosecond {
+        // A literal of more than 6 digits outside the range has no nanosecond form.
+        cases.push((
+            "SELECT ID, COALESCE(TS_NS, TIMESTAMP '9999-12-31 00:00:00.500000001') FROM {T}.TS_UNIT_PROBE"
+                .to_string(),
+            PathCheck::Lacks("\"expr\""),
+            Expect::Rows,
+        ));
+        cases.push((
+            "SELECT ID, ADD_DAYS(TIMESTAMP '9999-12-30 00:00:00.000000001', -ID) FROM {T}.TS_UNIT_PROBE"
+                .to_string(),
+            PathCheck::Lacks("\"expr\""),
+            Expect::Rows,
+        ));
+        // Exasol folds a constant FF9 parse into such a literal.
+        cases.push((
+            "SELECT ID, TO_TIMESTAMP('2300-01-01 00:00:00.000000001', 'YYYY-MM-DD HH24:MI:SS.FF9') \
+             FROM {T}.TS_UNIT_PROBE"
+                .to_string(),
+            PathCheck::Lacks("\"expr\""),
+            Expect::Rows,
+        ));
+    }
+    assert_unit_cases_match("branch form", &cases);
+}
+
+/// Scenario: A CAST to more fractional digits changes only the declared type
+#[test]
+fn a_widening_cast_keeps_the_values_unit_like_native() {
+    setup();
+    let mut conn = exa_conn();
+    // Exasol 8 parses no TIMESTAMP precision.
+    if !engine_honors_declared_precision(&mut conn) {
+        return;
+    }
+    let mut cases: Vec<NativeCase> = Vec::new();
+    for cast in ["CAST(TS AS TIMESTAMP(9))", "CAST(D AS TIMESTAMP(9))"] {
+        cases.extend([
+            (
+                format!("SELECT ID, TO_CHAR({cast}, 'YYYY-MM-DD HH24:MI:SS.FF9') FROM {{T}}.TS_UNIT_PROBE"),
+                PathCheck::Unchecked,
+                Expect::Rows,
+            ),
+            (
+                format!("SELECT ID FROM {{T}}.TS_UNIT_PROBE WHERE {cast} < TS_NS"),
+                PathCheck::Has(NANOSECOND_COUNT),
+                Expect::Rows,
+            ),
+            (
+                format!(
+                    "SELECT ID FROM {{T}}.TS_UNIT_PROBE WHERE {cast} >= TIMESTAMP '0001-01-01 00:00:00'"
+                ),
+                PathCheck::Has("AS TIMESTAMP("),
+                Expect::Rows,
+            ),
+        ]);
+    }
+    assert_unit_cases_match("widening cast", &cases);
 }
 
 fn served_table() -> String {
@@ -567,7 +796,13 @@ fn second_and_extract_second_match_a_native_copy() {
         ),
         (
             "SELECT COUNT(*) FROM {T} GROUP BY SECOND(COALESCE(TS_NS, TS))".to_string(),
-            PathCheck::Split,
+            // A COALESCE that mixes nanoseconds with microseconds runs in Exasol, except on
+            // Exasol 8, which declares both columns with 3 digits.
+            if engine_honors_declared_precision(&mut conn) {
+                PathCheck::Wrapper
+            } else {
+                PathCheck::Split
+            },
             Expect::Rows,
         ),
     ]);
@@ -700,6 +935,15 @@ fn time_between_matches_a_native_copy() {
         .into_iter()
         .map(|query| (query, PathCheck::Has(TIME_DIFFERENCE_COUNT), Expect::Rows))
         .collect();
+    // A literal of more than 6 digits outside the nanosecond range has no nanosecond count.
+    if nanosecond {
+        cases.push((
+            "SELECT ID, SECONDS_BETWEEN(TS, TIMESTAMP '9999-12-31 00:00:00.500000001') FROM {T} ORDER BY ID"
+                .to_string(),
+            PathCheck::Lacks(TIME_DIFFERENCE_COUNT),
+            Expect::Rows,
+        ));
+    }
     // A TIMESTAMP WITH LOCAL TIME ZONE has no known precision, so Exasol computes the difference.
     cases.push((
         "SELECT ID, SECONDS_BETWEEN(CAST(TS AS TIMESTAMP WITH LOCAL TIME ZONE), TS_NS) FROM {T} ORDER BY ID"
@@ -869,10 +1113,6 @@ fn a_nanosecond_date_addition_outside_the_arrow_range_fails_in_the_scan() {
             "SELECT ID, TS_NS + 100000 FROM {T}",
             "lies after 2262-04-11 23:47:16.854775807",
         ),
-        (
-            "SELECT ID FROM {T} WHERE ADD_DAYS(TS_NS, 1) < TIMESTAMP '9999-12-31 00:00:00'",
-            "to Timestamp(ns)",
-        ),
     ];
     for (query, message) in cases {
         let native = conn.query_columns(&query.replace("{T}", NATIVE_COPY));
@@ -883,6 +1123,17 @@ fn a_nanosecond_date_addition_outside_the_arrow_range_fails_in_the_scan() {
             "`{query}` must fail in the scan with `{message}`, got: {error}"
         );
     }
+    // A result inside the range compares with a literal outside it as exact counts.
+    let compared = "SELECT ID FROM {T} WHERE ADD_DAYS(TS_NS, 1) < TIMESTAMP '9999-12-31 00:00:00'";
+    let mismatch = native_copy_mismatch(
+        &mut conn,
+        &qualified,
+        NATIVE_COPY,
+        compared,
+        PathCheck::Has(TIME_DIFFERENCE_COUNT),
+        Expect::Rows,
+    );
+    assert!(mismatch.is_none(), "{mismatch:?}");
 }
 
 /// Scenario: A timestamp filter compares at full precision
@@ -1004,6 +1255,13 @@ fn date_truncation_matches_a_native_copy() {
             ),
         ]);
     }
+    // A calendar truncation over another one runs in Exasol, so its SQL cannot grow per level.
+    cases.push((
+        "SELECT ID, DATE_TRUNC('quarter', DATE_TRUNC('quarter', DATE_TRUNC('month', TS))) FROM {T}"
+            .into(),
+        PathCheck::Unchecked,
+        Expect::Rows,
+    ));
     cases.push((
         "SELECT DATE_TRUNC('month', TS), COUNT(*) FROM {T} GROUP BY DATE_TRUNC('month', TS)".into(),
         PathCheck::Split,

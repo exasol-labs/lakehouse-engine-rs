@@ -1074,8 +1074,8 @@ async fn datafusion_fails_a_finer_timestamp_literal_against_a_value_outside_nano
     use datafusion::datasource::MemTable;
     use datafusion::execution::context::SessionContext;
 
-    // DataFusion compares a microsecond column with a finer literal at nanoseconds. A pass means it
-    // no longer does, and `floor_timestamp_literals` (vs-expression `scan_typing.rs`) and this go.
+    // DataFusion compares a microsecond column with a finer literal at nanoseconds, which is why
+    // the typed pass's unit rule (vs-expression `ScanTyping::compared`) decides every unit itself.
     let schema = Arc::new(Schema::new(vec![Field::new(
         "ts",
         DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -1101,7 +1101,6 @@ async fn datafusion_fails_a_finer_timestamp_literal_against_a_value_outside_nano
 
     assert!(
         outcome.is_err(),
-        "DataFusion compares a finer literal without the nanosecond cast: remove \
-         `floor_timestamp_literals` and this test"
+        "DataFusion compares a finer literal without the nanosecond cast: this test can go"
     );
 }

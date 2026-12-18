@@ -127,24 +127,31 @@ The scan computes a cast of text to a `VARCHAR(n)` shorter than its source, or t
 | `WHERE CAST(val \|\| 'abcdefghij' AS VARCHAR(5)) IS NOT NULL` | returns rows | right-truncation error |
 | `WHERE CAST(val \|\| 'é' AS VARCHAR(10) ASCII) IS NOT NULL` | returns rows | error |
 
-## ADD_DAYS, ADD_WEEKS, ADD_HOURS, and ADD_MINUTES before 1582-10-15
+## Timestamp limits of the scan
 
-Before 1582-10-15, native Exasol uses the Julian calendar and the scan the proleptic Gregorian
-calendar. This also covers a number of days added to or subtracted from a date with `+` or `-`. A
-call the scan computes can return a different date when it crosses a leap day only the
-Julian calendar has, or 1582-10-15. For example, `ADD_DAYS(d, 1)` with `d` = 1000-02-28 returns
-`1000-03-01` instead of `1000-02-29`.
+### Nanosecond timestamps outside 1677 to 2262
 
-## Nanosecond timestamps outside 1677 to 2262
+The scan computes a value with more than 6 fractional digits, such as a `TIMESTAMP(9)` column,
+in nanoseconds, which span only 1677-09-21 00:12:43.145224192 to 2262-04-11 23:47:16.854775807.
+Comparisons, `IN`, `BETWEEN`, join keys, and `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and
+`SECONDS_BETWEEN` match native Exasol across its whole range. Two forms still fail when their
+result leaves the nanosecond span, where native Exasol returns rows:
 
-The scan computes a timestamp with more than 6 fractional digits in nanoseconds, which span only
-1677-09-21 to 2262-04-11. This covers `ADD_DAYS` and its siblings, `ts_ns + n` and `ts_ns - n`, and the arguments of
-`HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN`. A query fails when such a value meets
-or produces a date outside that span, such as a `9999-12-31` sentinel. Native Exasol returns rows.
+- `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTES` over such a value, and `ts_ns + n` and
+  `ts_ns - n`;
+- `TO_TIMESTAMP` with an `FF7` to `FF9` format.
 
-Workaround: `CAST(ts_ns AS TIMESTAMP(6))` for a nanosecond column.
+Each fails with `data exception - datetime field overflow` or `underflow`.
 
-## Timestamps before 1970 narrowed to fewer fractional digits
+**Workaround:** `CAST(ts_ns AS TIMESTAMP(6))` for a nanosecond column.
+
+### Timestamp columns compared on Exasol 8
+
+Exasol 8 declares every timestamp column `TIMESTAMP(3)`, and native Exasol compares the declared
+millisecond values. The scan compares a microsecond or nanosecond source column at all of its digits, so two
+values that differ only below the millisecond compare as different.
+
+### Timestamps before 1970 narrowed to fewer fractional digits
 
 When the scan narrows a timestamp to fewer fractional digits, it drops the extra digits toward
 1970, while native Exasol rounds down. The two differ only for a value before 1970 whose digits go
@@ -157,6 +164,15 @@ a column, whose result can then differ by 1 millisecond.
 
 **Workaround:** exclude the function's capability, for example
 `EXCLUDED_CAPABILITIES = 'FN_SECONDS_BETWEEN'`, so Exasol computes it itself.
+
+### Dates before 1582-10-15
+
+Before 1582-10-15, native Exasol uses the Julian calendar and the scan the proleptic Gregorian
+calendar. A result the scan computes can differ when its span crosses a leap day only the Julian
+calendar has, or 1582-10-15. This covers `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTES`,
+a number of days added to or subtracted from a date with `+` or `-`, `DAYS_BETWEEN`,
+`HOURS_BETWEEN`, `MINUTES_BETWEEN`, `SECONDS_BETWEEN`, and `WEEK`. For example,
+`ADD_DAYS(d, 1)` with `d` = 1000-02-28 returns `1000-03-01` instead of `1000-02-29`.
 
 ## JSON_VALUE without a DEFAULT ON ERROR
 

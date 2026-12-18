@@ -113,6 +113,11 @@ filter runs in Exasol and skips no files. Write `DATE '2024-01-02'`, `TIMESTAMP 
 On an integer column, a quoted whole number such as `part_nr = '47'` skips files as `part_nr = 47`
 does. On a column with decimal places, write the number without quotes.
 
+On a `TIMESTAMP(9)` column, a comparison with a `DATE`, a coarser `TIMESTAMP`, or a literal runs
+in the engine. A `CASE` result, `COALESCE`, `GREATEST`, or `LEAST` that mixes it with a coarser
+value runs in Exasol, so a filter or group key over one sends every row to Exasol. Cast the
+column first, as in `GREATEST(CAST(ts_ns AS TIMESTAMP(6)), ts)`.
+
 ### Calculated values and the current date work
 
 Exasol calculates constant expressions before it sends the query, so
