@@ -1,5 +1,6 @@
 use super::*;
 use crate::scan::spec::{FileEntry, NameMappingEntry, ScanSpec};
+use crate::scan::test_support::logical_field;
 use crate::scan::test_support::{inline_resolved, local_file_size, minimal_spec};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_expr::PhysicalExpr;
@@ -174,27 +175,10 @@ fn ignores_dropped_physical_column() {
 #[test]
 fn builds_logical_arrow_schema_with_field_ids() {
     use super::{build_logical_arrow_schema, field_id_of};
-    use crate::scan::spec::LogicalField;
 
     let logical = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "rating".to_string(),
-            arrow_type: "float64".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
+        logical_field(Some(2), "rating", "float64", true),
     ];
 
     let schema = build_logical_arrow_schema(&logical);
@@ -220,24 +204,8 @@ fn identity_bound_logical_field_carries_no_parquet_field_id_metadata() {
     use crate::scan::spec::LogicalField;
 
     let logical = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "by_id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: None,
-            name: "by_identity".to_string(),
-            arrow_type: "utf8".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "by_id", "int64", false),
+        logical_field(None, "by_identity", "utf8", true),
         LogicalField {
             field_id: None,
             name: "by_physical_name".to_string(),
@@ -776,7 +744,7 @@ fn default_fill_decision_is_per_file() {
 async fn field_id_adapter_reads_renamed_column_rows() {
     use super::super::raw_scan::{build_scan_sql, register_files};
     use crate::scan::session_config_for_spec;
-    use crate::scan::spec::LogicalField;
+
     use arrow::array::{Array, Float64Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -821,24 +789,8 @@ async fn field_id_adapter_reads_renamed_column_rows() {
         .to_string();
 
     let logical = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "rating".to_string(),
-            arrow_type: "float64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
+        logical_field(Some(2), "rating", "float64", false),
     ];
 
     let mut spec = minimal_spec();
@@ -887,7 +839,7 @@ async fn field_id_adapter_reads_renamed_column_rows() {
 async fn field_id_adapter_reads_divergent_layouts_across_files() {
     use super::super::raw_scan::{build_scan_sql, register_files};
     use crate::scan::session_config_for_spec;
-    use crate::scan::spec::LogicalField;
+
     use arrow::array::{Array, Float64Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -936,24 +888,8 @@ async fn field_id_adapter_reads_divergent_layouts_across_files() {
     let file_new = write_file("new_rating.parquet", "rating", &[4, 5, 6]);
 
     let logical = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "rating".to_string(),
-            arrow_type: "float64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
+        logical_field(Some(2), "rating", "float64", false),
     ];
 
     let mut spec = minimal_spec();
@@ -1731,7 +1667,6 @@ fn int64_schema(names: &[&str]) -> SchemaRef {
 /// Scenario: An identity-bound field binds a file column whose name differs only in letter case
 #[tokio::test]
 async fn identity_bound_field_reads_a_case_folded_file_column_rows() {
-    use crate::scan::spec::LogicalField;
     use crate::scan::test_support::{run_scan, write_parquet};
     use arrow::array::{ArrayRef, Int64Array};
 
@@ -1755,15 +1690,7 @@ async fn identity_bound_field_reads_a_case_folded_file_column_rows() {
         .into_iter()
         .map(|url| FileEntry::new(url.clone(), local_file_size(&url)))
         .collect();
-    spec.common.logical_schema = vec![LogicalField {
-        field_id: None,
-        name: "CustomerId".to_string(),
-        arrow_type: "int64".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
+    spec.common.logical_schema = vec![logical_field(None, "CustomerId", "int64", true)];
     spec.common.projection = vec!["CUSTOMERID".into()];
 
     let batches = run_scan(&spec).await;

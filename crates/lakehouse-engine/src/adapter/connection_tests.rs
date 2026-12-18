@@ -4,6 +4,23 @@ use crate::scan::spec::{AdlsCred, StorageProps};
 use exasol_udf_sdk::ConnectionObject;
 use exasol_udf_sdk::test_support::TestContext;
 use lakehouse_catalog::{StaticStoreAddress, StorageCreds};
+use serde_json::Value as Json;
+
+/// A CONNECTION password with the warehouse, a static S3 endpoint, and keys, plus `extra`'s
+/// members.
+fn static_s3_password(extra: Json) -> Json {
+    let mut password = serde_json::json!({
+        "warehouse": "wh",
+        "endpoint": "http://s3.example.com",
+        "region": "us-east-1",
+        "access_key": "AKID",
+        "secret_key": "SECRET",
+    });
+    if let (Some(password), Json::Object(extra)) = (password.as_object_mut(), extra) {
+        password.extend(extra);
+    }
+    password
+}
 
 fn with_conn(address: &str, password: &str) -> TestContext {
     TestContext::scalar(vec![]).with_connection(
@@ -22,14 +39,9 @@ fn no_conn() -> TestContext {
 }
 
 fn minimal_password() -> String {
-    serde_json::json!({
-        "warehouse": "wh",
-        "endpoint": "http://s3.example.com",
-        "region": "us-east-1",
-        "access_key": "AKID",
-        "secret_key": "SECRET",
+    static_s3_password(serde_json::json!({
         "path_style": true
-    })
+    }))
     .to_string()
 }
 
@@ -185,17 +197,12 @@ fn optional_fields_default() {
 
 #[test]
 fn optional_fields_set_when_supplied() {
-    let password = serde_json::json!({
-        "warehouse": "wh",
-        "endpoint": "http://s3.example.com",
-        "region": "us-east-1",
-        "access_key": "AKID",
-        "secret_key": "SECRET",
+    let password = static_s3_password(serde_json::json!({
         "session_token": "STS_TOKEN",
         "path_style": false,
         "use_sigv4": true,
         "use_vended_credentials": true
-    })
+    }))
     .to_string();
     let ctx = with_conn("http://catalog.example.com", &password);
     let resolved = read_connection(&ctx, Some("MY_CONN"), CatalogKind::IcebergRest).unwrap();
@@ -376,14 +383,9 @@ fn absent_optional_fields_default_and_still_select_s3() {
 
 #[test]
 fn both_readers_derive_an_equal_backend_from_a_password_omitting_path_style() {
-    let password = serde_json::json!({
-        "warehouse": "wh",
-        "endpoint": "http://s3.example.com",
-        "region": "us-east-1",
-        "access_key": "AKID",
-        "secret_key": "SECRET",
-        "use_vended_credentials": true,
-    });
+    let password = static_s3_password(serde_json::json!({
+        "use_vended_credentials": true
+    }));
 
     let adapter_side = storage_block(&parse_creds(&password), false);
     let scan_side = lakehouse_catalog::StorageCreds::from_json(&password).backend(false);
@@ -404,14 +406,7 @@ fn both_readers_derive_an_equal_backend_from_a_password_omitting_path_style() {
 
 #[test]
 fn endpoint_without_a_stated_path_style_is_rejected_naming_the_field() {
-    let password = serde_json::json!({
-        "warehouse": "wh",
-        "endpoint": "http://s3.example.com",
-        "region": "us-east-1",
-        "access_key": "AKID",
-        "secret_key": "SECRET",
-    })
-    .to_string();
+    let password = static_s3_password(Json::Null).to_string();
     let ctx = with_conn("http://catalog.example.com", &password);
 
     let err = read_connection(&ctx, Some("MY_CONN"), CatalogKind::IcebergRest)
@@ -422,14 +417,9 @@ fn endpoint_without_a_stated_path_style_is_rejected_naming_the_field() {
 #[test]
 fn an_explicit_path_style_beside_an_endpoint_is_accepted_under_either_value() {
     for path_style in [true, false] {
-        let password = serde_json::json!({
-            "warehouse": "wh",
-            "endpoint": "http://s3.example.com",
-            "region": "us-east-1",
-            "access_key": "AKID",
-            "secret_key": "SECRET",
-            "path_style": path_style,
-        })
+        let password = static_s3_password(serde_json::json!({
+            "path_style": path_style
+        }))
         .to_string();
         let ctx = with_conn("http://catalog.example.com", &password);
 
@@ -446,14 +436,9 @@ fn the_path_style_guard_does_not_fire_without_an_endpoint_or_under_vending() {
     read_connection(&ctx, Some("MY_CONN"), CatalogKind::IcebergRest)
         .expect("no endpoint at all must not trigger the path_style guard");
 
-    let endpoint_with_vending = serde_json::json!({
-        "warehouse": "wh",
-        "endpoint": "http://s3.example.com",
-        "region": "us-east-1",
-        "access_key": "AKID",
-        "secret_key": "SECRET",
-        "use_vended_credentials": true,
-    })
+    let endpoint_with_vending = static_s3_password(serde_json::json!({
+        "use_vended_credentials": true
+    }))
     .to_string();
     let ctx = with_conn("http://catalog.example.com", &endpoint_with_vending);
     read_connection(&ctx, Some("MY_CONN"), CatalogKind::IcebergRest)

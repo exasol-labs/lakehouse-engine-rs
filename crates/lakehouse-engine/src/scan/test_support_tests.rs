@@ -23,6 +23,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// A flat source field with no default, nested type, or physical-name mapping.
+pub(crate) fn logical_field(
+    field_id: Option<i32>,
+    name: &str,
+    arrow_type: &str,
+    nullable: bool,
+) -> LogicalField {
+    LogicalField {
+        field_id,
+        name: name.to_string(),
+        arrow_type: arrow_type.to_string(),
+        nullable,
+        initial_default: None,
+        nested: None,
+        physical_name: None,
+    }
+}
+
 /// Drives `invoke_with_args` as DataFusion does for one batch of `rows` rows.
 pub(super) fn invoke_scalar_udf(
     udf: &dyn ScalarUDFImpl,

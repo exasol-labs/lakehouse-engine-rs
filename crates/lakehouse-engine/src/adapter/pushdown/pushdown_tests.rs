@@ -665,6 +665,15 @@ fn guard_events() -> PushdownRequestBuilder {
     pushdown_request("EVENTS", &guard_col_types())
 }
 
+/// [`guard_events`] ordered by `NAME` ascending, nulls last.
+fn guard_events_by_name() -> PushdownRequestBuilder {
+    guard_events().order_by(serde_json::json!([order_by_element(
+        col("NAME"),
+        true,
+        true
+    )]))
+}
+
 /// `projection_wrapped` is the dispatcher's routing flag (#196).
 fn guard_dispatch_sql(
     request: &Json,
@@ -688,19 +697,13 @@ fn guard_dispatch_sql(
         &sample_scan_storage(),
     )
     .expect("build_dispatch_sql must succeed for this fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 /// The declared `NAME` column of [`guard_events`], a non-JSON-fallback type, so that guard cannot
 /// be what declines a top-N.
 fn name_schema() -> Vec<LogicalField> {
-    vec![LogicalField {
-        field_id: Some(2),
-        ..nullable_field("NAME", "utf8")
-    }]
+    vec![logical_field(Some(2), "NAME", "utf8", true)]
 }
 
 /// [`build_dispatch_sql`] over the sample file list and scan settings, as the dispatcher calls it.
@@ -774,10 +777,7 @@ fn dispatch_sql_for_body(request: PushdownRequestBuilder) -> String {
         &sample_scan_storage(),
     )
     .expect("build_dispatch_sql must succeed for this fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 #[test]
@@ -897,12 +897,7 @@ fn single_group_scalar_over_aggregate_renders_the_scalar_over_the_merge() {
 
 #[test]
 fn declined_order_by_appends_unprojected_sort_key_as_hidden_column() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .limit(10)
         .item(num_lit(1), ExasolType::decimal(1, 0))
         .build()
@@ -1016,12 +1011,7 @@ fn declined_order_by_dedupes_repeated_and_projected_sort_keys() {
 
 #[test]
 fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .limit(5)
         .column(col("NAME"))
         .build()
@@ -1064,12 +1054,7 @@ fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
 
 #[test]
 fn nonzero_offset_nulls_the_effective_limit() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .field("limit", serde_json::json!({"numElements": 5, "offset": 2}))
         .column(col("NAME"))
         .build()
@@ -1106,12 +1091,7 @@ fn nonzero_offset_nulls_the_effective_limit() {
 
 #[test]
 fn declined_order_by_extension_runs_after_topn_detection() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .limit(5)
         .item(num_lit(1), ExasolType::decimal(1, 0))
         .build()
@@ -1399,9 +1379,7 @@ fn resolved_partition_columns_reach_the_common_spec_and_the_join_spec() {
         &dispatch_context(),
     )
     .expect("build_dispatch_sql must succeed for the EVENTS fixture");
-    let sql = result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field");
+    let sql = &response_sql(&result);
     let common = common_arg_literal(sql);
     assert!(
         common.contains(r#""partition_columns":["LETTER"]"#),
@@ -1586,10 +1564,7 @@ fn dispatch_result_for_body(
         logical_schema,
         scan_storage,
     )?;
-    Ok(result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string())
+    Ok(response_sql(&result))
 }
 
 fn row_scan_body() -> PushdownRequestBuilder {

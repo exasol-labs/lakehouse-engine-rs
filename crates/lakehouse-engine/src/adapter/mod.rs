@@ -12,9 +12,6 @@ pub mod parquet_directory;
 mod permission;
 mod properties;
 pub mod pushdown;
-#[cfg(test)]
-#[path = "pushdown_surface_probe_tests.rs"]
-mod pushdown_surface_probe;
 pub mod scoped_refresh;
 pub mod sharding;
 pub mod skipped_tables;

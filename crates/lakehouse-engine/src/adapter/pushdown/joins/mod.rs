@@ -24,8 +24,9 @@ mod sql_builders;
 mod statistics;
 mod where_placement;
 
-pub(crate) use planning::{DetectedJoin, JoinLeaf, JoinShape, ResolvedJoinSide, detect_join};
-pub(crate) use sql_builders::RenderedJoinPushdown;
+pub(super) use planning::{DetectedJoin, JoinShape, ResolvedJoinSide, detect_join};
+#[cfg(test)]
+pub(super) use {planning::JoinLeaf, sql_builders::RenderedJoinPushdown};
 
 pub(super) use sql_builders::{
     EmptyRelation, n_scan_emission, qualified_single_table_fallback_pushdown, single_table_emission,

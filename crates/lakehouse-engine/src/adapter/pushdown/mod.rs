@@ -76,13 +76,8 @@ mod request_shape;
 use request_shape::{RequestShape, classify_request_shape, split_aggregate_sql};
 
 mod joins;
-// Several re-exports are consumed only by tests and the reachability probe.
-#[allow(unused_imports)]
-pub(crate) use joins::{
-    DetectedJoin, JoinLeaf, JoinShape, RenderedJoinPushdown, ResolvedJoinSide, detect_join,
-};
 use joins::{
-    EmptyRelation, WherePlacement, ensure_columns_declared, plan_join,
+    EmptyRelation, JoinShape, WherePlacement, detect_join, ensure_columns_declared, plan_join,
     qualified_single_table_fallback_pushdown, single_table_emission,
 };
 

@@ -18,6 +18,7 @@ use crate::scan::spec::{
     DeleteMechanism, FileEntry, LogicalField, ScanStorage, StorageBackend, StorageProps,
 };
 use crate::scan::test_support::WithFiles;
+pub(crate) use crate::scan::test_support::logical_field;
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 use futures::FutureExt;
 use futures::future::{self, BoxFuture};
@@ -605,7 +606,7 @@ impl ParsedFixture {
     }
 
     /// The join `handle_pushdown` detects, which must be one.
-    pub(crate) fn join(&self) -> DetectedJoin<'_> {
+    pub(crate) fn join(&self) -> joins::DetectedJoin<'_> {
         match self.join_shape() {
             JoinShape::Join(join) => join,
             JoinShape::NotAJoin => panic!("expected a join, got a single-table request"),
@@ -673,15 +674,12 @@ pub(crate) fn resolved_side<'r>(
                 .map(|(path, size)| FileEntry::new(path, size))
                 .collect(),
             effective_storage: sample_storage(),
-            logical_schema: vec![LogicalField {
-                field_id: Some(1),
-                name: format!("{}_KEY", table.name),
-                arrow_type: "int64".to_string(),
-                nullable: false,
-                initial_default: None,
-                nested: None,
-                physical_name: None,
-            }],
+            logical_schema: vec![logical_field(
+                Some(1),
+                &format!("{}_KEY", table.name),
+                "int64",
+                false,
+            )],
             table_root: format!("s3://warehouse/lh/{lower}"),
             name_mapping: Vec::new(),
             partition_columns: Vec::new(),
@@ -887,6 +885,14 @@ pub(super) fn single_scan_placement(request: &Json) -> WherePlacement {
     WherePlacement::single_scan(scan_of(request), &parsed_pushdown(request))
 }
 
+/// The `sql` member of a pushdown response.
+pub(crate) fn response_sql(response: &Json) -> String {
+    response["sql"]
+        .as_str()
+        .expect("pushdown response must carry a sql field")
+        .to_string()
+}
+
 /// The qualified single-table wrapper over `request` once the scan declines its whole WHERE,
 /// which the wrapper then self-applies; the fan-out spec carries no filter. Asserts the decline,
 /// since a fixture whose filter renders would assert nothing.
@@ -1085,15 +1091,7 @@ pub(crate) fn declared_columns(
 
 /// A nullable, unbound field of the given Arrow tag.
 pub(crate) fn nullable_field(name: &str, arrow_type: &str) -> LogicalField {
-    LogicalField {
-        field_id: None,
-        name: name.to_string(),
-        arrow_type: arrow_type.to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }
+    logical_field(None, name, arrow_type, true)
 }
 
 /// The refusal a `label` table records for the geospatial `column`, at `member_path` when nested.

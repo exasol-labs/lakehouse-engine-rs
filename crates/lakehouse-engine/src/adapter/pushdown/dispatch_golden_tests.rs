@@ -5,8 +5,8 @@
 use super::test_support::{
     PushdownRequestBuilder, adapter_request, agg_item, agg_item_expr, column_types, count_star,
     dispatch_base, dispatch_context, float_div, n_scan_sql_over, pair_plan_sql, parsed,
-    parsed_pushdown, projected_columns, pushdown_request, resolved_table, round_of, scan_for,
-    test_context, unqualified_shards, whole_request_emission, with_identifier_notes,
+    parsed_pushdown, projected_columns, pushdown_request, resolved_table, response_sql, round_of,
+    scan_for, test_context, unqualified_shards, whole_request_emission, with_identifier_notes,
 };
 use super::*;
 use crate::adapter::pushdown::test_support::{
@@ -327,10 +327,7 @@ fn golden_dispatch(
         &dispatch_context(),
     )
     .expect("build_dispatch_sql must succeed for this fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 fn empty_sql(request: &Json, proj_cols: &[ProjectionItem], proj_types: &[ExasolType]) -> String {
@@ -348,10 +345,7 @@ fn empty_sql(request: &Json, proj_cols: &[ProjectionItem], proj_types: &[ExasolT
         &test_context(),
     )
     .expect("empty_result_sql must succeed for this golden fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 #[test]

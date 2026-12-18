@@ -9,6 +9,7 @@ use super::*;
 use crate::adapter::pushdown::test_support::{col, connection_storage, num_lit, predicate_equal};
 use crate::adapter::tuning::DEFAULT_METADATA_READ_CONCURRENCY;
 use crate::adapter::virtual_table::VirtualTable;
+use crate::scan::test_support::logical_field;
 use iceberg::spec::{DataContentType, DataFileFormat};
 use lakehouse_catalog::{ConnectionCreds, StorageBackend, TableFormat};
 use serde_json::Value as Json;
@@ -1319,14 +1320,8 @@ async fn a_readable_iceberg_promotion_plans_normally_and_carries_the_current_typ
     .await
     .expect("int -> long, float -> double and decimal precision widening must all plan normally");
 
-    let field = |field_id: i32, name: &str, arrow_type: &str| LogicalField {
-        field_id: Some(field_id),
-        name: name.to_string(),
-        arrow_type: arrow_type.to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
+    let field = |field_id: i32, name: &str, arrow_type: &str| {
+        logical_field(Some(field_id), name, arrow_type, true)
     };
     assert_eq!(
         resolved.logical_schema,

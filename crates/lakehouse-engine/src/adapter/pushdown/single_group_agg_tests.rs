@@ -13,6 +13,25 @@ fn agg_of(item: &SingleGroupItem) -> &AggregatePlan {
     }
 }
 
+/// `SUM(L_QUANTITY)`, `ROUND(SUM(L_QUANTITY) / COUNT(*), 2)`, then `COUNT(*)`: a scalar over
+/// aggregates between two plain aggregates.
+fn interleaved_request() -> (PushdownRequest, ScanTranslator<'static>) {
+    pushdown_request("T", &AGGREGATED)
+        .item(
+            agg_item("SUM", Some("L_QUANTITY"), false),
+            ExasolType::decimal(36, 2),
+        )
+        .item(
+            round_of(
+                float_div(agg_item("SUM", Some("L_QUANTITY"), false), count_star()),
+                2,
+            ),
+            ExasolType::decimal(9, 4),
+        )
+        .count_star()
+        .build_scanned()
+}
+
 fn distinct_of(item: &SingleGroupItem) -> &DistinctCount {
     match item {
         SingleGroupItem::Distinct(dc) => dc,
@@ -118,20 +137,7 @@ fn detect_aggregates_accepts_scalar_over_aggregate_and_still_declines_undecompos
 
 #[test]
 fn single_group_scalar_over_aggregate_preserves_selectlist_order_and_item_types() {
-    let (req, scan) = pushdown_request("T", &AGGREGATED)
-        .item(
-            agg_item("SUM", Some("L_QUANTITY"), false),
-            ExasolType::decimal(36, 2),
-        )
-        .item(
-            round_of(
-                float_div(agg_item("SUM", Some("L_QUANTITY"), false), count_star()),
-                2,
-            ),
-            ExasolType::decimal(9, 4),
-        )
-        .count_star()
-        .build_scanned();
+    let (req, scan) = interleaved_request();
     let items = detect_aggregates(&req, scan).expect("an interleaved list must decompose");
     assert_eq!(items.len(), 3);
     assert_eq!(agg_of(&items[0]).kind, AggKind::Sum);
@@ -834,20 +840,7 @@ fn single_group_plan_types_prefers_top_level_declared_type_for_shared_slot() {
 
 #[test]
 fn single_group_plan_types_resolves_both_ends_of_an_interleaved_list() {
-    let (req, scan) = pushdown_request("T", &AGGREGATED)
-        .item(
-            agg_item("SUM", Some("L_QUANTITY"), false),
-            ExasolType::decimal(36, 2),
-        )
-        .item(
-            round_of(
-                float_div(agg_item("SUM", Some("L_QUANTITY"), false), count_star()),
-                2,
-            ),
-            ExasolType::decimal(9, 4),
-        )
-        .count_star()
-        .build_scanned();
+    let (req, scan) = interleaved_request();
     let items = detect_aggregates(&req, scan).expect("an interleaved list must decompose");
     assert_eq!(
         single_group_plan_types(req.select_types(), &items, scan),
@@ -946,20 +939,7 @@ fn merge_select_wraps_scalar_structure_around_the_merged_partial() {
 
 #[test]
 fn merge_select_interleaves_items_in_selectlist_order_with_per_item_casts() {
-    let (req, scan) = pushdown_request("T", &AGGREGATED)
-        .item(
-            agg_item("SUM", Some("L_QUANTITY"), false),
-            ExasolType::decimal(36, 2),
-        )
-        .item(
-            round_of(
-                float_div(agg_item("SUM", Some("L_QUANTITY"), false), count_star()),
-                2,
-            ),
-            ExasolType::decimal(9, 4),
-        )
-        .count_star()
-        .build_scanned();
+    let (req, scan) = interleaved_request();
     let items = detect_aggregates(&req, scan).expect("an interleaved list must decompose");
     let plans =
         single_group_plans(&items, req.select_types(), scan).expect("every slot is exactly typed");

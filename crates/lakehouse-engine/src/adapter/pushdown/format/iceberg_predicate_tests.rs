@@ -2,8 +2,9 @@ use super::*;
 use crate::adapter::pushdown::format::literal::exact_literal;
 use crate::adapter::pushdown::test_support::{
     Tree, and, ast, binary_lit, col, compare, date_lit, in_list, is_not_null, is_null, like, not,
-    nullable_field, num_lit, or, predicate_equal, str_lit, timestamp_lit,
+    num_lit, or, predicate_equal, str_lit, timestamp_lit,
 };
+use crate::scan::test_support::logical_field;
 use iceberg::expr::Bind;
 use iceberg::spec::{NestedField, Schema, Type};
 use serde_json::Value as Json;
@@ -53,10 +54,7 @@ fn test_schema() -> Schema {
 }
 
 fn declared_field(field_id: i32, name: &str) -> LogicalField {
-    LogicalField {
-        field_id: Some(field_id),
-        ..nullable_field(name, "utf8")
-    }
+    logical_field(Some(field_id), name, "utf8", true)
 }
 
 /// Translates `filter` for a table whose declaration CREATE took from `schema` itself.

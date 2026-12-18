@@ -7,7 +7,7 @@ use arrow::record_batch::RecordBatch;
 use exasol_udf_sdk::value::ExaType;
 use std::sync::Arc;
 
-/// Also reached by `grouped_agg_tests` and `scan_surface_probe` via `crate::scan::`.
+/// Also reached by `grouped_agg_tests` via `crate::scan::`.
 pub fn build_partial_agg_sql(aggregates: &[AggregatePlan], aliased_table: &str) -> String {
     build_partial_agg_sql_filtered(aggregates, &format!("({aliased_table})"), None)
 }

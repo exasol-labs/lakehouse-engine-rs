@@ -2,6 +2,7 @@ use super::*;
 use crate::adapter::pushdown::test_support::{
     assert_mentions, nullable_field, read_with_notes, user_message,
 };
+use crate::scan::test_support::logical_field;
 
 /// The declared schema of the virtual table `SALES` whose columns carry `columns`' notes, as a
 /// pushdown reads it.
@@ -177,10 +178,7 @@ fn a_refused_partition_column_fails_the_parse_naming_the_column_and_its_reason()
 fn only_a_non_nullable_unrefused_readable_note_declares_not_null() {
     let declaration = |nullable: bool, refused: Option<&str>| {
         ColumnDeclaration {
-            source_type: LogicalField {
-                nullable,
-                ..nullable_field("id", "int64")
-            },
+            source_type: logical_field(None, "id", "int64", nullable),
             partition: None,
             refused: refused.map(str::to_string),
         }

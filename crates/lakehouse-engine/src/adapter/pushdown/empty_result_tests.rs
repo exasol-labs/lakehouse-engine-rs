@@ -21,7 +21,7 @@ fn empty_sql(
     // The dispatcher's own emission, so the empty wrapper is the one it builds.
     let emitted = whole_request_emission(request, &pushdown, scan.columns())
         .expect("the fixture names no refused column");
-    empty_result_sql(
+    let response = empty_result_sql(
         &pushdown,
         &pushdown,
         &projection,
@@ -29,10 +29,8 @@ fn empty_sql(
         &EmptyRelation::single_scan(&adapter_request(request), emitted),
         &test_context(),
     )
-    .expect("the empty result must build")["sql"]
-        .as_str()
-        .expect("the empty result carries sql")
-        .to_string()
+    .expect("the empty result must build");
+    response_sql(&response)
 }
 
 #[test]
