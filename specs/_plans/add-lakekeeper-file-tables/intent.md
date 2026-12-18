@@ -37,7 +37,7 @@
 - [D7] `CONTENT_TYPE` comes from a fixed extension table in the engine, `application/octet-stream` otherwise; no bytes are sniffed and no dependency is added.
 - [D8] A generic table reporting no format, or the format `iceberg`, stays skipped; every other format becomes a file table, so a refresh newly lists former `lance` skips.
 - [D9] A file table with no file under its base-location is listed with zero rows, because its columns do not come from its files.
-- [D10] On ADLS, the URL is the object's blob endpoint URL followed by the vended SAS query string. The SAS reads and lists the whole table directory and ignores `FILE_URL_EXPIRY`; the feature spec records this as a scoped exception to vended credentials travelling only sealed.
+- [D10] On ADLS, the URL is the object's blob endpoint URL followed by the vended SAS query string. The SAS carries the vended permissions on the whole table directory, which include write and delete for a principal with those grants in Lakekeeper, so `docs/file-tables.md` and `docs/security.md` require a read-only principal for ADLS file tables; the SAS ignores `FILE_URL_EXPIRY`; the feature spec records this as a scoped exception to vended credentials travelling only sealed.
 - [D11] A file table is never a join's broadcast dimension: its rows come from the file-list source, not a Parquet scan the join planner can build on, and it keeps the URL expiry off `JoinSpec`.
 - [D12] The three text columns are `VARCHAR(2000000) UTF8`, the type the `utf8` tag already maps to, so type mapping needs no bounded-width rule.
 - [D13] A filter on `FILE_URL` is evaluated in the scan over the signed values; a native copy has no `FILE_URL`, so pushdown-parity tests compare every other column.

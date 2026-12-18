@@ -32,10 +32,10 @@ A `LAKEKEEPER` virtual schema exposes each generic table of a non-tabular format
 - New: under `CATALOG_KIND = 'LAKEKEEPER'`, every generic table whose format is not `iceberg`, `delta`, or `parquet` becomes a queryable file table after the next `CREATE` or `REFRESH`.
 - Behavior change: a generic table that a refresh used to skip as `not readable` (for example `lance`) is listed as a file table. A table reporting no format, or `iceberg`, stays skipped with a new reason text.
 - New virtual schema property `FILE_URL_EXPIRY` (seconds, 60 to 604800, default 3600; no effect on ADLS).
-- Security: a user who can `SELECT` a file table receives bearer URLs that read its files outside Exasol until they expire. On ADLS the URL carries the vended SAS, which reads and lists the whole table directory.
+- Security: a user who can `SELECT` a file table receives bearer URLs that read its files outside Exasol until they expire. On ADLS the URL carries the vended SAS, with the vended permissions on the whole table directory: read and list for a read-only principal, write and delete too for a principal Lakekeeper grants them.
 - Identifier note `format` gains the value `files`. Existing `delta` and `parquet` notes are unchanged.
 - `specs/mission.md` Core Capability 8, Lakekeeper bullet, needs "and other generic tables as file tables with presigned URLs" when the plan is recorded, and its Credentials bullet the ADLS SAS exception.
-- Docs: `docs/catalogs.md` (file tables), `docs/tuning.md` (`FILE_URL_EXPIRY`), `docs/security.md` (bearer URLs), a new `docs/file-tables.md` with the Rust scalar UDF recipe, linked from `docs/index.md`.
+- Docs: `docs/catalogs.md` (file tables), `docs/tuning.md` (`FILE_URL_EXPIRY`), `docs/security.md` (bearer URLs, and a read-only Lakekeeper principal for ADLS file tables), a new `docs/file-tables.md` with the Rust scalar UDF recipe and the same read-only-principal requirement, linked from `docs/index.md`.
 - No breaking change for Iceberg, Delta, or Parquet tables.
 
 ## Dependencies
