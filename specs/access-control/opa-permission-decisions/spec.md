@@ -1,6 +1,6 @@
 # Feature: OPA Permission Decisions
 
-With the OPA permission check on, each pushdown asks OPA whether the querying user's Trino user may read the columns it reads from each table, unless an earlier pushdown of the statement was allowed that exact column set for that table. A denied table, or a request without a boolean decision, refuses the whole query.
+With the OPA permission check on, each pushdown asks OPA whether the querying user's Trino user may read the columns it reads from each table, together with the columns of the table's row filters, unless an earlier pushdown of the statement was allowed that exact column set for that table. A denied table, or a request without a boolean decision, refuses the whole query.
 
 ## Background
 
@@ -17,7 +17,7 @@ With the OPA permission check on, each pushdown asks OPA whether the querying us
 * *THEN* each pushdown request that reads a table with a column set that no earlier pushdown of the statement on the virtual schema was allowed for that table SHALL send one `AccessCatalog` request and one `SelectFromColumns` request per distinct such table, before it reads the metadata of any of those tables
 * *AND* a pushdown request that reads each of its tables with a column set that an earlier pushdown of the statement was allowed for that table SHALL send no request to OPA, and no decision SHALL outlive the statement
 * *AND* each request SHALL carry the bearer token of the statement's one catalog session, so the check adds no OAuth2 grant
-* *AND* the pushdown SQL SHALL be byte-identical to the SQL that the same request yields with the check off
+* *AND* when no row filter applies to any of its tables (`access-control/opa-row-filters`), the pushdown SQL SHALL be byte-identical to the SQL that the same request yields with the check off
 
 ### Scenario: OPA decides the columns that a query reads
 

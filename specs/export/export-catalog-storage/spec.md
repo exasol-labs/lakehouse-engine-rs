@@ -85,4 +85,4 @@ The export reaches the Iceberg REST catalog that the CONNECTION names and the ta
 * *WHEN* a user exports the source through that CONNECTION, with or without `SINGLE_COMMIT`
 * *THEN* the export SHALL fail before any source row is read, with an error that names the CONNECTION and `permission_check` and states that the export does not apply the permission check
 * *AND* the export SHALL NOT create the table
-* *AND* a CONNECTION that sets `user_mapping`, `opa_policy_uri`, or `opa_trino_catalog` and no `permission_check`, or an empty one, SHALL export as it does without any of these fields
+* *AND* a CONNECTION that sets `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` and no `permission_check`, or an empty one, SHALL export as it does without any of these fields
