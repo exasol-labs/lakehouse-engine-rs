@@ -721,7 +721,13 @@ impl<'a> ScanTyping<'a> {
             Expr::Scalar(call) => {
                 let arguments = operands(&call.arguments)?;
                 let ty = self.scalar_type(call, &types(&arguments));
-                (scan_scalar(node, call, arguments, ty)?, ty)
+                // Exasol 8 declares a nanosecond column TIMESTAMP(3), but the scan reads nanoseconds.
+                let source_digits = call
+                    .arguments
+                    .get(1)
+                    .and_then(Expr::as_column)
+                    .and_then(|column| self.columns.source_digits(column));
+                (scan_scalar(node, call, arguments, ty, source_digits)?, ty)
             }
             Expr::Aggregate(call) => {
                 let arguments = operands(&call.arguments)?;
@@ -1168,11 +1174,13 @@ fn convert_arguments<'e>(
 
 /// The scalar call `node` over its typed `arguments`, each converted as Exasol converts it. `ty` is
 /// the call's type.
+/// `source_digits` are the source digits of the second argument, when it is a column.
 fn scan_scalar(
     node: &Expr,
     call: &ScalarCall,
     arguments: Vec<Operand>,
     ty: Inferred,
+    source_digits: Option<u8>,
 ) -> Result<String, UdfError> {
     let function = call.function;
     let types = types(&arguments);
@@ -1237,7 +1245,7 @@ fn scan_scalar(
                 .unwrap_or(crate::exasol_type::MAX_DECIMAL_PRECISION);
             arguments[0] = scan_sql::cast(&arguments[0], ExasolType::decimal(precision, 0))?;
         }
-        ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types),
+        ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types, source_digits),
         ScanForm::IntegerDiv if !types.iter().all(|ty| ty.is_integer()) => {
             return Err(decline(format!(
                 "{} computes over integer operands only: {}",
@@ -1295,6 +1303,7 @@ fn date_trunc(
     call: &ScalarCall,
     arguments: &[String],
     types: &[Inferred],
+    source_digits: Option<u8>,
 ) -> Result<String, UdfError> {
     let refuse = |why: &str| Err(decline(format!("DATE_TRUNC {why}: {}", short(node))));
     let unit = call.arguments.first().and_then(Expr::as_string_literal);
@@ -1304,12 +1313,17 @@ fn date_trunc(
     let microsecond = TimestampUnit::Microsecond.digits();
     // Every unit drops the digits below a microsecond, and a microsecond value spans Exasol's
     // whole range, so a nanosecond source truncates from its microsecond floor.
-    let (source, source_type) = match source_type.value_digits() {
-        Some(digits) if digits > microsecond => (
-            &scan_sql::microsecond_floor(source),
-            source_type.holding(microsecond),
-        ),
-        _ => (source, source_type),
+    let floored;
+    let source = match source_digits.or(source_type.value_digits()) {
+        Some(digits) if digits > microsecond => {
+            floored = scan_sql::microsecond_floor(source);
+            &floored
+        }
+        _ => source,
+    };
+    let source_type = match source_type.value_digits() {
+        Some(digits) if digits > microsecond => source_type.holding(microsecond),
+        _ => source_type,
     };
     let arguments = [unit_sql.clone(), source.clone()];
     let month = format!("date_part('month', {source})");

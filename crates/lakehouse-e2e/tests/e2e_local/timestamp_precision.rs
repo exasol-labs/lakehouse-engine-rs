@@ -99,17 +99,32 @@ fn unit_filter(predicate: &str) -> String {
 #[test]
 fn operands_without_nanoseconds_meet_at_the_finer_unit_like_native() {
     setup();
+    let nanosecond = engine_honors_declared_precision(&mut exa_conn());
     let finer = PathCheck::Has("AS TIMESTAMP(6))");
     let mut cases: Vec<NativeCase> = in_three_positions("TS < D")
         .map(|query| (query, finer, Expect::Rows))
         .into();
-    for predicate in [
-        "TS IN (D, TIMESTAMP '9999-12-31 23:59:59.999999')",
-        "TS BETWEEN D AND TIMESTAMP '9999-12-31 23:59:59.999999'",
-        "COALESCE(TS, D) <> TIMESTAMP '2000-01-01 00:00:00'",
-    ] {
-        cases.push((unit_filter(predicate), finer, Expect::Rows));
+    // Exasol 8 sends the literal with 3 digits, and native compares the column's milliseconds: a
+    // documented difference (docs/semantic-differences.md, "Timestamp columns compared on Exasol 8").
+    if nanosecond {
+        for predicate in [
+            "TS IN (D, TIMESTAMP '9999-12-31 23:59:59.999999')",
+            "TS BETWEEN D AND TIMESTAMP '9999-12-31 23:59:59.999999'",
+        ] {
+            cases.push((unit_filter(predicate), finer, Expect::Rows));
+        }
     }
+    // Exasol 8 declares the branch TIMESTAMP(3), so it narrows in the scan.
+    let branch = if nanosecond {
+        finer
+    } else {
+        PathCheck::Has("AS TIMESTAMP(3))")
+    };
+    cases.push((
+        unit_filter("COALESCE(TS, D) <> TIMESTAMP '2000-01-01 00:00:00'"),
+        branch,
+        Expect::Rows,
+    ));
     assert_unit_cases_match("finer-unit", &cases);
 }
 

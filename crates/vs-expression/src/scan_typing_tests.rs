@@ -3022,3 +3022,23 @@ fn every_operator_compares_a_nanosecond_column_with_a_coarser_operand_as_counts(
         }
     }
 }
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+#[test]
+fn date_trunc_floors_a_nanosecond_source_that_exasol_8_declares_in_milliseconds() {
+    let columns = typed_columns(&[("TSN", ExasolType::timestamp(3))]).with_source_digits("TSN", 9);
+    let floor = scan_sql::microsecond_floor(r#""TSN""#);
+    for (unit, expected) in [
+        ("day", format!("date_trunc('day', {floor})")),
+        (
+            "year",
+            format!("CAST(make_date(date_part('year', {floor}), 1, 1) AS TIMESTAMP(6))"),
+        ),
+    ] {
+        let expr = scalar_fn("DATE_TRUNC", [str_lit(unit), col("TSN")]);
+        assert_eq!(
+            render_with(&columns, ExasolVersion::Exasol8, &expr).unwrap(),
+            expected,
+            "{unit}"
+        );
+    }
+}
