@@ -320,7 +320,7 @@ fn second_renders_the_fraction_of_its_argument_precision() {
         ),
         (
             timestamp_cast(9),
-            r#"CAST((CAST(date_part('nanosecond', CAST("TS" AS TIMESTAMP(9))) AS DECIMAL(11,0)) * CAST('0.000000001' AS DECIMAL(9,9))) AS DECIMAL(11,9))"#,
+            r#"CAST((CAST(date_part('nanosecond', CAST("TS" AS TIMESTAMP(6))) AS DECIMAL(11,0)) * CAST('0.000000001' AS DECIMAL(9,9))) AS DECIMAL(11,9))"#,
             ExasolType::decimal(11, 9),
         ),
     ];
@@ -373,7 +373,7 @@ fn second_of_a_date_takes_each_versions_type() {
 /// Scenario: SECOND keeps the fraction of its argument's declared precision
 #[test]
 fn second_takes_a_computed_arguments_type_from_the_typed_pass() {
-    let coalesce = case_when([is_not_null(col("TS"))], [col("TS"), col("TS9")]);
+    let coalesce = case_when([is_not_null(col("TS7"))], [col("TS7"), col("TS9")]);
     let cases = [
         (
             scalar_fn("DATE_TRUNC", [str_lit("minute"), col("TS")]),
@@ -1004,7 +1004,7 @@ fn date_and_timestamp_types_follow_their_source() {
         (
             "CAST to TIMESTAMP(3)",
             cast_to(ExasolType::timestamp(3), col("D")),
-            timestamp(3),
+            coarse(3, 0),
         ),
         (
             "ADD_DAYS over a DATE",
@@ -1133,7 +1133,7 @@ fn date_and_timestamp_types_follow_their_source() {
         (
             "DATE_TRUNC over a TIMESTAMP(9)",
             scalar_fn("DATE_TRUNC", [str_lit("month"), col("TS9")]),
-            timestamp(9),
+            coarse(9, 6),
         ),
         (
             "TO_DATE",
@@ -1408,69 +1408,22 @@ fn timestamp_branches_cast_to_the_unit_holding_their_unified_precision() {
     );
 }
 
-#[test]
-fn a_date_compared_with_a_timestamp_casts_to_the_timestamp_unit() {
-    let ts_lit = || timestamp_lit("2020-01-01 00:00:00");
-    let cases = [
-        (
-            compare("predicate_less", col("D"), ts_lit()),
-            r#"(CAST("D" AS TIMESTAMP(0)) < arrow_cast('2020-01-01 00:00:00', 'Timestamp(Microsecond, None)'))"#,
-        ),
-        (
-            compare("predicate_greater", col("TS"), col("D")),
-            r#"("TS" > CAST("D" AS TIMESTAMP(6)))"#,
-        ),
-        (
-            between(col("D"), col("TS0"), col("TS3")),
-            r#"(CAST("D" AS TIMESTAMP(3)) BETWEEN "TS0" AND "TS3")"#,
-        ),
-        (
-            in_list(col("TS"), [date_lit("9999-12-31"), col("TS0")]),
-            r#"("TS" IN (CAST(DATE '9999-12-31' AS TIMESTAMP(6)), "TS0"))"#,
-        ),
-        (
-            nullif(col("D"), col("TS")),
-            r#"(CASE CAST("D" AS TIMESTAMP(6)) WHEN "TS" THEN NULL ELSE "D" END)"#,
-        ),
-        (
-            predicate_equal(col("D"), date_lit("9999-12-31")),
-            r#"("D" = DATE '9999-12-31')"#,
-        ),
-        (predicate_equal(col("D"), col("LTZ")), r#"("D" = "LTZ")"#),
-    ];
-    for (expr, expected) in cases {
-        assert_eq!(render(&expr).unwrap(), expected);
-    }
-}
-
 /// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 #[test]
 fn date_trunc_computes_on_calendar_fields() {
-    let first_of = |source: &str, month: &str| {
-        format!(r#"make_date(date_part('year', "{source}"), {month}, 1)"#)
-    };
-    let month = |source: &str| format!(r#"date_part('month', "{source}")"#);
-    let quarter = format!("CAST({m} - ({m} - 1) % 3 AS INT)", m = month("D"));
+    let trunc = |unit: &str, source: &str| format!("vs_date_trunc('{unit}', {source})");
     let cases = [
         ("day", "D", r#""D""#.to_string()),
         ("MICROSECONDS", "D", r#""D""#.to_string()),
-        ("month", "D", first_of("D", &month("D"))),
-        ("Mon", "D", first_of("D", &month("D"))),
-        ("quarter", "D", first_of("D", &quarter)),
-        ("YEAR", "D", first_of("D", "1")),
+        ("month", "D", trunc("month", r#""D""#)),
+        ("Mon", "D", trunc("month", r#""D""#)),
+        ("quarter", "D", trunc("quarter", r#""D""#)),
+        ("YEAR", "D", trunc("year", r#""D""#)),
         ("hour", "TS", r#"date_trunc('hour', "TS")"#.to_string()),
         ("day", "TS0", r#"date_trunc('day', "TS0")"#.to_string()),
-        (
-            "month",
-            "TS",
-            format!("CAST({} AS TIMESTAMP(6))", first_of("TS", &month("TS"))),
-        ),
-        (
-            "year",
-            "TS3",
-            format!("CAST({} AS TIMESTAMP(6))", first_of("TS3", "1")),
-        ),
-        ("month", "TS9", r#"date_trunc('month', "TS9")"#.to_string()),
+        ("month", "TS", trunc("month", r#""TS""#)),
+        ("year", "TS3", trunc("year", r#""TS3""#)),
+        ("month", "TS9", trunc("month", r#""TS9""#)),
     ];
     for (unit, source, expected) in cases {
         assert_eq!(
@@ -1482,10 +1435,7 @@ fn date_trunc_computes_on_calendar_fields() {
     // A TIMESTAMP(9) whose values hold no fraction computes below nanoseconds.
     let coarse = scalar_fn("TO_TIMESTAMP", [col("S"), str_lit("YYYY-MM-DD")]);
     let sql = render(&scalar_fn("DATE_TRUNC", [str_lit("month"), coarse])).unwrap();
-    assert!(
-        sql.starts_with("CAST(make_date(") && sql.ends_with(" AS TIMESTAMP(6))"),
-        "{sql}"
-    );
+    assert!(sql.starts_with("vs_date_trunc('month', "), "{sql}");
 }
 
 /// Scenario: DATE_TRUNC runs in Exasol for a unit or source the scan cannot match
@@ -2100,7 +2050,7 @@ fn overprecise_timestamp_literal_against_a_date_addition_is_floored_to_its_preci
     }
 
     // ADD_MINUTES over a DATE is a TIMESTAMP(0); ADD_DAYS and ADD_WEEKS are a DATE, which
-    // compares at the literal's unit.
+    // compares with a nanosecond literal as exact counts.
     let over_sql = scan_sql(&over());
     for (name, floored) in [
         ("ADD_MINUTES", true),
@@ -2112,7 +2062,7 @@ fn overprecise_timestamp_literal_against_a_date_addition_is_floored_to_its_preci
         let expected = if floored {
             format!("({call_sql} <> {call_sql})")
         } else {
-            format!("(CAST({call_sql} AS TIMESTAMP(9)) = {over_sql})")
+            format!("({} = {})", nanos(&call_sql, 0), nanos(&over_sql, 9))
         };
         assert_eq!(scan_sql(&predicate_equal(call, over())), expected, "{name}");
     }
@@ -2675,5 +2625,406 @@ fn plus_and_minus_the_scan_cannot_match_decline() {
     ] {
         let expr = scalar_fn(name, arguments);
         assert!(render(&expr).is_err(), "{expr} must decline");
+    }
+}
+
+fn micro_literal(value: &str) -> String {
+    format!("arrow_cast('{value}', 'Timestamp(Microsecond, None)')")
+}
+
+fn nano_literal(value: &str) -> String {
+    format!("arrow_cast('{value}', 'Timestamp(Nanosecond, None)')")
+}
+
+/// The exact DECIMAL nanosecond count of `sql`, a value whose values hold `digits` digits.
+fn nanos(sql: &str, digits: u8) -> String {
+    let unit = TimestampUnit::holding(digits).digits();
+    let count = count(&narrowed(sql, unit));
+    match 9 - unit {
+        0 => count,
+        scale => format!("({count} * {})", 10u64.pow(scale.into())),
+    }
+}
+
+fn render_with(
+    columns: &TypedColumns,
+    version: ExasolVersion,
+    expr: &Json,
+) -> Result<String, UdfError> {
+    ScanTyping::new(columns, version)
+        .render_expression(&ast(expr))
+        .map(|fragment| fragment.sql)
+}
+
+/// Scenario: Operands without nanoseconds meet at the finer unit
+/// Scenario: A nanosecond operand compares with a coarser operand as exact counts
+/// Scenario: A branch form that mixes nanoseconds with a coarser value runs in Exasol
+/// Scenario: Literal nodes translate to SQL literal forms
+#[test]
+fn the_unit_rule_places_every_meeting() {
+    let far = "9999-12-31 00:00:00";
+    let near = "2024-01-01 00:00:00";
+    let nano = "2024-01-01 00:00:00.000000001";
+    let ts9 = nanos(r#""TS9""#, 9);
+    let ts6 = nanos(r#""TS""#, 6);
+    let d = nanos(r#""D""#, 0);
+    let far_count = nanos(&micro_literal(far), 0);
+    let cases = [
+        (
+            compare("predicate_less", col("TS0"), col("TS")),
+            r#"(CAST("TS0" AS TIMESTAMP(6)) < "TS")"#.to_string(),
+        ),
+        (
+            compare("predicate_greaterequal", col("D"), col("TS3")),
+            r#"(CAST("D" AS TIMESTAMP(3)) >= "TS3")"#.to_string(),
+        ),
+        (
+            compare("predicate_greater", col("TS"), col("D")),
+            r#"("TS" > CAST("D" AS TIMESTAMP(6)))"#.to_string(),
+        ),
+        (
+            compare("predicate_less", col("D"), timestamp_lit(near)),
+            format!(r#"(CAST("D" AS TIMESTAMP(0)) < {})"#, micro_literal(near)),
+        ),
+        (
+            compare("predicate_less", col("TS9"), col("TS")),
+            format!("({ts9} < {ts6})"),
+        ),
+        (predicate_equal(col("D"), col("TS9")), format!("({d} = {ts9})")),
+        (
+            compare("predicate_greater", col("TS9"), timestamp_lit(far)),
+            format!("({ts9} > {far_count})"),
+        ),
+        (
+            compare("predicate_less", timestamp_lit(far), col("TS9")),
+            format!("({far_count} < {ts9})"),
+        ),
+        (
+            compare("predicate_greater", col("TS9"), timestamp_lit(near)),
+            format!(r#"("TS9" > {})"#, nano_literal(near)),
+        ),
+        (
+            predicate_equal(col("D"), timestamp_lit(nano)),
+            format!("({d} = {})", nanos(&nano_literal(nano), 9)),
+        ),
+        (
+            between(col("TS9"), col("D"), col("TS")),
+            format!("(({ts9} >= {d}) AND ({ts9} <= {ts6}))"),
+        ),
+        (
+            in_list(col("TS9"), [col("TS"), null_lit()]),
+            format!(r#"(({ts9} = {ts6}) OR ("TS9" = NULL))"#),
+        ),
+        (
+            in_list(col("TS"), [date_lit("9999-12-31"), col("TS0")]),
+            r#"(("TS" = CAST(DATE '9999-12-31' AS TIMESTAMP(6))) OR ("TS" = CAST("TS0" AS TIMESTAMP(6))))"#.to_string(),
+        ),
+        (
+            nullif(col("D"), col("TS")),
+            r#"(CASE WHEN (CAST("D" AS TIMESTAMP(6)) = "TS") THEN NULL ELSE "D" END)"#.to_string(),
+        ),
+        (
+            predicate_equal(col("D"), date_lit("9999-12-31")),
+            r#"("D" = DATE '9999-12-31')"#.to_string(),
+        ),
+        (
+            predicate_equal(col("D"), col("LTZ")),
+            r#"("D" = "LTZ")"#.to_string(),
+        ),
+        (
+            between(col("D"), col("TS0"), col("TS3")),
+            r#"((CAST("D" AS TIMESTAMP(0)) >= "TS0") AND (CAST("D" AS TIMESTAMP(3)) <= "TS3"))"#.to_string(),
+        ),
+        (
+            case_of(col("TS9"), [col("TS")], [num_lit(1), num_lit(0)]),
+            format!("(CASE WHEN ({ts9} = {ts6}) THEN 1 ELSE 0 END)"),
+        ),
+        (
+            nullif(col("TS9"), col("TS")),
+            format!(r#"(CASE WHEN ({ts9} = {ts6}) THEN NULL ELSE CAST("TS9" AS TIMESTAMP(9)) END)"#),
+        ),
+        (
+            case_when([col("B")], [col("TS9"), timestamp_lit("2024-01-01 00:00:00.123456789")]),
+            format!(
+                r#"(CASE WHEN "B" THEN CAST("TS9" AS TIMESTAMP(9)) ELSE CAST({} AS TIMESTAMP(9)) END)"#,
+                nano_literal("2024-01-01 00:00:00.123456789")
+            ),
+        ),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(scan_sql(&expr), expected, "{expr}");
+    }
+    let ns = |sql: &str| format!("CAST({sql} AS TIMESTAMP(9))");
+    let in_range = [
+        (
+            scalar_fn("GREATEST", [date_lit("2020-01-01"), col("TS9")]),
+            format!(
+                r#"greatest({}, {})"#,
+                ns(&nano_literal("2020-01-01 00:00:00")),
+                ns(r#""TS9""#)
+            ),
+        ),
+        (
+            case_when([col("B")], [col("TS9"), timestamp_lit(near)]),
+            format!(
+                r#"(CASE WHEN "B" THEN {} ELSE {} END)"#,
+                ns(r#""TS9""#),
+                ns(&nano_literal(near))
+            ),
+        ),
+    ];
+    for (expr, expected) in in_range {
+        let sql = scan_sql(&expr);
+        assert!(sql.contains(&expected), "{expr}: {sql}");
+    }
+    for branches in [
+        case_when([col("B")], [col("TS"), col("TS9")]),
+        case_when([col("B")], [col("TS9"), col("D")]),
+        scalar_fn("GREATEST", [col("TS"), col("TS9")]),
+        scalar_fn("LEAST", [col("D"), col("TS9")]),
+        case_when(
+            [col("B")],
+            [col("TS9"), timestamp_lit("9999-12-31 00:00:00.500000001")],
+        ),
+        scalar_fn("GREATEST", [col("TS9"), timestamp_lit(far)]),
+        scalar_fn("LEAST", [col("TS9"), date_lit("9999-12-31")]),
+        scalar_fn("LEAST", [col("TS9"), date_lit("1677-09-21")]),
+    ] {
+        assert!(render(&branches).is_err(), "{branches} must decline");
+    }
+}
+
+/// Scenario: An expression the rule cannot place runs in Exasol
+#[test]
+fn forms_the_unit_rule_cannot_place_decline() {
+    let out_of_range = || timestamp_lit("9999-12-31 00:00:00.500000001");
+    let parsed = scalar_fn(
+        "TO_TIMESTAMP",
+        [col("S"), str_lit("YYYY-MM-DD HH24:MI:SS.FF6")],
+    );
+    for (version, expr) in [
+        (
+            ExasolVersion::Unknown,
+            compare("predicate_less", parsed.clone(), col("D")),
+        ),
+        (
+            ExasolVersion::Unknown,
+            compare(
+                "predicate_less",
+                col("TS"),
+                timestamp_lit("2024-01-01 00:00:00.5"),
+            ),
+        ),
+        (
+            ExasolVersion::Exasol2025,
+            compare("predicate_less", col("TS9"), out_of_range()),
+        ),
+        (
+            ExasolVersion::Exasol2025,
+            predicate_equal(col("D"), out_of_range()),
+        ),
+    ] {
+        assert!(
+            render_with(&columns(), version, &expr).is_err(),
+            "{expr} on {version:?} must decline"
+        );
+    }
+    // A column with fewer digits floors the literal, so the comparison stays in the scan.
+    assert_eq!(
+        scan_sql(&compare("predicate_less", col("TS"), out_of_range())),
+        format!(
+            r#"("TS" <= {})"#,
+            micro_literal("9999-12-31 00:00:00.500000")
+        )
+    );
+    assert_eq!(
+        render_with(
+            &columns(),
+            ExasolVersion::Unknown,
+            &compare(
+                "predicate_less",
+                col("TS0"),
+                timestamp_lit("2024-01-01 00:00:00.5")
+            ),
+        )
+        .unwrap(),
+        format!(r#"("TS0" <= {})"#, micro_literal("2024-01-01 00:00:00"))
+    );
+}
+
+/// Scenario: A comparison reads each column's unit from its source type
+#[test]
+fn a_comparison_reads_each_columns_unit_from_its_source_type() {
+    let columns = typed_columns(&[
+        ("D", ExasolType::Date),
+        ("TSN", ExasolType::timestamp(3)),
+        ("TSU", ExasolType::timestamp(3)),
+        ("B", ExasolType::Boolean),
+    ])
+    .with_source_digits("TSN", 9)
+    .with_source_digits("TSU", 6);
+    let render = |expr: Json| render_with(&columns, ExasolVersion::Exasol8, &expr).unwrap();
+    let tsn = nanos(r#""TSN""#, 9);
+    assert_eq!(
+        render(compare("predicate_less", col("TSN"), col("D"))),
+        format!("({tsn} < {})", nanos(r#""D""#, 0))
+    );
+    assert_eq!(
+        render(predicate_equal(col("TSN"), col("TSU"))),
+        format!("({tsn} = {})", nanos(r#""TSU""#, 6))
+    );
+    // A branch form narrows to the declared precision, so it stays in the scan.
+    assert_eq!(
+        render(case_when([col("B")], [col("TSN"), col("D")])),
+        r#"(CASE WHEN "B" THEN CAST("TSN" AS TIMESTAMP(3)) ELSE CAST("D" AS TIMESTAMP(3)) END)"#
+    );
+    assert!(
+        render(scalar_fn("SECONDS_BETWEEN", [col("TSN"), col("TSU")]))
+            .contains(r#"CAST("TSN" AS TIMESTAMP(3))"#)
+    );
+}
+
+/// Scenario: CAST to TIMESTAMP renders the declared fractional-seconds precision per SQL dialect
+/// Scenario: A CAST to more fractional digits changes only the declared type
+#[test]
+fn a_widening_cast_changes_only_the_type() {
+    let cast = |precision: u8, source: &str| cast_to(ExasolType::timestamp(precision), col(source));
+    for (expr, sql, ty) in [
+        (cast(9, "TS"), r#"CAST("TS" AS TIMESTAMP(6))"#, coarse(9, 6)),
+        (cast(9, "D"), r#"CAST("D" AS TIMESTAMP(0))"#, coarse(9, 0)),
+        (
+            cast(6, "TS0"),
+            r#"CAST("TS0" AS TIMESTAMP(0))"#,
+            coarse(6, 0),
+        ),
+        (cast(3, "TS"), r#"CAST("TS" AS TIMESTAMP(3))"#, timestamp(3)),
+        (
+            cast(9, "TS9"),
+            r#"CAST("TS9" AS TIMESTAMP(9))"#,
+            timestamp(9),
+        ),
+    ] {
+        assert_eq!(scan_sql(&expr), sql, "{expr}");
+        assert_eq!(type_of(&expr), ty, "{expr}");
+    }
+    assert!(
+        render(&cast(7, "TS")).is_err(),
+        "TIMESTAMP(7) keeps declining"
+    );
+    assert_eq!(
+        scan_sql(&predicate_equal(cast(9, "TS"), col("TS9"))),
+        format!(
+            "({} = {})",
+            nanos(r#"CAST("TS" AS TIMESTAMP(6))"#, 6),
+            nanos(r#""TS9""#, 9)
+        )
+    );
+}
+
+/// Scenario: A time difference counts each argument in its own unit
+#[test]
+fn time_between_over_a_literal_outside_the_nanosecond_range_declines() {
+    let far = || timestamp_lit("9999-12-31 00:00:00.500000001");
+    assert!(render(&scalar_fn("SECONDS_BETWEEN", [col("TS"), far()])).is_err());
+    assert!(render(&scalar_fn("HOURS_BETWEEN", [far(), col("D")])).is_err());
+    assert!(
+        render(&scalar_fn(
+            "SECONDS_BETWEEN",
+            [col("TS"), timestamp_lit("9999-12-31 00:00:00.5")]
+        ))
+        .is_ok()
+    );
+}
+
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+#[test]
+fn date_trunc_over_nanoseconds_meets_a_nanosecond_operand_by_the_unit_rule() {
+    let micro = r#"arrow_cast("TS9", 'Timestamp(Microsecond, None)')"#;
+    let floored = format!(
+        r#"(CASE WHEN ((CAST("TS9" AS BIGINT) % 1000) < 0) THEN ({micro} - INTERVAL '1 microsecond') ELSE {micro} END)"#
+    );
+    let day = scalar_fn("DATE_TRUNC", [str_lit("day"), col("TS9")]);
+    assert_eq!(scan_sql(&day), format!("date_trunc('day', {floored})"));
+    assert_eq!(type_of(&day), coarse(9, 6));
+    let month = scan_sql(&scalar_fn("DATE_TRUNC", [str_lit("month"), col("TS9")]));
+    assert_eq!(month, r#"vs_date_trunc('month', "TS9")"#);
+    assert_eq!(
+        scan_sql(&predicate_equal(day.clone(), col("TS9"))),
+        format!(
+            "({} = {})",
+            nanos(&format!("date_trunc('day', {floored})"), 6),
+            nanos(r#""TS9""#, 9)
+        )
+    );
+}
+
+/// Scenario: An expression the rule cannot place runs in Exasol
+#[test]
+fn a_nanosecond_literal_outside_the_range_declines_wherever_it_is_not_floored() {
+    let far = || timestamp_lit("2300-01-01 00:00:00.000000001");
+    assert!(render(&far()).is_err(), "a bare select item");
+    assert!(render(&scalar_fn("ADD_DAYS", [far(), col("I")])).is_err());
+    assert!(
+        render(&compare("predicate_less", col("TS"), far())).is_ok(),
+        "a column of fewer digits floors it"
+    );
+    assert!(render(&timestamp_lit("2300-01-01 00:00:00.5")).is_ok());
+}
+
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+#[test]
+fn a_calendar_date_trunc_over_another_one_writes_its_source_once() {
+    let trunc = |unit: &str, source: Json| scalar_fn("DATE_TRUNC", [str_lit(unit), source]);
+    for source in ["TS", "TS9", "D"] {
+        let once = render(&trunc("month", col(source))).unwrap();
+        let nested = render(&trunc("year", trunc("month", col(source)))).unwrap();
+        assert_eq!(nested, format!("vs_date_trunc('year', {once})"));
+        let twice = trunc("quarter", trunc("quarter", trunc("year", col(source))));
+        assert!(render(&twice).is_ok(), "{twice}");
+    }
+}
+
+/// Scenario: A nanosecond operand compares with a coarser operand as exact counts
+#[test]
+fn every_operator_compares_a_nanosecond_column_with_a_coarser_operand_as_counts() {
+    let far = "9999-12-31 00:00:00";
+    let coarser = [
+        (col("TS"), nanos(r#""TS""#, 6)),
+        (col("D"), nanos(r#""D""#, 0)),
+        (timestamp_lit(far), nanos(&micro_literal(far), 0)),
+    ];
+    for (kind, op) in [
+        ("predicate_equal", "="),
+        ("predicate_notequal", "<>"),
+        ("predicate_less", "<"),
+        ("predicate_lessequal", "<="),
+        ("predicate_greater", ">"),
+        ("predicate_greaterequal", ">="),
+    ] {
+        for (operand, count) in &coarser {
+            let expr = compare(kind, col("TS9"), operand.clone());
+            assert_eq!(
+                scan_sql(&expr),
+                format!("({} {op} {count})", nanos(r#""TS9""#, 9)),
+                "{expr}"
+            );
+        }
+    }
+}
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+#[test]
+fn date_trunc_floors_a_nanosecond_source_that_exasol_8_declares_in_milliseconds() {
+    let columns = typed_columns(&[("TSN", ExasolType::timestamp(3))]).with_source_digits("TSN", 9);
+    let floor = scan_sql::microsecond_floor(r#""TSN""#);
+    for (unit, expected) in [
+        ("day", format!("date_trunc('day', {floor})")),
+        ("year", r#"vs_date_trunc('year', "TSN")"#.to_string()),
+    ] {
+        let expr = scalar_fn("DATE_TRUNC", [str_lit(unit), col("TSN")]);
+        assert_eq!(
+            render_with(&columns, ExasolVersion::Exasol8, &expr).unwrap(),
+            expected,
+            "{unit}"
+        );
     }
 }

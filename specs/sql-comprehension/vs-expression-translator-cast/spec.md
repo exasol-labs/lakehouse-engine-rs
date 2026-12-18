@@ -30,7 +30,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* a `function_scalar_cast` node whose `dataType` is a TIMESTAMP without local time zone and with precision `p` in 0-9, where an absent `fractionalSecondsPrecision` means `p` = 3
 * *WHEN* the adapter renders the node
 * *THEN* the Exasol dialect SHALL render bare `TIMESTAMP` when `p` is 3 and `TIMESTAMP(p)` otherwise
-* *AND* the DataFusion dialect SHALL render `TIMESTAMP(p)` when `p` is in `{0, 3, 6, 9}`, including `TIMESTAMP(3)` when the precision is absent, because the DataFusion SQL frontend parses exactly these four and reads a bare `TIMESTAMP` as nanoseconds
+* *AND* the DataFusion dialect SHALL render `TIMESTAMP(p)` when `p` is in `{0, 3, 6, 9}`, including `TIMESTAMP(3)` when the precision is absent, because the DataFusion SQL frontend parses exactly these four and reads a bare `TIMESTAMP` as nanoseconds, except for a CAST to more fractional digits than the argument's values hold, which changes only the declared type (scenario "A CAST to more fractional digits changes only the declared type")
 * *AND* when `p` is in `{1, 2, 4, 5, 7, 8}` the DataFusion dialect SHALL decline the node and MUST NOT render an approximated `TIMESTAMP(p')` for any `p'` in `{0, 3, 6, 9}`
 * *AND* a declined node SHALL be computed by Exasol in the adapter's Exasol-dialect wrapper, where `p` renders as above, and SHALL NOT produce a client-facing error
 * *AND* the `EMITS` type the adapter declares for a select-list item of this type SHALL be bare `TIMESTAMP` when `p` is 3 and `TIMESTAMP(p)` otherwise, because Exasol validates a pushdown response positionally against `selectListDataTypes` and treats both spellings of precision 3 as one type
@@ -63,3 +63,12 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *THEN* the DataFusion dialect SHALL decline the CAST, because DataFusion's plain timestamp cannot reproduce the session time zone semantics
 * *AND* the adapter's Exasol-dialect wrapper SHALL render the target as `TIMESTAMP(6) WITH LOCAL TIME ZONE`, and as bare `TIMESTAMP WITH LOCAL TIME ZONE` at precision 3
 * *AND* the query SHALL return the same values as native Exasol in the same session, on Exasol 2025.x with the precision and on Exasol 8.x without it
+
+### Scenario: A CAST to more fractional digits changes only the declared type
+
+* *GIVEN* a CAST of a DATE, or of a TIMESTAMP whose values hold `d` fractional digits, to `TIMESTAMP(p)` with `p` in `{0, 3, 6, 9}` and `p` greater than `d`, such as `CAST(ts AS TIMESTAMP(9))` over a `TIMESTAMP(6)` column
+* *AND* the argument's values may lie anywhere from 0001-01-01 to 9999-12-31
+* *WHEN* the scan computes the CAST in a filter, the select list, or a group key
+* *THEN* the typed pass SHALL derive the type `TIMESTAMP(p)` whose values hold `d` digits, 0 for a DATE, and the scan SHALL keep the values in the unit that holds `d` digits, never in nanoseconds
+* *AND* the query SHALL return the rows and values native Exasol returns, a 0001-01-01 or 9999-12-31 value included
+* *AND* a CAST to fewer fractional digits than the values hold SHALL still narrow them in the scan

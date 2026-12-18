@@ -24,6 +24,11 @@ impl ColumnTypeLookup for LegColumnTypes<'_> {
         let leg = self.legs.leg(column);
         self.cols_per_leg.get(leg)?.column_type(column)
     }
+
+    fn source_digits(&self, column: &Column) -> Option<u8> {
+        let leg = self.legs.leg(column);
+        self.cols_per_leg.get(leg)?.source_digits(column)
+    }
 }
 
 /// A qualified-wrapper select item's type, read from the raw request node, whose columns still

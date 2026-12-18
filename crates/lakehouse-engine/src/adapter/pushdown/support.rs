@@ -9,6 +9,8 @@ use crate::scan::spec::{
     StorageBackend, render_order_by_clause,
 };
 use crate::types::exasol_type::ExasolType;
+use crate::types::mapping::{arrow_type_from_tag, timestamp_unit};
+use arrow::datatypes::DataType;
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
 use vs_expression::{
@@ -347,6 +349,9 @@ pub(super) struct ColumnType {
     pub(super) binary: Option<BinaryLayout>,
     /// The column is absent from the scan's logical schema, so no fan-out may emit it.
     pub(super) refused: bool,
+    /// The fractional digits of a timestamp column's source unit, which the declared type cuts to
+    /// 3 on Exasol 8.
+    pub(super) source_digits: Option<u8>,
 }
 
 /// The per-column type map a request's `column` nodes resolve against, one entry per (relation
@@ -414,6 +419,10 @@ impl ColumnTypes {
             .iter()
             .map(|column| {
                 let declaration = &column.source;
+                let source_digits = match arrow_type_from_tag(&declaration.source_type.arrow_type) {
+                    DataType::Timestamp(unit, _) => Some(timestamp_unit(unit).digits()),
+                    _ => None,
+                };
                 let column_type = ColumnType {
                     exa_type: column.exa_type,
                     binary: declaration
@@ -422,6 +431,7 @@ impl ColumnTypes {
                         .then(|| BinaryLayout::of(&declaration.source_type, binary_as_string))
                         .flatten(),
                     refused: declaration.refused.is_some(),
+                    source_digits,
                 };
                 (
                     ColumnRef::from(column.name.to_uppercase().as_str()),
@@ -526,6 +536,10 @@ impl ColumnTypeLookup for ColumnTypes {
     fn column_type(&self, column: &Column) -> Option<ExasolType> {
         self.resolve(column)
             .map(|(_, column_type)| column_type.exa_type)
+    }
+
+    fn source_digits(&self, column: &Column) -> Option<u8> {
+        self.resolve(column)?.1.source_digits
     }
 }
 

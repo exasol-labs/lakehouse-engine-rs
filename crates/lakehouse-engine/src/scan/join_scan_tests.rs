@@ -411,3 +411,88 @@ async fn a_left_outer_join_keeps_every_fact_row_and_builds_on_the_dimension() {
     rows.sort_unstable();
     assert_eq!(rows, [(1, Some(1)), (2, None), (3, None)]);
 }
+
+/// Scenario: A nanosecond operand compares with a coarser operand as exact counts
+#[tokio::test]
+async fn a_nanosecond_count_join_key_builds_a_hash_join() {
+    use arrow::array::{TimestampMicrosecondArray, TimestampNanosecondArray};
+    use arrow::datatypes::TimeUnit;
+    // 0001-01-01, 2024-01-01 00:00:00.000001, and 9999-12-31 in microseconds.
+    let dim_micros = vec![
+        -62_135_596_800_000_000i64,
+        1_704_067_200_000_001,
+        253_402_214_400_000_000,
+    ];
+    let dim_schema = Arc::new(Schema::new(vec![Field::new(
+        "d_key",
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        false,
+    )]));
+    let dim = RecordBatch::try_new(
+        dim_schema.clone(),
+        vec![Arc::new(TimestampMicrosecondArray::from(dim_micros))],
+    )
+    .unwrap();
+    let fact_schema = Arc::new(Schema::new(vec![Field::new(
+        "f_key",
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        false,
+    )]));
+    let fact_nanos = vec![1_704_067_200_000_001_000i64, 1_704_067_200_000_001_001];
+    let fact = RecordBatch::try_new(
+        fact_schema.clone(),
+        vec![Arc::new(TimestampNanosecondArray::from(fact_nanos))],
+    )
+    .unwrap();
+    let ctx = crate::scan::scan_session_context(
+        datafusion::prelude::SessionConfig::new(),
+        Arc::default(),
+    );
+    let table = |schema, batch| Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+    ctx.register_table(JOIN_DIM_TABLE, table(dim_schema, dim))
+        .unwrap();
+    ctx.register_table(JOIN_FACT_TABLE, table(fact_schema, fact))
+        .unwrap();
+    let count = |column: &str, unit: u8| {
+        format!(r#"CAST(CAST(CAST({column} AS TIMESTAMP({unit})) AS BIGINT) AS DECIMAL(19,0))"#)
+    };
+    let mut spec = minimal_spec();
+    spec.common.projection = vec![
+        ProjectionItem::Column(ColumnRef::qualified(FACT_ALIAS, "F_KEY")),
+        ProjectionItem::Column(ColumnRef::qualified(DIM_ALIAS, "D_KEY")),
+    ];
+    spec.common.join = Some(JoinSpec {
+        condition: format!(
+            "(({} * 1000) = {})",
+            count(r#""LHS_T0"."D_KEY""#, 6),
+            count(r#""LHS_T1"."F_KEY""#, 9)
+        ),
+        ..join_spec(spec.common.storage.clone())
+    });
+
+    let sql = build_join_sql(&ctx, &spec).await.expect("build_join_sql");
+    let frame = ctx.sql(&sql).await.expect("plan join SQL");
+    let plan = frame
+        .clone()
+        .create_physical_plan()
+        .await
+        .expect("a physical plan");
+    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        plan.contains("HashJoinExec") && plan.contains("mode=CollectLeft"),
+        "count keys stay an equi-join on the collected dimension: {plan}"
+    );
+    let rows: usize = frame
+        .collect()
+        .await
+        .expect("no key fails, the 0001 and 9999 dimension rows included")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(
+        rows, 1,
+        "only the fact value without digits below the microsecond matches"
+    );
+}

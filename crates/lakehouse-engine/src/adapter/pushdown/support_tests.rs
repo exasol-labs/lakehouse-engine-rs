@@ -2533,3 +2533,29 @@ fn parse_drops_constant_sort_keys() {
         .build_pushdown();
     assert!(no_order_by.order_by().is_empty());
 }
+
+/// Scenario: A comparison reads each column's unit from its source type
+#[test]
+fn the_column_type_map_reads_each_timestamp_columns_source_digits() {
+    use vs_expression::ColumnTypeLookup;
+    let millis = ExasolType::timestamp(3);
+    let table = virtual_table("T")
+        .declared("NS", millis, nullable_field("ns", "timestamp_ns"))
+        .declared("US", millis, nullable_field("us", "timestamp_us"))
+        .declared("TZ", millis, nullable_field("tz", "timestamptz_ns"))
+        .declared("D", ExasolType::Date, nullable_field("d", "date32"))
+        .column("TEXT", millis)
+        .build();
+    let types = ColumnTypes::of(&table, false);
+    let digits = |name: &str| types.source_digits(&vs_expression::Column::new(name));
+    assert_eq!(
+        [
+            digits("NS"),
+            digits("US"),
+            digits("TZ"),
+            digits("D"),
+            digits("TEXT")
+        ],
+        [Some(9), Some(6), Some(9), None, None]
+    );
+}
