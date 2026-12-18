@@ -33,6 +33,7 @@ The adapter enforces the row filters that a Trino deployment keeps in Open Polic
 * *THEN* each query SHALL return what it returns over a native copy of the table that holds only the rows with `region = 'EU'`, with every aggregate, `DISTINCT`, `ORDER BY`, and `LIMIT` computed over those rows only
 * *AND* in a left outer join, a row the filter drops SHALL be missing from its side before the join, so it yields no row on the preserved side and matches no row on the NULL-padded side
 * *AND* a column that only a row filter reads SHALL NOT appear in the result
+* *AND* the pushdown SQL that `EXPLAIN VIRTUAL` returns to the user SHALL hold the applied filter
 * *AND* a row filter that keeps no row SHALL yield an empty result, and `SELECT COUNT(*)` SHALL return 0, with no error
 
 ### Scenario: Several row filters combine with AND, and an empty list restricts nothing

@@ -20,12 +20,22 @@ pub(crate) struct VirtualTable {
     pub columns: Vec<VirtualColumn>,
 }
 
+/// One column of a [`VirtualTable`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VirtualColumn {
+    /// In Exasol, as `involvedTables` sends it.
+    pub name: String,
+    pub exa_type: ExasolType,
+    /// The column note.
+    pub source: ColumnDeclaration,
+}
+
 impl VirtualColumn {
     fn operand_kind(&self) -> Option<OperandKind> {
-        let field = &self.source.source_type;
         if self.source.refused.is_some() {
             return None;
         }
+        let field = &self.source.source_type;
         match self.exa_type {
             ExasolType::Boolean => Some(OperandKind::Boolean),
             ExasolType::Decimal(_) | ExasolType::DoublePrecision => Some(OperandKind::Numeric),
@@ -38,16 +48,6 @@ impl VirtualColumn {
             _ => None,
         }
     }
-}
-
-/// One column of a [`VirtualTable`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct VirtualColumn {
-    /// In Exasol, as `involvedTables` sends it.
-    pub name: String,
-    pub exa_type: ExasolType,
-    /// The column note.
-    pub source: ColumnDeclaration,
 }
 
 impl VirtualTable {

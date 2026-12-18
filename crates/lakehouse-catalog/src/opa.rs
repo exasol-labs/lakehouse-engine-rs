@@ -178,7 +178,7 @@ pub fn trino_name(name: &str) -> String {
 fn select_from_columns(check: &OpaReadCheck<'_>, table: &OpaTable<'_>) -> Result<Value, UdfError> {
     let mut resource = table_resource(check, table.table)?;
     let columns: Vec<String> = table.columns.iter().map(|c| trino_name(c)).collect();
-    resource.insert("columns".into(), json!(columns));
+    resource["columns"] = json!(columns);
     Ok(input(
         check,
         "SelectFromColumns",
@@ -192,19 +192,13 @@ fn get_row_filters(check: &OpaReadCheck<'_>, table: &str) -> Result<Value, UdfEr
     Ok(input(check, "GetRowFilters", json!({ "table": resource })))
 }
 
-fn table_resource(
-    check: &OpaReadCheck<'_>,
-    table: &str,
-) -> Result<serde_json::Map<String, Value>, UdfError> {
+fn table_resource(check: &OpaReadCheck<'_>, table: &str) -> Result<Value, UdfError> {
     let (namespace, name) = parse_table_ident(table)?;
-    let mut resource = serde_json::Map::new();
-    resource.insert("catalogName".into(), json!(check.trino_catalog));
-    resource.insert(
-        "schemaName".into(),
-        json!(trino_name(&namespace.inner().join("."))),
-    );
-    resource.insert("tableName".into(), json!(trino_name(&name)));
-    Ok(resource)
+    Ok(json!({
+        "catalogName": check.trino_catalog,
+        "schemaName": trino_name(&namespace.inner().join(".")),
+        "tableName": trino_name(&name),
+    }))
 }
 
 fn input(check: &OpaReadCheck<'_>, operation: &str, resource: Value) -> Value {
