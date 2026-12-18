@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
+use crate::adapter::permission::PolicyFields;
 use crate::adapter::properties::Check;
 use crate::adapter::pushdown::test_support::{
     UNREACHABLE_CATALOG, adapter_request, endpoint_storage, involved_table_json,
@@ -13,7 +14,12 @@ fn built(value: u32) -> impl FnOnce() -> Result<u32, String> {
 }
 
 fn lakekeeper_settings() -> PermissionSettings {
-    PermissionSettings::parse(Some("LAKEKEEPER"), Some("oidc~{{ user }}")).unwrap()
+    let fields = PolicyFields {
+        permission_check: Some("LAKEKEEPER"),
+        user_mapping: Some("oidc~{{ user }}"),
+        ..PolicyFields::default()
+    };
+    PermissionSettings::parse(fields).unwrap()
 }
 
 #[tokio::test]

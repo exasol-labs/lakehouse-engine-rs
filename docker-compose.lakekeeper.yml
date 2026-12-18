@@ -178,6 +178,9 @@ services:
       - LAKEKEEPER_SCOPE=catalog
       - TRINO_LAKEKEEPER_CATALOG_NAME=lakehouse_authz
       - LAKEKEEPER_LAKEKEEPER_WAREHOUSE=lakehouse_authz
+      # Generic tables need vended credentials, which `lakehouse_authz` does not issue.
+      - TRINO_DEV_CATALOG_NAME=lakehouse_vended
+      - LAKEKEEPER_DEV_WAREHOUSE=lakehouse_vended
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8181/health"]
       interval: 2s
@@ -197,3 +200,4 @@ services:
     extra_hosts:
       - "keycloak-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.30"
       - "lakekeeper-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.32"
+      - "opa-via-proxy:${LH_SUBNET_PREFIX:-10.84}.0.35"

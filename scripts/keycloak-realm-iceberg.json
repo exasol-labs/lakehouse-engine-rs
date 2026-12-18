@@ -710,7 +710,7 @@
     {
       "clientId": "lakehouse-reader-b",
       "name": "lakehouse-reader-b",
-      "description": "Second test principal for the Lakekeeper permission suite (holds a grant on authz_beta only). Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
+      "description": "Second test principal for the Lakekeeper permission suite (holds a select grant on authz_beta and on the namespace opa, and manages no grant). Emits aud=lakekeeper to match LAKEKEEPER__OPENID_AUDIENCE. Test-only secret, committed.",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,

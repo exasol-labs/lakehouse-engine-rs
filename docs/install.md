@@ -265,7 +265,7 @@ EMITS (...) AS
 - `HTTPS_PROXY` applies to `https://` endpoints and `HTTP_PROXY` to `http://` endpoints.
 - `NO_PROXY` is a comma-separated list of hosts that bypass the proxy. An entry is a host name, a
   domain suffix such as `.internal.example`, or an IP address.
-- The variables cover every request: Iceberg REST, Unity Catalog, Lakekeeper, and OAuth2 token
+- The variables cover every request: Iceberg REST, Unity Catalog, Lakekeeper, OPA, and OAuth2 token
   endpoints, AWS Glue and AWS STS, and S3 and ADLS storage.
 - A proxy URL may carry credentials, `http://user:password@proxy.example:3128`. Error messages
   name the proxy without them, but anyone who can read the script source can read them.

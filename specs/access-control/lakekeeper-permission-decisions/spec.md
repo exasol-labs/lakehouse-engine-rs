@@ -4,7 +4,7 @@ With the Lakekeeper permission check on, each pushdown sends one batch-check for
 
 ## Background
 
-* `catalog/lakekeeper-permission-check` turns the check on and maps the querying user to a Lakekeeper principal. Lakekeeper reports a missing table the same way as a denied one.
+* `access-control/lakekeeper-permission-check` turns the check on and maps the querying user to a Lakekeeper principal. Lakekeeper reports a missing table the same way as a denied one.
 * The check covers every Iceberg REST and Lakekeeper pushdown shape. Creating, refreshing, and altering a virtual schema run no check, so the table listing shows tables that a querying user holds no grant to read.
 * To check another identity, the CONNECTION's identity needs a Lakekeeper grant that includes `can_read_assignments` on each checked table, for example `manage_grants` on the warehouse or the namespace.
 

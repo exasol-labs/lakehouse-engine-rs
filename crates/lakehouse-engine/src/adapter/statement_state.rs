@@ -11,7 +11,7 @@ use tokio::sync::OnceCell;
 
 use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::VsProperties;
-use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
+use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog, involved_columns};
 use crate::adapter::table_identity::read_identifier;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
 use lakehouse_catalog::TableIdentifier;
@@ -119,8 +119,8 @@ impl StatementCatalog {
     }
 
     /// Runs right after a request is parsed, before it is planned. Every involved table's identifier
-    /// passes its kind's rule before any catalog request, so a malformed one surfaces its own error.
-    /// An enforced `check` then asks once for the tables the statement has not admitted yet.
+    /// passes its kind's rule before any request, so a malformed one surfaces its own error. An
+    /// enforced `check` then asks once for the tables no earlier request of the statement asked for.
     pub(crate) async fn admit(
         &self,
         request: &AdapterRequest,
@@ -128,16 +128,15 @@ impl StatementCatalog {
     ) -> Result<(), UdfError> {
         let mut unchecked = Vec::new();
         for table in request.involved_tables() {
-            let table = read_identifier(request, &table.name)?;
-            self.client.check_identifier(&table.name)?;
-            if !self.admitted_tables().contains(&table.name) {
-                unchecked.push(table);
+            let identifier = read_identifier(request, &table.name)?;
+            self.client.check_identifier(&identifier.name)?;
+            if !self.admitted_tables().contains(&identifier.name) {
+                unchecked.push((identifier, involved_columns(Some(table)).notes));
             }
         }
         if let PermissionCheck::Enforced(gate) = check
             && !unchecked.is_empty()
         {
-            let unchecked: Vec<&TableIdentifier> = unchecked.iter().collect();
             let creds = &self.connection.creds;
             let admitted = self.client.authorize(gate, &unchecked, creds).await?;
             self.admitted_tables().extend(admitted);
@@ -161,8 +160,8 @@ impl StatementCatalog {
             && !self.admitted_tables().contains(&table.name)
         {
             return Err(UdfError::User(format!(
-                "pushdown: the Lakekeeper permission check did not cover table \
-                 '{}', so the adapter does not read it",
+                "pushdown: the permission check did not cover table '{}', so the adapter does \
+                 not read it",
                 table.name
             )));
         }

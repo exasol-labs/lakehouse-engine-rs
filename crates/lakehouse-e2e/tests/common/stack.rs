@@ -665,6 +665,14 @@ impl CatalogConnectionPassword {
             .with_field("user_mapping", template)
     }
 
+    /// The same CONNECTION with the OPA permission check on, mapping through `template` and asking
+    /// the decision at `policy_uri`.
+    pub fn with_opa_check(self, template: &str, policy_uri: &str) -> Self {
+        self.with_field("permission_check", "OPA_TRINO")
+            .with_field("user_mapping", template)
+            .with_field("opa_policy_uri", policy_uri)
+    }
+
     /// Single quotes are escaped as `''` for SQL embedding.
     pub fn to_sql_password_json(&self) -> String {
         let mut obj = serde_json::json!({

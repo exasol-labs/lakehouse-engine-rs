@@ -455,6 +455,9 @@ fn export_refuses_unwritable_connections_and_column_names() {
     .with_field("Warehouse", "s3://warehouse/");
     let permission_checked =
         local_stack_connection_password().with_permission_check("oidc~{{ user }}");
+    let opa_uri = "http://opa.invalid/v1/data/trino/allow";
+    let opa_checked = local_stack_connection_password().with_opa_check("{{ user }}", opa_uri);
+    let opa_uri_alone = local_stack_connection_password().with_field("opa_policy_uri", opa_uri);
     let azure_role = CatalogConnectionPassword {
         aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/export-e2e".to_string()),
         ..azure_connection_password()
@@ -469,6 +472,8 @@ fn export_refuses_unwritable_connections_and_column_names() {
         ("EXPORT_E2E_SIGV4_CREDS", &sigv4),
         ("EXPORT_E2E_MISSPELLED_CREDS", &misspelled),
         ("EXPORT_E2E_PERMISSION_CREDS", &permission_checked),
+        ("EXPORT_E2E_OPA_CREDS", &opa_checked),
+        ("EXPORT_E2E_OPA_URI_CREDS", &opa_uri_alone),
     ] {
         sys.execute(&build_create_connection_sql(name, &catalog, password));
     }
@@ -534,6 +539,12 @@ fn export_refuses_unwritable_connections_and_column_names() {
             through("EXPORT_E2E_PERMISSION_CREDS", "SINGLE_COMMIT = 'true'"),
             permission_refusal,
         ),
+        (
+            "permission_check = 'OPA_TRINO'",
+            through("EXPORT_E2E_OPA_CREDS", ""),
+            "CONNECTION 'EXPORT_E2E_OPA_CREDS' sets permission_check, but the export does not \
+             apply the permission check",
+        ),
         // Exasol refuses the repeated name itself, before the export hook runs.
         (
             "repeated column name",
@@ -558,6 +569,17 @@ fn export_refuses_unwritable_connections_and_column_names() {
         );
         assert!(!table_exists(&table), "{case}: {table} must not exist");
     }
+
+    let route = ExportRoute {
+        connection: "EXPORT_E2E_OPA_URI_CREDS",
+        ..DIRECT
+    };
+    let source = format!("(SELECT * FROM {SOURCE_TABLE} WHERE ID <= 10)");
+    assert_eq!(
+        exported_rows(&mut sys, &route.export(&source, &new_table(), "")),
+        10,
+        "opa_policy_uri without permission_check is ignored"
+    );
 }
 
 /// Scenario: A table location the CONNECTION's storage cannot address is refused

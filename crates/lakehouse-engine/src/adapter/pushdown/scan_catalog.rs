@@ -15,6 +15,7 @@ use super::format::{
     UnityTableStorage,
 };
 use super::{ConnectionStorage, LoadedTable};
+use crate::adapter::column_notes::TableNotes;
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::permission::PermissionGate;
@@ -34,12 +35,13 @@ pub(crate) trait ScanCatalog: CatalogClient {
     /// before any session or store is contacted.
     fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError>;
 
-    /// Batch-checks `identifiers` under `gate` and returns those it admits. A kind that runs no
-    /// check admits none, so a gated request under it reads no table.
+    /// Checks `tables`, each identifier with its column notes, under `gate` and returns the
+    /// identifiers it admits. A kind that runs no check admits none, so a gated request under it
+    /// reads no table.
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _identifiers: &'a [&'a TableIdentifier],
+        _tables: &'a [(TableIdentifier, TableNotes<'a>)],
         _creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -61,13 +63,12 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        identifiers: &'a [&'a TableIdentifier],
+        tables: &'a [(TableIdentifier, TableNotes<'a>)],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async move {
-            gate.authorize(self.session().await?, identifiers, creds)
-                .await?;
-            Ok(identifiers.iter().map(|table| table.name.clone()).collect())
+            gate.authorize(self.session().await?, tables, creds).await?;
+            Ok(tables.iter().map(|(table, _)| table.name.clone()).collect())
         })
     }
 
@@ -103,10 +104,10 @@ impl ScanCatalog for LakekeeperCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        identifiers: &'a [&'a TableIdentifier],
+        tables: &'a [(TableIdentifier, TableNotes<'a>)],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
-        self.iceberg().authorize(gate, identifiers, creds)
+        self.iceberg().authorize(gate, tables, creds)
     }
 
     fn load_for_scan<'a>(

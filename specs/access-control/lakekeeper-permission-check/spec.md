@@ -4,14 +4,12 @@ The adapter refuses a query over a table that the querying Exasol user holds no 
 
 ## Background
 
-* `permission_check` and `user_mapping` are fields of the CONNECTION payload, the JSON object in the CONNECTION's password (`connection/connection-credentials`). An absent or empty `permission_check` means off. `LAKEKEEPER`, in any letter case, means on. With the check on, `user_mapping` is required. With the check off, `user_mapping` is ignored.
+* `permission_check` and `user_mapping` are fields of the CONNECTION payload (`connection/connection-credentials`). The check is on when `permission_check` is `LAKEKEEPER`, in any letter case, and then `user_mapping` is required. `OPA_TRINO` selects `access-control/opa-permission-check` instead, and an absent or empty `permission_check` turns both checks off and ignores `user_mapping`.
 * The adapter reads the policy with the CONNECTION, on every createVirtualSchema, refresh, and setProperties request and once per statement for its pushdowns, so an `ALTER CONNECTION` applies from the next statement.
 * The check works only for a virtual schema of the Iceberg REST or the Lakekeeper catalog kind whose catalog URI ends in `/catalog`, and only against a Lakekeeper server. Lakekeeper reports a missing table the same way as a denied one.
-* `catalog/lakekeeper-permission-decisions` states how the check decides a query.
-* `user_mapping` is a template. Its one variable, `user`, holds the querying user's name exactly as Exasol reports it, which is uppercase for an undelimited name. The template's output, without leading and trailing whitespace, is the Lakekeeper user id. The adapter assumes no id format.
+* `access-control/lakekeeper-permission-decisions` states how the check decides a query.
+* `user_mapping` is a template whose one variable, `user`, holds the querying user's name exactly as Exasol reports it, which is uppercase for an undelimited name. The mapped id is the output without leading and trailing whitespace. The adapter assumes no id format, but refuses an id that is empty or holds a whitespace or control character.
 * A template may use conditions, lookup tables, filters, and tests, and may span several indented lines, written as `\n` escapes inside the JSON payload. It cannot include other templates. A lookup of a missing value fails the query instead of yielding a partial id, and a template that runs too long is refused.
-* A mapped id is refused when it is empty or holds a whitespace or control character.
-* A template that does not compile refuses every createVirtualSchema, refresh, setProperties, and pushdown request through the CONNECTION. A template that compiles but fails when it runs, for example through an unknown filter or a missing lookup, refuses each query it is applied to.
 
 ## Scenarios
 
@@ -25,10 +23,10 @@ The adapter refuses a query over a table that the querying Exasol user holds no 
 
 ### Scenario: Invalid permission fields are rejected before the catalog is contacted
 
-* *GIVEN* a CONNECTION payload that sets `permission_check` to a value other than `LAKEKEEPER` in any letter case, sets `permission_check` or `user_mapping` to a JSON value that is not a string, or sets `permission_check` to `LAKEKEEPER` with an absent or empty `user_mapping` or one that does not compile, such as `oidc~{{ user|lower @corp.net`
+* *GIVEN* a CONNECTION payload that sets `permission_check` to a value other than `LAKEKEEPER` or `OPA_TRINO` in any letter case, sets `permission_check` or `user_mapping` to a JSON value that is not a string, or sets `permission_check` to `LAKEKEEPER` with an absent or empty `user_mapping` or one that does not compile, such as `oidc~{{ user|lower @corp.net`
 * *WHEN* the adapter handles a createVirtualSchema, refresh, setProperties, or pushdown request through that CONNECTION
 * *THEN* the adapter SHALL return an error that names the CONNECTION, without contacting the catalog, and MUST NOT fall back to running with the check off
-* *AND* an unrecognized-value error SHALL name the value and the accepted value `LAKEKEEPER`, and SHALL state that an absent `permission_check` turns the check off
+* *AND* an unrecognized-value error SHALL name the value and the accepted values `LAKEKEEPER` and `OPA_TRINO`, and SHALL state that an absent `permission_check` turns the check off
 * *AND* a type error SHALL name the field and state that its value MUST be a JSON string
 * *AND* a `user_mapping` error SHALL state that the template does not compile and give the line of the mistake
 * *AND* no error message SHALL contain a credential value

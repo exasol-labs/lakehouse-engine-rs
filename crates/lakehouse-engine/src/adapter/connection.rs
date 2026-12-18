@@ -1,8 +1,9 @@
 //! Credential values never appear in an error message produced by this module.
 
 use crate::connection::{
-    CHECK_FIELD, MAPPING_FIELD, check_field_names, parse_creds, password_object, policy_field,
-    supplied_azure_fields, supplied_s3_fields, validate_shared_creds,
+    CHECK_FIELD, MAPPING_FIELD, OPA_CATALOG_FIELD, OPA_URI_FIELD, check_field_names, parse_creds,
+    password_object, policy_field, supplied_azure_fields, supplied_s3_fields,
+    validate_shared_creds,
 };
 use crate::exasol::catalog_connection_name;
 use crate::scan::sealed::{
@@ -14,7 +15,7 @@ use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{StorageCreds, lakekeeper_api_url, scheme_of};
 
 use super::catalog_kind::CatalogKind;
-use super::permission::PermissionSettings;
+use super::permission::{PermissionSettings, PolicyFields};
 
 pub const REQUIRED_KEY: &str = "warehouse";
 
@@ -53,10 +54,12 @@ pub fn read_connection(
 
     let json = password_object(name, &conn.password)?;
     check_field_names(name, &json)?;
-    let permission = PermissionSettings::parse(
-        policy_field(name, &json, CHECK_FIELD)?,
-        policy_field(name, &json, MAPPING_FIELD)?,
-    )
+    let permission = PermissionSettings::parse(PolicyFields {
+        permission_check: policy_field(name, &json, CHECK_FIELD)?,
+        user_mapping: policy_field(name, &json, MAPPING_FIELD)?,
+        opa_policy_uri: policy_field(name, &json, OPA_URI_FIELD)?,
+        opa_trino_catalog: policy_field(name, &json, OPA_CATALOG_FIELD)?,
+    })
     .map_err(|error| UdfError::User(format!("CONNECTION '{name}': {error}")))?;
     let creds = parse_kind_creds(name, &json, kind)?;
     validate_kind_preconditions(name, &creds, kind, &uri)?;

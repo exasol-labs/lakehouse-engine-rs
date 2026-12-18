@@ -73,7 +73,7 @@ A role can own the virtual schema. Give the role the owner grants above, create 
 ALTER VIRTUAL SCHEMA <vs> CHANGE OWNER <role>;
 ```
 
-Readers still need only the reader grants, not membership in the role. Every member of the role acts as the owner, so it can [bypass the adapter](#who-can-bypass-the-adapter) and turn off the [Lakekeeper permission check](#lakekeeper-permission-check). Grant the role only to administrators.
+Readers still need only the reader grants, not membership in the role. Every member of the role acts as the owner, so it can [bypass the adapter](#who-can-bypass-the-adapter) and turn off the [Lakekeeper](#lakekeeper-permission-check) or [OPA](#opa-permission-check) permission check. Grant the role only to administrators.
 
 ### Export grants
 
@@ -90,7 +90,7 @@ GRANT LAKEHOUSE_EXPORT_ROLE_<schema> TO <user>;
 
 The export names the CONNECTION in a `WITH CATALOG_CONNECTION` option, never in an `AT` clause, so the role needs no `CONNECTION` privilege. The script-scoped `ACCESS` grant alone decides who exports through which CONNECTION. Grant the role only to users who may use the CONNECTION's credentials.
 
-The export acts as the CONNECTION's catalog identity and writes with its storage credentials, not as the exporting user. The [Lakekeeper permission check](#lakekeeper-permission-check) does not apply to exports, so an exporting user can create a table anywhere that identity may create one, and append rows to any table that identity may write, including tables that other engines created.
+The export acts as the CONNECTION's catalog identity and writes with its storage credentials, not as the exporting user. Neither the [Lakekeeper](#lakekeeper-permission-check) nor the [OPA](#opa-permission-check) permission check applies to exports, so an exporting user can create a table anywhere that identity may create one, and append rows to any table that identity may write, including tables that other engines created.
 
 ### Re-installing
 
@@ -117,7 +117,7 @@ Any user who can query the virtual schema can read the scan plan that `EXPLAIN V
 
 ### Who can bypass the adapter
 
-A user who submits a scan plan directly, instead of querying the virtual schema, bypasses every check the adapter makes, including the [Lakekeeper permission check](#lakekeeper-permission-check). That user can also edit the plan. Running a plan needs both:
+A user who submits a scan plan directly, instead of querying the virtual schema, bypasses every check the adapter makes, including the [Lakekeeper](#lakekeeper-permission-check) and the [OPA](#opa-permission-check) permission check. That user can also edit the plan. Running a plan needs both:
 
 - `EXECUTE` on `LAKEHOUSE_SCAN`.
 - `ACCESS` on the CONNECTION for `LAKEHOUSE_SCAN`.
@@ -192,7 +192,86 @@ If Lakekeeper is unreachable or does not answer within 30 seconds, retries inclu
 
 ### Out of scope
 
-The check does not provide row-level or column-level authorization, which need a policy engine. It does not cover other catalog kinds, and it does not scope storage credentials per user.
+The check does not provide row-level or column-level authorization. The [OPA permission check](#opa-permission-check) lets a policy deny a table for one of its columns, but filters no rows. The check does not cover other catalog kinds, and it does not scope storage credentials per user.
+
+## OPA permission check
+
+A deployment that runs Trino with [Open Policy Agent](https://www.openpolicyagent.org/) (OPA) keeps its access policy in OPA. When the CONNECTION payload of a virtual schema sets `"permission_check": "OPA_TRINO"`, the adapter asks OPA the questions Trino asks for reading a table, and refuses the query unless the policy allows every table. The policy needs no change for Iceberg tables; see [Generic tables](#generic-tables) for the others. Like the Lakekeeper check, it covers `SELECT` and `EXPLAIN VIRTUAL`, and it checks no user when a virtual schema is created, refreshed, or altered.
+
+### OPA setup
+
+The check needs the Iceberg REST or the `LAKEKEEPER` catalog kind and a CONNECTION that authenticates with a `token` or with `client_id` and `client_secret`, because OPA is asked with the catalog's bearer token. Any other CONNECTION is refused. Under Iceberg REST the catalog needs no Lakekeeper management API, and the CONNECTION's identity needs no `manage_grants`. OPA must be reachable from the Exasol nodes.
+
+```json
+"permission_check":  "OPA_TRINO",
+"opa_policy_uri":    "https://opa.internal:8181/v1/data/trino/allow",
+"opa_trino_catalog": "lake_prod",
+"user_mapping":      "{{ user|lower }}@corp.net"
+```
+
+- **`opa_policy_uri`** is the address of the decision that Trino uses, the value of its `opa.policy.uri`. It must be an absolute `http` or `https` URL without user information. Errors show it to querying users, so put no secret in it.
+- **`opa_trino_catalog`** is the name of the Trino catalog in the policy. It is sent exactly as written and defaults to `warehouse`.
+- **`user_mapping`** follows the [user_mapping](#user_mapping) rules and yields the Trino user name. For the Lakekeeper OPA bridge, leave out the `oidc~` prefix, because the bridge adds it.
+
+After setup, query one table that the policy denies and confirm the refusal. A wrong Trino catalog name can allow every table: the Lakekeeper OPA bridge with `TRINO_ALLOW_UNMANAGED_CATALOGS=true` allows any user every table of a catalog name that it does not manage.
+
+### Generic tables
+
+Under the `LAKEKEEPER` catalog kind, the adapter asks OPA about a [generic table](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) exactly as about an Iceberg table. The Lakekeeper OPA bridge v0.15.3 asks Lakekeeper about a `table` and not a `generic-table`, so it refuses every generic table, even one the user holds a grant for. To allow the granted ones, add this rule at the bridge's [`allow_managed` extension point](https://docs.lakekeeper.io/docs/nightly/opa/), as the file `policies/trino/allow_managed.rego`. `opa_policy_uri` stays the same, and Iceberg tables are decided as before:
+
+```rego
+package trino
+
+import data.lakekeeper
+
+allow_managed if {
+	input.action.operation == "SelectFromColumns"
+	table := input.action.resource.table
+	is_canonical_tabular_name(table.tableName)
+	catalog := catalog_config_by_name[table.catalogName]
+	results := lakekeeper.batch_check_results(catalog.lakekeeper_id, [{
+		"operation": {"generic-table": {
+			"action": {"action": "read_data"},
+			"warehouse-id": lakekeeper.warehouse_id_for_name(catalog.lakekeeper_id, catalog.lakekeeper_warehouse),
+			"namespace": namespace_for_schema(table.schemaName),
+			"table": table.tableName,
+		}},
+		"identity": {"user": lakekeeper_user_id},
+	}])
+	results[0].allowed == true
+}
+```
+
+### What OPA is asked
+
+Each pushdown request that reads a table no earlier request of the statement checked sends one `AccessCatalog` request, plus one `SelectFromColumns` request per such table. The input for a user mapped to `alice@corp.net` and the source table `Sales.EU.Orders`:
+
+```json
+{"input": {
+  "context": {"identity": {"user": "alice@corp.net", "groups": []}},
+  "action": {"operation": "SelectFromColumns", "resource": {"table": {
+    "catalogName": "lake_prod", "schemaName": "sales.eu", "tableName": "orders",
+    "columns": ["id", "secret"]}}}}}
+```
+
+Schema, table, and column names are lower-cased, as Trino lower-cases them. `columns` holds every column of the virtual table, whatever the query reads.
+
+The query is refused when OPA answers `false` for the catalog or for any table. It is also refused when OPA is unreachable, answers an error status, or answers without a boolean `result`. If OPA is down, every query on the virtual schema is refused. Example error:
+
+```text
+the OPA permission check refuses the query: Exasol user 'LK_OPA_READER', mapped by 'user_mapping' to the Trino user 'lk.opa_reader@lakehouse.test', may not read opa.denied. The policy at opa_policy_uri 'http://opa:8181/v1/data/lakehouse/allow' denies SelectFromColumns on each in the Trino catalog 'lakehouse_authz'. One denied column denies the whole table, even when the query does not read that column
+```
+
+### Limits of the OPA check
+
+The limits in [What the check does not enforce](#what-the-check-does-not-enforce) and [Editing the policy](#editing-the-policy) hold here too. In addition:
+
+- **A denied column refuses the whole table**, even for a query that does not read it. This is stricter than Trino.
+- **Row filters and column masks are not applied.** A user whom OPA allows a table sees every row and every value, also where Trino would filter or mask them.
+- **Group rules do not apply.** The adapter sends an empty `groups` list, so a rule that allows by group refuses the user, and a rule that denies by group is skipped. The input also carries no `softwareStack` and no `queryId`.
+- **A renamed source column needs a refresh.** The adapter sends the column names of the last create or refresh, so a rule on the new name does not match. Run `ALTER VIRTUAL SCHEMA <vs> REFRESH` after a rename.
+- **Plain HTTP is accepted.** With an `http` address the catalog's bearer token travels unencrypted, and anyone who can forge the answer can allow a read. Use `https` outside a trusted network.
+- **`opa_policy_uri` alone checks nothing.** Without `"permission_check": "OPA_TRINO"` the adapter ignores `opa_policy_uri` and `opa_trino_catalog` and reports no error.
 
 ## Sealed vended-credential envelope
 

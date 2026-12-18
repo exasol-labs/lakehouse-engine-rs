@@ -124,5 +124,5 @@ Lets the Virtual Schema read its catalog address and object-storage credentials 
 
 * *GIVEN* a CONNECTION whose JSON password holds only field names from the known set, under any catalog kind
 * *WHEN* the adapter or the export checks the field names
-* *THEN* the known set SHALL be exactly these 22 names: `warehouse`, `endpoint`, `region`, `access_key`, `secret_key`, `session_token`, `path_style`, `use_sigv4`, `use_vended_credentials`, `token`, `client_id`, `client_secret`, `oauth2_server_uri`, `scope`, `account_name`, `account_key`, `sas_token`, `aws_assume_role_arn`, `aws_external_id`, `aws_sts_endpoint`, `permission_check`, and `user_mapping`
+* *THEN* the known set SHALL be exactly these 24 names: `warehouse`, `endpoint`, `region`, `access_key`, `secret_key`, `session_token`, `path_style`, `use_sigv4`, `use_vended_credentials`, `token`, `client_id`, `client_secret`, `oauth2_server_uri`, `scope`, `account_name`, `account_key`, `sas_token`, `aws_assume_role_arn`, `aws_external_id`, `aws_sts_endpoint`, `permission_check`, `user_mapping`, `opa_policy_uri`, and `opa_trino_catalog`
 * *AND* the set SHALL NOT depend on the catalog kind or on the reader, so the field-name check passes, and each catalog kind's own field rules, such as the direct-storage kind's rejection of `warehouse`, decide whether the CONNECTION is accepted

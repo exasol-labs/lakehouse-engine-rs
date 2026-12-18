@@ -55,9 +55,14 @@ set explicitly wins over the default:
 `make lakekeeper-up` also starts OPA with the vendored Lakekeeper OPA bridge
 (`scripts/opa/PROVENANCE.md`) and the custom rules in `scripts/opa/lakehouse/`.
 
-- **Policy**: `/v1/data/lakehouse/allow` allows what the bridge allows at `/v1/data/trino/allow`,
-  except reading the column `secret` of `lakehouse_authz.opa.denied_column`. A request has the shape
-  of Trino's OPA access-control request.
+- **Policy**: `/v1/data/trino/allow` is the bridge's decision, with the
+  [generic-table rule](security.md#generic-tables) at its `allow_managed` extension point.
+  `/v1/data/lakehouse/allow` allows the same, except two rules. Nobody may read the column `secret`
+  of `lakehouse_authz.opa.denied_column` or of `lakehouse_authz.opa.denied_mixed`, which is stored
+  as `Denied_Mixed` with the column `Secret`.
+  The user `lk.opa_catalog_denied@lakehouse.test` may not access the catalog `lakehouse_authz`. A
+  request has the shape of Trino's OPA access-control request. Restart the `opa` service after an
+  edit of a policy file.
 - **Users**: the request's user is the `sub` claim of a Keycloak token, and the bridge checks the
   grants of the Lakekeeper principal `oidc~<sub>`. The analyst client `lakehouse-opa-analyst` may
   read `opa.allowed` and `opa.denied_column`.

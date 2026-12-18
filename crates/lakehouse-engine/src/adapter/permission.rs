@@ -1,73 +1,142 @@
-//! The opt-in Lakekeeper permission check (#415): its CONNECTION fields, the `user_mapping` template,
-//! and the gate that authorizes a request's tables. No other module names the template engine.
+//! The opt-in permission check, against Lakekeeper (#415) or against a Trino deployment's OPA
+//! policy (#750): its CONNECTION fields, the `user_mapping` template, and the gate that authorizes
+//! a request's tables. No other module names the template engine.
 
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::connection::{CHECK_FIELD, MAPPING_FIELD};
+use crate::adapter::column_notes::TableNotes;
+use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_URI_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, TableIdentifier, TableReadDecision, lakekeeper_batch_check,
-    lakekeeper_management_url,
+    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableIdentifier, TableReadDecision,
+    check_opa_policy_uri, lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
 
 const LAKEKEEPER: &str = "LAKEKEEPER";
+const OPA_TRINO: &str = "OPA_TRINO";
 /// The largest planned template renders in 19 units, a 5,000-entry lookup table in 8.
 const RENDER_FUEL: u64 = 100_000;
 
-const REQUIRES_LAKEKEEPER_CAPABLE_KIND: &str =
-    "permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind";
+/// The permission fields of one CONNECTION payload, an empty one read as absent.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PolicyFields<'a> {
+    pub(crate) permission_check: Option<&'a str>,
+    pub(crate) user_mapping: Option<&'a str>,
+    pub(crate) opa_policy_uri: Option<&'a str>,
+    pub(crate) opa_trino_catalog: Option<&'a str>,
+}
 
-/// The parsed permission fields of one CONNECTION. `Off` reads neither `user_mapping` nor the
+/// The parsed permission fields of one CONNECTION. `Off` reads neither the other fields nor the
 /// current user, so a CONNECTION without `permission_check` changes no request.
 #[derive(Debug)]
 pub(crate) enum PermissionSettings {
     Off,
-    Lakekeeper(Box<UserMapping>),
+    Enabled {
+        mapping: Box<UserMapping>,
+        policy: PolicySource,
+    },
+}
+
+/// Who decides whether the mapped user may read a table.
+#[derive(Debug, Clone)]
+pub(crate) enum PolicySource {
+    Lakekeeper,
+    Opa {
+        policy_uri: String,
+        /// Absent means the CONNECTION's `warehouse`.
+        trino_catalog: Option<String>,
+    },
+}
+
+impl PolicySource {
+    fn mode(&self) -> &'static str {
+        match self {
+            Self::Lakekeeper => LAKEKEEPER,
+            Self::Opa { .. } => OPA_TRINO,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Lakekeeper => "Lakekeeper",
+            Self::Opa { .. } => "OPA",
+        }
+    }
+
+    /// What `user_mapping` maps the Exasol user to.
+    fn identity(&self) -> &'static str {
+        match self {
+            Self::Lakekeeper => "Lakekeeper principal",
+            Self::Opa { .. } => "Trino user",
+        }
+    }
 }
 
 impl PermissionSettings {
     /// Compiles `user_mapping` without rendering it, so createVirtualSchema, refresh, and
     /// setProperties reject a template syntax error without knowing any user.
-    pub(crate) fn parse(
-        permission_check: Option<&str>,
-        user_mapping: Option<&str>,
-    ) -> Result<Self, UdfError> {
-        let Some(value) = permission_check else {
+    pub(crate) fn parse(fields: PolicyFields<'_>) -> Result<Self, UdfError> {
+        let Some(value) = fields.permission_check else {
             return Ok(Self::Off);
         };
-        if !value.eq_ignore_ascii_case(LAKEKEEPER) {
+        let policy = if value.eq_ignore_ascii_case(LAKEKEEPER) {
+            PolicySource::Lakekeeper
+        } else if value.eq_ignore_ascii_case(OPA_TRINO) {
+            let policy_uri = fields.opa_policy_uri.ok_or_else(|| {
+                UdfError::User(format!(
+                    "{CHECK_FIELD} = '{OPA_TRINO}' requires '{OPA_URI_FIELD}', the address of \
+                     the OPA decision that the Trino deployment uses"
+                ))
+            })?;
+            check_opa_policy_uri(policy_uri)?;
+            PolicySource::Opa {
+                policy_uri: policy_uri.to_string(),
+                trino_catalog: fields.opa_trino_catalog.map(str::to_string),
+            }
+        } else {
             return Err(UdfError::User(format!(
-                "unrecognized '{CHECK_FIELD}' value '{value}'; set it to '{LAKEKEEPER}', \
-                 or leave it absent to turn the permission check off"
+                "unrecognized '{CHECK_FIELD}' value '{value}'; set it to '{LAKEKEEPER}' or \
+                 '{OPA_TRINO}', or leave it absent to turn the permission check off"
             )));
-        }
-        let template = user_mapping.ok_or_else(|| {
+        };
+        let template = fields.user_mapping.ok_or_else(|| {
             UdfError::User(format!(
-                "{CHECK_FIELD} = '{LAKEKEEPER}' requires a '{MAPPING_FIELD}' template that \
-                 maps the querying Exasol user to a Lakekeeper principal"
+                "{CHECK_FIELD} = '{}' requires a '{MAPPING_FIELD}' template that maps the \
+                 querying Exasol user to a {}",
+                policy.mode(),
+                policy.identity()
             ))
         })?;
-        Ok(Self::Lakekeeper(Box::new(UserMapping::compile(template)?)))
+        Ok(Self::Enabled {
+            mapping: Box::new(UserMapping::compile(template)?),
+            policy,
+        })
     }
 
-    /// Runs before any catalog request, so a wrong kind costs none. A comparison, not a
-    /// match, so a new kind is refused without an edit here.
-    pub(crate) fn require_supported_kind(&self, kind: CatalogKind) -> Result<(), UdfError> {
-        match self {
-            Self::Lakekeeper(_)
-                if !matches!(kind, CatalogKind::IcebergRest | CatalogKind::Lakekeeper) =>
-            {
-                Err(UdfError::User(REQUIRES_LAKEKEEPER_CAPABLE_KIND.into()))
-            }
-            Self::Lakekeeper(_) | Self::Off => Ok(()),
+    /// Runs before any catalog request, so a CONNECTION the check cannot work with costs none.
+    /// The kind is compared, not matched, so a new kind is refused without an edit here.
+    pub(crate) fn require_connection(
+        &self,
+        kind: CatalogKind,
+        catalog_uri: &str,
+        creds: &ConnectionCreds,
+    ) -> Result<(), UdfError> {
+        let Self::Enabled { policy, .. } = self else {
+            return Ok(());
+        };
+        if !matches!(kind, CatalogKind::IcebergRest | CatalogKind::Lakekeeper) {
+            return Err(UdfError::User(format!(
+                "{CHECK_FIELD} = '{}' requires the Iceberg REST or the LAKEKEEPER catalog kind",
+                policy.mode()
+            )));
         }
-    }
-
-    /// Runs before any catalog request, so a URI with no management URL is refused uncontacted.
-    pub(crate) fn require_management_url(&self, catalog_uri: &str) -> Result<(), UdfError> {
-        match self {
-            Self::Lakekeeper(_) => lakekeeper_management_url(catalog_uri).map(drop),
-            Self::Off => Ok(()),
+        match policy {
+            PolicySource::Lakekeeper => lakekeeper_management_url(catalog_uri).map(drop),
+            PolicySource::Opa { .. } if creds.has_catalog_auth() => Ok(()),
+            PolicySource::Opa { .. } => Err(UdfError::User(format!(
+                "{CHECK_FIELD} = '{OPA_TRINO}' requires a 'token', or a 'client_id' and \
+                 'client_secret' pair, because OPA is asked with the catalog's bearer token"
+            ))),
         }
     }
 
@@ -77,16 +146,19 @@ impl PermissionSettings {
         &self,
         current_user: impl FnOnce() -> Option<String>,
     ) -> Result<PermissionCheck, UdfError> {
-        let Self::Lakekeeper(mapping) = self else {
+        let Self::Enabled { mapping, policy } = self else {
             return Ok(PermissionCheck::Off);
         };
         let user = current_user()
             .filter(|user| !user.is_empty())
-            .ok_or_else(no_current_user)?;
-        let principal = mapping.principal_for(&user)?;
+            .ok_or_else(|| no_current_user(policy))?;
+        let principal = mapping
+            .principal_for(&user)
+            .map_err(|reason| unmappable(policy, &user, &reason))?;
         Ok(PermissionCheck::Enforced(PermissionGate {
             user,
             principal,
+            policy: policy.clone(),
         }))
     }
 }
@@ -124,48 +196,45 @@ impl UserMapping {
         Ok(Self { environment })
     }
 
-    pub(crate) fn principal_for(&self, user: &str) -> Result<String, UdfError> {
+    /// The id that the template renders for `user`, or why it renders none.
+    pub(crate) fn principal_for(&self, user: &str) -> Result<String, String> {
         let rendered = self
             .environment
             .get_template(MAPPING_FIELD)
             .and_then(|template| template.render(context! { user }))
-            .map_err(|error| {
-                unmappable(
-                    user,
-                    &format!("the template fails to render: {}", describe(&error)),
-                )
-            })?;
+            .map_err(|error| format!("the template fails to render: {}", describe(&error)))?;
         let principal = rendered.trim();
         if principal.is_empty() {
-            return Err(unmappable(user, "the template renders an empty principal"));
+            return Err("the template renders an empty principal".to_string());
         }
         if principal
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err(unmappable(
-                user,
-                &format!(
-                    "the template renders the principal {principal:?}, which holds a whitespace \
-                     or control character"
-                ),
+            return Err(format!(
+                "the template renders the principal {principal:?}, which holds a whitespace or \
+                 control character"
             ));
         }
         Ok(principal.to_string())
     }
 }
 
-fn no_current_user() -> UdfError {
+fn no_current_user(policy: &PolicySource) -> UdfError {
     UdfError::User(format!(
-        "the Lakekeeper permission check refuses the query: the request names no \
-         current Exasol user, so '{MAPPING_FIELD}' cannot map it to a Lakekeeper principal"
+        "the {} permission check refuses the query: the request names no current Exasol user, so \
+         '{MAPPING_FIELD}' cannot map it to a {}",
+        policy.name(),
+        policy.identity()
     ))
 }
 
-fn unmappable(user: &str, reason: &str) -> UdfError {
+fn unmappable(policy: &PolicySource, user: &str, reason: &str) -> UdfError {
     UdfError::User(format!(
-        "the Lakekeeper permission check refuses the query of Exasol user '{user}': \
-         '{MAPPING_FIELD}' cannot map it to a Lakekeeper principal, because {reason}"
+        "the {} permission check refuses the query of Exasol user '{user}': '{MAPPING_FIELD}' \
+         cannot map it to a {}, because {reason}",
+        policy.name(),
+        policy.identity()
     ))
 }
 
@@ -180,27 +249,96 @@ fn describe(error: &minijinja::Error) -> String {
     text
 }
 
-/// One request's Exasol user and the Lakekeeper principal that `user_mapping` maps it to.
+/// Every column, a refused one included, by its source name: lower-casing the upper-cased name
+/// Exasol holds does not always give it back.
+fn source_columns(notes: &TableNotes<'_>) -> Result<Vec<String>, UdfError> {
+    let declared = notes.declared_schema()?;
+    let readable = declared.logical_schema.into_iter().map(|field| field.name);
+    let refused = declared.refused_columns.into_iter();
+    Ok(readable.chain(refused.map(|c| c.column_name)).collect())
+}
+
+/// One request's Exasol user, the id that `user_mapping` maps it to, and who decides for it.
 pub(crate) struct PermissionGate {
     user: String,
     principal: String,
+    policy: PolicySource,
 }
 
 impl PermissionGate {
+    /// `tables` pairs each identifier with its column notes, which only OPA is asked about.
     pub(crate) async fn authorize(
         &self,
         session: &CatalogSession,
-        tables: &[&TableIdentifier],
+        tables: &[(TableIdentifier, TableNotes<'_>)],
         creds: &ConnectionCreds,
     ) -> Result<(), UdfError> {
-        let decisions = lakekeeper_batch_check(session, &self.principal, tables, creds).await?;
-        let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
-        self.verdict(&names, &decisions)
+        let names: Vec<&str> = tables
+            .iter()
+            .map(|(table, _)| table.name.as_str())
+            .collect();
+        let principal = &self.principal;
+        match &self.policy {
+            PolicySource::Lakekeeper => {
+                let identifiers: Vec<_> = tables.iter().map(|(table, _)| table).collect();
+                let decisions =
+                    lakekeeper_batch_check(session, principal, &identifiers, creds).await?;
+                self.verdict(
+                    &names,
+                    &decisions,
+                    &format!(
+                        "Lakekeeper denies read_data on each, or the table does not exist. Only a \
+                         Lakekeeper grant that names the principal '{principal}' lets this user \
+                         read a table"
+                    ),
+                )
+            }
+            PolicySource::Opa {
+                policy_uri,
+                trino_catalog,
+            } => {
+                let trino_catalog = trino_catalog.as_deref().unwrap_or(&creds.warehouse);
+                let check = OpaReadCheck {
+                    policy_uri,
+                    trino_catalog,
+                    trino_user: principal,
+                };
+                let opa_tables = tables
+                    .iter()
+                    .map(|(table, notes)| {
+                        Ok(OpaTable {
+                            table: &table.name,
+                            columns: source_columns(notes)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, UdfError>>()?;
+                let decisions = opa_read_decisions(session, &check, &opa_tables, creds).await?;
+                let denied = if decisions.catalog_allowed {
+                    "SelectFromColumns on each"
+                } else {
+                    "AccessCatalog, and with it every table,"
+                };
+                self.verdict(
+                    &names,
+                    &decisions.tables,
+                    &format!(
+                        "The policy at {OPA_URI_FIELD} '{policy_uri}' denies {denied} in the \
+                         Trino catalog '{trino_catalog}'. One denied column denies the whole \
+                         table, even when the query does not read that column"
+                    ),
+                )
+            }
+        }
     }
 
     /// A table without an allowing decision counts as denied, so an answer that covers fewer
     /// tables than the request reads never admits it.
-    fn verdict(&self, tables: &[&str], decisions: &[TableReadDecision]) -> Result<(), UdfError> {
+    fn verdict(
+        &self,
+        tables: &[&str],
+        decisions: &[TableReadDecision],
+        explanation: &str,
+    ) -> Result<(), UdfError> {
         let mut denied: Vec<&str> = Vec::new();
         for table in tables {
             let allowed = decisions
@@ -213,12 +351,13 @@ impl PermissionGate {
         if denied.is_empty() {
             return Ok(());
         }
-        let (user, principal) = (&self.user, &self.principal);
         Err(UdfError::User(format!(
-            "the Lakekeeper permission check refuses the query: Exasol user '{user}', mapped by \
-             '{MAPPING_FIELD}' to the Lakekeeper principal '{principal}', may not read {}. \
-             Lakekeeper denies read_data on each, or the table does not exist. Only a Lakekeeper \
-             grant that names the principal '{principal}' lets this user read a table",
+            "the {} permission check refuses the query: Exasol user '{}', mapped by \
+             '{MAPPING_FIELD}' to the {} '{}', may not read {}. {explanation}",
+            self.policy.name(),
+            self.user,
+            self.policy.identity(),
+            self.principal,
             denied.join(", ")
         )))
     }

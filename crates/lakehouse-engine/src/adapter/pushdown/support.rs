@@ -328,11 +328,11 @@ pub fn build_fan_out_inner<E: Clone + Into<FileEntry>>(
 
 /// One involved table's columns as the pushdown request declares them.
 #[derive(Default)]
-pub(super) struct InvolvedColumns<'r> {
+pub(crate) struct InvolvedColumns<'r> {
     /// `(uppercased name, Exasol type)` in declaration order.
     pub(super) types: Vec<(String, ExasolType)>,
     /// The table's raw column notes, in the same order.
-    pub(super) notes: TableNotes<'r>,
+    pub(crate) notes: TableNotes<'r>,
 }
 
 impl InvolvedColumns<'_> {
@@ -343,7 +343,7 @@ impl InvolvedColumns<'_> {
 }
 
 /// One involved table's columns in declaration order, with their notes. No table declares none.
-pub(super) fn involved_columns(table: Option<&InvolvedTable>) -> InvolvedColumns<'_> {
+pub(crate) fn involved_columns(table: Option<&InvolvedTable>) -> InvolvedColumns<'_> {
     let Some(table) = table else {
         return InvolvedColumns::default();
     };
