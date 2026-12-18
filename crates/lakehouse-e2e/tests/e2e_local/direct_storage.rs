@@ -2398,7 +2398,7 @@ fn out_of_range_date_fails_the_query_on_every_emit_path() {
     );
 }
 
-/// Scenario: A DATE meets a TIMESTAMP at the timestamp's unit
+/// Scenario: Operands without nanoseconds meet at the finer unit
 #[test]
 fn placeholder_dates_meet_timestamps_like_native() {
     setup();

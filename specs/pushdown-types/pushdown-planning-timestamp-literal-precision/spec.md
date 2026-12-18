@@ -1,13 +1,14 @@
-# Feature: Pushdown Planning, Timestamp Literal Precision
+# Feature: Pushdown Planning, Timestamp Units
 
-A pushed-down filter that compares a DATE or TIMESTAMP operand with a literal finer than the operand's precision returns the rows native Exasol returns. So does an expression that compares or unifies a DATE with a TIMESTAMP.
+One rule of the typed pass decides the unit in which the scan computes each DATE and TIMESTAMP value wherever two of them meet, so a comparison, a join key, or a branch form returns the rows native Exasol returns across Exasol's whole date range.
 
 ## Background
 
-* Exasol compares a `TIMESTAMP(p)` value with a timestamp literal at the literal's full precision. A bare `TIMESTAMP` declaration holds 3 fractional digits.
-* DataFusion converts a DATE and a TIMESTAMP of any unit to a nanosecond timestamp when it compares or unifies them, and a TIMESTAMP when it compares it with a literal finer than its unit. A nanosecond timestamp spans only 1677-09-21 to 2262-04-11.
+* Exasol compares and unifies DATE and TIMESTAMP values at their full precision from 0001-01-01 to 9999-12-31. A bare `TIMESTAMP` declaration holds 3 fractional digits.
+* The scan holds a value with at most 6 fractional digits in a microsecond or coarser Arrow timestamp, which spans Exasol's whole range. It holds a value with more digits in a nanosecond timestamp, which spans only 1677-09-21 00:12:43.145224192 to 2262-04-11 23:47:16.854775807.
+* Where the scan SQL leaves two timestamp units, or a DATE and a timestamp, to DataFusion, DataFusion converts both to the finer unit, and a DATE to nanoseconds.
 * File pruning converts a timestamp literal at the column's unit, which is nanoseconds only for an Iceberg `timestamp_ns` or `timestamptz_ns` column.
-* On Exasol 8.x every timestamp column is declared at milliseconds, so a native table cannot hold a finer source value. A filter there compares at the source unit. This is the named Exasol 8.x target-type limitation, and this feature does not cover that engine arm.
+* On Exasol 8.x every timestamp column is declared at milliseconds whatever its source unit, so a native copy cannot hold a finer source value. A comparison there runs at the source unit, the named Exasol 8.x target-type limitation.
 
 ## Scenarios
 
@@ -22,10 +23,54 @@ A pushed-down filter that compares a DATE or TIMESTAMP operand with a literal fi
 * *AND* the DataFusion dialect SHALL render a literal with more than 6 significant fractional digits at nanosecond precision
 * *AND* file pruning SHALL derive no bound from a literal with more significant fractional digits than the column's unit holds
 
-### Scenario: A DATE meets a TIMESTAMP at the timestamp's unit
+### Scenario: Operands without nanoseconds meet at the finer unit
 
-* *GIVEN* a DATE and a `TIMESTAMP(p)` operand, typed by the typed pass, that an expression compares through `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, or a simple CASE, or brings to one type through a CASE, `COALESCE`, `GREATEST`, `LEAST`, or `NULLIF`
+* *GIVEN* two DATE or TIMESTAMP operands whose values hold at most 6 fractional digits, of different units, such as a DATE and a `TIMESTAMP(6)` or a `TIMESTAMP(0)` and a `TIMESTAMP(6)`
+* *AND* an expression compares them through `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, a simple CASE, or a broadcast join key, or brings them to one type through a CASE, `COALESCE`, `GREATEST`, `LEAST`, or `NULLIF`
 * *AND* a value lies inside 0001-01-01 to 9999-12-31 but outside 1677-09-21 to 2262-04-11
 * *WHEN* the scan computes the expression in a filter, the select list, or a broadcast join condition
 * *THEN* the query SHALL return the rows native Exasol returns
-* *AND* the typed pass SHALL cast each DATE to the TIMESTAMP at the unit holding the most fractional digits the operands hold, except in a branch form that Exasol 8 brings to a DATE, where it casts each TIMESTAMP to DATE (`sql-date-functions/vs-expression-translator-date-add-fns`)
+* *AND* the typed pass SHALL cast each operand to the unit that holds the most fractional digits the operands' values hold, so the scan SQL leaves no unit conversion to DataFusion and no value reaches nanoseconds
+* *AND* a branch form that Exasol 8 brings to a DATE SHALL cast each TIMESTAMP to DATE instead (`pushdown-types/pushdown-planning-date-types`)
+
+### Scenario: A nanosecond operand compares with a coarser operand as exact counts
+
+* *GIVEN* an operand whose values hold more than 6 fractional digits, such as a `TIMESTAMP(9)` column or an `FF9` parse, and a coarser operand: a DATE or TIMESTAMP column, an expression, or a timestamp literal with at most 6 significant fractional digits outside 1677-09-21 to 2262-04-11
+* *AND* the coarser operand's values may lie anywhere from 0001-01-01 to 9999-12-31, such as a 0001-01-01 or 9999-12-31 sentinel
+* *WHEN* the scan compares the two through `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, a simple CASE, or a broadcast join key, as a filter, under `NOT`, or as a select-list item
+* *THEN* the query SHALL return the rows and values native Exasol returns, inner and left outer joins included, and MUST NOT fail on any value
+* *AND* the typed pass SHALL compare each operand as its exact DECIMAL count of nanoseconds since 1970-01-01, built with the same count that `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN` use (`sql-date-functions/vs-expression-translator-date-diff-fns`)
+* *AND* a NULL operand SHALL keep the comparison NULL, so a comparison under `NOT` returns native Exasol's rows
+* *AND* the comparison SHALL stay in the scan, and a join on such keys SHALL stay an equi-join that the scan computes as a hash join
+
+### Scenario: A comparison with a nanosecond column keeps statistics pruning
+
+* *GIVEN* a filter that compares a nanosecond column with a timestamp literal through `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`
+* *WHEN* the scan applies the filter to Parquet files with row-group statistics
+* *THEN* a literal inside 1677-09-21 to 2262-04-11 SHALL render at nanosecond precision and compare with the column directly, so the filter runs in the scan and prunes the row groups whose statistics exclude it
+* *AND* a literal after 2262-04-11 compared through `=`, `>`, or `>=` SHALL prune every row group, because no nanosecond value can match it
+* *AND* both filters SHALL return the rows native Exasol returns
+
+### Scenario: A branch form that mixes nanoseconds with a coarser value runs in Exasol
+
+* *GIVEN* a CASE result, `COALESCE`, `GREATEST`, or `LEAST` over an operand whose values hold more than 6 fractional digits and a coarser DATE or TIMESTAMP operand that is not a literal inside 1677-09-21 to 2262-04-11, such as `GREATEST(ts, ts_ns)`, `CASE ... THEN ts ELSE ts_ns END`, or `COALESCE(ts_ns, TIMESTAMP '9999-12-31 00:00:00.500000001')`
+* *WHEN* the typed pass renders it for the scan
+* *THEN* the typed pass SHALL decline it, so Exasol computes it through the path's fallback, because a coarser value outside 1677-09-21 to 2262-04-11 has no nanosecond form
+* *AND* the query SHALL return the rows native Exasol returns, also when no row needs the coarser value
+* *AND* a coarser DATE or TIMESTAMP literal inside 1677-09-21 to 2262-04-11 SHALL render as its nanosecond value, so `COALESCE(ts_ns, TIMESTAMP '2020-01-01 00:00:00')` runs in the scan
+* *AND* on Exasol 8, an operand whose source unit is finer than its declared precision SHALL compute at the unit of its declared precision in a branch form, so a branch form over such operands stays in the scan
+
+### Scenario: An expression the rule cannot place runs in Exasol
+
+* *GIVEN* an expression that holds one of two operands: a DATE or TIMESTAMP operand that meets another one where the typed pass does not know how many fractional digits its values hold, such as a `TO_TIMESTAMP` or a literal with other than 3 fractional digits on an Exasol version the adapter cannot read, or a timestamp literal with more than 6 significant fractional digits outside 1677-09-21 to 2262-04-11
+* *AND* the literal is not compared with an operand of fewer digits, which floors it (scenario "A timestamp filter compares at full precision")
+* *WHEN* the typed pass renders the expression for the scan
+* *THEN* the typed pass SHALL decline the expression, so Exasol computes it through the path's fallback
+* *AND* the query SHALL return the rows native Exasol returns
+
+### Scenario: A comparison reads each column's unit from its source type
+
+* *GIVEN* a virtual table on Exasol 8, which declares every timestamp column `TIMESTAMP(3)`, with a nanosecond source column and a microsecond or DATE column
+* *WHEN* a filter, a select-list item, or a broadcast join key compares the two
+* *THEN* the typed pass SHALL take each column's unit from its source type, not from its declared precision, so the nanosecond column compares as exact counts and a 0001-01-01 or 9999-12-31 value MUST NOT fail the query
+* *AND* `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN` SHALL still count each argument at its declared precision (`sql-date-functions/vs-expression-translator-date-diff-fns`)

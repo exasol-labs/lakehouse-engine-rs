@@ -3784,6 +3784,185 @@ pub async fn seed_timestamp_precision_probe(catalog_url: &str, warehouse: &str) 
     Ok(())
 }
 
+pub const E2E_TSUNIT_TABLE: &str = "ts_unit_probe";
+pub const E2E_TSUNIT_KEYS_TABLE: &str = "ts_unit_keys";
+
+/// (`id`, `ts`, `ts_ns`, `d`). `ts` and `d` hold Exasol's sentinels and `ts_ns` the nanosecond
+/// limits. Compared values never differ only below the millisecond, where Exasol 8 declares
+/// every timestamp `TIMESTAMP(3)`.
+type TsUnitRow = (
+    i64,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+const TSUNIT_ROWS: [TsUnitRow; 7] = [
+    (
+        1,
+        Some("2024-01-01 12:00:00.123456"),
+        Some("2024-01-01 12:00:00.123456"),
+        Some("2024-01-01"),
+    ),
+    (
+        2,
+        Some("2024-01-01 12:00:00.123456"),
+        Some("2024-01-01 12:00:01.123456789"),
+        Some("2024-01-02"),
+    ),
+    (
+        3,
+        Some("0001-01-01 00:00:00"),
+        Some("1677-09-21 00:12:43.145224192"),
+        Some("0001-01-01"),
+    ),
+    (
+        4,
+        Some("9999-12-31 23:59:59.999999"),
+        Some("2262-04-11 23:47:16.854775807"),
+        Some("9999-12-31"),
+    ),
+    (5, None, None, None),
+    (
+        6,
+        None,
+        Some("2024-06-01 00:00:00.000000001"),
+        Some("2024-05-31"),
+    ),
+    (
+        7,
+        Some("2000-01-01 00:00:00"),
+        Some("2000-01-01 00:00:00"),
+        Some("2000-01-01"),
+    ),
+];
+
+/// (`id`, `ts`, `d`): join keys matching rows 1 and 7 by `ts`, row 7 by `d`, and sentinels.
+const TSUNIT_KEY_ROWS: [(i64, Option<&str>, Option<&str>); 4] = [
+    (1, Some("2024-01-01 12:00:00.123456"), Some("2024-01-01")),
+    (2, Some("0001-01-01 00:00:00"), Some("9999-12-31")),
+    (3, Some("2000-01-01 00:00:00"), Some("2000-01-01")),
+    (4, None, None),
+];
+
+fn fixture_instant(text: &str) -> chrono::NaiveDateTime {
+    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").expect("fixture instant")
+}
+
+fn fixture_micros(text: Option<&str>) -> Option<i64> {
+    text.map(|t| fixture_instant(t).and_utc().timestamp_micros())
+}
+
+fn fixture_days(text: Option<&str>) -> Option<i32> {
+    text.map(|t| {
+        let date = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").expect("fixture date");
+        i32::try_from((date - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days())
+            .expect("a date fits Date32")
+    })
+}
+
+/// The nanosecond-unit fixture, beside the probe: a table of microsecond, nanosecond, and DATE
+/// columns, and a table of microsecond and DATE join keys.
+pub async fn seed_timestamp_unit_tables(catalog_url: &str, warehouse: &str) -> Result<()> {
+    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-tsunit").await?;
+    let ns = NamespaceIdent::new(E2E_TSPRECISION_NAMESPACE.to_string());
+    if !catalog
+        .namespace_exists(&ns)
+        .await
+        .context("check namespace for timestamp unit tables")?
+    {
+        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
+    }
+    let field = |id, name: &str, ty| NestedField::optional(id, name, Type::Primitive(ty)).into();
+    let arrow_field = |name: &str, ty| Field::new(name, ty, true);
+    let micros = || DataType::Timestamp(TimeUnit::Microsecond, None);
+
+    let probe_schema = IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            field(2, "ts", PrimitiveType::Timestamp),
+            field(3, "ts_ns", PrimitiveType::TimestampNs),
+            field(4, "d", PrimitiveType::Date),
+        ])
+        .build()
+        .context("build timestamp unit probe Iceberg schema")?;
+    let probe = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            arrow_field("ts", micros()),
+            arrow_field("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            arrow_field("d", DataType::Date32),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(TSUNIT_ROWS.map(|r| r.0))),
+            Arc::new(TimestampMicrosecondArray::from(
+                TSUNIT_ROWS.map(|r| fixture_micros(r.1)).to_vec(),
+            )),
+            Arc::new(TimestampNanosecondArray::from(
+                TSUNIT_ROWS
+                    .map(|r| {
+                        r.2.map(|t| fixture_instant(t).and_utc().timestamp_nanos_opt())
+                    })
+                    .map(|nanos| nanos.map(|n| n.expect("inside the nanosecond range")))
+                    .to_vec(),
+            )),
+            Arc::new(Date32Array::from(
+                TSUNIT_ROWS.map(|r| fixture_days(r.3)).to_vec(),
+            )),
+        ],
+    )
+    .context("timestamp unit probe RecordBatch")?;
+
+    let keys_schema = IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            field(2, "ts", PrimitiveType::Timestamp),
+            field(3, "d", PrimitiveType::Date),
+        ])
+        .build()
+        .context("build timestamp unit keys Iceberg schema")?;
+    let keys = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            arrow_field("ts", micros()),
+            arrow_field("d", DataType::Date32),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(TSUNIT_KEY_ROWS.map(|r| r.0))),
+            Arc::new(TimestampMicrosecondArray::from(
+                TSUNIT_KEY_ROWS.map(|r| fixture_micros(r.1)).to_vec(),
+            )),
+            Arc::new(Date32Array::from(
+                TSUNIT_KEY_ROWS.map(|r| fixture_days(r.2)).to_vec(),
+            )),
+        ],
+    )
+    .context("timestamp unit keys RecordBatch")?;
+
+    for (table, schema, batch) in [
+        (E2E_TSUNIT_TABLE, probe_schema, probe),
+        (E2E_TSUNIT_KEYS_TABLE, keys_schema, keys),
+    ] {
+        create_and_append_files_with_properties(
+            &catalog,
+            E2E_TSPRECISION_NAMESPACE,
+            table,
+            schema,
+            // `timestamp_ns` needs format version 3.
+            HashMap::from([(
+                ICEBERG_FORMAT_VERSION_PROPERTY.to_string(),
+                ICEBERG_FORMAT_VERSION_3.to_string(),
+            )]),
+            std::iter::once(vec![batch]),
+        )
+        .await
+        .with_context(|| format!("seed {table}"))?;
+    }
+    Ok(())
+}
+
 fn make_timestamp_precision_probe_batch() -> RecordBatch {
     let ids: Vec<i64> = (1..=TSPRECISION_MICROS.len() as i64).collect();
 

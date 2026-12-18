@@ -23,7 +23,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* `SECOND(x)` whose argument `x` has the exact type `DATE` in the typed scan pass, such as a DATE column, a `CAST` to `DATE`, `DATE_TRUNC` over a DATE, or `TO_DATE`
 * *WHEN* `ScanTyping::render_expression` renders it
 * *THEN* the fragment SHALL compute 0 for a non-NULL `x` and NULL for a NULL `x`
-* *AND* the fragment SHALL carry `DECIMAL(2,0)` on Exasol 2025, `DECIMAL(5,3)` on Exasol 8, where the scan computes the seconds of `x` as a `TIMESTAMP(3)`, and no exact type on an unknown version (`sql-date-functions/vs-expression-translator-date-add-fns`)
+* *AND* the fragment SHALL carry `DECIMAL(2,0)` on Exasol 2025, `DECIMAL(5,3)` on Exasol 8, where the scan computes the seconds of `x` as a `TIMESTAMP(3)`, and no exact type on an unknown version (`pushdown-types/pushdown-planning-date-types`)
 * *AND* a conversion of it to text SHALL run in Exasol unless its type is `DECIMAL(2,0)` (`pushdown-types/pushdown-planning-scan-text-conversion`)
 
 ### Scenario: SECOND over any other argument, or EXTRACT(SECOND) over a DATE, runs in Exasol

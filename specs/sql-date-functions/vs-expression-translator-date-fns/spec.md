@@ -55,9 +55,12 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 ### Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
 
 * *GIVEN* `DATE_TRUNC(<unit>, x)` whose unit is a string literal naming `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `month`, `mon`, `quarter`, or `year`, in any letter case
-* *AND* `x` is a DATE, or a TIMESTAMP whose values hold at most 6 fractional digits, in the typed scan pass
+* *AND* `x` is a DATE or a TIMESTAMP in the typed scan pass, one whose values hold more than 6 fractional digits included
 * *WHEN* a query applies the call in the select list, `WHERE`, `GROUP BY`, or `MAX`
 * *THEN* the result SHALL match native Exasol for every value Exasol holds, `0001-01-01` and `9999-12-31` included
+* *AND* over a value with more than 6 fractional digits, which includes a column with a nanosecond source type on Exasol 8, where it is declared `TIMESTAMP(3)`, the scan SHALL first floor it to whole microseconds and truncate that, because every listed unit drops the digits below a microsecond, so a result before 1677-09-21 00:12:43.145224192, such as the day of `1677-09-21 00:12:43.145224193`, MUST NOT fail the query
+* *AND* over such a value the typed pass SHALL derive `TIMESTAMP(p)` whose values hold 6 fractional digits, so a comparison or branch form that meets the result with a nanosecond operand follows the unit rule (`pushdown-types/pushdown-planning-timestamp-literal-precision`)
+* *AND* the scan SHALL compute `month`, `mon`, `quarter`, and `year` in one scan function that renders its source once, so a nested calendar `DATE_TRUNC` such as `DATE_TRUNC('year', DATE_TRUNC('month', d))` runs in the scan
 * *AND* the call SHALL return a DATE over a DATE and a `TIMESTAMP(p)` over a `TIMESTAMP(p)`
 * *AND* `render_expression_exasol` SHALL return `DATE_TRUNC(<unit_sql>, <source_sql>)`, forwarding the unit Exasol sent
 

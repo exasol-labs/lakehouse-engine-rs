@@ -31,6 +31,10 @@ impl TimestampUnit {
     }
 }
 
+/// The bounds of an Arrow nanosecond timestamp, which order as text in this fixed width.
+pub const NANOSECOND_MIN: &str = "1677-09-21 00:12:43.145224192";
+pub const NANOSECOND_MAX: &str = "2262-04-11 23:47:16.854775807";
+
 /// The value of a timestamp literal, `YYYY-MM-DD HH:MI:SS[.fraction]`.
 #[derive(Debug, Clone, Copy)]
 pub struct TimestampLiteral<'a>(pub &'a str);
@@ -51,6 +55,19 @@ impl<'a> TimestampLiteral<'a> {
 
     pub fn fits(self, unit: TimestampUnit) -> bool {
         self.significant_digits() <= usize::from(unit.digits())
+    }
+
+    /// Whether the scan holds the literal exactly: in microseconds, which span Exasol's whole
+    /// range, or in nanoseconds, which span only 1677-09-21 to 2262-04-11.
+    pub fn is_representable(self) -> bool {
+        self.fits(TimestampUnit::Microsecond) || self.in_nanosecond_range()
+    }
+
+    /// Whether the literal lies inside the range an Arrow nanosecond timestamp spans.
+    pub fn in_nanosecond_range(self) -> bool {
+        let (instant, fraction) = self.0.split_once('.').unwrap_or((self.0, ""));
+        let value = format!("{instant}.{fraction:0<9}");
+        (NANOSECOND_MIN..=NANOSECOND_MAX).contains(&value.as_str())
     }
 
     /// The literal cut to `precision` fractional digits. `None` when the cut drops no nonzero

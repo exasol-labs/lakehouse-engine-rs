@@ -52,6 +52,11 @@ pub const ADD_MINUTES_FN: &str = "vs_add_minutes";
 /// and returns `Timestamp(Microsecond, None)` for up to 6 digits, else nanoseconds.
 pub const TO_TIMESTAMP_FN: &str = "vs_to_timestamp";
 
+/// The scalar UDF the scan renders `DATE_TRUNC` to a `'month'`, `'quarter'`, or `'year'` as,
+/// registered by `lakehouse-engine`. It takes the unit and a `Date32` or a timestamp of any unit,
+/// and returns `Date32` or `Timestamp(Microsecond, None)`.
+pub const DATE_TRUNC_FN: &str = "vs_date_trunc";
+
 pub(crate) fn literal(literal: &Literal) -> Result<String, UdfError> {
     Ok(match literal {
         // The scan parses bare numeric literals as DECIMAL, which rejects `1e+300`.
@@ -97,13 +102,27 @@ pub(crate) fn literal(literal: &Literal) -> Result<String, UdfError> {
 /// nanoseconds.
 pub(crate) fn timestamp_literal(value: &str) -> String {
     let unit = if TimestampLiteral(value).fits(TimestampUnit::Microsecond) {
-        "Microsecond"
+        TimestampUnit::Microsecond
     } else {
-        "Nanosecond"
+        TimestampUnit::Nanosecond
     };
+    timestamp_literal_in(value, unit)
+}
+
+/// A timestamp literal held in `unit`.
+pub(crate) fn timestamp_literal_in(value: &str, unit: TimestampUnit) -> String {
     format!(
-        "arrow_cast({}, 'Timestamp({unit}, None)')",
+        "arrow_cast({}, 'Timestamp({unit:?}, None)')",
         quote_literal(value)
+    )
+}
+
+/// A nanosecond `timestamp` floored to whole microseconds. Arrow's cast truncates toward zero, so
+/// a value before 1970 with digits below the microsecond steps back one.
+pub(crate) fn microsecond_floor(timestamp: &str) -> String {
+    let micro = format!("arrow_cast({timestamp}, 'Timestamp(Microsecond, None)')");
+    format!(
+        "(CASE WHEN ((CAST({timestamp} AS BIGINT) % 1000) < 0) THEN ({micro} - INTERVAL '1 microsecond') ELSE {micro} END)"
     )
 }
 
@@ -252,7 +271,7 @@ pub(crate) fn time_difference(unit_seconds: u32, scale: u8, arguments: [(&str, u
 /// The DECIMAL count of `timestamp`, at the unit of `unit` digits, in units of 10^-`scale` seconds.
 /// Only DECIMAL holds a 9999-12-31 count rescaled to nanoseconds. A finer unit divides exactly,
 /// because the values hold no more than `scale` digits.
-fn scaled_count(timestamp: &str, unit: u8, scale: u8) -> String {
+pub(crate) fn scaled_count(timestamp: &str, unit: u8, scale: u8) -> String {
     let count = format!("CAST(CAST({timestamp} AS BIGINT) AS {BIGINT_DECIMAL})");
     match unit.cmp(&scale) {
         Ordering::Equal => count,

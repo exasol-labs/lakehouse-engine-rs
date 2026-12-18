@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, ListBuilder, StringArray,
-    StringBuilder, StringViewArray,
+    StringBuilder, StringViewArray, TimestampNanosecondArray,
 };
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -712,4 +712,84 @@ async fn datafusion_full_match_skips_row_filter_over_nan_free_stats() {
             "{filter} must still prune the row group whose statistics exclude it"
         );
     }
+}
+
+/// Row group `k` of four holds ids `100k` to `100k + 99`, whose `ts_ns` values lie in year
+/// `2000 + k`, each with a digit below the microsecond, so the statistics of the groups do not
+/// overlap.
+fn write_nanosecond_parquet(dir: &std::path::Path) -> String {
+    const YEAR_2000_NANOS: i64 = 946_684_800_000_000_000;
+    const YEAR_NANOS: i64 = 366 * 86_400 * 1_000_000_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "ts_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        ),
+    ]));
+    let path = dir.join("nanosecond.parquet");
+    let file = std::fs::File::create(&path).expect("create parquet file");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
+    let ids: Vec<i64> = (0..400).collect();
+    let values: Vec<i64> = ids
+        .iter()
+        .map(|id| YEAR_2000_NANOS + (id / 100) * YEAR_NANOS + id * 1_000 + 1)
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(TimestampNanosecondArray::from(values)),
+        ],
+    )
+    .expect("record batch");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close writer");
+    url::Url::from_file_path(&path)
+        .expect("file path must be absolute")
+        .to_string()
+}
+
+const NANOSECOND_FIELDS: [(&str, &str); 2] = [("id", "int64"), ("ts_ns", "timestamp_ns")];
+
+/// The filter is the text the typed pass renders for `TS_NS >= TIMESTAMP '2003-01-01 ...'`, a
+/// literal inside the nanosecond range, which the scan compares in nanoseconds.
+/// Scenario: A comparison with a nanosecond column keeps statistics pruning
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nanosecond_filter_inside_the_range_prunes_row_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_url = write_nanosecond_parquet(tmp.path());
+    let filter = r#"("TS_NS" >= arrow_cast('2003-01-01 00:00:00.000000001', 'Timestamp(Nanosecond, None)'))"#;
+    let (ids, plan) = run_id_scan(&id_scan_spec(&file_url, filter, &NANOSECOND_FIELDS)).await;
+    assert_eq!(ids, (300..400).collect::<Vec<i64>>());
+    assert_eq!(
+        sum_pruned(plan.as_ref(), "row_groups_pruned_statistics"),
+        Some(3),
+        "the three row groups before 2003 must be pruned"
+    );
+}
+
+/// The filter is the text the typed pass renders for `TS_NS > TIMESTAMP '9999-12-31 00:00:00'`:
+/// the literal lies outside the nanosecond range, so both sides compare as nanosecond counts.
+/// Scenario: A comparison with a nanosecond column keeps statistics pruning
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nanosecond_filter_above_the_range_prunes_every_row_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_url = write_nanosecond_parquet(tmp.path());
+    let filter = concat!(
+        r#"(CAST(CAST(CAST("TS_NS" AS TIMESTAMP(9)) AS BIGINT) AS DECIMAL(19,0)) > "#,
+        r#"(CAST(CAST(CAST(arrow_cast('9999-12-31 00:00:00', 'Timestamp(Microsecond, None)') "#,
+        r#"AS TIMESTAMP(0)) AS BIGINT) AS DECIMAL(19,0)) * 1000000000))"#
+    );
+    let (ids, plan) = run_id_scan(&id_scan_spec(&file_url, filter, &NANOSECOND_FIELDS)).await;
+    assert!(ids.is_empty(), "no value lies after 9999-12-31: {ids:?}");
+    assert_eq!(
+        sum_pruned(plan.as_ref(), "row_groups_pruned_statistics"),
+        Some(4),
+        "every row group must be pruned"
+    );
 }

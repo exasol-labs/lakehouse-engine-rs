@@ -22,7 +22,7 @@ The inputs on which the scan and Exasol differ are documented in `docs/semantic-
 * *GIVEN* a `function_scalar` node named `TO_DATE` or `TO_TIMESTAMP` with a source argument and a `literal_string` format that is a supported format
 * *WHEN* `render_expression` processes the node
 * *THEN* the translator SHALL render `to_date(nullif(<source_sql>, ''), '<pattern>')` or `vs_to_timestamp(nullif(<source_sql>, ''), '<pattern>', <digits>)`, so an empty string yields NULL as in Exasol, where `<pattern>` replaces each element with its strftime form, so `'YYYY-MM-DD'` renders as `'%Y-%m-%d'` and `'yyyy-mm-dd hh24:mi:ss.ff3'` as `'%Y-%m-%d %H:%M:%S%.f'`
-* *AND* `<digits>` SHALL be the fractional digits the typed pass derives for the call (`sql-date-functions/vs-expression-translator-date-add-fns`), else the `n` of the format's `FFn`, else 0
+* *AND* `<digits>` SHALL be the fractional digits the typed pass derives for the call (`pushdown-types/pushdown-planning-date-types`), else the `n` of the format's `FFn`, else 0
 * *AND* a query over a virtual schema table that pushes such a call into the scan SHALL return the value native Exasol returns for a string that is not one of the documented parse differences, so the strings `1996-03-13` and `1996-03-13 10:11:12` under `YYYY-MM-DD` and `YYYY-MM-DD HH24:MI:SS` yield the DATE `1996-03-13` and the TIMESTAMP `1996-03-13 10:11:12`
 
 ### Scenario: The scan reads a TO_TIMESTAMP string as Exasol does
