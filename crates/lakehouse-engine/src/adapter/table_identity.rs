@@ -3,11 +3,11 @@
 //! read it, so the key and the failure text live here and nowhere else.
 
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::adapter::pushdown::AdapterRequest;
 use crate::adapter::tables::catalog_identifier_string;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{CatalogTableIdent, TableFormat, TableIdentifier};
 use serde_json::{Value as Json, json};
+use vs_expression::InvolvedTable;
 
 const NOTE_NAME: &str = "name";
 const NOTE_FORMAT: &str = "format";
@@ -51,17 +51,14 @@ pub(crate) fn encode_identifier_note(
     note.to_string()
 }
 
-/// The catalog identifier in the note of the involved table named `table_name`. Members other
-/// than `name` and `format` are ignored. A table without a readable note, or with a `format`
-/// that is not a string, fails rather than scan a different or stale table, and the error names
-/// the refresh that writes the note.
-pub(crate) fn read_identifier(
-    request: &AdapterRequest,
-    table_name: &str,
-) -> Result<TableIdentifier, UdfError> {
-    request
-        .involved_table(table_name)
-        .and_then(|table| table.adapter_notes.as_deref())
+/// The catalog identifier in the note of the involved table `table`. Members other than `name`
+/// and `format` are ignored. A table without a readable note, or with a `format` that is not a
+/// string, fails rather than scan a different or stale table, and the error names the refresh
+/// that writes the note.
+pub(crate) fn read_identifier(table: &InvolvedTable) -> Result<TableIdentifier, UdfError> {
+    table
+        .adapter_notes
+        .as_deref()
         .and_then(|note| serde_json::from_str::<Json>(note).ok())
         .and_then(|note| {
             let name = note.get(NOTE_NAME)?.as_str()?.to_string();
@@ -72,12 +69,16 @@ pub(crate) fn read_identifier(
             };
             Some(TableIdentifier { name, generic })
         })
-        .ok_or_else(|| {
-            UdfError::User(format!(
-                "pushdown: virtual table '{table_name}' has no readable identifier note; \
-                 run ALTER VIRTUAL SCHEMA ... REFRESH to write it"
-            ))
-        })
+        .ok_or_else(|| no_identifier_note(&table.name))
+}
+
+/// The failure of a virtual table named `table_name` whose identifier the request does not carry,
+/// also for a name that matches no involved table.
+pub(crate) fn no_identifier_note(table_name: &str) -> UdfError {
+    UdfError::User(format!(
+        "pushdown: virtual table '{table_name}' has no readable identifier note; run ALTER \
+         VIRTUAL SCHEMA ... REFRESH to write it"
+    ))
 }
 
 #[cfg(test)]

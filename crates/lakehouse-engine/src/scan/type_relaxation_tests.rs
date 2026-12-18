@@ -1,4 +1,5 @@
-use crate::scan::spec::{FileEntry, LogicalField};
+use crate::scan::spec::FileEntry;
+use crate::scan::test_support::logical_field;
 use crate::scan::test_support::{
     local_file_size, minimal_spec, run_scan, try_run_scan, write_parquet,
 };
@@ -237,18 +238,6 @@ fn supported_relaxation_reads() -> Vec<RelaxationRead> {
     ]
 }
 
-fn logical_field(name: &str, arrow_type: &str) -> LogicalField {
-    LogicalField {
-        field_id: None,
-        name: name.to_string(),
-        arrow_type: arrow_type.to_string(),
-        nullable: false,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }
-}
-
 /// A Parquet round-trip that silently widened the narrow column would make the read assertions vacuous.
 fn parquet_column_types(path: &Path) -> Vec<DataType> {
     let file = std::fs::File::open(path).expect("open parquet file");
@@ -287,7 +276,7 @@ async fn a_physical_type_outside_identity_and_the_supported_set_is_refused_befor
         let mut spec = minimal_spec();
         spec.common.table_root = table_root.clone();
         spec.files = vec![FileEntry::new(file_url.clone(), local_file_size(&file_url))];
-        spec.common.logical_schema = vec![logical_field("val", logical_tag)];
+        spec.common.logical_schema = vec![logical_field(None, "val", logical_tag, false)];
         spec.common.projection = vec!["VAL".into()];
 
         let physical_type = parquet_column_types(&path)[0].to_string();
@@ -347,7 +336,7 @@ async fn every_supported_relaxation_pair_reads_its_real_values_from_a_narrow_par
         let mut spec = minimal_spec();
         let file_size = local_file_size(&file_url);
         spec.files = vec![FileEntry::new(file_url, file_size)];
-        spec.common.logical_schema = vec![logical_field("val", case.logical_tag)];
+        spec.common.logical_schema = vec![logical_field(None, "val", case.logical_tag, false)];
         spec.common.projection = vec!["VAL".into()];
 
         let batches = run_scan(&spec).await;
@@ -427,7 +416,10 @@ async fn a_narrow_physical_column_is_cast_to_the_current_logical_type_per_file()
         FileEntry::new(pre_widening, pre_size),
         FileEntry::new(post_widening, post_size),
     ];
-    spec.common.logical_schema = vec![logical_field("id", "int64"), logical_field("val", "int64")];
+    spec.common.logical_schema = vec![
+        logical_field(None, "id", "int64", false),
+        logical_field(None, "val", "int64", false),
+    ];
     spec.common.projection = vec!["ID".into(), "VAL".into()];
 
     let batches = run_scan(&spec).await;

@@ -189,67 +189,6 @@ fn single_shard_short_circuits_distributor_fromless() {
 }
 
 #[test]
-fn pushdown_carries_table_root_and_sizes_in_common_and_shards() {
-    let root = "s3://warehouse/db/events";
-    let files = vec![
-        (format!("{root}/part-00000.parquet"), 1024u64),
-        (format!("{root}/part-00001.parquet"), 2048u64),
-    ];
-    let sql = build_row_sql_with_root(
-        files,
-        root,
-        vec!["ID".into()],
-        vec![ExasolType::decimal(20, 0)],
-        2,
-    );
-
-    let common = common_arg_literal(&sql);
-    assert!(
-        common.contains(&format!(r#""table_root":"{root}""#)),
-        "common blob must carry table_root once: {common}"
-    );
-
-    assert!(
-        sql.contains(r#"[["part-00000.parquet",1024]]"#),
-        "shard payload must carry relative path + size for file 0: {sql}"
-    );
-    assert!(
-        sql.contains(r#"[["part-00001.parquet",2048]]"#),
-        "shard payload must carry relative path + size for file 1: {sql}"
-    );
-}
-
-#[test]
-fn table_root_stripped_from_under_root_paths_and_carried_once() {
-    let root = "s3://warehouse/db/events";
-    let files = vec![
-        (format!("{root}/part-00000.parquet"), 1024u64),
-        (format!("{root}/part-00001.parquet"), 2048u64),
-    ];
-    let sql = build_row_sql_with_root(
-        files,
-        root,
-        vec!["ID".into()],
-        vec![ExasolType::decimal(20, 0)],
-        2,
-    );
-
-    assert_eq!(
-        sql.matches(root).count(),
-        1,
-        "table root must appear exactly once (common blob only), never per shard: {sql}"
-    );
-    assert!(
-        common_arg_literal(&sql).contains(root),
-        "the sole table-root occurrence must be in the common blob: {sql}"
-    );
-    assert!(
-        sql.contains("part-00000.parquet") && sql.contains("part-00001.parquet"),
-        "shards must carry the relative file names: {sql}"
-    );
-}
-
-#[test]
 fn path_not_under_root_stays_absolute() {
     let root = "s3://warehouse/db/events";
     let outside = "s3://other-bucket/external/f.parquet";
@@ -281,7 +220,7 @@ fn path_not_under_root_stays_absolute() {
 }
 
 #[test]
-fn fan_out_carries_root_once_and_path_size_tuples_per_shard() {
+fn fan_out_carries_the_table_root_once_and_relative_path_size_tuples_per_shard() {
     let root = "s3://warehouse/db/events";
     let files = vec![
         (format!("{root}/part-00000.parquet"), 1024u64),
@@ -295,6 +234,21 @@ fn fan_out_carries_root_once_and_path_size_tuples_per_shard() {
         2,
     );
 
+    let common = common_arg_literal(&sql);
+    assert!(
+        common.contains(&format!(r#""table_root":"{root}""#)),
+        "common blob must carry table_root: {common}"
+    );
+    assert_eq!(
+        sql.matches(root).count(),
+        1,
+        "table root must appear exactly once (common blob only), never per shard: {sql}"
+    );
+    assert!(
+        sql.contains(r#"[["part-00000.parquet",1024]]"#)
+            && sql.contains(r#"[["part-00001.parquet",2048]]"#),
+        "each shard literal must be a [[relative path,size],...] tuple array: {sql}"
+    );
     assert!(
         !sql.contains("IPROC()"),
         "fan-out must not use IPROC(): {sql}"
@@ -302,18 +256,6 @@ fn fan_out_carries_root_once_and_path_size_tuples_per_shard() {
     assert!(
         sql.contains("GROUP BY shard_key") && sql.contains("AS shards(shard_key, files)"),
         "fan-out must GROUP BY shard_key over the VALUES table: {sql}"
-    );
-
-    assert_eq!(
-        sql.matches(root).count(),
-        1,
-        "root must be serialized once in the common blob: {sql}"
-    );
-
-    assert!(
-        sql.contains(r#"[["part-00000.parquet",1024]]"#)
-            && sql.contains(r#"[["part-00001.parquet",2048]]"#),
-        "each shard literal must be a [[path,size],...] tuple array: {sql}"
     );
 }
 
@@ -1902,21 +1844,21 @@ fn selectlist_like_inside_case_over_decimal_routes_to_the_wrapper() {
 }
 
 #[test]
-fn a_column_type_resolves_unicode_folded_list_and_misses_ascii_folded_list() {
+fn a_column_type_resolves_the_unicode_folded_name() {
     let node = ast(&col("STRAßE"));
     let column = node.as_column().expect("a column");
     let unicode_folded = [("STRASSE".to_string(), ExasolType::WIDEST_VARCHAR)];
-    let ascii_folded = [("STRAßE".to_string(), ExasolType::WIDEST_VARCHAR)];
+    let mixed_case = [("Straße".to_string(), ExasolType::WIDEST_VARCHAR)];
 
     assert_eq!(
         column_types(&unicode_folded).column_type(column),
         Some(ExasolType::WIDEST_VARCHAR),
-        "`STRAßE`.to_uppercase() is `STRASSE`, the key `involved_columns` builds"
+        "`STRAßE`.to_uppercase() is `STRASSE`, the key the type map builds"
     );
     assert_eq!(
-        column_types(&ascii_folded).column_type(column),
-        None,
-        "`to_ascii_uppercase` leaves `STRAßE`, which the Unicode fold cannot match"
+        column_types(&mixed_case).column_type(column),
+        Some(ExasolType::WIDEST_VARCHAR),
+        "the type map keys `Straße` by its Unicode fold `STRASSE`, which an ASCII fold would miss"
     );
 }
 
@@ -2216,23 +2158,14 @@ fn the_column_type_map_takes_each_binary_layout_from_the_declared_field() {
     let hex = ExasolType::WIDEST_VARCHAR;
     let fixed_hex = ExasolType::varchar(4);
     let number = ExasolType::decimal(20, 0);
-    let involved = InvolvedColumns {
-        types: vec![
-            ("B".to_string(), hex),
-            ("U".to_string(), fixed_hex),
-            ("S".to_string(), hex),
-            ("N".to_string(), number),
-        ],
-        ..InvolvedColumns::default()
-    };
-    let declared = [
-        nullable_field("b", "binary"),
-        nullable_field("u", "fixed_size_binary(2)"),
-        nullable_field("s", "utf8"),
-    ];
+    let table = virtual_table("T")
+        .declared("B", hex, nullable_field("b", "binary"))
+        .declared("U", fixed_hex, nullable_field("u", "fixed_size_binary(2)"))
+        .declared("S", hex, nullable_field("s", "utf8"))
+        .column("N", number);
 
     assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &declared, &[], false)),
+        layouts_of(&table.column_types_under(false)),
         vec![
             ("B", hex, Some(BinaryLayout::Variable)),
             ("U", fixed_hex, Some(BinaryLayout::Fixed(2))),
@@ -2242,7 +2175,7 @@ fn the_column_type_map_takes_each_binary_layout_from_the_declared_field() {
         "the request's types in declaration order; a column no field declares binary reads as text"
     );
     assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &declared, &[], true)),
+        layouts_of(&table.column_types_under(true)),
         vec![
             ("B", hex, None),
             ("U", fixed_hex, Some(BinaryLayout::Fixed(2))),
@@ -2250,26 +2183,6 @@ fn the_column_type_map_takes_each_binary_layout_from_the_declared_field() {
             ("N", number, None),
         ],
         "BINARY_AS_STRING reads a variable-length column as text and keeps a fixed one as bytes"
-    );
-}
-
-#[test]
-fn the_column_type_map_takes_the_first_declared_field_of_a_case_folded_name() {
-    let hex = ExasolType::WIDEST_VARCHAR;
-    let involved = InvolvedColumns {
-        types: vec![("B".to_string(), hex)],
-        ..InvolvedColumns::default()
-    };
-    let binary_first = [nullable_field("b", "binary"), nullable_field("B", "utf8")];
-    let text_first = [nullable_field("B", "utf8"), nullable_field("b", "binary")];
-
-    assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &binary_first, &[], false)),
-        vec![("B", hex, Some(BinaryLayout::Variable))]
-    );
-    assert_eq!(
-        layouts_of(&ColumnTypes::of(&involved, &text_first, &[], false)),
-        vec![("B", hex, None)]
     );
 }
 

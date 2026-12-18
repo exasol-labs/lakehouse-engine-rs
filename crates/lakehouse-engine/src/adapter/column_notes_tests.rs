@@ -1,15 +1,14 @@
 use super::*;
-use crate::adapter::pushdown::test_support::{assert_mentions, nullable_field, user_message};
+use crate::adapter::pushdown::test_support::{
+    assert_mentions, nullable_field, read_with_notes, user_message,
+};
+use crate::scan::test_support::logical_field;
 
+/// The declared schema of the virtual table `SALES` whose columns carry `columns`' notes, as a
+/// pushdown reads it.
 fn declared_schema(columns: Vec<(&str, Option<String>)>) -> Result<DeclaredSchema, UdfError> {
-    TableNotes {
-        table: "SALES",
-        columns: columns
-            .iter()
-            .map(|(name, note)| (*name, note.as_deref()))
-            .collect(),
-    }
-    .declared_schema()
+    let notes = columns.iter().map(|(name, note)| (*name, note.as_deref()));
+    Ok(read_with_notes("SALES", notes)?.declared_schema())
 }
 
 /// The encoded note of the `utf8` column `name`, at `partition` and refused for `refused`.
@@ -179,10 +178,7 @@ fn a_refused_partition_column_fails_the_parse_naming_the_column_and_its_reason()
 fn only_a_non_nullable_unrefused_readable_note_declares_not_null() {
     let declaration = |nullable: bool, refused: Option<&str>| {
         ColumnDeclaration {
-            source_type: LogicalField {
-                nullable,
-                ..nullable_field("id", "int64")
-            },
+            source_type: logical_field(None, "id", "int64", nullable),
             partition: None,
             refused: refused.map(str::to_string),
         }

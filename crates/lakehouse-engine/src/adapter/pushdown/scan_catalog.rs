@@ -15,12 +15,12 @@ use super::format::{
     UnityTableStorage,
 };
 use super::{ConnectionStorage, LoadedTable};
-use crate::adapter::column_notes::TableNotes;
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
 use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::permission::PermissionGate;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
+use crate::adapter::virtual_table::VirtualTable;
 use crate::scan::ObjectLocation;
 
 #[cfg(test)]
@@ -35,13 +35,12 @@ pub(crate) trait ScanCatalog: CatalogClient {
     /// before any session or store is contacted.
     fn check_identifier(&self, table_identifier: &str) -> Result<(), UdfError>;
 
-    /// Checks `tables`, each identifier with its column notes, under `gate` and returns the
-    /// identifiers it admits. A kind that runs no check admits none, so a gated request under it
-    /// reads no table.
+    /// Checks `tables` under `gate` and returns the identifiers it admits. A kind that runs no
+    /// check admits none, so a gated request under it reads no table.
     fn authorize<'a>(
         &'a self,
         _gate: &'a PermissionGate,
-        _tables: &'a [(TableIdentifier, TableNotes<'a>)],
+        _tables: &'a [&'a VirtualTable],
         _creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -63,12 +62,15 @@ impl ScanCatalog for IcebergRestCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        tables: &'a [(TableIdentifier, TableNotes<'a>)],
+        tables: &'a [&'a VirtualTable],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         Box::pin(async move {
             gate.authorize(self.session().await?, tables, creds).await?;
-            Ok(tables.iter().map(|(table, _)| table.name.clone()).collect())
+            Ok(tables
+                .iter()
+                .map(|table| table.source.name.clone())
+                .collect())
         })
     }
 
@@ -104,7 +106,7 @@ impl ScanCatalog for LakekeeperCatalogClient {
     fn authorize<'a>(
         &'a self,
         gate: &'a PermissionGate,
-        tables: &'a [(TableIdentifier, TableNotes<'a>)],
+        tables: &'a [&'a VirtualTable],
         creds: &'a ConnectionCreds,
     ) -> UdfFuture<'a, Vec<String>> {
         self.iceberg().authorize(gate, tables, creds)

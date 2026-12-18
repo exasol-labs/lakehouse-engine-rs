@@ -1,12 +1,11 @@
-use super::super::super::RefusedColumn;
 use super::super::super::support::collect_all_column_names;
 use super::super::plan::{JoinPlan, LegGroup};
-use super::super::planning::{DetectedJoin, involved_table};
+use super::super::planning::DetectedJoin;
 use super::super::sql_builders::{build_pair_fan_out_sql, build_side_fan_out_sql};
 use super::super::tests::{
     broadcast_projection, customer_orders_legs, customer_orders_legs_joined, customer_orders_sides,
     equi_condition, inner_chain, join_request, left_deep, legs_of, orders_lineitem_condition,
-    rendered_pair, resolved_side, self_join_legs, three_table_join_request, two_scan_tuning,
+    rendered_pair, self_join_legs, three_table_join_request, two_scan_tuning,
 };
 use super::*;
 use crate::adapter::pushdown::request::JoinKind;
@@ -20,8 +19,8 @@ use serde_json::Value as Json;
 #[test]
 fn join_condition_renders_via_translator() {
     let request = join_request(Json::Null, equi_condition());
-    let detected = detected_join(&request);
-    let sides = request_sides(&request, &detected);
+    let fixture = parsed(&request);
+    let sides = fixture.fileless_sides();
     let both_legs: Vec<(String, ExasolType)> = sides
         .iter()
         .flat_map(|side| side.column_types.iter())
@@ -37,7 +36,7 @@ fn join_condition_renders_via_translator() {
         "the equi-condition must render to a bare-name DataFusion boolean expr"
     );
 
-    let rendered = rendered_pair(&request, &sides).expect("an equi-join must render, not decline");
+    let rendered = rendered_pair(&request).expect("an equi-join must render, not decline");
     assert_eq!(
         rendered.condition, r#"("LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY")"#,
         "each operand is qualified by its own leg's alias"
@@ -56,9 +55,7 @@ fn join_where_filter_spanning_both_sides_renders() {
         ),
     ]);
 
-    let detected = detected_join(&request);
-    let rendered =
-        rendered_pair(&request, &request_sides(&request, &detected)).expect("must render");
+    let rendered = rendered_pair(&request).expect("must render");
     let filter = rendered
         .filter
         .expect("a cross-side WHERE filter must render");
@@ -439,9 +436,8 @@ fn orders_local_rendering_conjunct() -> Json {
 
 /// `screen_leg_filter` over the ORDERS leg of the customer-orders join.
 fn screen_orders(filter: &Expr) -> (Option<String>, Option<Expr>) {
-    let request = adapter_request(&join_request(Json::Null, equi_condition()));
-    let orders = involved_table(&request, "ORDERS");
-    screen_leg_filter(filter, &column_types(&orders.types), &test_context())
+    let fixture = parsed(&join_request(Json::Null, equi_condition()));
+    screen_leg_filter(filter, &fixture.table_types("ORDERS"), &test_context())
         .expect("every column of the leg filter binds the leg")
 }
 
@@ -558,16 +554,14 @@ const REFUSAL_REASON: &str = "the reader cannot render this column";
 
 /// CUSTOMER's and ORDERS' columns, refusing each column `refused` names.
 fn customer_orders_columns(refused: &[&str]) -> [ColumnTypes; 2] {
-    let refused: Vec<RefusedColumn> = refused
-        .iter()
-        .map(|name| RefusedColumn {
-            column_name: name.to_string(),
-            reason: REFUSAL_REASON.to_string(),
-        })
-        .collect();
+    let table = |name: &str, columns: &[(&str, ExasolType)]| {
+        virtual_table(name)
+            .columns_refusing(columns, refused, REFUSAL_REASON)
+            .column_types()
+    };
     [
-        refusing_column_types(&CUSTOMER_COLUMNS, &refused),
-        refusing_column_types(&ORDERS_COLUMNS, &refused),
+        table("CUSTOMER", &CUSTOMER_COLUMNS),
+        table("ORDERS", &ORDERS_COLUMNS),
     ]
 }
 
@@ -818,7 +812,8 @@ fn column_collectors_keep_divergent_case_folding() {
 
 #[test]
 fn side_fan_out_pushes_side_local_filter_into_common_blob() {
-    let side = resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 100)]);
+    let orders_table = virtual_table("ORDERS").build();
+    let side = resolved_side(&orders_table, vec![("s3://w/o-0.parquet", 100)]);
     let cols = vec![("O_ORDERDATE".to_string(), ExasolType::Date)];
     let fan_out = |filter: Option<String>| {
         let sql = build_side_fan_out_sql(
@@ -842,8 +837,9 @@ fn side_fan_out_pushes_side_local_filter_into_common_blob() {
 
 #[test]
 fn side_fan_out_routes_through_distributor_scalar_scan_no_wrapper() {
+    let orders_table = virtual_table("ORDERS").build();
     let side = resolved_side(
-        "ORDERS",
+        &orders_table,
         vec![("s3://w/o-0.parquet", 100), ("s3://w/o-1.parquet", 100)],
     );
     let cols = vec![("O_CUSTKEY".to_string(), ExasolType::decimal(20, 0))];
@@ -871,11 +867,13 @@ fn side_fan_out_routes_through_distributor_scalar_scan_no_wrapper() {
 
 #[test]
 fn broadcast_fact_side_uses_distributor_scalar_scan() {
+    let lineitem_table = virtual_table("LINEITEM").build();
+    let orders_table = virtual_table("ORDERS").build();
     let fact = resolved_side(
-        "LINEITEM",
+        &lineitem_table,
         vec![("s3://w/l-0.parquet", 1000), ("s3://w/l-1.parquet", 1000)],
     );
-    let dimension = resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 10)]);
+    let dimension = resolved_side(&orders_table, vec![("s3://w/o-0.parquet", 10)]);
     let (sides, pair) = broadcast_sides(fact, dimension, 1);
     let rendered = rendered_join(
         r#""LHS_T0"."L_ORDERKEY" = "LHS_T1"."O_ORDERKEY""#,
@@ -914,9 +912,7 @@ fn pair_scan_replaces_native_table_alias_in_filter_with_leg_alias() {
         aliased_col("ORDERS", "O", "O_ORDERDATE"),
         date_lit("1995-01-01"),
     );
-    let detected = detected_join(&request);
-    let rendered =
-        rendered_pair(&request, &request_sides(&request, &detected)).expect("an equi-join renders");
+    let rendered = rendered_pair(&request).expect("an equi-join renders");
     let filter = rendered.filter.expect("filter renders");
     assert!(
         filter.contains(r#""LHS_T1"."O_ORDERDATE""#),
@@ -935,9 +931,7 @@ fn pair_scan_replaces_native_table_alias_in_condition_with_leg_alias() {
         aliased_col("ORDERS", "O", "O_CUSTKEY"),
     );
     let request = join_request(Json::Null, condition);
-    let detected = detected_join(&request);
-    let rendered = rendered_pair(&request, &request_sides(&request, &detected))
-        .expect("an equi-join must render, not decline");
+    let rendered = rendered_pair(&request).expect("an equi-join must render, not decline");
     assert_eq!(
         rendered.condition,
         r#"("LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY")"#
@@ -957,9 +951,7 @@ fn pair_scan_replaces_native_table_alias_in_projection_with_leg_alias() {
             ExasolType::WIDEST_VARCHAR,
         )],
     );
-    let detected = detected_join(&request);
-    let rendered =
-        rendered_pair(&request, &request_sides(&request, &detected)).expect("an equi-join renders");
+    let rendered = rendered_pair(&request).expect("an equi-join renders");
     assert_eq!(rendered.projection.len(), 1, "{:?}", rendered.projection);
     match &rendered.projection[0].item {
         ProjectionItem::Expr { expr } => {
@@ -1008,8 +1000,8 @@ fn unified_join_pushes_each_leg_local_filter_into_its_fan_out() {
 
     let sql = n_scan_sql_over(
         &parsed_pushdown(&request),
-        &detected_join(&request),
-        &customer_orders_sides(&request, 10, 100),
+        &parsed(&request).join(),
+        &customer_orders_sides(&parsed(&request), 10, 100),
         &two_scan_tuning(),
     )
     .expect("unified wrapper must build");
@@ -1037,18 +1029,18 @@ fn unified_join_pushes_each_leg_local_filter_into_its_fan_out() {
 /// Scenario: A filter on a binary column selects what native Exasol selects over the hex text
 #[test]
 fn both_join_paths_compare_a_hex_literal_on_a_binary_column_by_its_bytes() {
-    let c_name = [nullable_field("c_name", "binary")];
     let filter = string_equal("CUSTOMER", "C_NAME", "0a1b");
     let mut request = join_request(Json::Null, equi_condition());
     request["pushdownRequest"]["filter"] = filter.clone();
-    let detected = detected_join(&request);
-    let mut sides = request_sides(&request, &detected);
-    sides[0].column_types = declared_column_types(
-        &involved_table(&adapter_request(&request), "CUSTOMER").types,
-        &c_name,
+    let request = with_notes(
+        request,
+        "CUSTOMER",
+        &[declared_note("C_NAME", nullable_field("c_name", "binary"))],
     );
+    let fixture = parsed(&request);
+    let sides = fixture.fileless_sides();
 
-    let rendered = rendered_pair(&request, &sides).expect("must render");
+    let rendered = rendered_pair(&request).expect("must render");
     assert_eq!(
         rendered.filter.as_deref(),
         Some(r#"("LHS_T0"."_LH_BYTES_C_NAME" = X'0a1b')"#)
@@ -1180,8 +1172,9 @@ fn beside_an_outer_join_every_condition_stays_whole_on_its_node() {
         (JoinKind::LeftOuter, customer_orders.clone()),
         (JoinKind::Inner, orders_lineitem.clone()),
     ]);
+    let three_legs = parsed(&three_table_join_request());
     let legs = DetectedJoin {
-        tables: detected_join(&three_table_join_request()).tables,
+        tables: three_legs.join().tables,
         nodes: nodes.clone(),
     }
     .legs();

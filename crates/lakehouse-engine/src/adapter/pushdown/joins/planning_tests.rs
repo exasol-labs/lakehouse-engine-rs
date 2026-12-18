@@ -1,6 +1,5 @@
 use super::super::tests::{
-    equi_condition, join_request, nq3_join_request, resolved_side, self_join_request,
-    three_table_join_request,
+    equi_condition, join_request, nq3_join_request, self_join_request, three_table_join_request,
 };
 use super::*;
 use crate::adapter::pushdown::test_support::*;
@@ -8,7 +7,8 @@ use serde_json::Value as Json;
 
 #[test]
 fn genuine_inner_equi_join_is_detected_with_both_idents() {
-    let join = detected_join(&join_request(Json::Null, equi_condition()));
+    let fixture = parsed(&join_request(Json::Null, equi_condition()));
+    let join = fixture.join();
 
     assert_eq!(
         leg_identifiers(&join),
@@ -22,7 +22,7 @@ fn genuine_inner_equi_join_is_detected_with_both_idents() {
 
 #[test]
 fn plain_single_table_request_is_not_a_join() {
-    assert_eq!(join_shape(&nq4_request()), JoinShape::NotAJoin);
+    assert_eq!(parsed(&nq4_request()).join_shape(), JoinShape::NotAJoin);
 }
 
 /// `ON c = o AND c < o` arrives as one `predicate_and` condition, and detection keeps it whole:
@@ -37,7 +37,8 @@ fn a_non_equi_conjunct_stays_in_the_one_join_condition() {
             table_col("ORDERS", "O_CUSTKEY"),
         ),
     ]);
-    let join = detected_join(&join_request(Json::Null, condition.clone()));
+    let fixture = parsed(&join_request(Json::Null, condition.clone()));
+    let join = fixture.join();
 
     assert_eq!(join.tables.len(), 2);
     assert_eq!(
@@ -48,7 +49,8 @@ fn a_non_equi_conjunct_stays_in_the_one_join_condition() {
 
 #[test]
 fn three_table_inner_join_is_unified_join() {
-    let join = detected_join(&three_table_join_request());
+    let fixture = parsed(&three_table_join_request());
+    let join = fixture.join();
 
     assert_eq!(
         leg_identifiers(&join),
@@ -63,10 +65,11 @@ fn three_table_inner_join_is_unified_join() {
 
 #[test]
 fn each_join_node_keeps_its_kind_condition_and_side_legs() {
-    let join = detected_join(&join_request(
+    let fixture = parsed(&join_request(
         serde_json::json!({"join_type": "left_outer"}),
         equi_condition(),
     ));
+    let join = fixture.join();
 
     assert_eq!(
         join.nodes,
@@ -77,7 +80,8 @@ fn each_join_node_keeps_its_kind_condition_and_side_legs() {
             right: 1..2,
         }]
     );
-    let three = detected_join(&three_table_join_request());
+    let three_fixture = parsed(&three_table_join_request());
+    let three = three_fixture.join();
     let sides: Vec<_> = three
         .nodes
         .iter()
@@ -101,7 +105,7 @@ fn each_leg_reads_its_identifier_from_its_own_involved_table() {
     );
 
     assert_eq!(
-        leg_identifiers(&detected_join(&request)),
+        leg_identifiers(&parsed(&request).join()),
         [
             ("CUSTOMER", "a.customer"),
             ("ORDERS", "b.orders"),
@@ -113,16 +117,28 @@ fn each_leg_reads_its_identifier_from_its_own_involved_table() {
 /// Scenario: Each join leg resolves its catalog identifier from its own identifier note
 #[test]
 fn a_leg_without_an_identifier_note_is_err() {
+    let request = without_identifier_note(three_table_join_request(), "LINEITEM");
+    let err = AdapterRequest::parse(&request)
+        .expect_err("LINEITEM has no note: must be Err, not a decline");
+    let message = err.to_string();
+    assert!(
+        message.contains("LINEITEM") && message.contains("ALTER VIRTUAL SCHEMA ... REFRESH"),
+        "error must name the table and the refresh: {message}"
+    );
+}
+
+#[test]
+fn a_leaf_that_names_no_involved_table_is_err() {
     let mut request = three_table_join_request();
-    request["involvedTables"][2]
-        .as_object_mut()
+    request["involvedTables"]
+        .as_array_mut()
         .unwrap()
-        .remove("adapterNotes");
+        .retain(|table| table["name"] != "LINEITEM");
     let err = detect_join(
         &adapter_request(&request),
         &parse_pushdown(&request["pushdownRequest"]).expect("the request parses"),
     )
-    .expect_err("LINEITEM has no note: must be Err, not a decline");
+    .expect_err("a leaf without an involved table must be Err, not a decline");
     let message = err.to_string();
     assert!(
         message.contains("LINEITEM") && message.contains("ALTER VIRTUAL SCHEMA ... REFRESH"),
@@ -132,7 +148,8 @@ fn a_leg_without_an_identifier_note_is_err() {
 
 #[test]
 fn four_table_inner_join_is_unified_join() {
-    let join = detected_join(&nq3_join_request());
+    let fixture = parsed(&nq3_join_request());
+    let join = fixture.join();
 
     assert_eq!(
         leg_identifiers(&join),
@@ -147,36 +164,32 @@ fn four_table_inner_join_is_unified_join() {
 }
 
 /// Each leg's table name and catalog identifier, in leg order.
-fn leg_identifiers(join: &DetectedJoin) -> Vec<(&str, &str)> {
+fn leg_identifiers<'j>(join: &'j DetectedJoin<'_>) -> Vec<(&'j str, &'j str)> {
     join.tables
         .iter()
-        .map(|leaf| {
-            (
-                leaf.table_name.as_str(),
-                leaf.table_identifier.name.as_str(),
-            )
-        })
+        .map(|leaf| (leaf.table.name.as_str(), leaf.table.source.name.as_str()))
         .collect()
 }
 
-fn leaf_keys(join: &DetectedJoin) -> Vec<(&str, Option<&str>)> {
+fn leaf_keys<'j>(join: &'j DetectedJoin<'_>) -> Vec<(&'j str, Option<&'j str>)> {
     join.tables
         .iter()
-        .map(|leaf| (leaf.table_name.as_str(), leaf.table_alias.as_deref()))
+        .map(|leaf| (leaf.table.name.as_str(), leaf.table_alias.as_deref()))
         .collect()
 }
 
 #[test]
 fn two_leg_self_join_leaves_carry_their_own_aliases() {
     let request = self_join_request(&[Some("A"), Some("B")]);
-    let join = detected_join(&request);
+    let fixture = parsed(&request);
+    let join = fixture.join();
 
     assert_eq!(
         leaf_keys(&join),
         [("FACT_ORDERS", Some("A")), ("FACT_ORDERS", Some("B"))]
     );
     assert_eq!(
-        join.tables[0].table_identifier, join.tables[1].table_identifier,
+        join.tables[0].table.source, join.tables[1].table.source,
         "both occurrences resolve to the same catalog table"
     );
 }
@@ -184,7 +197,8 @@ fn two_leg_self_join_leaves_carry_their_own_aliases() {
 #[test]
 fn unaliased_self_join_leg_collects_none_and_stays_distinct() {
     let request = self_join_request(&[None, Some("B")]);
-    let join = detected_join(&request);
+    let fixture = parsed(&request);
+    let join = fixture.join();
 
     let keys = leaf_keys(&join);
     assert_eq!(keys, [("FACT_ORDERS", None), ("FACT_ORDERS", Some("B"))]);
@@ -194,7 +208,8 @@ fn unaliased_self_join_leg_collects_none_and_stays_distinct() {
 #[test]
 fn mixed_case_leaf_alias_is_retained_verbatim() {
     let request = self_join_request(&[Some("myAlias"), Some("B")]);
-    let join = detected_join(&request);
+    let fixture = parsed(&request);
+    let join = fixture.join();
 
     assert_eq!(join.tables[0].table_alias.as_deref(), Some("myAlias"));
 }
@@ -202,7 +217,8 @@ fn mixed_case_leaf_alias_is_retained_verbatim() {
 #[test]
 fn three_leg_left_deep_self_join_collects_one_aliased_leaf_per_occurrence() {
     let request = self_join_request(&[Some("A"), Some("B"), Some("C")]);
-    let join = detected_join(&request);
+    let fixture = parsed(&request);
+    let join = fixture.join();
 
     assert_eq!(
         leaf_keys(&join),
@@ -218,20 +234,22 @@ fn three_leg_left_deep_self_join_collects_one_aliased_leaf_per_occurrence() {
 #[test]
 fn unaliased_two_table_join_leaves_carry_no_alias() {
     let request = join_request(Json::Null, equi_condition());
-    let join = detected_join(&request);
+    let fixture = parsed(&request);
+    let join = fixture.join();
 
     assert_eq!(leaf_keys(&join), [("CUSTOMER", None), ("ORDERS", None)]);
 }
 
 #[test]
 fn resolved_side_sums_file_bytes_saturating() {
+    let table = virtual_table("ORDERS").build();
     assert_eq!(
-        resolved_side("ORDERS", vec![("a", 100), ("b", 250), ("c", 4)]).total_bytes,
+        resolved_side(&table, vec![("a", 100), ("b", 250), ("c", 4)]).total_bytes,
         354
     );
-    assert_eq!(resolved_side("EMPTY", vec![]).total_bytes, 0);
+    assert_eq!(resolved_side(&table, vec![]).total_bytes, 0);
     assert_eq!(
-        resolved_side("HUGE", vec![("x", u64::MAX), ("y", 1)]).total_bytes,
+        resolved_side(&table, vec![("x", u64::MAX), ("y", 1)]).total_bytes,
         u64::MAX
     );
 }

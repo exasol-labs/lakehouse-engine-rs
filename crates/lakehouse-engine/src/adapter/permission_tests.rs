@@ -1,6 +1,8 @@
 use super::*;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::pushdown::test_support::nullable_field;
+use crate::adapter::virtual_table::test_support::virtual_table;
+use crate::types::exasol_type::ExasolType;
 
 fn user_error<T>(result: Result<T, UdfError>) -> String {
     match result {
@@ -248,19 +250,19 @@ fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
 
 #[test]
 fn opa_is_asked_about_every_column_by_its_source_name() {
-    let note = |name: &str, refused: Option<&str>| {
-        ColumnDeclaration {
-            source_type: nullable_field(name, "utf8"),
-            partition: None,
-            refused: refused.map(str::to_string),
-        }
-        .encode()
+    let note = |name: &str, refused: Option<&str>| ColumnDeclaration {
+        source_type: nullable_field(name, "utf8"),
+        partition: None,
+        refused: refused.map(str::to_string),
     };
-    let (street, shape) = (note("Straße", None), note("Shape", Some("not read")));
-    let notes = TableNotes {
-        table: "SALES",
-        columns: vec![("SHAPE", Some(&shape)), ("STRASSE", Some(&street))],
-    };
+    let table = virtual_table("SALES")
+        .declaration(
+            "SHAPE",
+            ExasolType::WIDEST_VARCHAR,
+            note("Shape", Some("not read")),
+        )
+        .declaration("STRASSE", ExasolType::WIDEST_VARCHAR, note("Straße", None))
+        .build();
 
-    assert_eq!(source_columns(&notes).unwrap(), ["Straße", "Shape"]);
+    assert_eq!(table.source_column_names(), ["Straße", "Shape"]);
 }

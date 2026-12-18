@@ -1,10 +1,9 @@
 use super::super::{RefusedColumn, ResolvedScan};
 use super::*;
-use crate::adapter::column_notes::TableNotes;
 use crate::adapter::parquet_directory::MergeMode;
 use crate::adapter::pushdown::test_support::{
-    num_lit, predicate_equal, resolve_from_notes, sales_col, sales_equal, sample_storage,
-    unread_refused,
+    num_lit, predicate_equal, read_with_notes, resolve_from_notes, sales_col, sales_equal,
+    sample_storage, unread_refused,
 };
 use crate::adapter::tests::parquet_fixture::{
     directory_options, enumerated_notes, in_memory_store, nullable, parquet_bytes,
@@ -49,16 +48,15 @@ async fn try_resolve(
     filter_json: Option<&Json>,
 ) -> Result<ResolvedScan, UdfError> {
     let storage = sample_storage();
-    let table_notes = TableNotes {
-        table: "EVENTS",
-        columns: notes
+    let table = read_with_notes(
+        "EVENTS",
+        notes
             .iter()
-            .map(|(name, note)| (name.as_str(), note.as_deref()))
-            .collect(),
-    };
+            .map(|(name, note)| (name.as_str(), note.as_deref())),
+    )?;
     let table_root = ObjectLocation::from_raw(TABLE_ROOT).unwrap();
     let load = ParquetDirectoryTable::open(store, &table_root, &storage);
-    resolve_from_notes(load, &table_notes, filter_json).await
+    resolve_from_notes(load, &table, filter_json).await
 }
 
 /// Enumerates, then plans against the notes that enumeration recorded.

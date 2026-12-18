@@ -1,7 +1,7 @@
 use crate::adapter::pushdown::test_support::{
-    alias_col, and, ast, between, binary_lit, column_types_under, compare, declared_column_types,
-    fixed_binary_lit, in_list, not, nullable_field as field, or, predicate_equal, sales_col,
-    sales_equal, scan_filter_sql, str_lit,
+    VirtualTableBuilder, alias_col, and, ast, between, binary_lit, compare, fixed_binary_lit,
+    in_list, not, nullable_field as field, or, predicate_equal, sales_col, sales_equal,
+    scan_filter_sql, str_lit, virtual_table,
 };
 
 use super::*;
@@ -24,23 +24,20 @@ fn with_binary_literals(filter: Json, columns: &ColumnTypes) -> Expr {
     super::with_binary_literals(ast(&filter), columns)
 }
 
-/// The involved columns of a table whose `B` and `U` read as hex text and `S` as text.
-const HEX_COLUMNS: [(&str, ExasolType); 3] = [
-    ("B", ExasolType::WIDEST_VARCHAR),
-    ("U", ExasolType::varchar(4)),
-    ("S", ExasolType::WIDEST_VARCHAR),
-];
-
-fn binary_fields() -> [LogicalField; 3] {
-    [
-        field("b", "binary"),
-        field("u", "fixed_size_binary(2)"),
-        field("s", "utf8"),
-    ]
+/// A table whose `B` and `U` read as hex text and `S` as text.
+fn hex_table() -> VirtualTableBuilder {
+    virtual_table("SALES")
+        .declared("B", ExasolType::WIDEST_VARCHAR, field("b", "binary"))
+        .declared(
+            "U",
+            ExasolType::varchar(4),
+            field("u", "fixed_size_binary(2)"),
+        )
+        .declared("S", ExasolType::WIDEST_VARCHAR, field("s", "utf8"))
 }
 
 fn hex_types() -> ColumnTypes {
-    declared_column_types(&HEX_COLUMNS, &binary_fields())
+    hex_table().column_types()
 }
 
 fn rendered(filter: &Json) -> String {
@@ -134,10 +131,7 @@ fn only_a_comparison_reached_through_and_or_is_rewritten() {
 fn binary_as_string_keeps_a_variable_length_filter_on_the_text() {
     let filter = and([sales_equal("B", "00ff"), sales_equal("U", "00ff")]);
 
-    let rewritten = compare_binary_bytes(
-        filter.clone(),
-        &column_types_under(&HEX_COLUMNS, &binary_fields(), true),
-    );
+    let rewritten = compare_binary_bytes(filter.clone(), &hex_table().column_types_under(true));
 
     let (rewritten, filter) = (rewritten.conjuncts(), ast(&filter));
     let filter = filter.conjuncts();
@@ -190,7 +184,7 @@ fn pruning_leaves_text_columns_and_mismatched_literals_alone() {
         assert_eq!(
             with_binary_literals(
                 filter.clone(),
-                &column_types_under(&HEX_COLUMNS, &binary_fields(), under_binary_as_string)
+                &hex_table().column_types_under(under_binary_as_string)
             ),
             ast(&filter)
         );
@@ -198,7 +192,7 @@ fn pruning_leaves_text_columns_and_mismatched_literals_alone() {
     assert_eq!(
         with_binary_literals(
             sales_equal("U", "0a0b"),
-            &column_types_under(&HEX_COLUMNS, &binary_fields(), true)
+            &hex_table().column_types_under(true)
         ),
         Expr::compare(CompareOp::Equal, column("U"), fixed_binary_lit("0a0b", 2)),
         "BINARY_AS_STRING leaves a fixed column hex"
@@ -216,16 +210,14 @@ fn a_binary_literal_carries_its_bytes() {
 
 #[test]
 fn per_relation_detection_resolves_a_shared_column_name_by_its_own_relation() {
-    let hex_x = [("X", ExasolType::WIDEST_VARCHAR)];
+    let hex_x = |arrow_type: &str| {
+        virtual_table("T")
+            .declared("X", ExasolType::WIDEST_VARCHAR, field("x", arrow_type))
+            .column_types()
+    };
     let columns = ColumnTypes::per_relation([
-        (
-            "LHS_T0".to_string(),
-            &declared_column_types(&hex_x, &[field("x", "binary")]),
-        ),
-        (
-            "LHS_T1".to_string(),
-            &declared_column_types(&hex_x, &[field("x", "utf8")]),
-        ),
+        ("LHS_T0".to_string(), &hex_x("binary")),
+        ("LHS_T1".to_string(), &hex_x("utf8")),
     ]);
     let on = |alias: &str| predicate_equal(alias_col(alias, "X"), str_lit("0a1b"));
     assert_eq!(

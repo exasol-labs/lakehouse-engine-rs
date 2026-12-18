@@ -1,6 +1,7 @@
 use super::*;
 use crate::scan::test_support::WithFiles;
 use crate::scan::test_support::join_spec;
+use crate::scan::test_support::logical_field;
 
 #[test]
 fn reconstruct_absolute_entry_passes_through() {
@@ -593,51 +594,11 @@ fn bad_json_error_does_not_leak_credentials() {
 fn logical_schema_round_trips_and_defaults_to_empty() {
     let mut spec = sample_spec();
     spec.common.logical_schema = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int32".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "rating".to_string(),
-            arrow_type: "float64".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(3),
-            name: "label".to_string(),
-            arrow_type: "utf8".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(4),
-            name: "ts".to_string(),
-            arrow_type: "timestamp_us".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(5),
-            name: "amount".to_string(),
-            arrow_type: "decimal128(18,4)".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int32", false),
+        logical_field(Some(2), "rating", "float64", true),
+        logical_field(Some(3), "label", "utf8", true),
+        logical_field(Some(4), "ts", "timestamp_us", true),
+        logical_field(Some(5), "amount", "decimal128(18,4)", false),
     ];
     let json = spec.to_json();
 
@@ -1158,15 +1119,7 @@ fn join_block_round_trips_through_split_and_merge() {
             FileEntry::new("data/dim-00000.parquet", 512),
             FileEntry::new("data/dim-00001.parquet", 1024),
         ],
-        logical_schema: vec![LogicalField {
-            field_id: Some(1),
-            name: "d_key".into(),
-            arrow_type: "int64".into(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        }],
+        logical_schema: vec![logical_field(Some(1), "d_key", "int64", false)],
         ..join_spec(ScanStorage::Inline(dim_storage.clone()))
     });
 
@@ -1951,30 +1904,14 @@ fn a_logical_field_authored_before_the_nested_descriptor_deserializes_unchanged(
 
     assert_eq!(
         field,
-        LogicalField {
-            field_id: Some(7),
-            name: "REGION".to_string(),
-            arrow_type: "utf8".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(7), "REGION", "utf8", true),
         "an absent nested key must read as no descriptor, not as an error"
     );
 }
 
 #[test]
 fn a_primitive_logical_field_serializes_no_nested_key() {
-    let primitive = LogicalField {
-        field_id: Some(7),
-        name: "REGION".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    };
+    let primitive = logical_field(Some(7), "REGION", "utf8", true);
 
     assert_eq!(
         serde_json::to_string(&primitive).unwrap(),

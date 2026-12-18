@@ -15,9 +15,6 @@ mod exasol;
 pub mod export;
 pub mod scan;
 #[cfg(test)]
-#[path = "scan_surface_probe_tests.rs"]
-mod scan_surface_probe;
-#[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
 pub mod types;

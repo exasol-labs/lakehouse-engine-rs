@@ -1,22 +1,14 @@
 use super::*;
 use crate::adapter::pushdown::test_support::{assert_mentions, user_message};
+use crate::adapter::virtual_table::test_support::involved_table;
 
 /// The note of an Iceberg table, as a test encodes one.
 pub(crate) fn iceberg_note(ident: &CatalogTableIdent) -> String {
     encode_identifier_note(CatalogKind::IcebergRest, TableFormat::Iceberg, ident)
 }
 
-fn request_with_note(table: &str, note: Json) -> AdapterRequest {
-    involving(json!([{"name": table, "adapterNotes": note}]))
-}
-
-/// A request whose involved tables are `tables`.
-fn involving(tables: Json) -> AdapterRequest {
-    AdapterRequest::parse(&json!({
-        "involvedTables": tables,
-        "pushdownRequest": {"selectListDataTypes": []},
-    }))
-    .expect("the involved tables parse")
+fn table_with_note(table: &str, note: Json) -> InvolvedTable {
+    involved_table(json!({"name": table, "adapterNotes": note}))
 }
 
 #[test]
@@ -25,29 +17,26 @@ fn the_encoded_note_round_trips_through_the_reader() {
         namespace: vec!["prod".into(), "finance".into()],
         name: "Straße".into(),
     };
-    let request = request_with_note("STRASSE", Json::String(iceberg_note(&ident)));
-    assert_eq!(
-        read_identifier(&request, "STRASSE").unwrap().name,
-        "prod.finance.Straße"
-    );
+    let table = table_with_note("STRASSE", Json::String(iceberg_note(&ident)));
+    assert_eq!(read_identifier(&table).unwrap().name, "prod.finance.Straße");
 }
 
 /// Scenario: Pushdown derives the scanned Iceberg table from the involved virtual table
 #[test]
 fn a_missing_or_unreadable_note_fails_naming_the_table_and_refresh() {
     let unreadable = [
-        involving(json!([{"name": "ORDERS"}])),
-        request_with_note("ORDERS", Json::Null),
-        request_with_note("ORDERS", json!("")),
-        request_with_note("ORDERS", json!("not json")),
-        request_with_note("ORDERS", json!("null")),
-        request_with_note("ORDERS", json!("[\"a.b\"]")),
-        request_with_note("ORDERS", json!("\"a.b\"")),
-        request_with_note("ORDERS", json!("{}")),
-        request_with_note("ORDERS", json!("{\"name\": 7}")),
+        involved_table(json!({"name": "ORDERS"})),
+        table_with_note("ORDERS", Json::Null),
+        table_with_note("ORDERS", json!("")),
+        table_with_note("ORDERS", json!("not json")),
+        table_with_note("ORDERS", json!("null")),
+        table_with_note("ORDERS", json!("[\"a.b\"]")),
+        table_with_note("ORDERS", json!("\"a.b\"")),
+        table_with_note("ORDERS", json!("{}")),
+        table_with_note("ORDERS", json!("{\"name\": 7}")),
     ];
-    for request in unreadable {
-        let message = user_message(read_identifier(&request, "ORDERS").unwrap_err());
+    for table in unreadable {
+        let message = user_message(read_identifier(&table).unwrap_err());
         assert_mentions(&message, &["ORDERS", "ALTER VIRTUAL SCHEMA ... REFRESH"]);
     }
 }
@@ -56,26 +45,10 @@ fn a_missing_or_unreadable_note_fails_naming_the_table_and_refresh() {
 #[test]
 fn members_other_than_name_are_ignored() {
     let note = json!({"name": "lh.orders", "stamp": "1", "nested": {"name": "other"}});
-    let request = request_with_note("ORDERS", Json::String(note.to_string()));
+    let table = table_with_note("ORDERS", Json::String(note.to_string()));
     assert_eq!(
-        read_identifier(&request, "ORDERS").unwrap(),
+        read_identifier(&table).unwrap(),
         TableIdentifier::iceberg("lh.orders")
-    );
-}
-
-#[test]
-fn the_entry_is_chosen_by_name_not_by_position() {
-    let request = involving(json!([
-        {"name": "CUSTOMER", "adapterNotes": "{\"name\": \"lh.customer\"}"},
-        {"name": "ORDERS", "adapterNotes": "{\"name\": \"lh.orders\"}"},
-    ]));
-    assert_eq!(
-        read_identifier(&request, "ORDERS").unwrap(),
-        TableIdentifier::iceberg("lh.orders")
-    );
-    assert_eq!(
-        read_identifier(&request, "CUSTOMER").unwrap(),
-        TableIdentifier::iceberg("lh.customer")
     );
 }
 
@@ -90,8 +63,8 @@ fn a_note_format_other_than_iceberg_loads_a_generic_table() {
         ),
         (json!({"name": "ns.sales", "format": null}), None),
     ] {
-        let request = request_with_note("SALES", Json::String(note.to_string()));
-        let read = read_identifier(&request, "SALES").ok();
+        let table = table_with_note("SALES", Json::String(note.to_string()));
+        let read = read_identifier(&table).ok();
         assert_eq!(read.map(|table| table.generic), generic, "{note}");
     }
 }

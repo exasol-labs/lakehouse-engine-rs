@@ -2,24 +2,13 @@ use super::super::super::request::JoinKind;
 use super::super::planning::{DetectedJoin, JoinLeaf, JoinNode};
 use super::*;
 use crate::adapter::pushdown::test_support::{
-    aliased_col, and, ast, compare, num_lit, predicate_equal, scalar_fn, str_lit, table_col,
+    aliased_col, and, ast, compare, involving, num_lit, predicate_equal, scalar_fn, str_lit,
+    table_col,
 };
-use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
-fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
-    JoinLeaf {
-        table_name: table_name.to_string(),
-        table_alias: table_alias.map(str::to_string),
-        table_identifier: TableIdentifier::iceberg(format!(
-            "lh.{}",
-            table_name.to_ascii_lowercase()
-        )),
-    }
-}
-
 /// `leaves` joined left-deep: node `i` joins legs `0..=i` with leg `i + 1` on `conditions[i]`.
-fn left_deep(leaves: &[JoinLeaf], conditions: &[(JoinKind, Json)]) -> DetectedJoin {
+fn left_deep<'r>(leaves: &[JoinLeaf<'r>], conditions: &[(JoinKind, Json)]) -> DetectedJoin<'r> {
     DetectedJoin {
         tables: leaves.to_vec(),
         nodes: conditions
@@ -42,12 +31,13 @@ fn names(columns: &[&str]) -> BTreeSet<String> {
 /// Scenario: A join request collects the counts of each leg's join and filter columns
 #[test]
 fn each_leg_asks_for_the_columns_its_join_conditions_and_filters_read() {
+    let fixture = involving(&["A", "B", "C", "D"]);
     let join = left_deep(
         &[
-            leaf("A", None),
-            leaf("B", None),
-            leaf("C", None),
-            leaf("D", None),
+            fixture.leaf("A", None),
+            fixture.leaf("B", None),
+            fixture.leaf("C", None),
+            fixture.leaf("D", None),
         ],
         &[
             (
@@ -91,8 +81,9 @@ fn each_leg_asks_for_the_columns_its_join_conditions_and_filters_read() {
 /// Scenario: A join request collects the counts of each leg's join and filter columns
 #[test]
 fn each_self_join_occurrence_asks_for_its_own_columns() {
+    let fixture = involving(&["T"]);
     let join = left_deep(
-        &[leaf("T", Some("X")), leaf("T", Some("Y"))],
+        &[fixture.leaf("T", Some("X")), fixture.leaf("T", Some("Y"))],
         &[(
             JoinKind::Inner,
             predicate_equal(aliased_col("T", "X", "K"), aliased_col("T", "Y", "K")),
@@ -112,7 +103,14 @@ fn each_self_join_occurrence_asks_for_its_own_columns() {
 
 #[test]
 fn a_leg_line_names_its_alias_table_and_each_column_count() {
-    let join = left_deep(&[leaf("STATS_FACT", None), leaf("STATS_DIM", None)], &[]);
+    let fixture = involving(&["STATS_FACT", "STATS_DIM"]);
+    let join = left_deep(
+        &[
+            fixture.leaf("STATS_FACT", None),
+            fixture.leaf("STATS_DIM", None),
+        ],
+        &[],
+    );
 
     assert_eq!(
         statistics_line(&join, 0, &names(&["K"]), &[Some(1000)]),

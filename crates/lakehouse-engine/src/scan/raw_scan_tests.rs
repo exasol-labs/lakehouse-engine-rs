@@ -1,6 +1,7 @@
 use super::*;
 use crate::scan::session_config_for_spec;
 use crate::scan::test_support::WithFiles;
+use crate::scan::test_support::logical_field;
 use crate::scan::test_support::{inline_resolved, local_file_size, minimal_spec};
 use datafusion::common::parquet_config::DFTimeUnit;
 
@@ -421,29 +422,12 @@ async fn ordered_scan_sql_preserves_desc_and_null_placement() {
 
 #[tokio::test]
 async fn build_scan_sql_aliases_over_logical_schema() {
-    use crate::scan::spec::LogicalField;
     use datafusion::datasource::MemTable;
     use datafusion::execution::context::SessionContext;
 
     let logical = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "rating".to_string(),
-            arrow_type: "float64".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
+        logical_field(Some(2), "rating", "float64", true),
     ];
     let logical_schema = build_logical_arrow_schema(&logical);
 
@@ -571,15 +555,7 @@ async fn a_list_column_tagged_utf8_is_json_rendered_by_the_field_id_expression_a
     let file_size = local_file_size(&file_url);
     spec.files = vec![FileEntry::new(file_url, file_size)];
     spec.common.logical_schema = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
         LogicalField {
             field_id: Some(2),
             name: "arr_col".to_string(),
@@ -712,7 +688,7 @@ async fn struct_and_map_columns_render_as_json_through_the_parquet_opener() {
         physical_name: Some(physical_name.to_string()),
         nested: None,
     };
-    let logical_field = |field_id: i32, name: &str, nested: Option<NestedMembers>| LogicalField {
+    let nested_column = |field_id: i32, name: &str, nested: Option<NestedMembers>| LogicalField {
         field_id: Some(field_id),
         name: name.to_string(),
         arrow_type: "utf8".to_string(),
@@ -726,16 +702,8 @@ async fn struct_and_map_columns_render_as_json_through_the_parquet_opener() {
     let file_size = local_file_size(&file_url);
     spec.files = vec![FileEntry::new(file_url, file_size)];
     spec.common.logical_schema = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        logical_field(
+        logical_field(Some(1), "id", "int64", false),
+        nested_column(
             2,
             "addr",
             Some(NestedMembers::Struct {
@@ -745,7 +713,7 @@ async fn struct_and_map_columns_render_as_json_through_the_parquet_opener() {
                 ],
             }),
         ),
-        logical_field(
+        nested_column(
             3,
             "attrs",
             Some(NestedMembers::Map {
@@ -980,15 +948,7 @@ async fn inferred_schema_path_renders_nested_columns_through_the_same_encoder() 
     let mut logical_spec = minimal_spec();
     logical_spec.files = vec![FileEntry::new(file_url.clone(), file_size)];
     logical_spec.common.logical_schema = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
         LogicalField {
             field_id: Some(2),
             name: "tags".to_string(),
@@ -1072,15 +1032,7 @@ async fn raw_scan_error_is_redacted_against_the_resolved_credential() {
     let endpoint = refusing_endpoint(&format!("{MARKER} {SENTINEL}"));
     let spec = CommonScanSpec {
         projection: vec![ProjectionItem::Column("ID".into())],
-        logical_schema: vec![crate::scan::spec::LogicalField {
-            field_id: Some(1),
-            name: "id".into(),
-            arrow_type: "int64".into(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        }],
+        logical_schema: vec![logical_field(Some(1), "id", "int64", false)],
         storage: ScanStorage::Connection {
             name: TEST_CONNECTION.into(),
             allow_http: true,

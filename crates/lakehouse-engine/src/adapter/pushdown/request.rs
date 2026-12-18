@@ -2,17 +2,18 @@
 //! the request JSON once into plain data, and this module checks that data against what Exasol
 //! validates in the result, so planning never re-reads a key and never panics on a malformed request.
 
+use crate::adapter::virtual_table::VirtualTable;
 use crate::types::exasol_type::ExasolType;
 use exasol_udf_sdk::error::UdfError;
 use serde_json::Value as Json;
 pub(super) use vs_expression::AggregationType;
 use vs_expression::{Expr, Literal, ParsedPushdown, ParsedRequest, parse_request};
-pub(crate) use vs_expression::{FromClause, InvolvedTable, JoinKind, SortElement};
+pub(crate) use vs_expression::{FromClause, JoinKind, SortElement};
 
-/// The pushdown request with the tables it involves.
+/// The pushdown request with the tables it involves, each read once.
 #[derive(Debug, Clone)]
 pub(crate) struct AdapterRequest {
-    involved_tables: Vec<InvolvedTable>,
+    involved_tables: Vec<VirtualTable>,
     pushdown: PushdownRequest,
 }
 
@@ -23,7 +24,10 @@ impl AdapterRequest {
             pushdown,
         } = parse_request(request)?;
         Ok(Self {
-            involved_tables,
+            involved_tables: involved_tables
+                .into_iter()
+                .map(VirtualTable::read)
+                .collect::<Result<_, _>>()?,
             pushdown: PushdownRequest::checked(pushdown)?,
         })
     }
@@ -32,12 +36,12 @@ impl AdapterRequest {
         &self.pushdown
     }
 
-    pub(crate) fn involved_tables(&self) -> &[InvolvedTable] {
+    pub(crate) fn involved_tables(&self) -> &[VirtualTable] {
         &self.involved_tables
     }
 
     /// The involved table named `name`, as a join leaf or the FROM table names it.
-    pub(crate) fn involved_table(&self, name: &str) -> Option<&InvolvedTable> {
+    pub(crate) fn involved_table(&self, name: &str) -> Option<&VirtualTable> {
         self.involved_tables.iter().find(|table| table.name == name)
     }
 }

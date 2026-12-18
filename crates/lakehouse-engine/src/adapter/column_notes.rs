@@ -1,5 +1,5 @@
-//! The one owner of a virtual column's `adapterNotes`: the note's encoding, its size limit, and
-//! the parse of a table's notes into the declared schema a pushdown plans from. CREATE, REFRESH,
+//! The one owner of a virtual column's `adapterNotes`: the note's encoding, its size limit, its
+//! parse, and the declared schema a pushdown plans from. CREATE, REFRESH,
 //! and SET write notes and every pushdown reads them, so no other module knows the format.
 
 use exasol_udf_sdk::error::UdfError;
@@ -35,6 +35,23 @@ impl ColumnDeclaration {
     pub fn encode(&self) -> String {
         serde_json::to_string(self).expect("a column declaration always serializes")
     }
+
+    /// The declaration in the note of column `column` of the virtual table `table`. A column
+    /// without a readable note fails the call: no fallback derives its shape from the source.
+    pub fn read(table: &str, column: &str, note: Option<&str>) -> Result<Self, UdfError> {
+        let unreadable = |cause: &str| {
+            UdfError::User(format!(
+                "the declaration note of column '{column}' in virtual table '{table}' is missing \
+                 or unreadable; ALTER VIRTUAL SCHEMA ... REFRESH rebuilds it ({cause})"
+            ))
+        };
+        match note {
+            None => Err(unreadable("the column carries no note")),
+            Some(note) => {
+                serde_json::from_str(note).map_err(|error| unreadable(&error.to_string()))
+            }
+        }
+    }
 }
 
 /// Passes `note` through unchanged when Exasol will persist it, so a pushdown never plans from a
@@ -67,63 +84,41 @@ pub struct DeclaredSchema {
     pub refused_columns: Vec<RefusedColumn>,
 }
 
-/// One involved table's columns and each raw note, `None` where Exasol sent none. Borrowed from
-/// the request, so a note of up to [`MAX_COLUMN_NOTE_CHARS`] characters is never copied.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TableNotes<'r> {
-    pub table: &'r str,
-    pub columns: Vec<(&'r str, Option<&'r str>)>,
-}
-
-impl TableNotes<'_> {
-    /// The one parse every format plans from. A column without a readable note fails the call: no
-    /// fallback derives its shape from the source.
-    pub fn declared_schema(&self) -> Result<DeclaredSchema, UdfError> {
-        let mut logical_schema = Vec::with_capacity(self.columns.len());
+impl DeclaredSchema {
+    /// The declared schema of the virtual table `table` whose columns carry `declarations`, in
+    /// column order. A refused column leaves the logical schema for the refused list.
+    pub fn of<'d>(
+        table: &str,
+        declarations: impl IntoIterator<Item = &'d ColumnDeclaration>,
+    ) -> Self {
+        let mut logical_schema = Vec::new();
         let mut refused_columns = Vec::new();
         let mut partitions: Vec<(usize, String)> = Vec::new();
-        for &(column, note) in &self.columns {
-            let declaration: ColumnDeclaration = match note {
-                None => return Err(self.unreadable(column, "the column carries no note")),
-                Some(note) => serde_json::from_str(note)
-                    .map_err(|error| self.unreadable(column, &error.to_string()))?,
-            };
-            let field = declaration.source_type;
+        for declaration in declarations {
+            let field = declaration.source_type.clone();
             if let Some(position) = declaration.partition {
                 partitions.push((position, field.name.clone()));
             }
-            match declaration.refused {
+            match &declaration.refused {
                 Some(reason) => refused_columns.push(RefusedColumn {
                     column_name: field.name,
-                    reason,
+                    reason: reason.clone(),
                 }),
                 None => logical_schema.push(field),
             }
         }
         partitions.sort_by_key(|(position, _)| *position);
-        let declared = DeclaredSchema {
-            table: self.table.to_string(),
+        Self {
+            table: table.to_string(),
             logical_schema,
             partition_columns: partitions.into_iter().map(|(_, name)| name).collect(),
             refused_columns,
-        };
-        declared.ensure_scannable()?;
-        Ok(declared)
+        }
     }
 
-    fn unreadable(&self, column: &str, cause: &str) -> UdfError {
-        UdfError::User(format!(
-            "the declaration note of column '{column}' in virtual table '{}' is missing or \
-             unreadable; ALTER VIRTUAL SCHEMA ... REFRESH rebuilds it ({cause})",
-            self.table
-        ))
-    }
-}
-
-impl DeclaredSchema {
     /// `raw_scan` infers a schema from the first data file when given none, and materializes a
     /// partition column only from the logical schema.
-    fn ensure_scannable(&self) -> Result<(), UdfError> {
+    pub(crate) fn ensure_scannable(&self) -> Result<(), UdfError> {
         let table = &self.table;
         if self.logical_schema.is_empty() && !self.refused_columns.is_empty() {
             let reasons = self

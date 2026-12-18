@@ -1,3 +1,4 @@
+use crate::scan::test_support::logical_field;
 use std::collections::BTreeMap;
 
 use super::*;
@@ -18,15 +19,7 @@ fn only_a_catalog_managed_feature_key_marks_a_table_catalog_managed() {
 }
 
 fn field(name: &str) -> LogicalField {
-    LogicalField {
-        field_id: None,
-        name: name.to_string(),
-        arrow_type: "int64".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }
+    logical_field(None, name, "int64", true)
 }
 
 /// Scenario: A Unity Catalog table answers from its table properties

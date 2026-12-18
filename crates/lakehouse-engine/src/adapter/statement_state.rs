@@ -11,8 +11,7 @@ use tokio::sync::OnceCell;
 
 use crate::adapter::permission::{PermissionCheck, PermissionSettings};
 use crate::adapter::properties::VsProperties;
-use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog, involved_columns};
-use crate::adapter::table_identity::read_identifier;
+use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
 use lakehouse_catalog::TableIdentifier;
 
@@ -128,10 +127,9 @@ impl StatementCatalog {
     ) -> Result<(), UdfError> {
         let mut unchecked = Vec::new();
         for table in request.involved_tables() {
-            let identifier = read_identifier(request, &table.name)?;
-            self.client.check_identifier(&identifier.name)?;
-            if !self.admitted_tables().contains(&identifier.name) {
-                unchecked.push((identifier, involved_columns(Some(table)).notes));
+            self.client.check_identifier(&table.source.name)?;
+            if !self.admitted_tables().contains(&table.source.name) {
+                unchecked.push(table);
             }
         }
         if let PermissionCheck::Enforced(gate) = check

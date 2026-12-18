@@ -2,13 +2,14 @@ use super::super::super::test_support::{
     BINARY_ICEBERG_LAST_COLUMN_ID, FakeCatalog, binary_iceberg_fields, declared_logical_schema,
     glue_catalog_table, involved_notes, load_table_body, load_table_body_notes,
     load_table_body_with_columns, object_endpoint, resolve_from_notes, sample_storage, sigv4_creds,
-    user_message,
+    user_message, virtual_table,
 };
 use super::super::ResolvedScan;
 use super::*;
-use crate::adapter::column_notes::TableNotes;
 use crate::adapter::pushdown::test_support::{col, connection_storage, num_lit, predicate_equal};
 use crate::adapter::tuning::DEFAULT_METADATA_READ_CONCURRENCY;
+use crate::adapter::virtual_table::VirtualTable;
+use crate::scan::test_support::logical_field;
 use iceberg::spec::{DataContentType, DataFileFormat};
 use lakehouse_catalog::{ConnectionCreds, StorageBackend, TableFormat};
 use serde_json::Value as Json;
@@ -55,7 +56,7 @@ async fn resolve_rest(
             &http,
             DEFAULT_METADATA_READ_CONCURRENCY,
         ),
-        &involved_notes("T", &notes),
+        &involved_notes("T", &notes)?,
         filter_json,
     )
     .await
@@ -1180,7 +1181,7 @@ async fn a_promoted_date_table_is_refused_filtered_or_not_and_from_either_metada
     .await;
     let promoted = resolve_metadata_file(
         &glue_iceberg_table("promoted", Some(&format!("s3://bucket/{metadata_file}"))),
-        &TableNotes::default(),
+        &virtual_table("T").build(),
         &storage,
     )
     .await
@@ -1203,7 +1204,7 @@ fn glue_iceberg_table(name: &str, metadata_location: Option<&str>) -> CatalogTab
 
 async fn resolve_metadata_file(
     table: &CatalogTable,
-    notes: &TableNotes<'_>,
+    virtual_table: &VirtualTable,
     storage: &StorageBackend,
 ) -> Result<ResolvedScan, UdfError> {
     let file_io = storage.file_io();
@@ -1214,7 +1215,7 @@ async fn resolve_metadata_file(
             storage,
             DEFAULT_METADATA_READ_CONCURRENCY,
         ),
-        notes,
+        virtual_table,
         None,
     )
     .await
@@ -1236,7 +1237,7 @@ async fn a_glue_iceberg_table_is_planned_from_its_metadata_file() {
     let notes = load_table_body_notes(&body);
     let from_file = resolve_metadata_file(
         &glue_iceberg_table("t", Some("s3://bucket/db/t/metadata/v1.json")),
-        &involved_notes("T", &notes),
+        &involved_notes("T", &notes).expect("the notes read"),
         &storage,
     )
     .await
@@ -1264,7 +1265,7 @@ async fn an_unreadable_or_unset_metadata_location_fails_naming_the_table() {
     let missing = user_message(
         resolve_metadata_file(
             &glue_iceberg_table("gone", Some("s3://bucket/db/gone/metadata/v9.json")),
-            &TableNotes::default(),
+            &virtual_table("T").build(),
             &storage,
         )
         .await
@@ -1273,7 +1274,7 @@ async fn an_unreadable_or_unset_metadata_location_fails_naming_the_table() {
     let unset = user_message(
         resolve_metadata_file(
             &glue_iceberg_table("unset", None),
-            &TableNotes::default(),
+            &virtual_table("T").build(),
             &storage,
         )
         .await
@@ -1319,14 +1320,8 @@ async fn a_readable_iceberg_promotion_plans_normally_and_carries_the_current_typ
     .await
     .expect("int -> long, float -> double and decimal precision widening must all plan normally");
 
-    let field = |field_id: i32, name: &str, arrow_type: &str| LogicalField {
-        field_id: Some(field_id),
-        name: name.to_string(),
-        arrow_type: arrow_type.to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
+    let field = |field_id: i32, name: &str, arrow_type: &str| {
+        logical_field(Some(field_id), name, arrow_type, true)
     };
     assert_eq!(
         resolved.logical_schema,

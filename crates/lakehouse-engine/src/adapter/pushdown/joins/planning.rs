@@ -1,6 +1,6 @@
-use crate::adapter::table_identity::read_identifier;
+use crate::adapter::table_identity::no_identifier_note;
+use crate::adapter::virtual_table::VirtualTable;
 use exasol_udf_sdk::error::UdfError;
-use lakehouse_catalog::TableIdentifier;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use vs_expression::Expr;
@@ -8,17 +8,16 @@ use vs_expression::Expr;
 use super::super::ResolvedScan;
 use super::super::request::{AdapterRequest, FromClause, JoinKind, PushdownRequest};
 use super::super::scan_resolution::TableScanResolver;
-use super::super::support::{ColumnTypes, InvolvedColumns, involved_columns};
+use super::super::support::ColumnTypes;
 use super::super::topn::{ParsedSortKey, parse_sort_key_element};
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct JoinLeaf {
-    pub table_name: String,
+pub(crate) struct JoinLeaf<'r> {
     /// Verbatim (Exasol does not fold it). `None` when absent: Exasol omits the key, and an
     /// alias-less occurrence is a distinct leg identity.
     pub table_alias: Option<String>,
-    /// Original-cased catalog identifier from the identifier note of the leg's involved table.
-    pub table_identifier: TableIdentifier,
+    /// The leg's involved table.
+    pub table: &'r VirtualTable,
 }
 
 /// One join node of the FROM tree, with the legs of each of its sides.
@@ -31,14 +30,14 @@ pub(crate) struct JoinNode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DetectedJoin {
+pub(crate) struct DetectedJoin<'r> {
     /// Stable left-to-right tree order.
-    pub tables: Vec<JoinLeaf>,
+    pub tables: Vec<JoinLeaf<'r>>,
     /// Post-order.
     pub nodes: Vec<JoinNode>,
 }
 
-impl DetectedJoin {
+impl DetectedJoin<'_> {
     /// Every node's condition in post-order. The N-scan AND-conjoins them along its chain, which
     /// is order-agnostic for an all-inner join only.
     pub(crate) fn conditions(&self) -> impl Iterator<Item = &Expr> {
@@ -47,9 +46,9 @@ impl DetectedJoin {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum JoinShape {
+pub(crate) enum JoinShape<'r> {
     NotAJoin,
-    Join(DetectedJoin),
+    Join(DetectedJoin<'r>),
 }
 
 /// Leaves in left-to-right order, nodes in post-order. A leaf without `alias` is an alias-less
@@ -83,12 +82,12 @@ fn collect_join_tree(
 }
 
 /// No equi-condition gate here: only broadcast eligibility (in `broadcast_policy`) requires one;
-/// the N-scan fallback renders any inner condition. A leaf without a readable identifier note is
-/// the same stale-schema condition the single-table path reports, so a hard `Err`.
-pub(crate) fn detect_join(
-    request: &AdapterRequest,
+/// the N-scan fallback renders any inner condition. A leaf that names no involved table is the
+/// same stale-schema condition as one without an identifier note, so a hard `Err`.
+pub(crate) fn detect_join<'r>(
+    request: &'r AdapterRequest,
     pushdown: &PushdownRequest,
-) -> Result<JoinShape, UdfError> {
+) -> Result<JoinShape<'r>, UdfError> {
     let Some(from @ FromClause::Join { .. }) = pushdown.from() else {
         return Ok(JoinShape::NotAJoin);
     };
@@ -99,12 +98,10 @@ pub(crate) fn detect_join(
 
     let mut tables = Vec::with_capacity(leaves.len());
     for (table_name, table_alias) in leaves {
-        let table_identifier = read_identifier(request, &table_name)?;
-        tables.push(JoinLeaf {
-            table_name,
-            table_alias,
-            table_identifier,
-        });
+        let table = request
+            .involved_table(&table_name)
+            .ok_or_else(|| no_identifier_note(&table_name))?;
+        tables.push(JoinLeaf { table_alias, table });
     }
 
     Ok(JoinShape::Join(DetectedJoin { tables, nodes }))
@@ -114,9 +111,8 @@ pub(crate) fn detect_join(
 /// resolved file sizes (manifest, Delta `add`, or listing; no Parquet read) and is what the
 /// broadcast threshold is evaluated against.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ResolvedJoinSide {
-    pub table_name: String,
-    pub table_identifier: String,
+pub(crate) struct ResolvedJoinSide<'r> {
+    pub table: &'r VirtualTable,
     /// Per side, never merged: files carry their own delete mechanisms, and a refused column
     /// belongs to the table that raised it.
     pub scan: ResolvedScan,
@@ -125,11 +121,10 @@ pub(crate) struct ResolvedJoinSide {
     pub column_types: ColumnTypes,
 }
 
-impl ResolvedJoinSide {
+impl<'r> ResolvedJoinSide<'r> {
     /// Saturating sum: an overflowing total clamps to `u64::MAX`, i.e. over any threshold.
-    pub(super) fn new(
-        table_name: String,
-        table_identifier: String,
+    pub(in crate::adapter::pushdown) fn new(
+        table: &'r VirtualTable,
         scan: ResolvedScan,
         column_types: ColumnTypes,
     ) -> Self {
@@ -138,8 +133,7 @@ impl ResolvedJoinSide {
             .iter()
             .fold(0u64, |acc, entry| acc.saturating_add(entry.size));
         Self {
-            table_name,
-            table_identifier,
+            table,
             scan,
             total_bytes,
             column_types,
@@ -151,33 +145,15 @@ impl ResolvedJoinSide {
 /// round-trips than a single scan. `filter` is the leg-local sub-predicate
 /// ([`super::rendering::fan_out_filter`]), which a NULL-padded leg never gets. Returns the side
 /// with the distinct count of each of `statistics_columns`.
-pub(super) async fn resolve_one_join_side(
-    table_name: &str,
-    table_identifier: &TableIdentifier,
+pub(super) async fn resolve_one_join_side<'r>(
+    table: &'r VirtualTable,
     resolver: &TableScanResolver<'_>,
     filter: Option<&Expr>,
-    involved: &InvolvedColumns<'_>,
     statistics_columns: &BTreeSet<String>,
-) -> Result<(ResolvedJoinSide, Vec<Option<u64>>), UdfError> {
-    let (resolved, column_types) = resolver.resolve(table_identifier, filter, involved).await?;
-    let counts = resolver
-        .distinct_counts(table_identifier, &resolved, statistics_columns)
-        .await?;
-    let side = ResolvedJoinSide::new(
-        table_name.to_string(),
-        table_identifier.name.clone(),
-        resolved,
-        column_types,
-    );
-    Ok((side, counts))
-}
-
-/// One leg's column types and notes from the same pass.
-pub(in super::super) fn involved_table<'r>(
-    request: &'r AdapterRequest,
-    table_name: &str,
-) -> InvolvedColumns<'r> {
-    involved_columns(request.involved_table(table_name))
+) -> Result<(ResolvedJoinSide<'r>, Vec<Option<u64>>), UdfError> {
+    let (resolved, column_types) = resolver.resolve(table, filter).await?;
+    let counts = resolver.distinct_counts(table, statistics_columns).await?;
+    Ok((ResolvedJoinSide::new(table, resolved, column_types), counts))
 }
 
 /// The window of a request that does not aggregate. [`Self::BroadcastUnservable`] falls through

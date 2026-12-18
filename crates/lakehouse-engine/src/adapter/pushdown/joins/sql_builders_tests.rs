@@ -1,26 +1,36 @@
-use super::super::planning::{JoinLeaf, JoinShape, classify_join_window};
+use super::super::planning::{JoinShape, classify_join_window};
 use super::super::render_resolved_join;
 use super::super::rendering::LegNaming;
 use super::super::tests::{
     broadcast_projection, built_join, customer_orders_request, customer_orders_request_declaring,
-    customer_orders_request_over, customer_orders_sides, equi_condition, join_request,
-    legs_from_leaves, nq3_join_request, orders_lineitem_condition, rendered_pair, request_legs,
-    resolved_side, self_join_request, three_table_join_request, three_table_request_over,
-    two_scan_tuning,
+    customer_orders_request_over, customer_orders_sides, equi_condition, join_request, legs_of,
+    nq3_join_request, orders_lineitem_condition, rendered_pair, request_legs, self_join_request,
+    three_table_join_request, three_table_request_over, two_scan_tuning,
 };
 use super::*;
 use crate::adapter::pushdown::test_support::*;
 use crate::adapter::tuning::Tuning;
 use crate::scan::spec::{ColumnRef, ScanStorage, SortKey, StorageBackend, StorageProps};
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
-use lakehouse_catalog::TableIdentifier;
 
 /// The N-scan wrapper over the two-table `request`, its CUSTOMER and ORDERS sides one file each.
 fn n_scan_sql(request: &Json) -> Result<String, UdfError> {
+    n_scan_sql_with(
+        request,
+        &[
+            vec![("s3://w/c-0.parquet", 10)],
+            vec![("s3://w/o-0.parquet", 100)],
+        ],
+    )
+}
+
+/// The N-scan wrapper over `request`, leg `i` holding the files `files[i]` of `(path, size)`.
+fn n_scan_sql_with(request: &Json, files: &[Vec<(&str, u64)>]) -> Result<String, UdfError> {
+    let fixture = parsed(request);
     n_scan_sql_over(
-        &parsed_pushdown(request),
-        &detected_join(request),
-        &customer_orders_sides(request, 10, 100),
+        fixture.request().pushdown(),
+        &fixture.join(),
+        &fixture.sides(files),
         &two_scan_tuning(),
     )
 }
@@ -129,17 +139,15 @@ fn three_leg_plan_sql(quantity: &str) -> String {
             (table_col("LINEITEM", quantity), ExasolType::decimal(15, 2)),
         ],
     );
-    let sides = request_typed(
-        request,
-        &[
-            resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 10)]),
-            resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 100)]),
-            resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 1000)]),
-        ],
-    );
+    let fixture = parsed(request);
+    let sides = fixture.sides(&[
+        vec![("s3://w/c-0.parquet", 10)],
+        vec![("s3://w/o-0.parquet", 100)],
+        vec![("s3://w/l-0.parquet", 1000)],
+    ]);
     render_resolved_join(
         &parsed_pushdown(request),
-        &detected_join(request),
+        &fixture.join(),
         &sides,
         &two_scan_tuning(),
     )
@@ -202,12 +210,8 @@ fn a_pair_that_does_not_render_yields_to_the_next_eligible_pair() {
 #[test]
 fn broadcast_absent_filter_stays_eligible() {
     let absent_request = join_request(Json::Null, equi_condition());
-    let absent_detected = detected_join(&absent_request);
-    let absent = rendered_pair(
-        &absent_request,
-        &request_sides(&absent_request, &absent_detected),
-    )
-    .expect("an absent filter must keep the broadcast plan");
+    let absent =
+        rendered_pair(&absent_request).expect("an absent filter must keep the broadcast plan");
     assert!(
         absent.filter.is_none(),
         "an absent filter must carry no scan-spec filter: {:?}",
@@ -321,16 +325,12 @@ fn colliding_columns_render_qualified_unified_wrapper_without_error() {
         &[("EVENTS", "lh.events"), ("LABELS", "lh.labels")],
     );
 
-    let detected = detected_join(&request);
-    let sides = vec![
-        resolved_side("EVENTS", vec![("s3://w/e-0.parquet", 100)]),
-        resolved_side("LABELS", vec![("s3://w/l-0.parquet", 10)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/e-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 10)],
+        ],
     )
     .expect("the qualified unified fallback must build despite the column-name collision");
 
@@ -348,17 +348,13 @@ fn colliding_columns_render_qualified_unified_wrapper_without_error() {
 #[test]
 fn n_scan_produces_qualified_n_scan_wrapper() {
     let request = three_table_join_request();
-    let multi = detected_join(&request);
-    let sides = vec![
-        resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 10)]),
-        resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 100)]),
-        resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 500)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/c-0.parquet", 10)],
+            vec![("s3://w/o-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 500)],
+        ],
     )
     .expect("an all-inner N-scan wrapper must build, never Err");
 
@@ -390,17 +386,13 @@ fn n_scan_produces_qualified_n_scan_wrapper() {
 #[test]
 fn n_scan_for_q1_shape_supplier_nation_region() {
     let request = q1_join_request();
-    let multi = detected_join(&request);
-    let sides = vec![
-        resolved_side("SUPPLIER", vec![("s3://w/s-0.parquet", 10)]),
-        resolved_side("NATION", vec![("s3://w/n-0.parquet", 5)]),
-        resolved_side("REGION", vec![("s3://w/r-0.parquet", 2)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/s-0.parquet", 10)],
+            vec![("s3://w/n-0.parquet", 5)],
+            vec![("s3://w/r-0.parquet", 2)],
+        ],
     )
     .expect("the Q1-shape (supplier⋈nation⋈region) must build, never Err");
 
@@ -423,18 +415,14 @@ fn n_scan_for_q1_shape_supplier_nation_region() {
 #[test]
 fn n_scan_for_nq3_shape_part_partsupp_supplier_nation() {
     let request = nq3_join_request();
-    let multi = detected_join(&request);
-    let sides = vec![
-        resolved_side("PART", vec![("s3://w/p-0.parquet", 10)]),
-        resolved_side("PARTSUPP", vec![("s3://w/ps-0.parquet", 40)]),
-        resolved_side("SUPPLIER", vec![("s3://w/s-0.parquet", 5)]),
-        resolved_side("NATION", vec![("s3://w/n-0.parquet", 3)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/p-0.parquet", 10)],
+            vec![("s3://w/ps-0.parquet", 40)],
+            vec![("s3://w/s-0.parquet", 5)],
+            vec![("s3://w/n-0.parquet", 3)],
+        ],
     )
     .expect("the NQ3-shape (part⋈partsupp⋈supplier⋈nation) must build, never Err");
 
@@ -507,17 +495,13 @@ fn n_scan_renders_qualified_when_three_tables_share_column_name() {
             ("TAGS", "lh.tags"),
         ],
     );
-    let multi = detected_join(&request);
-    let sides = vec![
-        resolved_side("EVENTS", vec![("s3://w/e-0.parquet", 100)]),
-        resolved_side("LABELS", vec![("s3://w/l-0.parquet", 10)]),
-        resolved_side("TAGS", vec![("s3://w/t-0.parquet", 10)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &multi,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/e-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 10)],
+            vec![("s3://w/t-0.parquet", 10)],
+        ],
     )
     .expect("three tables sharing an ID column must still build, never Err");
 
@@ -539,15 +523,12 @@ fn n_scan_renders_qualified_when_three_tables_share_column_name() {
 fn self_join_renders_each_occurrence_as_its_own_leg() {
     for leg_aliases in [[Some("A"), Some("B")], [None, Some("B")]] {
         let request = self_join_request(&leg_aliases);
-        let sides = vec![
-            resolved_side("FACT_ORDERS", vec![("s3://w/f0.parquet", 10)]),
-            resolved_side("FACT_ORDERS", vec![("s3://w/f1.parquet", 10)]),
-        ];
-        let sql = n_scan_sql_over(
-            &parsed_pushdown(&request),
-            &detected_join(&request),
-            &request_typed(&request, &sides),
-            &two_scan_tuning(),
+        let sql = n_scan_sql_with(
+            &request,
+            &[
+                vec![("s3://w/f0.parquet", 10)],
+                vec![("s3://w/f1.parquet", 10)],
+            ],
         )
         .expect("a two-leg self-join must build through the unified fallback, never Err");
 
@@ -568,16 +549,13 @@ fn self_join_renders_each_occurrence_as_its_own_leg() {
 #[test]
 fn three_leg_self_join_attaches_each_condition_at_its_own_join_point() {
     let request = self_join_request(&[Some("A"), Some("B"), Some("C")]);
-    let sides = vec![
-        resolved_side("FACT_ORDERS", vec![("s3://w/f0.parquet", 10)]),
-        resolved_side("FACT_ORDERS", vec![("s3://w/f1.parquet", 10)]),
-        resolved_side("FACT_ORDERS", vec![("s3://w/f2.parquet", 10)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected_join(&request),
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/f0.parquet", 10)],
+            vec![("s3://w/f1.parquet", 10)],
+            vec![("s3://w/f2.parquet", 10)],
+        ],
     )
     .expect("a three-leg self-join must build through the unified fallback, never Err");
 
@@ -624,15 +602,12 @@ fn n_scan_wrapper_qualifies_every_clause_by_leg() {
     request["pushdownRequest"]["orderBy"] =
         serde_json::json!([order_by_element(custkey("A"), true, false)]);
 
-    let sides = vec![
-        resolved_side("FACT_ORDERS", vec![("s3://w/f0.parquet", 10)]),
-        resolved_side("FACT_ORDERS", vec![("s3://w/f1.parquet", 10)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected_join(&request),
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/f0.parquet", 10)],
+            vec![("s3://w/f1.parquet", 10)],
+        ],
     )
     .expect("every clause must render against its own occurrence's leg");
 
@@ -663,15 +638,12 @@ fn conditions_attach_by_leg_set_and_leg_local_filters_partition_exactly() {
         compare("predicate_greater", custkey("A"), num_lit(100)),
         predicate_equal(custkey("B"), num_lit(7)),
     ]);
-    let sides = vec![
-        resolved_side("FACT_ORDERS", vec![("s3://w/f0.parquet", 10)]),
-        resolved_side("FACT_ORDERS", vec![("s3://w/f1.parquet", 10)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected_join(&request),
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/f0.parquet", 10)],
+            vec![("s3://w/f1.parquet", 10)],
+        ],
     )
     .expect("a fully leg-partitioned self-join filter must build");
 
@@ -736,17 +708,13 @@ fn above_threshold_join_falls_back_inner_join_on() {
 #[test]
 fn three_table_join_inner_join_on_chain() {
     let request = three_table_join_request();
-    let detected = detected_join(&request);
-    let sides = vec![
-        resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 10)]),
-        resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 100)]),
-        resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 500)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/c-0.parquet", 10)],
+            vec![("s3://w/o-0.parquet", 100)],
+            vec![("s3://w/l-0.parquet", 500)],
+        ],
     )
     .expect("the three-table inner-join chain must build");
 
@@ -815,17 +783,13 @@ fn join_conditions_greedy_attach_and_side_local_pushdown() {
         .0,
         &[("N1", "lh.n1"), ("N2", "lh.n2"), ("FACT", "lh.fact")],
     );
-    let detected = detected_join(&request);
-    let sides = vec![
-        resolved_side("N1", vec![("s3://w/n1-0.parquet", 10)]),
-        resolved_side("N2", vec![("s3://w/n2-0.parquet", 10)]),
-        resolved_side("FACT", vec![("s3://w/f-0.parquet", 500)]),
-    ];
-    let sql = n_scan_sql_over(
-        &parsed_pushdown(&request),
-        &detected,
-        &request_typed(&request, &sides),
-        &two_scan_tuning(),
+    let sql = n_scan_sql_with(
+        &request,
+        &[
+            vec![("s3://w/n1-0.parquet", 10)],
+            vec![("s3://w/n2-0.parquet", 10)],
+            vec![("s3://w/f-0.parquet", 500)],
+        ],
     )
     .expect("the star-shape greedy-attach fallback must build");
 
@@ -873,10 +837,9 @@ fn n_scan_request_with_filter(filter: Json) -> Json {
 #[test]
 fn join_like_over_varchar_side_column_pushes_down_unchanged() {
     let request = n_scan_request_with_filter(like(table_col("CUSTOMER", "C_NAME"), "A%"));
-    let detected = detected_join(&request);
 
-    let rendered = rendered_pair(&request, &request_sides(&request, &detected))
-        .expect("a VARCHAR LIKE subject must keep the broadcast plan");
+    let rendered =
+        rendered_pair(&request).expect("a VARCHAR LIKE subject must keep the broadcast plan");
     let filter = rendered
         .filter
         .expect("the LIKE conjunct must still render as a scan-spec filter");
@@ -960,15 +923,7 @@ fn aggregate_over_join_renders_exasol_aggregate_over_unified_wrapper() {
 }
 
 fn seam_legs() -> JoinLegs {
-    let leaves: Vec<JoinLeaf> = ["CUSTOMER", "ORDERS", "LINEITEM"]
-        .iter()
-        .map(|name| JoinLeaf {
-            table_name: (*name).to_string(),
-            table_alias: None,
-            table_identifier: TableIdentifier::iceberg(format!("lh.{}", name.to_lowercase())),
-        })
-        .collect();
-    legs_from_leaves(leaves)
+    legs_of(&["CUSTOMER", "ORDERS", "LINEITEM"])
 }
 
 #[test]
@@ -1217,8 +1172,10 @@ fn join_window_classification_covers_every_unservable_and_served_shape() {
 
 #[test]
 fn golden_broadcast_join_sql_unchanged() {
-    let fact = resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 1000)]);
-    let mut dimension = resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 10)]);
+    let lineitem_table = virtual_table("LINEITEM").build();
+    let orders_table = virtual_table("ORDERS").build();
+    let fact = resolved_side(&lineitem_table, vec![("s3://w/l-0.parquet", 1000)]);
+    let mut dimension = resolved_side(&orders_table, vec![("s3://w/o-0.parquet", 10)]);
     // Deliberately distinct from the fact side's backend.
     dimension.scan.effective_storage = StorageBackend::S3(StorageProps {
         endpoint: "http://minio-dim:9000".into(),
@@ -1256,7 +1213,9 @@ fn golden_broadcast_join_sql_unchanged() {
 
 #[test]
 fn broadcast_carries_each_sides_own_storage() {
-    let mut fact = resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 1000)]);
+    let lineitem_table = virtual_table("LINEITEM").build();
+    let orders_table = virtual_table("ORDERS").build();
+    let mut fact = resolved_side(&lineitem_table, vec![("s3://w/l-0.parquet", 1000)]);
     fact.scan.effective_storage = StorageBackend::S3(StorageProps {
         endpoint: "http://minio-fact:9000".into(),
         region: "us-east-1".into(),
@@ -1265,7 +1224,7 @@ fn broadcast_carries_each_sides_own_storage() {
         allow_http: true,
         ..Default::default()
     });
-    let mut dimension = resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 10)]);
+    let mut dimension = resolved_side(&orders_table, vec![("s3://w/o-0.parquet", 10)]);
     dimension.scan.effective_storage = StorageBackend::S3(StorageProps {
         endpoint: "http://minio-dim:9000".into(),
         region: "us-east-2".into(),
@@ -1342,9 +1301,11 @@ fn broadcast_sql_projecting(
     projection: &[ProjectedColumn],
     window: JoinWindowPlan,
 ) -> Option<String> {
+    let lineitem_table = virtual_table("LINEITEM").build();
+    let orders_table = virtual_table("ORDERS").build();
     let (sides, pair) = broadcast_sides(
-        resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 1000)]),
-        resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 10)]),
+        resolved_side(&lineitem_table, vec![("s3://w/l-0.parquet", 1000)]),
+        resolved_side(&orders_table, vec![("s3://w/o-0.parquet", 10)]),
         1,
     );
     let rendered = RenderedJoinPushdown {
@@ -1534,8 +1495,7 @@ fn broadcast_zero_offset_request_takes_the_bounded_path() {
     no_offset_key["pushdownRequest"]["limit"] = serde_json::json!({"numElements": 5});
 
     let build = |request: &Json| {
-        let rendered = rendered_pair(request, &request_sides(request, &detected_join(request)))
-            .expect("an ordered equi-join renders");
+        let rendered = rendered_pair(request).expect("an ordered equi-join renders");
         broadcast_sql_projecting(
             &[ProjectedColumn {
                 item: orders_column("O_ORDERDATE"),
@@ -1688,7 +1648,7 @@ fn golden_grouped_qualified_fallback_sql_unchanged() {
         &adapter_request(&request),
         &pushdown_req,
         fan_out_spec,
-        &first_table_column_types(&request),
+        &parsed(&request).first_table_types(),
         &scan_distribute_shards(vec![vec![("s3://w/c-0.parquet".to_string(), 10u64)]]),
         &single_scan_placement(&request),
         &test_context(),
@@ -1939,12 +1899,11 @@ fn the_wrapper_fan_out_emits_the_first_column_the_reader_does_not_refuse() {
         .0;
     for (refused, expected) in [
         (vec![], ("A", ExasolType::decimal(18, 0))),
-        (
-            vec![unread_refused("Parquet", "a", None, "geometry")],
-            ("B", ExasolType::varchar(10)),
-        ),
+        (vec!["A"], ("B", ExasolType::varchar(10))),
     ] {
-        let all_cols = refusing_column_types(&all_cols, &refused);
+        let all_cols = virtual_table("T")
+            .columns_refusing(&all_cols, &refused, "geometry is not read")
+            .column_types();
         let pushdown = parsed_pushdown(&request);
         let emitted = whole_request_emission(&request, &pushdown, &all_cols)
             .expect("a readable column is left");
@@ -1970,7 +1929,7 @@ fn qualified_fallback_for(request: PushdownRequestBuilder) -> Result<Json, UdfEr
         &base,
         &single_scan_placement(&request),
         &unqualified_shards(vec![vec![FileEntry::new("s3://w/f-0.parquet", 10)]]),
-        &first_table_column_types(&request),
+        &parsed(&request).first_table_types(),
         &test_context(),
     )
 }
@@ -2097,7 +2056,7 @@ fn outer_wrapper_renders_qualified_expression_sort_key() {
     .build()
     .0;
     let (pushdown_req, legs) = planned(&request);
-    let leg = emitting(&first_table_column_types(&request));
+    let leg = emitting(&parsed(&request).first_table_types());
 
     let clauses = outer_wrapper_clauses(
         &pushdown_req,
@@ -2135,7 +2094,7 @@ fn outer_wrapper_renders_qualified_expression_sort_key() {
 fn seam_trailing(request: &Json) -> Result<String, UdfError> {
     let events = emitting(&column_types(&events_columns()));
     let (pushdown, legs) = planned(request);
-    let leg_count = match join_shape(request) {
+    let leg_count = match parsed(request).join_shape() {
         JoinShape::Join(join) => join.tables.len(),
         JoinShape::NotAJoin => 1,
     };
@@ -2346,24 +2305,15 @@ fn shared_names_request(select_list: &[Json], pushdown_extra: Json) -> Json {
     )
 }
 
-/// EVENTS (leg 0) is the fact and LABELS (leg 1) the dimension; `None` is a decline.
+/// EVENTS (leg 0) is the fact and LABELS (leg 1) the dimension, each typed by the columns
+/// `request` declares; `None` is a decline.
 fn shared_names_broadcast_sql(request: &Json) -> Option<String> {
-    shared_names_broadcast_sql_over(
-        request,
-        resolved_side("EVENTS", vec![("s3://w/e-0.parquet", 1000)]),
-        resolved_side("LABELS", vec![("s3://w/l-0.parquet", 10)]),
-    )
-}
-
-/// [`shared_names_broadcast_sql`] over the given sides, each typed by the columns `request`
-/// declares and by its own declared schema.
-fn shared_names_broadcast_sql_over(
-    request: &Json,
-    events: ResolvedJoinSide,
-    labels: ResolvedJoinSide,
-) -> Option<String> {
-    let typed = request_typed(request, &[events, labels]);
-    let rendered = rendered_pair(request, &typed)?;
+    let fixture = parsed(request);
+    let typed = fixture.sides(&[
+        vec![("s3://w/e-0.parquet", 1000)],
+        vec![("s3://w/l-0.parquet", 10)],
+    ]);
+    let rendered = rendered_pair(request)?;
     let (sides, pair) = broadcast_sides(typed[0].clone(), typed[1].clone(), 1);
     build_pair_fan_out_sql(&sides, &pair, &rendered, &two_scan_tuning())
         .expect("selecting the wire storage must succeed")
@@ -2449,10 +2399,6 @@ fn shared_column_name_with_different_types_declares_each_legs_type() {
 
 #[test]
 fn binary_detection_resolves_a_shared_column_name_per_leg() {
-    let mut events = resolved_side("EVENTS", vec![("s3://w/e-0.parquet", 1000)]);
-    events.scan.logical_schema = vec![nullable_field("payload", "binary")];
-    let mut labels = resolved_side("LABELS", vec![("s3://w/l-0.parquet", 10)]);
-    labels.scan.logical_schema = vec![nullable_field("payload", "utf8")];
     let filter_on = |column: Json| {
         let request = shared_names_request(
             &[events_column("ID"), labels_column("ID")],
@@ -2460,7 +2406,20 @@ fn binary_detection_resolves_a_shared_column_name_per_leg() {
                 "filter": predicate_equal(column, str_lit("0a1b")),
             }),
         );
-        shared_names_broadcast_sql_over(&request, events.clone(), labels.clone()).expect("renders")
+        let request = with_notes(
+            request,
+            "EVENTS",
+            &[declared_note(
+                "PAYLOAD",
+                nullable_field("payload", "binary"),
+            )],
+        );
+        let request = with_notes(
+            request,
+            "LABELS",
+            &[declared_note("PAYLOAD", nullable_field("payload", "utf8"))],
+        );
+        shared_names_broadcast_sql(&request).expect("renders")
     };
     let binary_leg = filter_on(events_column("PAYLOAD"));
     assert!(
@@ -2486,7 +2445,7 @@ fn output_name_over_identifier_limit_declines_broadcast() {
             request,
             &[(table_col("CUSTOMER", name), ExasolType::varchar(10))],
         );
-        rendered_pair(&request, &request_sides(&request, &detected_join(&request)))
+        rendered_pair(&request)
     };
     let at_limit = "C".repeat(121);
     let rendered = projecting(&at_limit).expect("LHS_T0_ plus 121 characters is exactly 128");
@@ -2510,8 +2469,7 @@ fn output_name_over_identifier_limit_declines_broadcast() {
 fn self_join_renders_each_occurrence_as_its_own_relation() {
     for aliases in [[Some("A"), Some("B")], [Some("A"), None]] {
         let request = self_join_request(&aliases);
-        let rendered = rendered_pair(&request, &request_sides(&request, &detected_join(&request)))
-            .expect("a self-join is no reason to decline");
+        let rendered = rendered_pair(&request).expect("a self-join is no reason to decline");
         assert_eq!(
             rendered.condition, r#"("LHS_T0"."O_ORDERKEY" = "LHS_T1"."O_ORDERKEY")"#,
             "{aliases:?}: the condition compares the two occurrences, never a column with itself"
@@ -2529,10 +2487,11 @@ fn self_join_renders_each_occurrence_as_its_own_relation() {
 /// The broadcast plan of `request` over one CUSTOMER and one ORDERS file of the given sizes,
 /// `None` when the request keeps the N-scan.
 fn broadcast_plan(request: &Json, customer_bytes: u64, orders_bytes: u64) -> Option<String> {
-    let sides = customer_orders_sides(request, customer_bytes, orders_bytes);
+    let fixture = parsed(request);
+    let sides = customer_orders_sides(&fixture, customer_bytes, orders_bytes);
     let sql = render_resolved_join(
         &parsed_pushdown(request),
-        &detected_join(request),
+        &fixture.join(),
         &sides,
         &PushdownContext {
             tuning: Tuning {
@@ -2676,8 +2635,8 @@ fn aggregating_broadcast_wrapper_selects_only_columns_the_fan_out_emits() {
     assert_eq!(selected, emitted, "{sql}");
     assert_eq!(
         emitted.len(),
-        first_table_column_types(&request).iter().count()
-            + request_sides(&request, &detected_join(&request))[1]
+        parsed(&request).first_table_types().iter().count()
+            + parsed(&request).fileless_sides()[1]
                 .column_types
                 .iter()
                 .count(),
@@ -2700,7 +2659,7 @@ fn an_empty_select_list_over_a_declined_filter_emits_only_the_filter_column() {
         .0;
 
     assert_eq!(
-        wrapper_emission_names(&request, &first_table_column_types(&request)),
+        wrapper_emission_names(&request, &parsed(&request).first_table_types()),
         ["C_TS"]
     );
 }
@@ -2864,21 +2823,14 @@ fn nested_left_join_sql(context: &PushdownContext<'_>) -> String {
         ),
         equi_condition(),
     ));
-    let sides = request_typed(
-        &request,
-        &[
-            resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 10)]),
-            resolved_side("ORDERS", vec![("s3://w/o-0.parquet", 100)]),
-            resolved_side("LINEITEM", vec![("s3://w/l-0.parquet", 1000)]),
-        ],
-    );
-    render_resolved_join(
-        &parsed_pushdown(&request),
-        &detected_join(&request),
-        &sides,
-        context,
-    )
-    .expect("a nested join plans without error")
+    let fixture = parsed(&request);
+    let sides = fixture.sides(&[
+        vec![("s3://w/c-0.parquet", 10)],
+        vec![("s3://w/o-0.parquet", 100)],
+        vec![("s3://w/l-0.parquet", 1000)],
+    ]);
+    render_resolved_join(&parsed_pushdown(&request), &fixture.join(), &sides, context)
+        .expect("a nested join plans without error")
 }
 
 #[test]
@@ -2931,16 +2883,11 @@ fn a_fileless_padded_leg_is_the_empty_relation_and_is_never_broadcast() {
         serde_json::json!({"join_type": "left_outer"}),
         equi_condition(),
     );
-    let sides = request_typed(
-        &request,
-        &[
-            resolved_side("CUSTOMER", vec![("s3://w/c-0.parquet", 100)]),
-            resolved_side("ORDERS", Vec::new()),
-        ],
-    );
+    let fixture = parsed(&request);
+    let sides = fixture.sides(&[vec![("s3://w/c-0.parquet", 100)], Vec::new()]);
     let sql = render_resolved_join(
         &parsed_pushdown(&request),
-        &detected_join(&request),
+        &fixture.join(),
         &sides,
         &two_scan_tuning(),
     )

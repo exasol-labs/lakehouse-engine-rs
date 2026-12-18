@@ -356,7 +356,7 @@ fn glue_table(columns: &[(&str, &str)], partition_columns: &[&str]) -> CatalogTa
 
 fn declared_schema(table: &CatalogTable) -> Result<DeclaredSchema, UdfError> {
     let notes = declared_notes(table);
-    involved_notes(GLUE_TABLE_NAME, &notes).declared_schema()
+    Ok(involved_notes(GLUE_TABLE_NAME, &notes)?.declared_schema())
 }
 
 fn delta_classification(columns: &[(String, DeltaType)]) -> Vec<LogicalField> {

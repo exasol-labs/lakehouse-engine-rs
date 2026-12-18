@@ -665,6 +665,15 @@ fn guard_events() -> PushdownRequestBuilder {
     pushdown_request("EVENTS", &guard_col_types())
 }
 
+/// [`guard_events`] ordered by `NAME` ascending, nulls last.
+fn guard_events_by_name() -> PushdownRequestBuilder {
+    guard_events().order_by(serde_json::json!([order_by_element(
+        col("NAME"),
+        true,
+        true
+    )]))
+}
+
 /// `projection_wrapped` is the dispatcher's routing flag (#196).
 fn guard_dispatch_sql(
     request: &Json,
@@ -688,10 +697,13 @@ fn guard_dispatch_sql(
         &sample_scan_storage(),
     )
     .expect("build_dispatch_sql must succeed for this fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
+}
+
+/// The declared `NAME` column of [`guard_events`], a non-JSON-fallback type, so that guard cannot
+/// be what declines a top-N.
+fn name_schema() -> Vec<LogicalField> {
+    vec![logical_field(Some(2), "NAME", "utf8", true)]
 }
 
 /// [`build_dispatch_sql`] over the sample file list and scan settings, as the dispatcher calls it.
@@ -760,15 +772,12 @@ fn dispatch_sql_for_body(request: PushdownRequestBuilder) -> String {
     let (request, _) = request.build();
     let result = dispatch_planned(
         &request,
-        &first_table_column_types(&request),
+        &parsed(&request).first_table_types(),
         Vec::new(),
         &sample_scan_storage(),
     )
     .expect("build_dispatch_sql must succeed for this fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 #[test]
@@ -888,12 +897,7 @@ fn single_group_scalar_over_aggregate_renders_the_scalar_over_the_merge() {
 
 #[test]
 fn declined_order_by_appends_unprojected_sort_key_as_hidden_column() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .limit(10)
         .item(num_lit(1), ExasolType::decimal(1, 0))
         .build()
@@ -1007,27 +1011,13 @@ fn declined_order_by_dedupes_repeated_and_projected_sort_keys() {
 
 #[test]
 fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .limit(5)
         .column(col("NAME"))
         .build()
         .0;
     let proj_cols = vec![ProjectionItem::from("NAME")];
     let proj_types = vec![ExasolType::WIDEST_VARCHAR];
-    let logical_schema = vec![LogicalField {
-        field_id: Some(2),
-        name: "NAME".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
 
     let sql = guard_dispatch_sql(
         &request,
@@ -1035,7 +1025,7 @@ fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
         proj_types,
         false,
         Some(5),
-        logical_schema,
+        name_schema(),
     );
 
     assert!(
@@ -1064,27 +1054,13 @@ fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
 
 #[test]
 fn nonzero_offset_nulls_the_effective_limit() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .field("limit", serde_json::json!({"numElements": 5, "offset": 2}))
         .column(col("NAME"))
         .build()
         .0;
     let proj_cols = vec![ProjectionItem::from("NAME")];
     let proj_types = vec![ExasolType::WIDEST_VARCHAR];
-    let logical_schema = vec![LogicalField {
-        field_id: Some(2),
-        name: "NAME".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
 
     let sql = guard_dispatch_sql(
         &request,
@@ -1092,7 +1068,7 @@ fn nonzero_offset_nulls_the_effective_limit() {
         proj_types,
         false,
         Some(5),
-        logical_schema,
+        name_schema(),
     );
 
     assert_eq!(
@@ -1115,12 +1091,7 @@ fn nonzero_offset_nulls_the_effective_limit() {
 
 #[test]
 fn declined_order_by_extension_runs_after_topn_detection() {
-    let request = guard_events()
-        .order_by(serde_json::json!([order_by_element(
-            col("NAME"),
-            true,
-            true
-        )]))
+    let request = guard_events_by_name()
         .limit(5)
         .item(num_lit(1), ExasolType::decimal(1, 0))
         .build()
@@ -1129,16 +1100,6 @@ fn declined_order_by_extension_runs_after_topn_detection() {
         expr: "1".to_string(),
     }];
     let proj_types = vec![ExasolType::decimal(1, 0)];
-    // A non-JSON-fallback type, so that guard cannot be what declines the top-N.
-    let logical_schema = vec![LogicalField {
-        field_id: Some(2),
-        name: "NAME".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
 
     let sql = guard_dispatch_sql(
         &request,
@@ -1146,7 +1107,7 @@ fn declined_order_by_extension_runs_after_topn_detection() {
         proj_types,
         false,
         Some(5),
-        logical_schema,
+        name_schema(),
     );
 
     let common = common_arg_literal(&sql);
@@ -1418,45 +1379,22 @@ fn resolved_partition_columns_reach_the_common_spec_and_the_join_spec() {
         &dispatch_context(),
     )
     .expect("build_dispatch_sql must succeed for the EVENTS fixture");
-    let sql = result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field");
+    let sql = &response_sql(&result);
     let common = common_arg_literal(sql);
     assert!(
         common.contains(r#""partition_columns":["LETTER"]"#),
         "the resolved partition columns must reach CommonScanSpec: {common}"
     );
 
-    let fact = ResolvedJoinSide {
-        table_name: "ORDERS".to_string(),
-        table_identifier: "cat.sch.orders".to_string(),
-        scan: ResolvedScan {
-            table_root: "s3://warehouse/lh/orders".to_string(),
-            files: vec![FileEntry::new("s3://w/o-0.parquet", 100)],
-            logical_schema: Vec::new(),
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
-            partition_columns: Vec::new(),
-            refused_columns: Vec::new(),
-        },
-        total_bytes: 100,
-        column_types: column_types(NO_COLUMNS),
-    };
-    let dimension = ResolvedJoinSide {
-        table_name: "CUSTOMER".to_string(),
-        table_identifier: "cat.sch.customer".to_string(),
-        scan: ResolvedScan {
-            table_root: "s3://warehouse/lh/customer".to_string(),
-            files: vec![FileEntry::new("s3://w/c-0.parquet", 10)],
-            logical_schema: Vec::new(),
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
-            partition_columns: vec!["REGION".to_string()],
-            refused_columns: Vec::new(),
-        },
-        total_bytes: 10,
-        column_types: column_types(NO_COLUMNS),
-    };
+    let orders = virtual_table("ORDERS").identifier("cat.sch.orders").build();
+    let customer = virtual_table("CUSTOMER")
+        .identifier("cat.sch.customer")
+        .build();
+    let mut fact = resolved_side(&orders, vec![("s3://w/o-0.parquet", 100)]);
+    fact.scan.logical_schema = Vec::new();
+    let mut dimension = resolved_side(&customer, vec![("s3://w/c-0.parquet", 10)]);
+    dimension.scan.logical_schema = Vec::new();
+    dimension.scan.partition_columns = vec!["REGION".to_string()];
     let (sides, pair) = broadcast_sides(fact, dimension, 1);
     let rendered = rendered_join(
         "\"LHS_T0\".\"CUSTOMER_KEY\" = \"LHS_T1\".\"CUSTOMER_KEY\"",
@@ -1626,10 +1564,7 @@ fn dispatch_result_for_body(
         logical_schema,
         scan_storage,
     )?;
-    Ok(result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string())
+    Ok(response_sql(&result))
 }
 
 fn row_scan_body() -> PushdownRequestBuilder {

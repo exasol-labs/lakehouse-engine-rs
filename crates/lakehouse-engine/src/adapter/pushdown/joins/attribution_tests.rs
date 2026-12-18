@@ -2,11 +2,10 @@ use super::super::tests::self_join_legs;
 use super::*;
 use crate::adapter::pushdown::test_support::{
     PushdownRequestBuilder, aliased_col, assert_mentions, ast, col, customer_orders_join,
-    inner_join, num_lit, order_by_element, predicate_equal, pushdown_request, request_check,
-    scalar_fn, table_col, table_ref_as, user_message,
+    inner_join, involving, num_lit, order_by_element, predicate_equal, pushdown_request,
+    request_check, scalar_fn, table_col, table_ref_as, user_message,
 };
 use crate::types::exasol_type::ExasolType;
-use lakehouse_catalog::TableIdentifier;
 use serde_json::Value as Json;
 
 impl super::JoinLegs {
@@ -16,23 +15,16 @@ impl super::JoinLegs {
     }
 }
 
-fn leaf(table_name: &str, table_alias: Option<&str>) -> JoinLeaf {
-    JoinLeaf {
-        table_name: table_name.to_string(),
-        table_alias: table_alias.map(str::to_string),
-        table_identifier: TableIdentifier::iceberg(format!(
-            "lh.{}",
-            table_name.to_ascii_lowercase()
-        )),
-    }
-}
-
-fn unpadded(leaves: &[JoinLeaf]) -> JoinLegs {
+fn unpadded(leaves: &[JoinLeaf<'_>]) -> JoinLegs {
     JoinLegs::from_leaves(leaves, &vec![false; leaves.len()])
 }
 
 fn two_table_legs() -> JoinLegs {
-    unpadded(&[leaf("CUSTOMER", Some("C")), leaf("ORDERS", Some("O"))])
+    let fixture = involving(&["CUSTOMER", "ORDERS"]);
+    unpadded(&[
+        fixture.leaf("CUSTOMER", Some("C")),
+        fixture.leaf("ORDERS", Some("O")),
+    ])
 }
 
 #[test]
@@ -48,7 +40,11 @@ fn exact_table_name_and_alias_pair_selects_its_own_leg() {
 
 #[test]
 fn absent_alias_is_a_distinct_leg_key() {
-    let legs = unpadded(&[leaf("FACT_ORDERS", None), leaf("FACT_ORDERS", Some("B"))]);
+    let fixture = involving(&["FACT_ORDERS"]);
+    let legs = unpadded(&[
+        fixture.leaf("FACT_ORDERS", None),
+        fixture.leaf("FACT_ORDERS", Some("B")),
+    ]);
 
     let unaliased = legs.resolve(&table_col("FACT_ORDERS", "O_ORDERKEY"));
     let aliased = legs.resolve(&aliased_col("FACT_ORDERS", "B", "O_ORDERKEY"));
@@ -70,9 +66,10 @@ fn single_leg_table_name_resolves_without_consulting_an_alias() {
 
 #[test]
 fn alias_matching_is_verbatim_not_case_folded() {
+    let fixture = involving(&["FACT_ORDERS"]);
     let legs = unpadded(&[
-        leaf("FACT_ORDERS", Some("myAlias")),
-        leaf("FACT_ORDERS", Some("B")),
+        fixture.leaf("FACT_ORDERS", Some("myAlias")),
+        fixture.leaf("FACT_ORDERS", Some("B")),
     ]);
 
     let verbatim = legs.resolve(&aliased_col("FACT_ORDERS", "myAlias", "O_ORDERKEY"));
@@ -133,10 +130,11 @@ fn qualify_reaches_columns_nested_in_arrays_and_function_nodes() {
 
 #[test]
 fn leg_alias_is_the_wrapper_subquery_alias_of_that_leg() {
+    let fixture = involving(&["FACT_ORDERS", "DIM_CUSTOMER"]);
     let legs = unpadded(&[
-        leaf("FACT_ORDERS", Some("A")),
-        leaf("FACT_ORDERS", Some("B")),
-        leaf("DIM_CUSTOMER", Some("C")),
+        fixture.leaf("FACT_ORDERS", Some("A")),
+        fixture.leaf("FACT_ORDERS", Some("B")),
+        fixture.leaf("DIM_CUSTOMER", Some("C")),
     ]);
 
     assert_eq!(legs.leg_alias(0), "LHS_T0");

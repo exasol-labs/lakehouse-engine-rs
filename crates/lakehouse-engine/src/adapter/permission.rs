@@ -3,11 +3,11 @@
 //! a request's tables. No other module names the template engine.
 
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::adapter::column_notes::TableNotes;
+use crate::adapter::virtual_table::VirtualTable;
 use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_URI_FIELD};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableIdentifier, TableReadDecision,
+    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision,
     check_opa_policy_uri, lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
@@ -249,15 +249,6 @@ fn describe(error: &minijinja::Error) -> String {
     text
 }
 
-/// Every column, a refused one included, by its source name: lower-casing the upper-cased name
-/// Exasol holds does not always give it back.
-fn source_columns(notes: &TableNotes<'_>) -> Result<Vec<String>, UdfError> {
-    let declared = notes.declared_schema()?;
-    let readable = declared.logical_schema.into_iter().map(|field| field.name);
-    let refused = declared.refused_columns.into_iter();
-    Ok(readable.chain(refused.map(|c| c.column_name)).collect())
-}
-
 /// One request's Exasol user, the id that `user_mapping` maps it to, and who decides for it.
 pub(crate) struct PermissionGate {
     user: String,
@@ -266,21 +257,21 @@ pub(crate) struct PermissionGate {
 }
 
 impl PermissionGate {
-    /// `tables` pairs each identifier with its column notes, which only OPA is asked about.
+    /// Only OPA is asked about each table's columns.
     pub(crate) async fn authorize(
         &self,
         session: &CatalogSession,
-        tables: &[(TableIdentifier, TableNotes<'_>)],
+        tables: &[&VirtualTable],
         creds: &ConnectionCreds,
     ) -> Result<(), UdfError> {
         let names: Vec<&str> = tables
             .iter()
-            .map(|(table, _)| table.name.as_str())
+            .map(|table| table.source.name.as_str())
             .collect();
         let principal = &self.principal;
         match &self.policy {
             PolicySource::Lakekeeper => {
-                let identifiers: Vec<_> = tables.iter().map(|(table, _)| table).collect();
+                let identifiers: Vec<_> = tables.iter().map(|table| &table.source).collect();
                 let decisions =
                     lakekeeper_batch_check(session, principal, &identifiers, creds).await?;
                 self.verdict(
@@ -303,15 +294,13 @@ impl PermissionGate {
                     trino_catalog,
                     trino_user: principal,
                 };
-                let opa_tables = tables
+                let opa_tables: Vec<_> = tables
                     .iter()
-                    .map(|(table, notes)| {
-                        Ok(OpaTable {
-                            table: &table.name,
-                            columns: source_columns(notes)?,
-                        })
+                    .map(|table| OpaTable {
+                        table: &table.source.name,
+                        columns: table.source_column_names(),
                     })
-                    .collect::<Result<Vec<_>, UdfError>>()?;
+                    .collect();
                 let decisions = opa_read_decisions(session, &check, &opa_tables, creds).await?;
                 let denied = if decisions.catalog_allowed {
                     "SelectFromColumns on each"

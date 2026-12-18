@@ -28,92 +28,54 @@ fn grouped_numeric_aggregate_classifies_as_grouped() {
 }
 
 #[test]
-fn grouped_non_numeric_without_having_falls_through_to_wrapper() {
-    let (req, scan) = pushdown_request("T", &T_COLUMNS)
-        .group_by(vec![col("REGION")])
-        .column(col("REGION"))
-        .item(
-            agg_item("SUM", Some("NAME"), false),
-            ExasolType::WIDEST_VARCHAR,
-        )
+fn a_grouped_request_the_partials_cannot_answer_falls_through_to_the_wrapper() {
+    let sum = |column| agg_item("SUM", Some(column), false);
+    let greater = |left, right| compare("predicate_greater", left, num_lit(right));
+    // (case, HAVING, the aggregate item beside REGION; `None` selects COUNT(*))
+    let cases = [
+        (
+            "a non-numeric aggregate with no HAVING",
+            None,
+            Some(sum("NAME")),
+        ),
+        (
+            "a non-numeric aggregate with a HAVING",
+            Some(greater(sum("NAME"), 1)),
+            Some(sum("NAME")),
+        ),
+        (
+            "a HAVING aggregate the select list does not compute",
+            Some(greater(sum("AMOUNT"), 10)),
+            None,
+        ),
+        (
+            "an AND junction that matches only partly, as a whole",
+            Some(and([greater(count_star(), 0), greater(sum("AMOUNT"), 10)])),
+            None,
+        ),
+        (
+            "a DISTINCT aggregate in the HAVING",
+            Some(greater(agg_item("COUNT", Some("ID"), true), 1)),
+            None,
+        ),
+    ];
+    for (case, having, aggregate) in cases {
+        let mut request = pushdown_request("T", &T_COLUMNS).group_by(vec![col("REGION")]);
+        if let Some(having) = having {
+            request = request.field("having", having);
+        }
+        let request = request.column(col("REGION"));
+        let (req, scan) = match aggregate {
+            Some(item) => request.item(item, ExasolType::WIDEST_VARCHAR),
+            None => request.count_star(),
+        }
         .build_scanned();
-    let shape = classify_request_shape(&req, scan);
-    assert!(
-        matches!(shape, RequestShape::GroupByWrapper),
-        "non-numeric grouped aggregate with no HAVING routes to the wrapper: {shape:?}"
-    );
-}
-
-#[test]
-fn grouped_non_numeric_with_having_falls_through_to_wrapper() {
-    let (req, scan) = pushdown_request("T", &T_COLUMNS)
-        .group_by(vec![col("REGION")])
-        .field(
-            "having",
-            compare(
-                "predicate_greater",
-                agg_item("SUM", Some("NAME"), false),
-                num_lit(1),
-            ),
-        )
-        .column(col("REGION"))
-        .item(
-            agg_item("SUM", Some("NAME"), false),
-            ExasolType::WIDEST_VARCHAR,
-        )
-        .build_scanned();
-    let shape = classify_request_shape(&req, scan);
-    assert!(
-        matches!(shape, RequestShape::GroupByWrapper),
-        "non-numeric grouped aggregate with a HAVING routes to the wrapper: {shape:?}"
-    );
-}
-
-#[test]
-fn grouped_having_unmatched_aggregate_falls_through_to_wrapper() {
-    let (req, scan) = pushdown_request("T", &T_COLUMNS)
-        .group_by(vec![col("REGION")])
-        .field(
-            "having",
-            compare(
-                "predicate_greater",
-                agg_item("SUM", Some("AMOUNT"), false),
-                num_lit(10),
-            ),
-        )
-        .column(col("REGION"))
-        .count_star()
-        .build_scanned();
-    let shape = classify_request_shape(&req, scan);
-    assert!(
-        matches!(shape, RequestShape::GroupByWrapper),
-        "an unmatched HAVING aggregate must fall through to the wrapper, not Grouped or Err: {shape:?}"
-    );
-}
-
-#[test]
-fn grouped_having_mixed_junction_falls_through_to_wrapper() {
-    let (req, scan) = pushdown_request("T", &T_COLUMNS)
-        .group_by(vec![col("REGION")])
-        .field(
-            "having",
-            and([
-                compare("predicate_greater", count_star(), num_lit(0)),
-                compare(
-                    "predicate_greater",
-                    agg_item("SUM", Some("AMOUNT"), false),
-                    num_lit(10),
-                ),
-            ]),
-        )
-        .column(col("REGION"))
-        .count_star()
-        .build_scanned();
-    let shape = classify_request_shape(&req, scan);
-    assert!(
-        matches!(shape, RequestShape::GroupByWrapper),
-        "a partially-matching AND junction must fall through to the wrapper as a whole: {shape:?}"
-    );
+        let shape = classify_request_shape(&req, scan);
+        assert!(
+            matches!(shape, RequestShape::GroupByWrapper),
+            "{case} must route to the wrapper, not Grouped or Err: {shape:?}"
+        );
+    }
 }
 
 #[test]
@@ -150,28 +112,6 @@ fn grouped_having_fully_matched_stays_grouped() {
         }
         other => panic!("expected Grouped {{ having: Some(sql), .. }}, got {other:?}"),
     }
-}
-
-#[test]
-fn grouped_having_distinct_aggregate_falls_through_to_wrapper() {
-    let (req, scan) = pushdown_request("T", &T_COLUMNS)
-        .group_by(vec![col("REGION")])
-        .field(
-            "having",
-            compare(
-                "predicate_greater",
-                agg_item("COUNT", Some("ID"), true),
-                num_lit(1),
-            ),
-        )
-        .column(col("REGION"))
-        .count_star()
-        .build_scanned();
-    let shape = classify_request_shape(&req, scan);
-    assert!(
-        matches!(shape, RequestShape::GroupByWrapper),
-        "a DISTINCT aggregate in the HAVING must fall through to the wrapper: {shape:?}"
-    );
 }
 
 #[test]

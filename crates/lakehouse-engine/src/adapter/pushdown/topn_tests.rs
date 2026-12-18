@@ -117,24 +117,8 @@ fn plan_scan_sql(request: &Json, files: Vec<(String, u64)>, cluster_nodes: usize
 /// Both sort-eligible columns are in-range DECIMALs, so neither needs the JSON fallback.
 fn lineitem_logical_schema() -> Vec<LogicalField> {
     vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "L_ORDERKEY".into(),
-            arrow_type: "decimal128(20,0)".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "L_EXTENDEDPRICE".into(),
-            arrow_type: "decimal128(18,2)".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "L_ORDERKEY", "decimal128(20,0)", true),
+        logical_field(Some(2), "L_EXTENDEDPRICE", "decimal128(18,2)", true),
     ]
 }
 
@@ -588,26 +572,8 @@ fn json_fallback_typed_sort_key_declines_topn() {
     );
 
     // The reachable JSON-fallback tag (List/Struct/Binary all collapse to `utf8`).
-    let fallback_schema = vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "L_ORDERKEY".into(),
-            arrow_type: "decimal128(20,0)".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "L_EXTENDEDPRICE".into(),
-            arrow_type: "decimal128(40,6)".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-    ];
+    let mut fallback_schema = lineitem_logical_schema();
+    fallback_schema[1].arrow_type = "decimal128(40,6)".to_string();
     assert!(
         crate::types::mapping::needs_json_fallback(&crate::types::mapping::arrow_type_from_tag(
             "decimal128(40,6)"
@@ -619,17 +585,13 @@ fn json_fallback_typed_sort_key_declines_topn() {
         "a JSON-fallback-typed sort key must decline the top-N path"
     );
 
-    let missing_schema = vec![LogicalField {
-        field_id: Some(1),
-        name: "L_ORDERKEY".into(),
-        arrow_type: "decimal128(20,0)".into(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
     assert!(
-        detect_topn(&parsed_pushdown(&request), &projected, &missing_schema).is_none(),
+        detect_topn(
+            &parsed_pushdown(&request),
+            &projected,
+            &lineitem_logical_schema()[..1]
+        )
+        .is_none(),
         "a sort key absent from the logical schema must decline defensively"
     );
 }

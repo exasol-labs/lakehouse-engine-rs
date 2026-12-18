@@ -3,11 +3,10 @@
 //! diff in one of them is always a regression, never an expected update.
 
 use super::test_support::{
-    NO_COLUMNS, PushdownRequestBuilder, adapter_request, agg_item, agg_item_expr, column_types,
-    count_star, detected_join, dispatch_base, dispatch_context, float_div, n_scan_sql_over,
-    pair_plan_sql, parsed_pushdown, projected_columns, pushdown_request, request_typed,
-    resolved_table, round_of, sample_storage, scan_for, test_context, unqualified_shards,
-    whole_request_emission, with_identifier_notes,
+    PushdownRequestBuilder, adapter_request, agg_item, agg_item_expr, column_types, count_star,
+    dispatch_base, dispatch_context, float_div, n_scan_sql_over, pair_plan_sql, parsed,
+    parsed_pushdown, projected_columns, pushdown_request, resolved_table, response_sql, round_of,
+    scan_for, test_context, unqualified_shards, whole_request_emission, with_identifier_notes,
 };
 use super::*;
 use crate::adapter::pushdown::test_support::{
@@ -328,10 +327,7 @@ fn golden_dispatch(
         &dispatch_context(),
     )
     .expect("build_dispatch_sql must succeed for this fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 fn empty_sql(request: &Json, proj_cols: &[ProjectionItem], proj_types: &[ExasolType]) -> String {
@@ -349,10 +345,7 @@ fn empty_sql(request: &Json, proj_cols: &[ProjectionItem], proj_types: &[ExasolT
         &test_context(),
     )
     .expect("empty_result_sql must succeed for this golden fixture");
-    result["sql"]
-        .as_str()
-        .expect("pushdown response must carry a sql field")
-        .to_string()
+    response_sql(&result)
 }
 
 #[test]
@@ -761,58 +754,6 @@ fn two_table_join_request(filter: Option<Json>) -> (Json, Vec<ExasolType>) {
     )
 }
 
-fn resolved_customer_side() -> ResolvedJoinSide {
-    ResolvedJoinSide {
-        table_name: "CUSTOMER".to_string(),
-        table_identifier: "lh.customer".to_string(),
-        scan: ResolvedScan {
-            table_root: "s3://warehouse/lh/customer".to_string(),
-            files: vec![FileEntry::new("s3://w/c-0.parquet", 10)],
-            logical_schema: vec![LogicalField {
-                field_id: Some(1),
-                name: "CUSTOMER_KEY".to_string(),
-                arrow_type: "int64".to_string(),
-                nullable: false,
-                initial_default: None,
-                nested: None,
-                physical_name: None,
-            }],
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
-            partition_columns: Vec::new(),
-            refused_columns: Vec::new(),
-        },
-        total_bytes: 10,
-        column_types: column_types(NO_COLUMNS),
-    }
-}
-
-fn resolved_orders_side() -> ResolvedJoinSide {
-    ResolvedJoinSide {
-        table_name: "ORDERS".to_string(),
-        table_identifier: "lh.orders".to_string(),
-        scan: ResolvedScan {
-            table_root: "s3://warehouse/lh/orders".to_string(),
-            files: vec![FileEntry::new("s3://w/o-0.parquet", 100)],
-            logical_schema: vec![LogicalField {
-                field_id: Some(1),
-                name: "ORDERS_KEY".to_string(),
-                arrow_type: "int64".to_string(),
-                nullable: false,
-                initial_default: None,
-                nested: None,
-                physical_name: None,
-            }],
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
-            partition_columns: Vec::new(),
-            refused_columns: Vec::new(),
-        },
-        total_bytes: 100,
-        column_types: column_types(NO_COLUMNS),
-    }
-}
-
 #[test]
 fn filterless_request_emits_unchanged_sql_at_all_three_sites() {
     let (proj_cols, proj_types) = row_scan_projection();
@@ -823,11 +764,12 @@ fn filterless_request_emits_unchanged_sql_at_all_three_sites() {
     );
 
     let (request, _) = two_table_join_request(None);
-    let join = detected_join(&request);
-    let sides = request_typed(
-        &request,
-        &[resolved_customer_side(), resolved_orders_side()],
-    );
+    let fixture = parsed(&request);
+    let join = fixture.join();
+    let sides = fixture.sides(&[
+        vec![("s3://w/c-0.parquet", 10)],
+        vec![("s3://w/o-0.parquet", 100)],
+    ]);
     // ORDERS, leg 1, is the fact; CUSTOMER, leg 0, the dimension.
     let broadcast_sql = pair_plan_sql(
         &parsed_pushdown(&request),
@@ -867,11 +809,12 @@ fn rendering_filter_emits_unchanged_wrapper_free_scan() {
 
     let renderable_filter = string_equal("CUSTOMER", "C_NAME", "ACME");
     let (request, _) = two_table_join_request(Some(renderable_filter));
-    let join = detected_join(&request);
-    let sides = request_typed(
-        &request,
-        &[resolved_customer_side(), resolved_orders_side()],
-    );
+    let fixture = parsed(&request);
+    let join = fixture.join();
+    let sides = fixture.sides(&[
+        vec![("s3://w/c-0.parquet", 10)],
+        vec![("s3://w/o-0.parquet", 100)],
+    ]);
     // ORDERS, leg 1, is the fact; CUSTOMER, leg 0, the dimension.
     let broadcast_sql = pair_plan_sql(
         &parsed_pushdown(&request),
