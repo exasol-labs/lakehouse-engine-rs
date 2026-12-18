@@ -113,17 +113,22 @@ fn needs_check(admitted: Option<&Admitted>, read: &[&str]) -> bool {
     }
 }
 
-fn record_admission(admitted: &mut HashMap<String, Admitted>, table: String, admission: Admission) {
-    match admission {
-        Admission::WholeTable => {
-            admitted.insert(table, Admitted::WholeTable);
-        }
-        Admission::Columns(columns) => {
-            let entry = admitted
-                .entry(table)
-                .or_insert_with(|| Admitted::ColumnSets(HashSet::new()));
-            if let Admitted::ColumnSets(sets) = entry {
-                sets.insert(columns);
+fn record_admissions(
+    admitted: &mut HashMap<String, Admitted>,
+    admissions: Vec<(String, Admission)>,
+) {
+    for (table, admission) in admissions {
+        match admission {
+            Admission::WholeTable => {
+                admitted.insert(table, Admitted::WholeTable);
+            }
+            Admission::Columns(columns) => {
+                let entry = admitted
+                    .entry(table)
+                    .or_insert_with(|| Admitted::ColumnSets(HashSet::new()));
+                if let Admitted::ColumnSets(sets) = entry {
+                    sets.insert(columns);
+                }
             }
         }
     }
@@ -166,15 +171,7 @@ impl StatementCatalog {
         for table in request.involved_tables() {
             self.client.check_identifier(&table.source.name)?;
             let columns = request.read_columns(table);
-            let source = &table.source.name;
-            // A table that the request lists twice is asked about once.
-            if unchecked
-                .iter()
-                .any(|read| read.table.source.name == *source)
-            {
-                continue;
-            }
-            if needs_check(self.admitted_tables().get(source), &columns) {
+            if needs_check(self.admitted_tables().get(&table.source.name), &columns) {
                 unchecked.push(TableRead { table, columns });
             }
         }
@@ -183,10 +180,7 @@ impl StatementCatalog {
         {
             let creds = &self.connection.creds;
             let admissions = self.client.authorize(gate, &unchecked, creds).await?;
-            let mut admitted = self.admitted_tables();
-            for (table, admission) in admissions {
-                record_admission(&mut admitted, table, admission);
-            }
+            record_admissions(&mut self.admitted_tables(), admissions);
         }
         Ok(())
     }

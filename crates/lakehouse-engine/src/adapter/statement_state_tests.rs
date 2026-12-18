@@ -156,10 +156,15 @@ fn a_pushdown_reuses_only_an_identical_allowed_column_set() {
     let columns =
         |names: &[&str]| Admission::Columns(names.iter().map(|n| n.to_string()).collect());
     let mut admitted = HashMap::new();
-    record_admission(&mut admitted, "a.cols".into(), columns(&["id", "name"]));
-    record_admission(&mut admitted, "a.cols".into(), columns(&["amount"]));
-    record_admission(&mut admitted, "a.none".into(), columns(&[]));
-    record_admission(&mut admitted, "a.whole".into(), Admission::WholeTable);
+    record_admissions(
+        &mut admitted,
+        vec![
+            ("a.cols".into(), columns(&["id", "name"])),
+            ("a.none".into(), columns(&[])),
+            ("a.whole".into(), Admission::WholeTable),
+        ],
+    );
+    record_admissions(&mut admitted, vec![("a.cols".into(), columns(&["amount"]))]);
 
     for (table, read, expected) in [
         ("a.new", &[][..], true),

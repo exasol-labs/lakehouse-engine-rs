@@ -286,29 +286,18 @@ impl PermissionGate {
         tables: &[TableRead<'_>],
         creds: &ConnectionCreds,
     ) -> Result<Vec<(String, Admission)>, UdfError> {
-        let labels: Vec<(&str, String)> = tables
-            .iter()
-            .map(|read| {
-                let name = read.table.source.name.as_str();
-                (name, self.denial_label(name, &read.columns))
-            })
-            .collect();
         let principal = &self.principal;
-        let admission: fn(&TableRead) -> Admission = match &self.policy {
+        let (decisions, explanation) = match &self.policy {
             PolicySource::Lakekeeper => {
                 let identifiers: Vec<_> = tables.iter().map(|read| &read.table.source).collect();
                 let decisions =
                     lakekeeper_batch_check(session, principal, &identifiers, creds).await?;
-                self.verdict(
-                    &labels,
-                    &decisions,
-                    &format!(
-                        "Lakekeeper denies read_data on each, or the table does not exist. Only a \
-                         Lakekeeper grant that names the principal '{principal}' lets this user \
-                         read a table"
-                    ),
-                )?;
-                |_| Admission::WholeTable
+                let explanation = format!(
+                    "Lakekeeper denies read_data on each, or the table does not exist. Only a \
+                     Lakekeeper grant that names the principal '{principal}' lets this user read \
+                     a table"
+                );
+                (decisions, explanation)
             }
             PolicySource::Opa {
                 policy_uri,
@@ -333,20 +322,56 @@ impl PermissionGate {
                 } else {
                     "AccessCatalog, and with it every table,"
                 };
-                self.verdict(
-                    &labels,
-                    &decisions.tables,
-                    &format!(
-                        "The policy at {OPA_URI_FIELD} '{policy_uri}' denies {denied} in the \
-                         Trino catalog '{trino_catalog}'"
-                    ),
-                )?;
-                |read| Admission::Columns(read.columns())
+                let explanation = format!(
+                    "The policy at {OPA_URI_FIELD} '{policy_uri}' denies {denied} in the Trino \
+                     catalog '{trino_catalog}'"
+                );
+                (decisions.tables, explanation)
             }
         };
+        self.admissions(tables, &decisions, &explanation)
+    }
+
+    /// What `decisions` admit of `tables`: Lakekeeper the whole table, OPA the columns it was
+    /// asked about. A table without an allowing decision counts as denied, so an answer that
+    /// covers fewer tables than the request reads never admits it.
+    fn admissions(
+        &self,
+        tables: &[TableRead<'_>],
+        decisions: &[TableReadDecision],
+        explanation: &str,
+    ) -> Result<Vec<(String, Admission)>, UdfError> {
+        let mut denied: Vec<String> = Vec::new();
+        for read in tables {
+            let name = read.table.source.name.as_str();
+            let allowed = decisions
+                .iter()
+                .any(|decision| decision.table == name && decision.allowed);
+            let label = self.denial_label(name, &read.columns);
+            if !allowed && !denied.contains(&label) {
+                denied.push(label);
+            }
+        }
+        if !denied.is_empty() {
+            return Err(UdfError::User(format!(
+                "the {} permission check refuses the query: Exasol user '{}', mapped by \
+                 '{MAPPING_FIELD}' to the {} '{}', may not read {}. {explanation}",
+                self.policy.name(),
+                self.user,
+                self.policy.identity(),
+                self.principal,
+                denied.join(", ")
+            )));
+        }
         Ok(tables
             .iter()
-            .map(|read| (read.table.source.name.clone(), admission(read)))
+            .map(|read| {
+                let admission = match self.policy {
+                    PolicySource::Lakekeeper => Admission::WholeTable,
+                    PolicySource::Opa { .. } => Admission::Columns(read.columns()),
+                };
+                (read.table.source.name.clone(), admission)
+            })
             .collect())
     }
 
@@ -361,38 +386,6 @@ impl PermissionGate {
                 format!("{table} (columns {})", asked.join(", "))
             }
         }
-    }
-
-    /// `tables` pairs each table with its [`Self::denial_label`]. A table without an allowing
-    /// decision counts as denied, so an answer that covers fewer tables than the request reads
-    /// never admits it.
-    fn verdict(
-        &self,
-        tables: &[(&str, String)],
-        decisions: &[TableReadDecision],
-        explanation: &str,
-    ) -> Result<(), UdfError> {
-        let mut denied: Vec<&str> = Vec::new();
-        for (table, label) in tables {
-            let allowed = decisions
-                .iter()
-                .any(|decision| decision.table == *table && decision.allowed);
-            if !allowed && !denied.contains(&label.as_str()) {
-                denied.push(label);
-            }
-        }
-        if denied.is_empty() {
-            return Ok(());
-        }
-        Err(UdfError::User(format!(
-            "the {} permission check refuses the query: Exasol user '{}', mapped by \
-             '{MAPPING_FIELD}' to the {} '{}', may not read {}. {explanation}",
-            self.policy.name(),
-            self.user,
-            self.policy.identity(),
-            self.principal,
-            denied.join(", ")
-        )))
     }
 }
 

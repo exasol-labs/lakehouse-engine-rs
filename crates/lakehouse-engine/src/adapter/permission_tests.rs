@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapter::virtual_table::test_support::virtual_table;
 
 fn user_error<T>(result: Result<T, UdfError>) -> String {
     match result {
@@ -214,25 +215,40 @@ fn an_absent_current_user_is_refused() {
     }
 }
 
+/// The virtual tables `a.t`, `b.u`, and `c.v`.
+fn tables() -> [VirtualTable; 3] {
+    ["a.t", "b.u", "c.v"].map(|source| {
+        virtual_table(&source.replace('.', "_").to_uppercase())
+            .identifier(source)
+            .build()
+    })
+}
+
+fn decisions(allowed: &[(&str, bool)]) -> Vec<TableReadDecision> {
+    allowed
+        .iter()
+        .map(|(table, allowed)| TableReadDecision {
+            table: table.to_string(),
+            allowed: *allowed,
+        })
+        .collect()
+}
+
 /// Scenario: A denied table refuses the whole query
 #[test]
 fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
-    let decisions = [
-        TableReadDecision {
-            table: "a.t".into(),
-            allowed: true,
-        },
-        TableReadDecision {
-            table: "b.u".into(),
-            allowed: false,
-        },
-    ];
+    let [t, u, v] = tables();
+    let read = |table, columns: &[&'static str]| TableRead {
+        table,
+        columns: columns.to_vec(),
+    };
     let asked = [
-        ("a.t", &["Id"][..]),
-        ("b.u", &["Id", "Secret"]),
-        ("b.u", &["Id", "Secret"]),
-        ("c.v", &[]),
+        read(&t, &["Id"]),
+        read(&u, &["Id", "Secret"]),
+        read(&u, &["Id", "Secret"]),
+        read(&v, &[]),
     ];
+    let decided = decisions(&[("a.t", true), ("b.u", false)]);
 
     for (fields, identity, denied) in [
         (
@@ -246,15 +262,46 @@ fn a_denial_names_the_user_the_principal_and_each_denied_table_once() {
             "may not read b.u (columns id, secret), c.v (no column). Why.",
         ),
     ] {
-        let gate = gate(fields);
-        let tables: Vec<_> = asked
-            .iter()
-            .map(|(table, columns)| (*table, gate.denial_label(table, columns)))
-            .collect();
-        let message = user_error(gate.verdict(&tables, &decisions, "Why."));
+        let message = user_error(gate(fields).admissions(&asked, &decided, "Why."));
 
         for part in ["'ALICE'", identity, denied] {
             assert!(message.contains(part), "needs {part}: {message}");
         }
     }
+}
+
+#[test]
+fn an_allowed_check_admits_what_its_policy_decided() {
+    let [t, u, _] = tables();
+    let asked = [
+        TableRead {
+            table: &t,
+            columns: vec!["Id", "Secret"],
+        },
+        TableRead {
+            table: &u,
+            columns: vec![],
+        },
+    ];
+    let decided = decisions(&[("a.t", true), ("b.u", true)]);
+    let admitted = |fields| gate(fields).admissions(&asked, &decided, "Why.").unwrap();
+
+    assert_eq!(
+        admitted(lakekeeper("{{ user }}")),
+        [
+            ("a.t".to_string(), Admission::WholeTable),
+            ("b.u".to_string(), Admission::WholeTable),
+        ]
+    );
+    assert_eq!(
+        admitted(opa("{{ user }}")),
+        [
+            (
+                "a.t".to_string(),
+                Admission::Columns(vec!["Id".to_string(), "Secret".to_string()])
+            ),
+            ("b.u".to_string(), Admission::Columns(vec![])),
+        ],
+        "OPA admits the columns it was asked about, spelled as the source spells them"
+    );
 }
