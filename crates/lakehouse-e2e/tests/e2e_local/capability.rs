@@ -3862,8 +3862,6 @@ const TO_TIMESTAMP_CASES: &[&str] = &[
     "SELECT ID, TO_TIMESTAMP(CASE ID WHEN 1 THEN '2024-01-31 10:11:12.5' \
      WHEN 2 THEN '2024-01-31 10:11:12.1234567' ELSE '1960-01-01 00:00:00.999999' END, \
      'YYYY-MM-DD HH24:MI:SS.FF6') FROM {T}",
-    "SELECT ID, TO_TIMESTAMP(CASE ID WHEN 1 THEN '2024-01-31 10:11:12.123456789' \
-     ELSE '1960-01-01 00:00:00.5' END, 'YYYY-MM-DD HH24:MI:SS.FF9') FROM {T}",
     "SELECT ID, ADD_DAYS(TO_TIMESTAMP(CASE ID WHEN 1 THEN '9999-12-30' ELSE '2024-01-31' END, \
      'YYYY-MM-DD'), 1) FROM {T}",
     "SELECT ID, ADD_HOURS(TO_TIMESTAMP(CASE ID WHEN 1 THEN '2024-01-31' \
@@ -3876,6 +3874,13 @@ const TO_TIMESTAMP_CASES: &[&str] = &[
 
 /// A second of 60, which Exasol rejects, and an `FFn` without its dot, which runs in Exasol.
 const TO_TIMESTAMP_EDGE_CASES: &[(&str, PathCheck<'static>, Expect)] = &[
+    // FF9 runs in Exasol 2025 and in the scan on Exasol 8; timestamp_precision checks the path.
+    (
+        "SELECT ID, TO_TIMESTAMP(CASE ID WHEN 1 THEN '2024-01-31 10:11:12.123456789' \
+     ELSE '1960-01-01 00:00:00.5' END, 'YYYY-MM-DD HH24:MI:SS.FF9') FROM {T}",
+        PathCheck::Unchecked,
+        Expect::Rows,
+    ),
     (
         "SELECT ID, TO_TIMESTAMP(CASE ID WHEN 1 THEN '2024-01-31 10:11:60' \
          ELSE '2024-01-31 10:11:12' END, 'YYYY-MM-DD HH24:MI:SS') FROM {T}",

@@ -1,6 +1,6 @@
 # Feature: Pushdown Planning, Timestamp Units
 
-One rule of the typed pass decides the unit in which the scan computes each DATE and TIMESTAMP value wherever two of them meet, so a comparison, a join key, or a branch form returns the rows native Exasol returns across Exasol's whole date range.
+One rule of the typed pass decides the unit in which the scan computes each DATE and TIMESTAMP value wherever two of them meet, so a comparison, a join key, or a branch form returns the rows native Exasol returns across Exasol's whole date range. The scan refuses any plan that converts a coarser value to nanoseconds, and every failure at the nanosecond limit reports one message.
 
 ## Background
 
@@ -74,3 +74,20 @@ One rule of the typed pass decides the unit in which the scan computes each DATE
 * *WHEN* a filter, a select-list item, or a broadcast join key compares the two
 * *THEN* the typed pass SHALL take each column's unit from its source type, not from its declared precision, so the nanosecond column compares as exact counts and a 0001-01-01 or 9999-12-31 value MUST NOT fail the query
 * *AND* `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and `SECONDS_BETWEEN` SHALL still count each argument at its declared precision (`sql-date-functions/vs-expression-translator-date-diff-fns`)
+
+### Scenario: The scan refuses a plan that converts a coarser value to nanoseconds
+
+* *GIVEN* scan SQL whose DataFusion logical plan, after DataFusion's type coercion, converts a DATE or a second, millisecond, or microsecond timestamp to a nanosecond timestamp
+* *WHEN* the scan plans the SQL
+* *THEN* the scan SHALL fail the query before it reads a row, with the guard's form of the nanosecond-limit message (scenario "Every failure at the nanosecond limit reports one message"), which names the converted expression
+* *AND* the scan MUST NOT refuse a plan whose nanosecond values come from a nanosecond column, a literal with more than 6 significant fractional digits, an `FF7` to `FF9` parse, or a function over them
+* *AND* this state SHALL be unreachable for SQL the typed pass renders
+
+### Scenario: Every failure at the nanosecond limit reports one message
+
+* *GIVEN* scan SQL whose `vs_add_*` or `vs_to_timestamp` call computes a nanosecond value that for a row lies outside 1677-09-21 00:12:43.145224192 to 2262-04-11 23:47:16.854775807
+* *WHEN* the scan fails the query
+* *THEN* the message SHALL start with `data exception - datetime field overflow` for a value after the range and `data exception - datetime field underflow` for one before it
+* *AND* it SHALL name the Exasol function and the value, state the exact bound the value passes, and state that the scan computes `TIMESTAMP(7)` to `TIMESTAMP(9)` in nanoseconds
+* *AND* this state SHALL be unreachable for SQL the typed pass renders, which declines a date addition or a parse whose result holds more than 6 fractional digits
+* *AND* the guard's refusal (scenario "The scan refuses a plan that converts a coarser value to nanoseconds"), which has no row value, SHALL come from the same message builder: it SHALL start with `data exception - datetime field overflow`, name the converted expression, state both bounds of the range, and state that the scan computes `TIMESTAMP(7)` to `TIMESTAMP(9)` in nanoseconds

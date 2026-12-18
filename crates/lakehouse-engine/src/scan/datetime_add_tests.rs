@@ -774,7 +774,7 @@ fn a_nanosecond_timestamp_keeps_its_nanoseconds() {
     }
 }
 
-/// Scenario: A result outside the nanosecond range fails the query
+/// Scenario: Every failure at the nanosecond limit reports one message
 #[test]
 fn a_nanosecond_result_outside_the_arrow_range_fails() {
     let cases = [

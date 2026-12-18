@@ -1256,6 +1256,9 @@ fn scan_scalar(
         // An unknown version proves no digits, so the format's own `FFn` gives them.
         ScanForm::Rewrite(ScanRewrite::ToTimestamp) => {
             let digits = ty.value_digits().or_else(|| format_digits(call));
+            if let Some(digits @ 7..) = digits {
+                return Err(beyond_microseconds(node, digits));
+            }
             arguments.extend(digits.map(|digits| digits.to_string()));
         }
         _ => {}
@@ -1422,7 +1425,7 @@ fn is_subtraction(function: &ScalarFunction) -> bool {
 }
 
 /// The arguments of an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES`, which the scan
-/// computes over a DATE or a TIMESTAMP, in `Date32` or a microsecond or nanosecond timestamp. The
+/// computes over a DATE or a TIMESTAMP, in `Date32` or a microsecond timestamp. The
 /// first argument gets a CAST to that type, whatever Arrow type holds it. `count_node` is the node of
 /// the second argument.
 fn date_addition(
@@ -1443,12 +1446,10 @@ fn date_addition(
     refuse_implicit_text(node, types)?;
     let cast_target = if first_type == DATE {
         ExasolType::Date
-    } else if let Some(digits) = first_type.value_digits() {
-        ExasolType::timestamp(
-            TimestampUnit::holding(digits)
-                .max(TimestampUnit::Microsecond)
-                .digits(),
-        )
+    } else if let Some(digits @ 7..) = first_type.value_digits() {
+        return Err(beyond_microseconds(node, digits));
+    } else if first_type.value_digits().is_some() {
+        ExasolType::timestamp(TimestampUnit::Microsecond.digits())
     } else {
         return Err(decline(format!(
             "a date addition over a value that is not a DATE or TIMESTAMP: {}",
@@ -1467,6 +1468,15 @@ fn date_addition(
     };
     refuse_constant_count_beyond_scan_limit(node, count_node)?;
     Ok(vec![scan_sql::cast(&first, cast_target)?, count])
+}
+
+/// A date result with more than 6 fractional digits would need a nanosecond timestamp, which ends
+/// at 2262-04-11, so a result past that span that native Exasol returns would fail in the scan.
+fn beyond_microseconds(node: &Expr, digits: u8) -> UdfError {
+    decline(format!(
+        "a date result with {digits} fractional digits, which the scan holds only from 1677-09-21 to 2262-04-11: {}",
+        short(node)
+    ))
 }
 
 /// An `HOURS_BETWEEN`, `MINUTES_BETWEEN`, or `SECONDS_BETWEEN`, which the scan computes over a

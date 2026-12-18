@@ -311,6 +311,25 @@ fn a_widening_cast_keeps_the_values_unit_like_native() {
     assert_unit_cases_match("widening cast", &cases);
 }
 
+/// Scenario: The scan reads a TO_TIMESTAMP string as Exasol does
+#[test]
+fn a_nanosecond_parse_outside_the_arrow_range_runs_in_exasol_like_native() {
+    setup();
+    // FF9 parses to a TIMESTAMP(9) only where Exasol honors the declared precision.
+    if !engine_honors_declared_precision(&mut exa_conn()) {
+        return;
+    }
+    // The text depends on ID, so Exasol cannot fold the parse into a literal.
+    let cases = [(
+        "SELECT ID, TO_TIMESTAMP(CASE WHEN ID > 0 THEN '2300-01-01 00:00:00.000000001' END, \
+         'YYYY-MM-DD HH24:MI:SS.FF9') FROM {T}.TS_UNIT_PROBE"
+            .to_string(),
+        PathCheck::Lacks("vs_to_timestamp"),
+        Expect::Rows,
+    )];
+    assert_unit_cases_match("nanosecond parse", &cases);
+}
+
 fn served_table() -> String {
     E2E_TSPRECISION_TABLE.to_uppercase()
 }
@@ -1074,12 +1093,9 @@ fn iceberg_timestamp_literal_prunes_at_its_columns_unit() {
     }
 }
 
-/// Scenario: The four functions over a TIMESTAMP keep its fractional seconds in the scan
-/// Scenario: A day count added to or subtracted from a date runs in the scan as ADD_DAYS
-/// Scenario: A GROUP BY key that adds a day count to a date splits without being selected
-/// Scenario: A timestamp filter compares at full precision
+/// Scenario: A result with more than 6 fractional digits runs in Exasol
 #[test]
-fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
+fn date_addition_over_a_nanosecond_timestamp_runs_in_exasol_like_native() {
     setup();
     let mut conn = exa_conn();
     if !engine_honors_declared_precision(&mut conn) {
@@ -1113,13 +1129,22 @@ fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
         "SELECT ID FROM {{T}} WHERE TS_NS + 1 = TIMESTAMP '{}'",
         (first + chrono::Duration::days(1)).format("%Y-%m-%d %H:%M:%S%.9f")
     )])
-    .map(|query| (query, PathCheck::Has("vs_add_")))
+    // Past 2262-04-11 native Exasol returns rows that no nanosecond timestamp holds.
+    .chain(
+        [
+            "SELECT ID, ADD_DAYS(TS_NS, 100000) FROM {T}",
+            "SELECT ID, TS_NS + 100000 FROM {T}",
+            "SELECT ID FROM {T} WHERE ADD_DAYS(TS_NS, 1) < TIMESTAMP '9999-12-31 00:00:00'",
+        ]
+        .map(String::from),
+    )
+    .map(|query| (query, PathCheck::Lacks("vs_add_")))
     .chain(
         [
             "SELECT COUNT(*) FROM {T} GROUP BY TS_NS + 1",
             "SELECT TS_NS + 1, COUNT(*) FROM {T} GROUP BY TS_NS + 1",
         ]
-        .map(|query| (query.to_string(), PathCheck::Split)),
+        .map(|query| (query.to_string(), PathCheck::Wrapper)),
     )
     .collect();
     let failures = case_failures(&queries, exa_conn, |conn, (query, path)| {
@@ -1128,53 +1153,9 @@ fn date_addition_over_a_nanosecond_timestamp_runs_in_the_scan() {
 
     assert!(
         failures.is_empty(),
-        "a date addition over a TIMESTAMP(9) column must run in the scan and match native:\n{}",
+        "a date addition over a TIMESTAMP(9) column must run in Exasol and match native:\n{}",
         failures.join("\n")
     );
-}
-
-/// Scenario: A result outside the nanosecond range fails the query
-#[test]
-fn a_nanosecond_date_addition_outside_the_arrow_range_fails_in_the_scan() {
-    setup();
-    let mut conn = exa_conn();
-    if !engine_honors_declared_precision(&mut conn) {
-        return;
-    }
-    let qualified = qualified_probe();
-    create_native_copy(&mut conn, &qualified, "TS, TSTZ, TS_NS");
-
-    // docs/semantic-differences.md lists them, and native Exasol returns rows for each.
-    let cases = [
-        (
-            "SELECT ID, ADD_DAYS(TS_NS, 100000) FROM {T}",
-            "lies after 2262-04-11 23:47:16.854775807",
-        ),
-        (
-            "SELECT ID, TS_NS + 100000 FROM {T}",
-            "lies after 2262-04-11 23:47:16.854775807",
-        ),
-    ];
-    for (query, message) in cases {
-        let native = conn.query_columns(&query.replace("{T}", NATIVE_COPY));
-        assert!(!native[0].is_empty(), "`{query}` must return rows natively");
-        let error = error_text(&conn.try_execute(&query.replace("{T}", &qualified)), query);
-        assert!(
-            error.contains(message),
-            "`{query}` must fail in the scan with `{message}`, got: {error}"
-        );
-    }
-    // A result inside the range compares with a literal outside it as exact counts.
-    let compared = "SELECT ID FROM {T} WHERE ADD_DAYS(TS_NS, 1) < TIMESTAMP '9999-12-31 00:00:00'";
-    let mismatch = native_copy_mismatch(
-        &mut conn,
-        &qualified,
-        NATIVE_COPY,
-        compared,
-        PathCheck::Has(TIME_DIFFERENCE_COUNT),
-        Expect::Rows,
-    );
-    assert!(mismatch.is_none(), "{mismatch:?}");
 }
 
 /// Scenario: A timestamp filter compares at full precision

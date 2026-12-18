@@ -1,6 +1,6 @@
 # Feature: VS Expression Translator, Date-Addition Functions
 
-The scan computes Exasol's `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTES` over a DATE or TIMESTAMP argument. It returns what native Exasol returns, except for a date before 1582-10-15, where the scan follows the proleptic Gregorian calendar and Exasol the Julian calendar, and for a result over a `TIMESTAMP(7)` to `TIMESTAMP(9)` outside 1677-09-21 to 2262-04-11, which fails in the scan. Exasol computes every other form of these functions itself.
+The scan computes Exasol's `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTES` over a DATE or TIMESTAMP argument. It returns what native Exasol returns, except for a date before 1582-10-15, where the scan follows the proleptic Gregorian calendar and Exasol the Julian calendar. Exasol computes every other form of these functions itself, including every form whose result holds more than 6 fractional digits.
 
 ## Background
 
@@ -33,8 +33,8 @@ The scan computes Exasol's `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTE
 
 * *GIVEN* an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES` node whose first argument the typed pass derives as a TIMESTAMP
 * *WHEN* `ScanTyping::render_expression` processes the node
-* *THEN* the translator SHALL render the function's `vs_add_*` call with the first argument as `CAST(<arg_sql> AS TIMESTAMP(6))` for a precision from 0 to 6 and `CAST(<arg_sql> AS TIMESTAMP(9))` for a precision from 7 to 9, so the scan function receives a microsecond or nanosecond timestamp without a time zone, which holds every fractional-second digit of the argument
-* *AND* the scan SHALL return a microsecond timestamp over a microsecond argument and a nanosecond timestamp over a nanosecond argument
+* *THEN* the translator SHALL render the function's `vs_add_*` call with the first argument as `CAST(<arg_sql> AS TIMESTAMP(6))` when its values hold at most 6 fractional digits, so the scan function receives a microsecond timestamp without a time zone, which holds every fractional-second digit of the argument
+* *AND* the scan SHALL return a microsecond timestamp
 * *AND* the scan SHALL return the timestamp plus the rounded count of days, weeks, hours, or minutes, with every fractional-second digit of the argument kept
 * *AND* a result that crosses a month end, a leap day, or a year end SHALL be the date and time native Exasol returns
 * *AND* a query that uses the function in a select list, a WHERE filter, a GROUP BY key, or an aggregate argument SHALL return the rows native Exasol returns
@@ -61,14 +61,12 @@ The scan computes Exasol's `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTE
 * *AND* a NULL argument SHALL return NULL whatever the count, as native Exasol does
 * *AND* the scan MUST NOT return a row, a NULL, or a clamped value in place of the failure
 
-### Scenario: A result outside the nanosecond range fails the query
+### Scenario: A result with more than 6 fractional digits runs in Exasol
 
-* *GIVEN* an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES` call over a `TIMESTAMP(7)` to `TIMESTAMP(9)` argument, whose result for a row lies after 2262-04-11 23:47:16.854775807 or before 1677-09-21 00:12:43.145224192 but inside Exasol's range
-* *WHEN* the scan computes the call
-* *THEN* the query SHALL fail with an error whose message starts with `data exception - datetime field overflow` for a result after the nanosecond range and `data exception - datetime field underflow` for a result before it, and names the `TIMESTAMP(7)` to `TIMESTAMP(9)` limit
-* *AND* the scan SHALL record the error in the session's failure slot, so the message survives the Parquet row filter
-* *AND* the scan MUST NOT return a row, a NULL, or a wrapped value in place of the failure
-* *AND* `docs/semantic-differences.md` SHALL list this difference from native Exasol, which returns the timestamp
+* *GIVEN* an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES` call, or a day count added to or subtracted from a date, whose first argument's values hold more than 6 fractional digits, such as a `TIMESTAMP(9)` column on Exasol 2025 or a literal with 7 to 9 significant fractional digits
+* *WHEN* `ScanTyping::render_expression` processes the node
+* *THEN* the typed pass SHALL decline it, so Exasol computes it through the path's fallback, because a nanosecond timestamp spans only 1677-09-21 to 2262-04-11
+* *AND* a query that uses it in a select list, a WHERE filter, or a GROUP BY key SHALL return the rows native Exasol returns, also for a result after 2262-04-11
 
 ### Scenario: A date before 1582-10-15 follows the proleptic Gregorian calendar in the scan
 

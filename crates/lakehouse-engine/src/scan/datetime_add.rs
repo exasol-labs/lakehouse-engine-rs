@@ -4,6 +4,7 @@
 
 use super::convert::{EXASOL_DATE_MAX_DAYS, EXASOL_DATE_MIN_DAYS};
 use super::exasol_numeric::numeric_overflow;
+use super::nanosecond_limit::{DATETIME_OVERFLOW, DATETIME_UNDERFLOW, beyond_nanosecond_range};
 use super::raised_failure::RaisedFailure;
 use arrow::array::{
     Array, ArrayRef, AsArray, Decimal128Array, Float64Array, TimestampMicrosecondArray,
@@ -42,8 +43,6 @@ const DAY_AND_WEEK_COUNT_LIMIT: u32 = 999_999_999;
 /// Exasol 8 holds the milliseconds of an `ADD_HOURS` or `ADD_MINUTES` count in 18 digits.
 const EXASOL_8_MILLIS_LIMIT: u128 = 999_999_999_999_999_999;
 const NUMERIC_OUT_OF_RANGE: &str = "data exception - numeric value out of range";
-pub(super) const DATETIME_OVERFLOW: &str = "data exception - datetime field overflow";
-const DATETIME_UNDERFLOW: &str = "data exception - datetime field underflow";
 
 /// The arithmetic an Exasol version adds an `ADD_HOURS` or `ADD_MINUTES` count in. A count
 /// beyond it fails as a numeric overflow, not as a datetime overflow.
@@ -247,18 +246,8 @@ impl Unit {
         count: i128,
         result: i128,
     ) -> std::result::Result<i64, String> {
-        i64::try_from(result).map_err(|_| {
-            let (class, bound) = if result > 0 {
-                (DATETIME_OVERFLOW, "after 2262-04-11 23:47:16.854775807")
-            } else {
-                (DATETIME_UNDERFLOW, "before 1677-09-21 00:12:43.145224192")
-            };
-            format!(
-                "{class}; {} lies {bound}, outside the nanosecond timestamps the scan computes \
-                 a TIMESTAMP(7) to TIMESTAMP(9) in",
-                self.call(nanos, count)
-            )
-        })
+        i64::try_from(result)
+            .map_err(|_| beyond_nanosecond_range(&self.call(nanos, count), result > 0))
     }
 
     fn call(self, nanos: i128, count: i128) -> String {

@@ -115,10 +115,12 @@ does. On a column with decimal places, write the number without quotes.
 
 On a `TIMESTAMP(9)` column, a comparison with a `DATE`, a coarser `TIMESTAMP`, or a literal runs
 in the engine. A `CASE` result, `COALESCE`, `GREATEST`, or `LEAST` that mixes it with a coarser
-value runs in Exasol, so a filter or group key over one sends every row to Exasol. Cast the
-column first, as in `GREATEST(CAST(ts_ns AS TIMESTAMP(6)), ts)`. A `DATE` or `TIMESTAMP` literal
-between 1677-09-21 and 2262-04-11 is no coarser value here: `COALESCE(ts_ns, TIMESTAMP
-'2020-01-01 00:00:00')` runs in the engine.
+value runs in Exasol, and so do `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, `ADD_MINUTES`, `ts_ns + n`,
+and `TO_TIMESTAMP` with `FF9`, so a filter or group key over one sends every row to Exasol. Cast
+the column first, as in `GREATEST(CAST(ts_ns AS TIMESTAMP(6)), ts)` or
+`ADD_DAYS(CAST(ts_ns AS TIMESTAMP(6)), 1)`. A `DATE` or `TIMESTAMP` literal between 1677-09-21
+and 2262-04-11 is no coarser value here: `COALESCE(ts_ns, TIMESTAMP '2020-01-01 00:00:00')` runs
+in the engine.
 
 ### Calculated values and the current date work
 
