@@ -7,8 +7,8 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * A file table is a Lakekeeper generic table whose `format` is neither `iceberg`, `delta`, nor `parquet`, compared without regard to case (`catalog/lakekeeper-generic-tables`). Lakekeeper catalogs only its `base-location`, so the adapter lists the objects under that location with the table's vended credential.
 * A file table's columns are fixed and come from no file: `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, `CONTENT_TYPE`, and `FILE_URL`.
 * `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, outside Exasol too. The scan signs it at query time, so it never appears in pushdown SQL.
-* On S3-compatible storage, `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential. It expires after `FILE_URL_EXPIRY` seconds (default 3600) or when the vended session credential expires, whichever comes first.
-* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's directory, and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's HTTPS URL followed by the vended SAS, so it carries the permissions Lakekeeper vends to the CONNECTION's principal for the table's directory: read and list for a principal with read grants only, and write or delete as well for a principal Lakekeeper grants them, and expires when Lakekeeper's SAS expires; `FILE_URL_EXPIRY` has no effect. This is a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`). It grants no more than a `SELECT` on the table only when the principal holds read grants alone, so a file table on ADLS needs a read-only principal.
+* A `FILE_URL` lives as long as the vended credential it comes from. On S3-compatible storage it is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential.
+* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's base location (`sr=d`), and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's URL followed by the vended SAS, so it reads and lists every file of the table. This is a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`). The adapter admits an ADLS file table only when the SAS permits nothing beyond read and list, so the URL grants no more than a `SELECT` on the table already does.
 
 ## Scenarios
 
@@ -32,19 +32,27 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *AND* an HTTP `GET` of each row's `FILE_URL` from a UDF on the Exasol cluster SHALL return the object's bytes, so a scalar UDF that fetches `FILE_URL` returns `FILE_SIZE` for each row, 0 for `empty.txt`
 * *AND* the scan MUST NOT read any object's bytes
 
-### Scenario: FILE_URL expires after FILE_URL_EXPIRY
+### Scenario: An S3 FILE_URL expires with its vended credential
 
-* *GIVEN* a file table on S3-compatible storage and `ALTER VIRTUAL SCHEMA ... SET FILE_URL_EXPIRY = '60'`
-* *WHEN* a query reads `FILE_URL`, and a `GET` of it is sent within 60 seconds and again more than 60 seconds after the query
-* *THEN* the first `GET` SHALL return the object's bytes and the storage SHALL refuse the second
-* *AND* with `FILE_URL_EXPIRY` absent, the URL's signed expiry SHALL be 3600 seconds after signing
+* *GIVEN* a file table on S3-compatible storage whose vended credential Lakekeeper states an expiry for
+* *WHEN* a query reads `FILE_URL`
+* *THEN* the URL's signed lifetime SHALL end at the vended credential's stated expiry, capped at the SigV4 maximum of 604800 seconds
+* *AND* when Lakekeeper states no expiry, the URL's signed lifetime SHALL be 3600 seconds
 
 ### Scenario: An ADLS file table's URL carries the vended SAS
 
-* *GIVEN* a file table on ADLS Gen2, for which Lakekeeper vends a SAS
-* *WHEN* a query reads `FILE_URL` for the object `a.pdf`
-* *THEN* `FILE_URL` SHALL be the blob endpoint URL of `a.pdf` in the table's filesystem, built from the account, endpoint, and filesystem of the sealed ADLS storage, followed by `?` and the vended SAS
-* *AND* `FILE_URL` SHALL be the same whatever `FILE_URL_EXPIRY` holds
+* *GIVEN* a file table on ADLS Gen2, read by a principal that holds only `select` in Lakekeeper, whose `base-location` holds `scans/2026/a.pdf`
+* *WHEN* a query reads `FILE_URL` for `scans/2026/a.pdf`
+* *THEN* `FILE_URL` SHALL be `https://<account>.blob.<endpoint suffix>/<filesystem>/<percent-encoded key>`, with the account, endpoint suffix, filesystem, and key taken from the file's URI as the ADLS reader takes them, followed by `?` and the vended SAS
+* *AND* an HTTP `GET` of it from a UDF on the Exasol cluster SHALL return the object's bytes
+
+### Scenario: An ADLS file table whose SAS permits writes is refused
+
+* *GIVEN* a `LAKEKEEPER` virtual schema on ADLS Gen2 whose principal holds write grants, so its vended SAS permits more than read (`r`) and list (`l`), such as `sp=rawdl`
+* *WHEN* `createVirtualSchema` or a refresh lists a file table, and when a query reads a file table listed under a read-only principal whose grants later gained writes
+* *THEN* the refresh SHALL skip the file table, with a `SKIPPED_TABLES` reason that states the vended SAS permits more than read and list and that a file table on ADLS needs a read-only principal
+* *AND* the query SHALL fail with that reason and the table's name, before the scan signs any URL
+* *AND* neither the reason nor the error SHALL contain the SAS or its signature
 
 ### Scenario: A filter on a file attribute drops files before the scan
 
@@ -60,7 +68,7 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *WHEN* queries read the file table as a row scan, a top-N on `FILE_SIZE`, a grouped aggregate of `COUNT(*)` and `SUM(FILE_SIZE)` by `CONTENT_TYPE`, a `COUNT(DISTINCT FILE_PATH)`, an inner join with the Iceberg table on the file path, and the input of a scalar UDF that fetches `FILE_URL` and returns the byte count
 * *THEN* each query SHALL return the rows, apart from `FILE_URL`, that the same query returns on the native copy
 * *AND* the scalar UDF SHALL return each file's `FILE_SIZE`
-* *AND* the file table MUST NOT be a join's broadcast dimension, so a join takes the file table's own fan-out or the unaccelerated wrapper
+* *AND* no broadcast pair SHALL include a file table, in either direction, so a join with a file table takes each table's own fan-out or the unaccelerated wrapper
 
 ### Scenario: FILE_URL and the pushdown SQL never expose a signing secret
 
