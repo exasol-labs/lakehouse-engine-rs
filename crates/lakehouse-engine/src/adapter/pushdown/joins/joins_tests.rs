@@ -256,19 +256,17 @@ pub(super) fn self_join_request(leg_aliases: &[Option<&str>]) -> Json {
 
 /// The scan of two-leg `request`'s pair, leg 0 the dimension, as `render_join_plan` renders it
 /// with the window in the shards. `None` when it declines or Exasol runs the tail.
-pub(super) fn rendered_pair(
-    request: &Json,
-    sides: &[ResolvedJoinSide],
-) -> Option<RenderedJoinPushdown> {
+pub(super) fn rendered_pair(request: &Json) -> Option<RenderedJoinPushdown> {
     let fixture = parsed(request);
-    let (pushdown, join, context) = (parsed_pushdown(request), fixture.join(), test_context());
+    let (pushdown, join, context) = (fixture.request().pushdown(), fixture.join(), test_context());
+    let sides = &fixture.fileless_sides();
     let legs = join.legs();
     let plan = JoinPlan::broadcasting(2, &LegGroup::pair(1, 0));
     let conditions = rendering::place_conditions(pushdown.filter(), &join.nodes, &legs, &plan);
     let placement = WherePlacement::of_plan(&conditions, &plan, &legs, sides, &context)
         .expect("a well-formed request places its WHERE");
     sql_builders::render_in_shards(
-        &pushdown,
+        pushdown,
         &legs,
         sides,
         &plan,

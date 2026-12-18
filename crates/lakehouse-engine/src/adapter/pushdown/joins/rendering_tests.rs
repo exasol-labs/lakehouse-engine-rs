@@ -36,7 +36,7 @@ fn join_condition_renders_via_translator() {
         "the equi-condition must render to a bare-name DataFusion boolean expr"
     );
 
-    let rendered = rendered_pair(&request, &sides).expect("an equi-join must render, not decline");
+    let rendered = rendered_pair(&request).expect("an equi-join must render, not decline");
     assert_eq!(
         rendered.condition, r#"("LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY")"#,
         "each operand is qualified by its own leg's alias"
@@ -55,8 +55,7 @@ fn join_where_filter_spanning_both_sides_renders() {
         ),
     ]);
 
-    let fixture = parsed(&request);
-    let rendered = rendered_pair(&request, &fixture.fileless_sides()).expect("must render");
+    let rendered = rendered_pair(&request).expect("must render");
     let filter = rendered
         .filter
         .expect("a cross-side WHERE filter must render");
@@ -913,9 +912,7 @@ fn pair_scan_replaces_native_table_alias_in_filter_with_leg_alias() {
         aliased_col("ORDERS", "O", "O_ORDERDATE"),
         date_lit("1995-01-01"),
     );
-    let fixture = parsed(&request);
-    let rendered =
-        rendered_pair(&request, &fixture.fileless_sides()).expect("an equi-join renders");
+    let rendered = rendered_pair(&request).expect("an equi-join renders");
     let filter = rendered.filter.expect("filter renders");
     assert!(
         filter.contains(r#""LHS_T1"."O_ORDERDATE""#),
@@ -934,9 +931,7 @@ fn pair_scan_replaces_native_table_alias_in_condition_with_leg_alias() {
         aliased_col("ORDERS", "O", "O_CUSTKEY"),
     );
     let request = join_request(Json::Null, condition);
-    let fixture = parsed(&request);
-    let rendered = rendered_pair(&request, &fixture.fileless_sides())
-        .expect("an equi-join must render, not decline");
+    let rendered = rendered_pair(&request).expect("an equi-join must render, not decline");
     assert_eq!(
         rendered.condition,
         r#"("LHS_T0"."C_CUSTKEY" = "LHS_T1"."O_CUSTKEY")"#
@@ -956,9 +951,7 @@ fn pair_scan_replaces_native_table_alias_in_projection_with_leg_alias() {
             ExasolType::WIDEST_VARCHAR,
         )],
     );
-    let fixture = parsed(&request);
-    let rendered =
-        rendered_pair(&request, &fixture.fileless_sides()).expect("an equi-join renders");
+    let rendered = rendered_pair(&request).expect("an equi-join renders");
     assert_eq!(rendered.projection.len(), 1, "{:?}", rendered.projection);
     match &rendered.projection[0].item {
         ProjectionItem::Expr { expr } => {
@@ -1047,7 +1040,7 @@ fn both_join_paths_compare_a_hex_literal_on_a_binary_column_by_its_bytes() {
     let fixture = parsed(&request);
     let sides = fixture.fileless_sides();
 
-    let rendered = rendered_pair(&request, &sides).expect("must render");
+    let rendered = rendered_pair(&request).expect("must render");
     assert_eq!(
         rendered.filter.as_deref(),
         Some(r#"("LHS_T0"."_LH_BYTES_C_NAME" = X'0a1b')"#)

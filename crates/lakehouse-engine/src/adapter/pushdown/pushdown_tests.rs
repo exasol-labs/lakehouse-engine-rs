@@ -694,6 +694,15 @@ fn guard_dispatch_sql(
         .to_string()
 }
 
+/// The declared `NAME` column of [`guard_events`], a non-JSON-fallback type, so that guard cannot
+/// be what declines a top-N.
+fn name_schema() -> Vec<LogicalField> {
+    vec![LogicalField {
+        field_id: Some(2),
+        ..nullable_field("NAME", "utf8")
+    }]
+}
+
 /// [`build_dispatch_sql`] over the sample file list and scan settings, as the dispatcher calls it.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_with(
@@ -1019,15 +1028,6 @@ fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
         .0;
     let proj_cols = vec![ProjectionItem::from("NAME")];
     let proj_types = vec![ExasolType::WIDEST_VARCHAR];
-    let logical_schema = vec![LogicalField {
-        field_id: Some(2),
-        name: "NAME".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
 
     let sql = guard_dispatch_sql(
         &request,
@@ -1035,7 +1035,7 @@ fn declined_order_by_all_keys_projected_leaves_projection_untouched() {
         proj_types,
         false,
         Some(5),
-        logical_schema,
+        name_schema(),
     );
 
     assert!(
@@ -1076,15 +1076,6 @@ fn nonzero_offset_nulls_the_effective_limit() {
         .0;
     let proj_cols = vec![ProjectionItem::from("NAME")];
     let proj_types = vec![ExasolType::WIDEST_VARCHAR];
-    let logical_schema = vec![LogicalField {
-        field_id: Some(2),
-        name: "NAME".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
 
     let sql = guard_dispatch_sql(
         &request,
@@ -1092,7 +1083,7 @@ fn nonzero_offset_nulls_the_effective_limit() {
         proj_types,
         false,
         Some(5),
-        logical_schema,
+        name_schema(),
     );
 
     assert_eq!(
@@ -1129,16 +1120,6 @@ fn declined_order_by_extension_runs_after_topn_detection() {
         expr: "1".to_string(),
     }];
     let proj_types = vec![ExasolType::decimal(1, 0)];
-    // A non-JSON-fallback type, so that guard cannot be what declines the top-N.
-    let logical_schema = vec![LogicalField {
-        field_id: Some(2),
-        name: "NAME".to_string(),
-        arrow_type: "utf8".to_string(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }];
 
     let sql = guard_dispatch_sql(
         &request,
@@ -1146,7 +1127,7 @@ fn declined_order_by_extension_runs_after_topn_detection() {
         proj_types,
         false,
         Some(5),
-        logical_schema,
+        name_schema(),
     );
 
     let common = common_arg_literal(&sql);

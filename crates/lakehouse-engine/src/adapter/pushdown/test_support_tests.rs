@@ -630,11 +630,7 @@ impl ParsedFixture {
 
     /// One fileless side per leg of the join: the only side state the broadcast render reads.
     pub(crate) fn fileless_sides(&self) -> Vec<joins::ResolvedJoinSide<'_>> {
-        self.join()
-            .tables
-            .iter()
-            .map(|leaf| fileless_side(leaf.table))
-            .collect()
+        self.sides(&vec![Vec::new(); self.join().tables.len()])
     }
 }
 
@@ -688,23 +684,6 @@ pub(crate) fn resolved_side<'r>(
             }],
             table_root: format!("s3://warehouse/lh/{lower}"),
             name_mapping: Vec::new(),
-            partition_columns: Vec::new(),
-            refused_columns: table.declared_schema().refused_columns,
-        },
-        ColumnTypes::of(table, false),
-    )
-}
-
-/// A side over `table` with no file and no logical schema, typed as `table` declares its columns.
-pub(crate) fn fileless_side(table: &VirtualTable) -> joins::ResolvedJoinSide<'_> {
-    joins::ResolvedJoinSide::new(
-        table,
-        ResolvedScan {
-            table_root: String::new(),
-            files: Vec::new(),
-            logical_schema: Vec::new(),
-            name_mapping: Vec::new(),
-            effective_storage: sample_storage(),
             partition_columns: Vec::new(),
             refused_columns: table.declared_schema().refused_columns,
         },

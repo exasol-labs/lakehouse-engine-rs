@@ -210,9 +210,8 @@ fn a_pair_that_does_not_render_yields_to_the_next_eligible_pair() {
 #[test]
 fn broadcast_absent_filter_stays_eligible() {
     let absent_request = join_request(Json::Null, equi_condition());
-    let fixture = parsed(&absent_request);
-    let absent = rendered_pair(&absent_request, &fixture.fileless_sides())
-        .expect("an absent filter must keep the broadcast plan");
+    let absent =
+        rendered_pair(&absent_request).expect("an absent filter must keep the broadcast plan");
     assert!(
         absent.filter.is_none(),
         "an absent filter must carry no scan-spec filter: {:?}",
@@ -838,10 +837,9 @@ fn n_scan_request_with_filter(filter: Json) -> Json {
 #[test]
 fn join_like_over_varchar_side_column_pushes_down_unchanged() {
     let request = n_scan_request_with_filter(like(table_col("CUSTOMER", "C_NAME"), "A%"));
-    let fixture = parsed(&request);
 
-    let rendered = rendered_pair(&request, &fixture.fileless_sides())
-        .expect("a VARCHAR LIKE subject must keep the broadcast plan");
+    let rendered =
+        rendered_pair(&request).expect("a VARCHAR LIKE subject must keep the broadcast plan");
     let filter = rendered
         .filter
         .expect("the LIKE conjunct must still render as a scan-spec filter");
@@ -1497,8 +1495,7 @@ fn broadcast_zero_offset_request_takes_the_bounded_path() {
     no_offset_key["pushdownRequest"]["limit"] = serde_json::json!({"numElements": 5});
 
     let build = |request: &Json| {
-        let rendered = rendered_pair(request, &parsed(request).fileless_sides())
-            .expect("an ordered equi-join renders");
+        let rendered = rendered_pair(request).expect("an ordered equi-join renders");
         broadcast_sql_projecting(
             &[ProjectedColumn {
                 item: orders_column("O_ORDERDATE"),
@@ -2316,7 +2313,7 @@ fn shared_names_broadcast_sql(request: &Json) -> Option<String> {
         vec![("s3://w/e-0.parquet", 1000)],
         vec![("s3://w/l-0.parquet", 10)],
     ]);
-    let rendered = rendered_pair(request, &typed)?;
+    let rendered = rendered_pair(request)?;
     let (sides, pair) = broadcast_sides(typed[0].clone(), typed[1].clone(), 1);
     build_pair_fan_out_sql(&sides, &pair, &rendered, &two_scan_tuning())
         .expect("selecting the wire storage must succeed")
@@ -2448,7 +2445,7 @@ fn output_name_over_identifier_limit_declines_broadcast() {
             request,
             &[(table_col("CUSTOMER", name), ExasolType::varchar(10))],
         );
-        rendered_pair(&request, &parsed(&request).fileless_sides())
+        rendered_pair(&request)
     };
     let at_limit = "C".repeat(121);
     let rendered = projecting(&at_limit).expect("LHS_T0_ plus 121 characters is exactly 128");
@@ -2472,8 +2469,7 @@ fn output_name_over_identifier_limit_declines_broadcast() {
 fn self_join_renders_each_occurrence_as_its_own_relation() {
     for aliases in [[Some("A"), Some("B")], [Some("A"), None]] {
         let request = self_join_request(&aliases);
-        let rendered = rendered_pair(&request, &parsed(&request).fileless_sides())
-            .expect("a self-join is no reason to decline");
+        let rendered = rendered_pair(&request).expect("a self-join is no reason to decline");
         assert_eq!(
             rendered.condition, r#"("LHS_T0"."O_ORDERKEY" = "LHS_T1"."O_ORDERKEY")"#,
             "{aliases:?}: the condition compares the two occurrences, never a column with itself"

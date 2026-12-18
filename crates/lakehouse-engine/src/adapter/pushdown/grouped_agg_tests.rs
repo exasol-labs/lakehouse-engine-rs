@@ -656,16 +656,7 @@ fn detect_group_by_aggregates_preserves_select_list_order() {
     assert_eq!(result.aggregates.plans.len(), 1, "one aggregate plan");
     assert_eq!(
         result.select_items,
-        vec![
-            GroupedSelectItem::Aggregate {
-                plan_slot: 0,
-                select_index: 0,
-            },
-            GroupedSelectItem::GroupKey {
-                group_key_slot: 0,
-                select_index: 1,
-            },
-        ],
+        AGGREGATE_THEN_KEY.to_vec(),
         "classification must preserve original select-list ordinals: {:?}",
         result.select_items
     );
@@ -721,16 +712,7 @@ fn detect_group_by_aggregates_expr_key_after_agg_preserves_order() {
     let result = detect_group_by_aggregates(&req, scan).expect("must detect grouped aggregate");
     assert_eq!(
         result.select_items,
-        vec![
-            GroupedSelectItem::Aggregate {
-                plan_slot: 0,
-                select_index: 0,
-            },
-            GroupedSelectItem::GroupKey {
-                group_key_slot: 0,
-                select_index: 1,
-            },
-        ],
+        AGGREGATE_THEN_KEY.to_vec(),
         "expression key after aggregate must classify by original ordinal: {:?}",
         result.select_items
     );
@@ -757,16 +739,7 @@ fn detect_group_by_aggregates_aggregate_first_with_having_preserves_order() {
     let result = detect_group_by_aggregates(&req, scan).expect("must detect grouped aggregate");
     assert_eq!(
         result.select_items,
-        vec![
-            GroupedSelectItem::Aggregate {
-                plan_slot: 0,
-                select_index: 0,
-            },
-            GroupedSelectItem::GroupKey {
-                group_key_slot: 0,
-                select_index: 1,
-            },
-        ],
+        AGGREGATE_THEN_KEY.to_vec(),
         "HAVING presence must not affect selectList classification order: {:?}",
         result.select_items
     );
@@ -849,6 +822,18 @@ fn detect_group_by_all_expression_multi_key() {
         "one untranslatable tuple element must force full fallback to None"
     );
 }
+
+/// One aggregate at ordinal 0, then one group key at ordinal 1.
+const AGGREGATE_THEN_KEY: [GroupedSelectItem; 2] = [
+    GroupedSelectItem::Aggregate {
+        plan_slot: 0,
+        select_index: 0,
+    },
+    GroupedSelectItem::GroupKey {
+        group_key_slot: 0,
+        select_index: 1,
+    },
+];
 
 /// Keys-first classification: group keys at ordinals 0..m, aggregates after.
 fn keys_first_select_items(group_keys: usize, aggregates: usize) -> Vec<GroupedSelectItem> {
@@ -1166,16 +1151,7 @@ fn grouped_wrapper_agg_before_key_ordering() {
         vec![ExasolType::decimal(9, 0)],
         vec![column_plan(AggKind::Sum, "SCORE")],
         vec![ExasolType::DoublePrecision],
-        vec![
-            GroupedSelectItem::Aggregate {
-                plan_slot: 0,
-                select_index: 0,
-            },
-            GroupedSelectItem::GroupKey {
-                group_key_slot: 0,
-                select_index: 1,
-            },
-        ],
+        AGGREGATE_THEN_KEY.to_vec(),
         None,
     );
     let items = outer_select_items(&sql);
@@ -1244,16 +1220,7 @@ fn grouped_wrapper_expr_key_after_agg_ordering() {
         vec![ExasolType::decimal(9, 0)],
         vec![count_plan()],
         vec![ExasolType::decimal(18, 0)],
-        vec![
-            GroupedSelectItem::Aggregate {
-                plan_slot: 0,
-                select_index: 0,
-            },
-            GroupedSelectItem::GroupKey {
-                group_key_slot: 0,
-                select_index: 1,
-            },
-        ],
+        AGGREGATE_THEN_KEY.to_vec(),
         None,
     );
     let items = outer_select_items(&sql);
@@ -1275,16 +1242,7 @@ fn grouped_wrapper_agg_first_with_having_ordering() {
         vec![ExasolType::decimal(9, 0)],
         vec![column_plan(AggKind::Sum, "SCORE")],
         vec![ExasolType::DoublePrecision],
-        vec![
-            GroupedSelectItem::Aggregate {
-                plan_slot: 0,
-                select_index: 0,
-            },
-            GroupedSelectItem::GroupKey {
-                group_key_slot: 0,
-                select_index: 1,
-            },
-        ],
+        AGGREGATE_THEN_KEY.to_vec(),
         Some(r#"(SUM("PARTIAL_sum_0") > 100)"#),
     );
     let having_pos = sql.find("HAVING").expect("must contain HAVING: {sql}");
