@@ -53,8 +53,8 @@ pub const ADD_MINUTES_FN: &str = "vs_add_minutes";
 pub const TO_TIMESTAMP_FN: &str = "vs_to_timestamp";
 
 /// The scalar UDF the scan renders `DATE_TRUNC` to a `'month'`, `'quarter'`, or `'year'` as,
-/// registered by `lakehouse-engine`. It takes the unit and a `Date32` or a timestamp of at most
-/// 6 fractional digits, and returns `Date32` or `Timestamp(Microsecond, None)`.
+/// registered by `lakehouse-engine`. It takes the unit and a `Date32` or a timestamp of any unit,
+/// and returns `Date32` or `Timestamp(Microsecond, None)`.
 pub const DATE_TRUNC_FN: &str = "vs_date_trunc";
 
 pub(crate) fn literal(literal: &Literal) -> Result<String, UdfError> {

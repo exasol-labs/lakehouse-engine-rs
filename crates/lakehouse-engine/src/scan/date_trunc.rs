@@ -4,7 +4,9 @@
 
 use arrow::array::{ArrayRef, AsArray, Date32Array, TimestampMicrosecondArray};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Date32Type, TimeUnit, TimestampMicrosecondType};
+use arrow::datatypes::{
+    DataType, Date32Type, Int64Type, TimeUnit, TimestampMicrosecondType, TimestampNanosecondType,
+};
 use chrono::{Datelike, NaiveDate};
 use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::execution::context::SessionContext;
@@ -16,6 +18,7 @@ use vs_expression::DATE_TRUNC_FN;
 
 const TIMESTAMP_MICROS: DataType = DataType::Timestamp(TimeUnit::Microsecond, None);
 const MICROS_PER_DAY: i64 = 86_400_000_000;
+const NANOS_PER_DAY: i64 = 1_000 * MICROS_PER_DAY;
 /// `NaiveDate::num_days_from_ce` of 1970-01-01.
 const EPOCH_FROM_CE: i32 = 719_163;
 
@@ -30,6 +33,12 @@ pub(super) fn first_day(days: i32, unit: &str) -> Option<i32> {
         _ => return None,
     };
     Some(NaiveDate::from_ymd_opt(date.year(), month, 1)?.num_days_from_ce() - EPOCH_FROM_CE)
+}
+
+/// The first microsecond of the `unit` holding `count` units of `per_day` from 1970-01-01.
+pub(super) fn first_instant(count: i64, per_day: i64, unit: &str) -> Option<i64> {
+    let days = i32::try_from(count.div_euclid(per_day)).ok()?;
+    Some(i64::from(first_day(days, unit)?) * MICROS_PER_DAY)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -71,17 +80,25 @@ impl ScalarUDFImpl for DateTruncUdf {
                 dates.iter().map(|d| d.map(truncate).transpose()).collect();
             Arc::new(days?)
         } else {
-            // The typed pass floors a nanosecond source first, so the cast drops no digit.
-            let micros = cast(&source, &TIMESTAMP_MICROS)?;
-            let micros: Result<TimestampMicrosecondArray> = micros
-                .as_primitive::<TimestampMicrosecondType>()
+            // Nanoseconds are read as they are, because Arrow's cast truncates toward zero.
+            let (values, per_day) = match source.as_primitive_opt::<TimestampNanosecondType>() {
+                Some(nanos) => (nanos.clone().reinterpret_cast::<Int64Type>(), NANOS_PER_DAY),
+                None => (
+                    cast(&source, &TIMESTAMP_MICROS)?
+                        .as_primitive::<TimestampMicrosecondType>()
+                        .reinterpret_cast::<Int64Type>(),
+                    MICROS_PER_DAY,
+                ),
+            };
+            let micros: Result<TimestampMicrosecondArray> = values
                 .iter()
                 .map(|value| {
                     value
-                        .map(|us| {
-                            let days = i32::try_from(us.div_euclid(MICROS_PER_DAY))
-                                .expect("i64 microseconds span fewer than i32::MAX days");
-                            Ok(i64::from(truncate(days)?) * MICROS_PER_DAY)
+                        .map(|count| match first_instant(count, per_day, unit) {
+                            Some(first) => Ok(first),
+                            None => {
+                                exec_err!("{DATE_TRUNC_FN} cannot truncate {count} to '{unit}'")
+                            }
                         })
                         .transpose()
                 })

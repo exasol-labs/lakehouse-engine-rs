@@ -1307,11 +1307,20 @@ fn date_truncation_matches_a_native_copy() {
             Expect::Rows,
         ));
     }
-    cases.push((
-        "SELECT DATE_TRUNC('month', TS), COUNT(*) FROM {T} GROUP BY DATE_TRUNC('month', TS)".into(),
-        PathCheck::Split,
-        Expect::Rows,
-    ));
+    cases.extend([
+        (
+            "SELECT ID FROM {T} WHERE DATE_TRUNC('year', DATE_TRUNC('month', CAST(TS AS DATE))) \
+             <> DATE '2000-01-01'"
+                .into(),
+            PathCheck::Has("vs_date_trunc"),
+            Expect::Rows,
+        ),
+        (
+            "SELECT COUNT(*) FROM {T} GROUP BY DATE_TRUNC('year', DATE_TRUNC('month', TS))".into(),
+            PathCheck::Split,
+            Expect::Rows,
+        ),
+    ]);
     let mut failures = native_copy_mismatches(&qualified, &cases);
 
     let week = "DATE_TRUNC('week', TS)";

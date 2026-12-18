@@ -1423,11 +1423,7 @@ fn date_trunc_computes_on_calendar_fields() {
         ("day", "TS0", r#"date_trunc('day', "TS0")"#.to_string()),
         ("month", "TS", trunc("month", r#""TS""#)),
         ("year", "TS3", trunc("year", r#""TS3""#)),
-        (
-            "month",
-            "TS9",
-            trunc("month", &scan_sql::microsecond_floor(r#""TS9""#)),
-        ),
+        ("month", "TS9", trunc("month", r#""TS9""#)),
     ];
     for (unit, source, expected) in cases {
         assert_eq!(
@@ -2951,7 +2947,7 @@ fn date_trunc_over_nanoseconds_meets_a_nanosecond_operand_by_the_unit_rule() {
     assert_eq!(scan_sql(&day), format!("date_trunc('day', {floored})"));
     assert_eq!(type_of(&day), coarse(9, 6));
     let month = scan_sql(&scalar_fn("DATE_TRUNC", [str_lit("month"), col("TS9")]));
-    assert_eq!(month, format!("vs_date_trunc('month', {floored})"));
+    assert_eq!(month, r#"vs_date_trunc('month', "TS9")"#);
     assert_eq!(
         scan_sql(&predicate_equal(day.clone(), col("TS9"))),
         format!(
@@ -3022,7 +3018,7 @@ fn date_trunc_floors_a_nanosecond_source_that_exasol_8_declares_in_milliseconds(
     let floor = scan_sql::microsecond_floor(r#""TSN""#);
     for (unit, expected) in [
         ("day", format!("date_trunc('day', {floor})")),
-        ("year", format!("vs_date_trunc('year', {floor})")),
+        ("year", r#"vs_date_trunc('year', "TSN")"#.to_string()),
     ] {
         let expr = scalar_fn("DATE_TRUNC", [str_lit(unit), col("TSN")]);
         assert_eq!(

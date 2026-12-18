@@ -29,3 +29,18 @@ fn first_day_truncates_across_exasols_whole_date_range() {
     }
     assert_eq!(first_day(days("2024-06-15"), "week"), None);
 }
+
+/// Scenario: DATE_TRUNC truncates on calendar fields across Exasol's whole date range
+#[test]
+fn first_instant_floors_a_nanosecond_before_1970() {
+    let micros = |date: &str| i64::from(days(date)) * MICROS_PER_DAY;
+    let last_nanosecond_of_november = micros("1969-12-01") * 1_000 - 1;
+    assert_eq!(
+        first_instant(last_nanosecond_of_november, NANOS_PER_DAY, "month"),
+        Some(micros("1969-11-01"))
+    );
+    assert_eq!(
+        first_instant(micros("2024-06-15") + 1, MICROS_PER_DAY, "year"),
+        Some(micros("2024-01-01"))
+    );
+}

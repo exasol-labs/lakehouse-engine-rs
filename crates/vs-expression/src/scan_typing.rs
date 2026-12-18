@@ -1295,22 +1295,6 @@ fn date_trunc(
     let (Some(unit), [unit_sql, source], &[_, source_type]) = (unit, arguments, types) else {
         return refuse("over a unit that is not a literal");
     };
-    let microsecond = TimestampUnit::Microsecond.digits();
-    // Every unit drops the digits below a microsecond, and a microsecond value spans Exasol's
-    // whole range, so a nanosecond source truncates from its microsecond floor.
-    let floored;
-    let source = match source_digits.or(source_type.value_digits()) {
-        Some(digits) if digits > microsecond => {
-            floored = scan_sql::microsecond_floor(source);
-            &floored
-        }
-        _ => source,
-    };
-    let source_type = match source_type.value_digits() {
-        Some(digits) if digits > microsecond => source_type.holding(microsecond),
-        _ => source_type,
-    };
-    let arguments = [unit_sql.clone(), source.clone()];
     let calendar = match unit.to_lowercase().as_str() {
         "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" => None,
         "month" | "mon" => Some("month"),
@@ -1323,6 +1307,23 @@ fn date_trunc(
             ));
         }
     };
+    let microsecond = TimestampUnit::Microsecond.digits();
+    // Every unit drops the digits below a microsecond, and a microsecond value spans Exasol's
+    // whole range, so a nanosecond source truncates from its microsecond floor. The calendar
+    // scan function floors it itself, so its source appears once.
+    let floored;
+    let source = match source_digits.or(source_type.value_digits()) {
+        Some(digits) if digits > microsecond && calendar.is_none() => {
+            floored = scan_sql::microsecond_floor(source);
+            &floored
+        }
+        _ => source,
+    };
+    let source_type = match source_type.value_digits() {
+        Some(digits) if digits > microsecond => source_type.holding(microsecond),
+        _ => source_type,
+    };
+    let arguments = [unit_sql.clone(), source.clone()];
     match (calendar, source_type.value_digits()) {
         (None, _) if source_type == DATE => Ok(source.clone()),
         (Some(calendar), _) if source_type == DATE => {
