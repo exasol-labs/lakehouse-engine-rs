@@ -7,7 +7,7 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * A file table is a Lakekeeper generic table whose `format` is neither `iceberg`, `delta`, nor `parquet`, compared without regard to case (`catalog/lakekeeper-generic-tables`). Lakekeeper catalogs only its `base-location`, so the adapter lists the objects under that location with the table's vended credential.
 * A file table's columns are fixed and come from no file: `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, `CONTENT_TYPE`, and `FILE_URL`.
 * `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, outside Exasol too. The scan signs it at query time, so it never appears in pushdown SQL.
-* A `FILE_URL` lives as long as the vended credential it comes from. On S3-compatible storage it is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential, and it carries that session's token in plaintext (`X-Amz-Security-Token`).
+* On S3-compatible storage a `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential, and it carries that session's token in plaintext (`X-Amz-Security-Token`). The storage refuses it once that session expires, even within its signed lifetime. On ADLS Gen2 it lives as long as the vended SAS.
 * Both backends' `FILE_URL`s are a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`): an S3 URL carries the vended session token, and an ADLS URL carries the vended SAS. The exception covers `FILE_URL` values in query results only, never the scan spec, the pushdown SQL, an error, or the scan's debug output.
 * On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's base location (`sr=d`), and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's URL followed by the vended SAS, so it reads and lists every file of the table. The adapter admits an ADLS file table only when the SAS permits nothing beyond read and list, so the URL grants no more than a `SELECT` on the table already does. A row filter cannot narrow that SAS, so the adapter refuses an ADLS file table that a row filter applies to.
 
@@ -27,19 +27,17 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 
 * *GIVEN* a file table on S3-compatible storage whose `base-location` holds `a.pdf` of 2500000 bytes, `scans/b.PNG` of 10 bytes, `notes/c` with no extension, the zero-length `empty.txt`, `my scan#1 é.pdf`, `_tmp/d.pdf`, `.keep`, and the zero-length directory marker `scans/`
 * *WHEN* a query selects every column
-* *THEN* the query SHALL return one row each for `a.pdf`, `scans/b.PNG`, `notes/c`, `empty.txt`, and `my scan#1 é.pdf`, and `_tmp/d.pdf`, `.keep`, and `scans/` SHALL be absent, by the any-file-at-any-depth pattern of `direct-storage/parquet-directory-seam-file-listing`
+* *THEN* the query SHALL return one row each for `a.pdf`, `scans/b.PNG`, `notes/c`, and `my scan#1 é.pdf`, and `_tmp/d.pdf`, `.keep`, `empty.txt`, and `scans/` SHALL be absent, by the any-file-at-any-depth pattern of `direct-storage/parquet-directory-seam-file-listing`, which excludes every zero-length object
 * *AND* each row SHALL carry the raw object key relative to `base-location` in `FILE_PATH`, with no percent-encoding, so the row of `my scan#1 é.pdf` holds exactly that text, the object's byte size in `FILE_SIZE`, and its last-modified instant from the listing, in UTC, in `LAST_MODIFIED`
 * *AND* `CONTENT_TYPE` SHALL be the media type of the file extension, compared without regard to case, such as `application/pdf` for `a.pdf` and `image/png` for `scans/b.PNG`, and `application/octet-stream` for `notes/c` and for an unknown extension
-* *AND* an HTTP `GET` of each row's `FILE_URL` from a UDF on the Exasol cluster SHALL return the object's bytes, so a scalar UDF that fetches `FILE_URL` returns `FILE_SIZE` for each row, 0 for `empty.txt`, and the bytes of `my scan#1 é.pdf` for its row
+* *AND* an HTTP `GET` of each row's `FILE_URL` from a UDF on the Exasol cluster SHALL return the object's bytes, so a scalar UDF that fetches `FILE_URL` returns `FILE_SIZE` for each row, and the bytes of `my scan#1 é.pdf` for its row
 * *AND* the scan MUST NOT read any object's bytes
 
-### Scenario: An S3 FILE_URL expires with its vended credential
+### Scenario: An S3 FILE_URL is signed for one hour
 
-* *GIVEN* a file table on S3-compatible storage whose vended credential Lakekeeper states an expiry for
+* *GIVEN* a file table on S3-compatible storage
 * *WHEN* a query reads `FILE_URL`
-* *THEN* the URL's signed lifetime SHALL end at the vended credential's stated expiry, capped at the SigV4 maximum of 604800 seconds
-* *AND* when Lakekeeper states no expiry, the URL's signed lifetime SHALL be 3600 seconds
-* *AND* when the stated expiry is at or before the signing instant, the query SHALL fail with an error that names the table and states that its vended credential has expired, and the scan SHALL emit no row of that shard
+* *THEN* each URL's signed lifetime SHALL be 3600 seconds (`X-Amz-Expires=3600`), whatever expiry Lakekeeper states for the vended credential
 
 ### Scenario: An ADLS file table's URL carries the vended SAS
 

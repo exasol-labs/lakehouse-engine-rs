@@ -69,7 +69,6 @@ fn a_note_format_other_than_iceberg_loads_a_generic_table() {
     }
 }
 
-/// Scenario: A generic table of another format is listed as a file table
 #[test]
 fn every_generic_format_but_iceberg_delta_and_parquet_is_a_file_table() {
     for (format, expected) in [
@@ -87,7 +86,6 @@ fn every_generic_format_but_iceberg_delta_and_parquet_is_a_file_table() {
     }
 }
 
-/// Scenario: A generic table of another format is listed as a file table
 #[test]
 fn a_file_table_note_records_format_files_and_reads_back_as_a_file_table() {
     let ident = CatalogTableIdent {

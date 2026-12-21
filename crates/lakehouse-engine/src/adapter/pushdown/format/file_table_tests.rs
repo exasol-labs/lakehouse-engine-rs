@@ -1,16 +1,18 @@
-use super::super::ResolvedScan;
 use super::*;
 use crate::adapter::column_notes::ColumnDeclaration;
+use crate::adapter::parquet_directory::listed_file;
 use crate::adapter::pushdown::test_support::{
-    and, compare, like, not, num_lit, or, predicate_equal, read_with_notes, resolve_from_notes,
-    sample_storage, str_lit, table_col, timestamp_lit,
+    and, ast, compare, like, not, num_lit, or, predicate_equal, read_with_notes, sample_storage,
+    str_lit, table_col, timestamp_lit,
 };
-use crate::adapter::tests::parquet_fixture::in_memory_store;
+use crate::adapter::tests::parquet_fixture::object_meta;
 use crate::scan::file_list::{FILE_URL, file_table_fields};
 use serde_json::Value as Json;
 
 const TABLE_ROOT: &str = "s3://bucket/docs/scans";
 const TABLE: &str = "SCANS";
+const ODD_NAME: &str = "my scan#1 é.pdf";
+const ODD_NAME_WIRE: &str = "my%20scan%231%20%C3%A9.pdf";
 
 fn col(name: &str) -> Json {
     table_col(TABLE, name)
@@ -19,25 +21,40 @@ fn col(name: &str) -> Json {
 fn leg() -> FileListLeg {
     FileListLeg {
         table: "docs.scans".into(),
-        url_expires_at_ms: Some(1_767_225_600_000),
     }
 }
 
-async fn store() -> Arc<dyn ObjectStore> {
-    in_memory_store(&[
-        ("docs/scans/a.pdf", &[7; 25]),
-        ("docs/scans/scans/b.PNG", &[7; 10]),
-        ("docs/scans/notes/c", &[7; 3]),
-        ("docs/scans/empty.txt", b""),
-        ("docs/scans/my scan#1 é.pdf", &[7; 4]),
-        ("docs/scans/_tmp/d.pdf", &[7; 4]),
-        ("docs/scans/.keep", &[7; 1]),
-        ("docs/other/x.pdf", &[7; 1]),
-    ])
-    .await
+fn root() -> ObjectLocation {
+    ObjectLocation::from_raw(TABLE_ROOT).unwrap()
 }
 
-async fn resolve(filter: Option<&Json>) -> ResolvedScan {
+/// The listed object at `key` below the bucket, as the listing hands it over.
+fn listed(key: &str, size: u64, modified: &str) -> ListedFile {
+    let meta = object_meta(key, size, modified.parse().unwrap());
+    listed_file(meta, root().key(), FilePattern::AnyFileAtAnyDepth).expect("a file")
+}
+
+/// A file table over the objects of the scenario that survive the listing.
+fn table(storage: StorageBackend) -> FileTable {
+    let odd = format!("docs/scans/{ODD_NAME}");
+    let files = [
+        ("docs/scans/a.pdf", 25, "2026-12-01T10:00:00.123456Z"),
+        ("docs/scans/scans/b.PNG", 10, "2026-12-02T00:00:00Z"),
+        ("docs/scans/notes/c", 3, "2026-12-03T00:00:00Z"),
+        (odd.as_str(), 4, "2026-12-04T00:00:00Z"),
+    ]
+    .into_iter()
+    .map(|(key, size, modified)| FileAttributes::of(listed(key, size, modified), &root()).unwrap())
+    .collect();
+    FileTable {
+        files,
+        table_root: root(),
+        storage,
+        leg: leg(),
+    }
+}
+
+fn declared() -> DeclaredSchema {
     let notes: Vec<(String, String)> = file_table_fields()
         .into_iter()
         .map(|(field, partition)| {
@@ -50,81 +67,78 @@ async fn resolve(filter: Option<&Json>) -> ResolvedScan {
             (name, note.encode())
         })
         .collect();
-    let table = read_with_notes(
+    read_with_notes(
         TABLE,
         notes
             .iter()
             .map(|(name, note)| (name.as_str(), Some(note.as_str()))),
     )
-    .expect("the fixed notes read");
-    let root = ObjectLocation::from_raw(TABLE_ROOT).unwrap();
-    let store = store().await;
-    resolve_from_notes(
-        FileTable::open(&store, &root, &sample_storage(), leg()),
-        &table,
-        filter,
+    .expect("the fixed notes read")
+    .declared_schema()
+}
+
+#[test]
+fn a_listed_file_carries_its_raw_path_size_instant_and_media_type() {
+    let file = FileAttributes::of(
+        listed(
+            &format!("docs/scans/sub/{ODD_NAME}"),
+            4,
+            "2026-12-01T10:00:00.123456Z",
+        ),
+        &root(),
     )
-    .await
-    .expect("a file table resolves")
-}
+    .expect("a file below the root");
 
-fn paths(scan: &ResolvedScan) -> Vec<&str> {
-    scan.files.iter().map(|file| file.path.as_str()).collect()
-}
-
-/// Scenario: A file table returns one row per file with a URL that reads it
-#[tokio::test]
-async fn every_file_is_one_entry_with_its_listed_attributes() {
-    let scan = resolve(None).await;
-
+    assert_eq!(file.entry.path, format!("sub/{ODD_NAME_WIRE}"));
+    assert_eq!(file.entry.size, 4);
+    let attributes = |values: &BTreeMap<String, Option<String>>| {
+        values
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let instant = "2026-12-01T10:00:00.123456";
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
     assert_eq!(
-        paths(&scan),
+        attributes(&file.entry.partition_values),
         vec![
-            "a.pdf",
-            "empty.txt",
-            "my%20scan%231%20%C3%A9.pdf",
-            "notes/c",
-            "scans/b.PNG"
+            pair(CONTENT_TYPE, "application/pdf"),
+            pair(LAST_MODIFIED, instant),
+        ]
+    );
+    assert_eq!(
+        attributes(&file.values),
+        vec![
+            pair(CONTENT_TYPE, "application/pdf"),
+            pair(FILE_PATH, &format!("sub/{ODD_NAME}")),
+            pair(FILE_SIZE, "4"),
+            pair(LAST_MODIFIED, instant),
         ],
-        "every file at any depth, the empty one too, hidden segments never, each wire-escaped"
+        "a filter compares the raw path, never its wire escape"
     );
-    assert_eq!(
-        scan.files.iter().map(|file| file.size).collect::<Vec<_>>(),
-        vec![25, 0, 4, 3, 10]
-    );
-    let png = &scan.files[4];
-    assert_eq!(
-        png.partition_values[CONTENT_TYPE].as_deref(),
-        Some("image/png")
-    );
-    let modified = png.partition_values[LAST_MODIFIED].as_deref().unwrap();
-    assert!(
-        chrono::NaiveDateTime::parse_from_str(modified, "%Y-%m-%dT%H:%M:%S%.6f").is_ok(),
-        "{modified}"
-    );
-    assert_eq!(scan.partition_columns, vec![LAST_MODIFIED, CONTENT_TYPE]);
-    assert_eq!(scan.file_list, Some(leg()));
-    assert_eq!(scan.table_root, TABLE_ROOT);
+
+    let other_root = ObjectLocation::from_raw("s3://bucket/docs/other").unwrap();
+    let outside = listed("docs/scans/x.pdf", 1, "2026-12-01T00:00:00Z");
+    assert!(FileAttributes::of(outside, &other_root).is_none());
 }
 
-/// Scenario: A filter on a file attribute drops files before the scan
 #[tokio::test]
-async fn a_filter_on_the_file_attributes_drops_files_at_plan_time() {
+async fn a_filter_on_the_file_attributes_keeps_only_the_files_it_admits() {
     let cases: Vec<(&str, Json, Vec<&str>)> = vec![
         (
             "LIKE on the raw path",
             like(col(FILE_PATH), "%.pdf"),
-            vec!["a.pdf", "my%20scan%231%20%C3%A9.pdf"],
+            vec!["a.pdf", ODD_NAME_WIRE],
         ),
         (
             "= on the raw path of an escaped key",
-            predicate_equal(col(FILE_PATH), str_lit("my scan#1 é.pdf")),
-            vec!["my%20scan%231%20%C3%A9.pdf"],
+            predicate_equal(col(FILE_PATH), str_lit(ODD_NAME)),
+            vec![ODD_NAME_WIRE],
         ),
         (
             "< on the size as a decimal",
             compare("predicate_less", col(FILE_SIZE), num_lit("4")),
-            vec!["empty.txt", "notes/c"],
+            vec!["notes/c"],
         ),
         (
             "= on the media type",
@@ -135,16 +149,10 @@ async fn a_filter_on_the_file_attributes_drops_files_at_plan_time() {
             ">= on the last-modified instant",
             compare(
                 "predicate_lessequal",
-                timestamp_lit("2000-01-01 00:00:00.000000"),
+                timestamp_lit("2026-12-03 00:00:00.000000"),
                 col(LAST_MODIFIED),
             ),
-            vec![
-                "a.pdf",
-                "empty.txt",
-                "my%20scan%231%20%C3%A9.pdf",
-                "notes/c",
-                "scans/b.PNG",
-            ],
+            vec!["notes/c", ODD_NAME_WIRE],
         ),
         (
             "NOT and OR",
@@ -152,7 +160,7 @@ async fn a_filter_on_the_file_attributes_drops_files_at_plan_time() {
                 not(like(col(FILE_PATH), "%.pdf")),
                 predicate_equal(col(FILE_SIZE), num_lit("25")),
             ]),
-            vec!["a.pdf", "empty.txt", "notes/c", "scans/b.PNG"],
+            vec!["a.pdf", "scans/b.PNG", "notes/c"],
         ),
         (
             "AND with a FILE_URL conjunct, which drops no file",
@@ -160,16 +168,27 @@ async fn a_filter_on_the_file_attributes_drops_files_at_plan_time() {
                 like(col(FILE_PATH), "%.pdf"),
                 predicate_equal(col(FILE_URL), str_lit("x")),
             ]),
-            vec!["a.pdf", "my%20scan%231%20%C3%A9.pdf"],
+            vec!["a.pdf", ODD_NAME_WIRE],
         ),
     ];
+    let table = table(sample_storage());
+    let declared = declared();
     for (case, filter, expected) in cases {
-        let scan = resolve(Some(&filter)).await;
-        assert_eq!(paths(&scan), expected, "{case}");
+        let planned = table
+            .prune(&declared, Some(&ast(&filter)))
+            .await
+            .expect("a file table prunes");
+        let paths: Vec<&str> = planned
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(paths, expected, "{case}");
+        assert_eq!(planned.file_list, Some(leg()), "{case}");
+        assert_eq!(planned.table_root, TABLE_ROOT, "{case}");
     }
 }
 
-/// Scenario: A file table returns one row per file with a URL that reads it
 #[test]
 fn the_media_type_comes_from_the_extension_without_regard_to_case() {
     for (path, expected) in [
@@ -189,29 +208,21 @@ fn the_media_type_comes_from_the_extension_without_regard_to_case() {
     }
 }
 
-/// Scenario: An ADLS file table under a row filter is refused
-#[tokio::test]
-async fn only_an_adls_file_table_refuses_a_row_filter() {
-    let root = ObjectLocation::from_raw(TABLE_ROOT).unwrap();
-    let store = store().await;
-    let s3 = FileTable::open(&store, &root, &sample_storage(), leg())
-        .await
-        .expect("an S3 file table opens");
-    let adls_storage = StorageBackend::Adls {
+#[test]
+fn only_an_adls_file_table_refuses_a_row_filter() {
+    let adls = StorageBackend::Adls {
         account_name: "acct".into(),
         cred: lakehouse_catalog::AdlsCred::Sas("sv=2025-01-05&sr=d&sp=rl&sig=x".into()),
     };
-    let adls = FileTable::open(&store, &root, &adls_storage, leg())
-        .await
-        .expect("an ADLS file table opens");
 
     assert_eq!(
-        s3.row_filter_refusal(),
+        table(sample_storage()).row_filter_refusal(),
         None,
         "an S3 FILE_URL signs one object, so a row filter limits what it reads"
     );
     assert!(
-        adls.row_filter_refusal()
+        table(adls)
+            .row_filter_refusal()
             .is_some_and(|reason| reason.contains("whole base location")),
         "an ADLS FILE_URL carries the directory-scoped SAS, which a row filter cannot narrow"
     );

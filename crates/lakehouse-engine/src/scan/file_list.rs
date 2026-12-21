@@ -2,7 +2,7 @@
 //! assigned file entries into one row each, with a URL that reads the file. It reads no object.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use datafusion::datasource::MemTable;
@@ -20,9 +20,8 @@ use crate::scan::partition_values::partition_scalar;
 use crate::scan::spec::{FileListLeg, LogicalField, ScanSpec, StorageBackend};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
-/// SigV4 query authentication refuses a longer `X-Amz-Expires`.
-const MAX_S3_URL_SECONDS: u64 = 604_800;
-const DEFAULT_S3_URL_SECONDS: u64 = 3_600;
+/// S3 also ends a URL when the vended session that signed it expires, whichever comes first.
+const S3_URL_LIFETIME: Duration = Duration::from_secs(3_600);
 
 /// Each key segment escaped for a URL path; the unreserved characters stay.
 const URL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -58,27 +57,10 @@ pub(crate) fn file_table_fields() -> [(LogicalField, Option<usize>); 5] {
     ]
 }
 
-/// How long an S3 URL signed at `now_ms` lives: to the vended expiry, capped at the SigV4 limit,
-/// or an hour when none is stated. A credential that expires within the second signs none.
-pub(crate) fn url_lifetime(leg: &FileListLeg, now_ms: u64) -> Result<Duration, UdfError> {
-    let Some(expires_at_ms) = leg.url_expires_at_ms else {
-        return Ok(Duration::from_secs(DEFAULT_S3_URL_SECONDS));
-    };
-    let seconds = expires_at_ms.saturating_sub(now_ms) / 1000;
-    if seconds == 0 {
-        return Err(UdfError::User(format!(
-            "file table '{}': its vended storage credential has expired, so no FILE_URL can be \
-             signed; run the query again",
-            leg.table
-        )));
-    }
-    Ok(Duration::from_secs(seconds.min(MAX_S3_URL_SECONDS)))
-}
-
 /// Signs each file's URL with the leg's vended credential: an S3 presigned `GET` for the one
 /// object, or on ADLS the object's blob URL followed by the directory-scoped vended SAS.
 pub(crate) enum FileUrlSigner {
-    S3 { store: AmazonS3, lifetime: Duration },
+    S3(AmazonS3),
     Adls { sas: String },
 }
 
@@ -87,7 +69,6 @@ impl FileUrlSigner {
         storage: &StorageBackend,
         table_root: &ObjectLocation,
         leg: &FileListLeg,
-        now_ms: u64,
     ) -> Result<Self, UdfError> {
         match storage {
             StorageBackend::S3(props) => {
@@ -101,10 +82,7 @@ impl FileUrlSigner {
                             redact_error_text(&error.to_string(), &storage.secret_values())
                         ))
                     })?;
-                Ok(Self::S3 {
-                    store,
-                    lifetime: url_lifetime(leg, now_ms)?,
-                })
+                Ok(Self::S3(store))
             }
             StorageBackend::Adls { cred, .. } => match cred {
                 AdlsCred::Sas(sas) => Ok(Self::Adls { sas: sas.clone() }),
@@ -120,8 +98,8 @@ impl FileUrlSigner {
     /// The error names the object, never the URL or the credential.
     pub(crate) async fn url(&self, file: &ObjectLocation) -> Result<String, UdfError> {
         match self {
-            Self::S3 { store, lifetime } => store
-                .signed_url(Method::GET, file.key(), *lifetime)
+            Self::S3(store) => store
+                .signed_url(Method::GET, file.key(), S3_URL_LIFETIME)
                 .await
                 .map(String::from)
                 .map_err(|_| {
@@ -174,12 +152,22 @@ pub(super) async fn register_file_rows(
     storage: &ResolvedScanStorage,
 ) -> Result<(), UdfError> {
     let table_root = ObjectLocation::parse_wire(&spec.common.table_root)?;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        });
-    let signer = FileUrlSigner::new(storage.primary(), &table_root, leg, now_ms)?;
+    let signer = FileUrlSigner::new(storage.primary(), &table_root, leg)?;
+    let batch = file_rows(spec, leg, &table_root, &signer).await?;
+    let table = MemTable::try_new(batch.schema(), vec![vec![batch]])
+        .map_err(|error| field_error(leg, "the rows", &error.to_string()))?;
+    ctx.register_table(table_name, Arc::new(table))
+        .map_err(|error| UdfError::User(format!("failed to register table: {error}")))?;
+    Ok(())
+}
+
+/// One row per assigned file entry, in the spec's logical schema.
+async fn file_rows(
+    spec: &ScanSpec,
+    leg: &FileListLeg,
+    table_root: &ObjectLocation,
+    signer: &FileUrlSigner,
+) -> Result<RecordBatch, UdfError> {
     let schema = build_logical_arrow_schema(&spec.common.logical_schema);
     let mut columns: Vec<Vec<ScalarValue>> = vec![Vec::new(); schema.fields().len()];
     for entry in &spec.files {
@@ -225,13 +213,8 @@ pub(super) async fn register_file_rows(
         })
         .collect::<Result<Vec<ArrayRef>, _>>()
         .map_err(|error| field_error(leg, "the rows", &error.to_string()))?;
-    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)
-        .map_err(|error| field_error(leg, "the rows", &error.to_string()))?;
-    let table = MemTable::try_new(schema, vec![vec![batch]])
-        .map_err(|error| field_error(leg, "the rows", &error.to_string()))?;
-    ctx.register_table(table_name, Arc::new(table))
-        .map_err(|error| UdfError::User(format!("failed to register table: {error}")))?;
-    Ok(())
+    RecordBatch::try_new(schema, arrays)
+        .map_err(|error| field_error(leg, "the rows", &error.to_string()))
 }
 
 fn field_error(leg: &FileListLeg, column: &str, cause: &str) -> UdfError {

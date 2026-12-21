@@ -195,19 +195,6 @@ pub fn vendored_file(fixture: &str, relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))
 }
 
-/// The generic table's load as a reader sees it, with the credential Lakekeeper vends for it.
-pub fn load_generic_table_vended(warehouse: &str, namespace: &[&str], name: &str) -> Value {
-    let url = format!("{}/{name}", generic_tables_url(warehouse, namespace));
-    http_client()
-        .get(&url)
-        .bearer_auth(keycloak_client_credentials_token())
-        .header("X-Iceberg-Access-Delegation", "vended-credentials")
-        .send()
-        .and_then(|resp| resp.error_for_status())
-        .and_then(|resp| resp.json())
-        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
-}
-
 /// Writes the zero-length object `<base_location>/<directory>`, whose key ends in `/`. An
 /// object-store path drops that `/`, so the PUT is signed here.
 pub fn put_directory_marker(base_location: &str, directory: &str) {

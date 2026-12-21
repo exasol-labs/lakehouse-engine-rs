@@ -1004,9 +1004,6 @@ pub struct CommonScanSpec {
 pub struct FileListLeg {
     /// The virtual table, which an error of the leg names.
     pub table: String,
-    /// When the URL credential expires, in epoch milliseconds; `None` when none is stated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url_expires_at_ms: Option<u64>,
 }
 
 impl CommonScanSpec {

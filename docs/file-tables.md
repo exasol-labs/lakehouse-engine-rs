@@ -20,7 +20,7 @@ Every file table has the same five columns. The adapter declares them without re
 
 `FILE_SIZE` and `LAST_MODIFIED` are never NULL. The character columns are reported nullable, as every Exasol character column is, because Exasol reads an empty string as NULL.
 
-The listing covers every object at any depth under the base location, zero-length objects included. It leaves out an object whose name or directory starts with `_` or `.`, such as `_tmp/d.pdf` or `.keep`, and a directory marker, a zero-length object whose key ends in `/`.
+The listing covers every object at any depth under the base location. It leaves out an object whose name or directory starts with `_` or `.`, such as `_tmp/d.pdf` or `.keep`, and every zero-length object, an empty file or a directory marker alike.
 
 ## Register a file table
 
@@ -129,7 +129,7 @@ SELECT FILE_PATH, udfs.FILE_SHA256(FILE_URL) FROM my_lakehouse.scans;
 
 ## How long a URL lives
 
-- **S3-compatible storage.** `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed with the storage credential Lakekeeper vends for the table. It expires when that credential expires, at most after 7 days, or after one hour when Lakekeeper states no expiry. A query that starts after the credential expired fails and names the table: run it again.
+- **S3-compatible storage.** `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed for one hour with the storage credential Lakekeeper vends for the table. The storage refuses it earlier, with HTTP 403, once that credential expires. Run the query again for fresh URLs.
 - **ADLS Gen2.** `FILE_URL` is the object's blob URL followed by the SAS Lakekeeper vends for the table, and it expires with that SAS.
 
 ## Security

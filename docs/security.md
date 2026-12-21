@@ -326,7 +326,7 @@ An assumed-role CONNECTION's session credentials travel sealed in the same envel
 
 A [file table](file-tables.md)'s `FILE_URL` is a scoped exception to the sealed envelope. The scan signs it at query time and returns it only as a query result value, never in the scan plan, the pushdown SQL, an error, or the scan's debug output. Whoever holds a `FILE_URL` can read the file until it expires, also outside Exasol, so treat query results that hold it like the files themselves.
 
-- On S3-compatible storage it is a SigV4 presigned `GET` URL for one object. It carries the vended session's access key ID and session token in plaintext, never the secret key, and expires with the vended credential.
+- On S3-compatible storage it is a SigV4 presigned `GET` URL for one object. It carries the vended session's access key ID and session token in plaintext, never the secret key. It is signed for one hour, and the storage refuses it earlier once the vended session expires.
 - On ADLS Gen2 it carries the SAS Lakekeeper vends for the table, which reads and lists every file of the table. The adapter admits an ADLS file table only when that SAS permits nothing beyond read and list, so read ADLS file tables with a Lakekeeper principal that holds only read grants.
 
 The Lakekeeper and OPA permission checks decide a file table before the scan signs any URL, so a user they refuse receives no `FILE_URL`. An OPA row filter limits which S3 URLs the scan signs. An ADLS SAS cannot be limited to the files a row filter keeps, so the adapter refuses a query on an ADLS file table that an OPA row filter applies to.

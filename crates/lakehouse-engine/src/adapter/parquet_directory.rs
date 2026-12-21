@@ -45,7 +45,7 @@ pub enum FilePattern {
     /// A Glue partition location's data files: Trino writes extensionless ones, and a nested
     /// partition location must not be read twice.
     AnyDirectChild,
-    /// A Lakekeeper file table's files: any name at any depth, zero-length ones included.
+    /// A Lakekeeper file table's files: any name at any depth.
     AnyFileAtAnyDepth,
 }
 
@@ -213,8 +213,8 @@ async fn list_data_files(
     Ok(files)
 }
 
-/// Sorted by path. A segment below the prefix starting with `_` or `.`, or a zero-byte object (a
-/// Hadoop `_$folder$` marker), is never a data file.
+/// Sorted by path. A segment below the prefix starting with `_` or `.`, or a zero-length object,
+/// is never a data file.
 pub async fn list_location_files(
     store: &Arc<dyn ObjectStore>,
     prefix: &StorePath,
@@ -232,62 +232,39 @@ pub async fn list_location_files(
     }
     .map_err(|e| UdfError::User(format!("failed to list '{prefix}': {}", error_chain(&e))))?;
 
-    let keeps_empty = pattern == FilePattern::AnyFileAtAnyDepth;
     let mut files: Vec<ListedFile> = listed
         .into_iter()
-        .filter(|meta| keeps_empty || meta.size > 0)
-        .filter_map(|meta| {
-            let mut segments = data_file_segments(&meta.location, prefix)?;
-            let name = segments.pop()?;
-            let is_data_file = match pattern {
-                FilePattern::ParquetAtAnyDepth => name.ends_with(".parquet"),
-                // The delimiter listing returns direct children only.
-                FilePattern::AnyDirectChild | FilePattern::AnyFileAtAnyDepth => true,
-            };
-            is_data_file.then(|| ListedFile {
-                path: meta.location,
-                size: meta.size,
-                last_modified: meta.last_modified,
-                partition_segments: parse_partition_segments(&segments),
-            })
-        })
+        .filter_map(|meta| listed_file(meta, prefix, pattern))
         .collect();
 
     // Listing order isn't a contract; sort so SampleOneFile picks the same footer every time.
     files.sort_by(|left, right| left.path.as_ref().cmp(right.path.as_ref()));
-    if keeps_empty {
-        files = without_directory_markers(store, files).await?;
-    }
     Ok(files)
 }
 
-/// An S3 key `dir/` lists as the zero-length object `dir`, because the parsed location drops the
-/// trailing `/`. A delimiter listing of `<key>/` returns that marker itself, and never an empty
-/// object `dir` that only shares its name with the prefix of other keys.
-async fn without_directory_markers(
-    store: &Arc<dyn ObjectStore>,
-    files: Vec<ListedFile>,
-) -> Result<Vec<ListedFile>, UdfError> {
-    let mut kept = Vec::with_capacity(files.len());
-    for file in files {
-        if file.size == 0 {
-            let below = store
-                .list_with_delimiter(Some(&file.path))
-                .await
-                .map_err(|e| {
-                    UdfError::User(format!(
-                        "failed to list '{}/': {}",
-                        file.path,
-                        error_chain(&e)
-                    ))
-                })?;
-            if below.objects.iter().any(|meta| meta.location == file.path) {
-                continue;
-            }
-        }
-        kept.push(file);
+/// `None` for an object that is no data file under `pattern`. A zero-length object may be a
+/// directory marker, whose trailing `/` the parsed location drops, so none is a data file.
+pub(crate) fn listed_file(
+    meta: object_store::ObjectMeta,
+    prefix: &StorePath,
+    pattern: FilePattern,
+) -> Option<ListedFile> {
+    if meta.size == 0 {
+        return None;
     }
-    Ok(kept)
+    let mut segments = data_file_segments(&meta.location, prefix)?;
+    let name = segments.pop()?;
+    let is_data_file = match pattern {
+        FilePattern::ParquetAtAnyDepth => name.ends_with(".parquet"),
+        // The delimiter listing returns direct children only.
+        FilePattern::AnyDirectChild | FilePattern::AnyFileAtAnyDepth => true,
+    };
+    is_data_file.then(|| ListedFile {
+        path: meta.location,
+        size: meta.size,
+        last_modified: meta.last_modified,
+        partition_segments: parse_partition_segments(&segments),
+    })
 }
 
 fn data_file_segments(location: &StorePath, prefix: &StorePath) -> Option<Vec<String>> {

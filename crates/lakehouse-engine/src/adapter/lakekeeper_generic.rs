@@ -54,8 +54,6 @@ pub(crate) struct GenericTable {
     pub(crate) root: String,
     pub(crate) backend: StorageBackend,
     pub(crate) store: Arc<dyn ObjectStore>,
-    /// When the vended S3 credential expires, in epoch milliseconds, as the load states it.
-    pub(crate) s3_expires_at_ms: Option<u64>,
     doc: Option<String>,
 }
 
@@ -138,7 +136,6 @@ impl LakekeeperCatalogClient {
             root: root.to_string(),
             backend,
             store,
-            s3_expires_at_ms: loaded.s3_vended_expires_at_ms(),
             doc: loaded.table.doc,
         }))
     }

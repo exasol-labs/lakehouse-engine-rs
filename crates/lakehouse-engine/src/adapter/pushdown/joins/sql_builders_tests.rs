@@ -2902,7 +2902,6 @@ fn a_fileless_padded_leg_is_the_empty_relation_and_is_never_broadcast() {
     );
 }
 
-/// Scenario: A file table answers every pushdown shape as a native copy does
 #[test]
 fn no_broadcast_pair_includes_a_file_table_in_either_direction() {
     let request = top_customer_request(
@@ -2918,7 +2917,6 @@ fn no_broadcast_pair_includes_a_file_table_in_either_direction() {
         let mut sides = customer_orders_sides(&fixture, 10, 100);
         sides[file_table].scan.file_list = Some(crate::scan::spec::FileListLeg {
             table: "docs.scans".into(),
-            url_expires_at_ms: None,
         });
         let sql = render_resolved_join(
             &parsed_pushdown(&request),

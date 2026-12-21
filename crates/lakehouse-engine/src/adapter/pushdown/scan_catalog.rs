@@ -155,7 +155,6 @@ async fn open_generic_table(
                 let location = ObjectLocation::from_raw(&table.root)?;
                 let leg = FileListLeg {
                     table: table_identifier.to_string(),
-                    url_expires_at_ms: table.s3_expires_at_ms,
                 };
                 Arc::new(FileTable::open(&table.store, &location, &table.backend, leg).await?)
             }

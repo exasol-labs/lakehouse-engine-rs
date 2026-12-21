@@ -13,8 +13,8 @@ use super::common::lakekeeper::{
     keycloak_client_credentials_token, lakekeeper_connection_password,
 };
 use super::common::lakekeeper_generic::{
-    create_url_fetch_udfs, ensure_namespace, load_generic_table_vended, put_directory_marker,
-    register_generic_table, write_object_under,
+    create_url_fetch_udfs, ensure_namespace, put_directory_marker, register_generic_table,
+    write_object_under,
 };
 use super::common::raw_parquet::delete_fixture_prefix;
 use super::common::script_output::ScriptOutput;
@@ -53,10 +53,10 @@ fn docs_objects() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// The rows the `docs` table returns, as (FILE_PATH, FILE_SIZE, CONTENT_TYPE).
-const DOCS_ROWS: [(&str, usize, &str); 5] = [
+/// The rows the `docs` table returns, as (FILE_PATH, FILE_SIZE, CONTENT_TYPE): the zero-length
+/// `empty.txt` and `scans/` marker are no rows.
+const DOCS_ROWS: [(&str, usize, &str); 4] = [
     ("a.pdf", A_PDF_SIZE, "application/pdf"),
-    ("empty.txt", 0, "text/plain"),
     (ODD_NAME, ODD_BODY.len(), "application/pdf"),
     ("notes/c", 12, "application/octet-stream"),
     ("scans/b.PNG", 10, "image/png"),
@@ -276,40 +276,20 @@ fn file_table_rows_carry_urls_that_read_each_file() {
     assert_eq!(text, [[ODD_BODY]]);
 }
 
-/// Scenario: An S3 FILE_URL expires with its vended credential
+/// Scenario: An S3 FILE_URL is signed for one hour
 #[test]
-fn s3_file_url_expires_with_vended_credential() {
+fn s3_file_url_is_signed_for_one_hour() {
     setup();
     let mut conn = exa_conn();
-    let ns = ["ft_expiry"];
-    docs_table(&ns);
+    docs_table(&["ft_expiry"]);
     create_file_vs(&mut conn, "FT_EXPIRY", "ft_expiry");
 
-    let url = sorted_rows(
-        &mut conn,
-        "SELECT FILE_URL FROM FT_EXPIRY.DOCS WHERE FILE_PATH = 'a.pdf'",
-    )
-    .remove(0)
-    .remove(0);
-    let vended = load_generic_table_vended(WAREHOUSE_VENDED, &ns, "docs");
-    let params = query_params(&url);
-    let signed_at = chrono::NaiveDateTime::parse_from_str(&params["X-Amz-Date"], "%Y%m%dT%H%M%SZ")
-        .expect("X-Amz-Date is a SigV4 timestamp")
-        .and_utc()
-        .timestamp();
-    let lifetime: i64 = params["X-Amz-Expires"].parse().expect("a lifetime");
-    let expiry = vended["storage-credentials"][0]["config"]["s3.session-token-expires-at-ms"]
-        .as_str()
-        .expect("Lakekeeper states the vended credential's expiry")
-        .parse::<i64>()
-        .expect("an epoch in ms")
-        / 1000;
-    // Each load vends a fresh credential, so the two expiries differ by the seconds between loads.
-    assert!(
-        (signed_at + lifetime - expiry).abs() <= 120 && lifetime <= 604_800,
-        "the URL ends at {} and the vended credential at {expiry}",
-        signed_at + lifetime
-    );
+    let urls = sorted_rows(&mut conn, "SELECT FILE_URL FROM FT_EXPIRY.DOCS");
+
+    assert_eq!(urls.len(), DOCS_ROWS.len());
+    for url in urls.iter().map(|row| &row[0]) {
+        assert_eq!(query_params(url)["X-Amz-Expires"], "3600");
+    }
 }
 
 /// Scenario: A filter on a file attribute drops files before the scan
@@ -324,15 +304,15 @@ fn file_attribute_filters_drop_files_at_plan_time() {
     let o = ORACLE_SCHEMA;
     for (filter, files) in [
         ("FILE_PATH LIKE '%.pdf'", 2),
-        ("FILE_SIZE < 11", 2),
+        ("FILE_SIZE < 11", 1),
         (
             "LAST_MODIFIED >= (SELECT MIN(LAST_MODIFIED) FROM FT_ORACLE.DOCS)",
-            5,
+            4,
         ),
         ("CONTENT_TYPE = 'image/png'", 1),
         ("CONTENT_TYPE = 'application/pdf' AND FILE_SIZE < 100", 1),
         ("CONTENT_TYPE = 'image/png' OR FILE_PATH = 'notes/c'", 2),
-        ("NOT (CONTENT_TYPE = 'application/pdf')", 3),
+        ("NOT (CONTENT_TYPE = 'application/pdf')", 2),
     ] {
         let virtual_sql = format!(
             "SELECT FILE_PATH, FILE_SIZE, LAST_MODIFIED, CONTENT_TYPE FROM FT_PRUNING.DOCS \
@@ -427,7 +407,7 @@ fn file_table_matches_native_copy_under_every_shape() {
              GROUP BY 1"
         ),
     );
-    assert_eq!(fetched, [["true", "5"]]);
+    assert_eq!(fetched, [["true", "4"]]);
 }
 
 /// Scenario: FILE_URL and the pushdown SQL never expose a signing secret
