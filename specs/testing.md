@@ -196,7 +196,8 @@ Test code gets the same design care as production code. A test reads as the one 
 - Nano has no BucketFS HTTP endpoint. It serves each bucket from `/exa/bucketfs/bfsdefault/<bucket>/`, so the harness and `make install-slc bucketfs-upload-so` copy files in with `docker cp`, and unpack the SLC archive there.
 - The harness installs the SLC tarball of the host architecture, because Docker runs the host's native image.
 - A harness probe that needs a shell or `getent` inside the Exasol container runs on `nano` in a throwaway container that joins the Exasol container's network namespace.
-- A test that needs a stub adapter writes it in Lua, which every Exasol image has built in. Nano ships no Python script language container.
+- A test that needs a stub adapter writes it in Lua, which every Exasol image has built in.
+- On `nano`, `docker-compose.nano.yml` starts Nano with `init slc install=python`, which installs Nano's packaged Python script language container at startup, so a test's Python UDF runs on both flavors.
 
 ## Ops
 
