@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <e2e|lakekeeper|azure|unity|glue> <start|wait|up|logs|down>" >&2
+  echo "usage: $0 <e2e|lakekeeper|azure|unity|glue|capture> <start|wait|up|logs|down>" >&2
   exit 2
 }
 [[ $# -eq 2 ]] || usage
@@ -14,7 +14,7 @@ action=$2
 cd "$(dirname "$0")/.."
 
 case "$stack" in
-  e2e | glue) files=(-f docker-compose.yml) ;;
+  e2e | glue | capture) files=(-f docker-compose.yml) ;;
   lakekeeper) files=(-f docker-compose.yml -f docker-compose.lakekeeper.yml) ;;
   azure) files=(-f docker-compose.yml -f docker-compose.lakekeeper.yml -f docker-compose.lakekeeper.azure.yml) ;;
   unity) files=(-f docker-compose.yml -f docker-compose.unity.yml) ;;
@@ -88,6 +88,11 @@ start() {
       ./scripts/unity/seed.sh
       ;;
     glue) up exasol proxy script-output ;;
+    # scripts/capture-pushdown-payload.sh: only what its one test reads, beside any running stack.
+    capture)
+      up exasol
+      up --wait seaweedfs iceberg-rest
+      ;;
     *) usage ;;
   esac
 }
@@ -138,6 +143,7 @@ wait_services() {
     azure) up_wait exasol keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
     unity) up_wait exasol ;;
     glue) up_wait exasol proxy ;;
+    capture) up_wait exasol ;;
     *) usage ;;
   esac
 }
