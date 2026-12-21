@@ -7,8 +7,9 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * A file table is a Lakekeeper generic table whose `format` is neither `iceberg`, `delta`, nor `parquet`, compared without regard to case (`catalog/lakekeeper-generic-tables`). Lakekeeper catalogs only its `base-location`, so the adapter lists the objects under that location with the table's vended credential.
 * A file table's columns are fixed and come from no file: `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, `CONTENT_TYPE`, and `FILE_URL`.
 * `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, outside Exasol too. The scan signs it at query time, so it never appears in pushdown SQL.
-* A `FILE_URL` lives as long as the vended credential it comes from. On S3-compatible storage it is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential.
-* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's base location (`sr=d`), and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's URL followed by the vended SAS, so it reads and lists every file of the table. This is a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`). The adapter admits an ADLS file table only when the SAS permits nothing beyond read and list, so the URL grants no more than a `SELECT` on the table already does.
+* A `FILE_URL` lives as long as the vended credential it comes from. On S3-compatible storage it is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential, and it carries that session's token in plaintext (`X-Amz-Security-Token`).
+* Both backends' `FILE_URL`s are a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`): an S3 URL carries the vended session token, and an ADLS URL carries the vended SAS. The exception covers `FILE_URL` values in query results only, never the scan spec, the pushdown SQL, an error, or the scan's debug output.
+* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's base location (`sr=d`), and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's URL followed by the vended SAS, so it reads and lists every file of the table. The adapter admits an ADLS file table only when the SAS permits nothing beyond read and list, so the URL grants no more than a `SELECT` on the table already does.
 
 ## Scenarios
 
@@ -24,12 +25,12 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 
 ### Scenario: A file table returns one row per file with a URL that reads it
 
-* *GIVEN* a file table on S3-compatible storage whose `base-location` holds `a.pdf` of 2500000 bytes, `scans/b.PNG` of 10 bytes, `notes/c` with no extension, the zero-length `empty.txt`, `_tmp/d.pdf`, `.keep`, and the zero-length directory marker `scans/`
+* *GIVEN* a file table on S3-compatible storage whose `base-location` holds `a.pdf` of 2500000 bytes, `scans/b.PNG` of 10 bytes, `notes/c` with no extension, the zero-length `empty.txt`, `my scan#1 é.pdf`, `_tmp/d.pdf`, `.keep`, and the zero-length directory marker `scans/`
 * *WHEN* a query selects every column
-* *THEN* the query SHALL return one row each for `a.pdf`, `scans/b.PNG`, `notes/c`, and `empty.txt`, and `_tmp/d.pdf`, `.keep`, and `scans/` SHALL be absent, by the any-file-at-any-depth pattern of `direct-storage/parquet-directory-seam-file-listing`
-* *AND* each row SHALL carry the object key relative to `base-location` in `FILE_PATH`, the object's byte size in `FILE_SIZE`, and its last-modified instant from the listing, in UTC, in `LAST_MODIFIED`
+* *THEN* the query SHALL return one row each for `a.pdf`, `scans/b.PNG`, `notes/c`, `empty.txt`, and `my scan#1 é.pdf`, and `_tmp/d.pdf`, `.keep`, and `scans/` SHALL be absent, by the any-file-at-any-depth pattern of `direct-storage/parquet-directory-seam-file-listing`
+* *AND* each row SHALL carry the raw object key relative to `base-location` in `FILE_PATH`, with no percent-encoding, so the row of `my scan#1 é.pdf` holds exactly that text, the object's byte size in `FILE_SIZE`, and its last-modified instant from the listing, in UTC, in `LAST_MODIFIED`
 * *AND* `CONTENT_TYPE` SHALL be the media type of the file extension, compared without regard to case, such as `application/pdf` for `a.pdf` and `image/png` for `scans/b.PNG`, and `application/octet-stream` for `notes/c` and for an unknown extension
-* *AND* an HTTP `GET` of each row's `FILE_URL` from a UDF on the Exasol cluster SHALL return the object's bytes, so a scalar UDF that fetches `FILE_URL` returns `FILE_SIZE` for each row, 0 for `empty.txt`
+* *AND* an HTTP `GET` of each row's `FILE_URL` from a UDF on the Exasol cluster SHALL return the object's bytes, so a scalar UDF that fetches `FILE_URL` returns `FILE_SIZE` for each row, 0 for `empty.txt`, and the bytes of `my scan#1 é.pdf` for its row
 * *AND* the scan MUST NOT read any object's bytes
 
 ### Scenario: An S3 FILE_URL expires with its vended credential
@@ -38,6 +39,7 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *WHEN* a query reads `FILE_URL`
 * *THEN* the URL's signed lifetime SHALL end at the vended credential's stated expiry, capped at the SigV4 maximum of 604800 seconds
 * *AND* when Lakekeeper states no expiry, the URL's signed lifetime SHALL be 3600 seconds
+* *AND* when the stated expiry is at or before the signing instant, the query SHALL fail with an error that names the table and states that its vended credential has expired, and the scan SHALL emit no row of that shard
 
 ### Scenario: An ADLS file table's URL carries the vended SAS
 
@@ -48,9 +50,9 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 
 ### Scenario: An ADLS file table whose SAS permits writes is refused
 
-* *GIVEN* a `LAKEKEEPER` virtual schema on ADLS Gen2 whose principal holds write grants, so its vended SAS permits more than read (`r`) and list (`l`), such as `sp=rawdl`
+* *GIVEN* a `LAKEKEEPER` virtual schema on ADLS Gen2 whose principal holds write grants, so its vended SAS permits more than read (`r`) and list (`l`), such as `sp=rawdl`, or a vended SAS with no `sp` field or with an `sp` value holding a character that is not a SAS permission letter
 * *WHEN* `createVirtualSchema` or a refresh lists a file table, and when a query reads a file table listed under a read-only principal whose grants later gained writes
-* *THEN* the refresh SHALL skip the file table, with a `SKIPPED_TABLES` reason that states the vended SAS permits more than read and list and that a file table on ADLS needs a read-only principal
+* *THEN* the refresh SHALL skip the file table, with a `SKIPPED_TABLES` reason that states the vended SAS permits more than read and list, or that its permissions cannot be read, and that a file table on ADLS needs a read-only principal
 * *AND* the query SHALL fail with that reason and the table's name, before the scan signs any URL
 * *AND* neither the reason nor the error SHALL contain the SAS or its signature
 
@@ -61,6 +63,14 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *THEN* the query SHALL return the rows, apart from `FILE_URL`, that the same query returns on the native copy
 * *AND* the adapter SHALL drop each file the filter rejects before it shards the file list, evaluating the filter as `file-pruning/partition-predicate-declared-types` evaluates a Hive partition predicate, so the scan signs no URL for a dropped file
 * *AND* a conjunct over `FILE_URL` SHALL drop no file at plan time and SHALL apply in the scan
+* *AND* an OPA row filter on a file attribute (`access-control/opa-row-filters`) SHALL drop files as a user's filter does, so the scan signs no URL for a file the policy hides
+
+### Scenario: A file table is permission-checked as a generic table
+
+* *GIVEN* a `LAKEKEEPER` virtual schema with a file table, whose CONNECTION payload sets `permission_check` to `LAKEKEEPER` or `OPA_TRINO`
+* *WHEN* a user whose principal holds no read grant on the file table, or whom the OPA policy denies it, queries it
+* *THEN* the query SHALL be refused as a query on a Delta or Parquet generic table is refused, before the scan signs any URL
+* *AND* no `FILE_URL` SHALL reach that user
 
 ### Scenario: A file table answers every pushdown shape as a native copy does
 
@@ -76,3 +86,4 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *WHEN* a query reads `FILE_URL`
 * *THEN* `FILE_URL` SHALL carry only the access key ID, session token, expiry, and signature that SigV4 query authentication needs, and MUST NOT contain the secret access key
 * *AND* the pushdown SQL that `EXPLAIN VIRTUAL` shows MUST NOT contain a `FILE_URL` or a vended credential value
+* *AND* the scan's debug output at `%udf_debug_level debug`, and every error the adapter or the scan raises for a file table, on S3 or ADLS, MUST NOT contain a `FILE_URL`, a SAS, a session token, or a signature
