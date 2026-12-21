@@ -889,6 +889,117 @@ const FILES_UDFS: &str = "AZ_FILE_UDFS";
 const NESTED_FILE: &str = "scans/2026/a.pdf";
 const NESTED_FILE_BODY: &str = "the bytes of a nested scan";
 
+/// Scenario: An ADLS file table read with an account key gets a URL for each blob
+/// Scenario: An ADLS file table read with the CONNECTION's SAS is refused
+#[test]
+fn adls_file_url_signed_with_an_account_key_reads_one_blob_and_a_connection_sas_is_refused() {
+    let fixture = AzureFixture::provision();
+    let warehouse = &fixture.static_arm.warehouse;
+    let namespace = "az_files_static";
+    ensure_namespace(warehouse, &[namespace]);
+    let base = register_generic_table(warehouse, &[namespace], "docs", "pdf", None);
+    let key = base
+        .strip_prefix(&fixture.abfss_prefix())
+        .unwrap_or_else(|| panic!("{base} lies outside the run's container"))
+        .trim_end_matches('/');
+    let account_key = azure::account_key();
+    let store = azure_store(&fixture.container_name, &fixture.account_name, &account_key);
+    for (file, body) in [("a.pdf", "the bytes of a"), ("b.pdf", "the bytes of b")] {
+        runtime()
+            .block_on(put_object(&store, &format!("{key}/{file}"), body.into()))
+            .unwrap_or_else(|e| panic!("upload {file}: {e:#}"));
+    }
+    let key_password =
+        lakekeeper_adls_connection_password(warehouse, &fixture.account_name, &account_key);
+    let sas_password = CatalogConnectionPassword {
+        account_key: None,
+        sas_token: Some(azure::container_sas(
+            &fixture.account_name,
+            &account_key,
+            &fixture.container_name,
+        )),
+        ..key_password.clone()
+    };
+    let mut conn = exa_conn_redacting();
+    let create_vs = |conn: &mut ExaConn, vs: &str, password: &CatalogConnectionPassword| {
+        let conn_name = format!("{vs}_CREDS");
+        let props = VsProps::new(vs, namespace)
+            .with_catalog_conn_name(&conn_name)
+            .with_catalog_kind("LAKEKEEPER");
+        create_virtual_schema_with_password(
+            conn,
+            &props,
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            password,
+        );
+    };
+
+    create_vs(&mut conn, "AZ_FILES_KEY", &key_password);
+    let rows =
+        conn.query_columns("SELECT FILE_URL FROM AZ_FILES_KEY.DOCS WHERE FILE_PATH = 'a.pdf'");
+    let url = reqwest::Url::parse(&value_to_string(&rows[0][0])).expect("FILE_URL is a URL");
+    let blob = |file: &str| {
+        format!(
+            "https://{}.blob.core.windows.net/{}/{key}/{file}",
+            fixture.account_name, fixture.container_name
+        )
+    };
+    assert_eq!(url.as_str().split('?').next(), Some(blob("a.pdf").as_str()));
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    assert_eq!(
+        (param("sr").as_deref(), param("sp").as_deref()),
+        (Some("b"), Some("r"))
+    );
+    let expiry = chrono::DateTime::parse_from_rfc3339(&param("se").expect("the SAS expires"))
+        .expect("the SAS expiry is a timestamp");
+    let lifetime = expiry
+        .signed_duration_since(chrono::Utc::now())
+        .num_seconds();
+    assert!(
+        (3_500..=3_600).contains(&lifetime),
+        "signed for one hour: {lifetime} s"
+    );
+    let get = |url: &str| reqwest::blocking::get(url).expect("GET of FILE_URL");
+    let a = get(url.as_str());
+    assert_eq!(a.status(), 200);
+    assert_eq!(a.text().unwrap(), "the bytes of a");
+    let b = get(&format!(
+        "{}?{}",
+        blob("b.pdf"),
+        url.query().unwrap_or_default()
+    ));
+    assert_eq!(b.status(), 403, "the SAS reads its one blob only");
+
+    let reason =
+        "a file table on ADLS needs an account key or vended credentials in the CONNECTION";
+    create_vs(&mut conn, "AZ_FILES_SAS", &sas_password);
+    let skipped = skipped_entries(&mut conn, "AZ_FILES_SAS");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0].0, format!("{namespace}.docs"));
+    assert!(skipped[0].1.contains(reason), "{}", skipped[0].1);
+    assert!(!skipped[0].1.contains("sig="), "the reason holds the SAS");
+
+    // Listed with the account key, then queried after the CONNECTION switched to a SAS.
+    conn.execute(
+        &build_create_connection_sql(
+            "AZ_FILES_KEY_CREDS",
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            &sas_password,
+        )
+        .replacen("CREATE OR REPLACE CONNECTION", "ALTER CONNECTION", 1),
+    );
+    let sql = "SELECT FILE_URL FROM AZ_FILES_KEY.DOCS";
+    let message = error_text(&conn.try_execute(sql), sql);
+    for part in [reason, &format!("{namespace}.docs")] {
+        assert!(message.contains(part), "must state {part}: {message}");
+    }
+    assert!(!message.contains("sig="), "the error holds the SAS");
+}
+
 /// Scenario: An ADLS file table's URL carries the vended SAS
 /// Scenario: An ADLS file table whose SAS permits writes is refused
 #[test]

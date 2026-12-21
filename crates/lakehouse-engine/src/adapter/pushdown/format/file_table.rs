@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
-use lakehouse_catalog::StorageBackend;
+use lakehouse_catalog::{AdlsCred, StorageBackend};
 use object_store::ObjectStore;
 use vs_expression::Expr;
 
@@ -83,7 +83,15 @@ impl FileAttributes {
 
 impl LoadedTable for FileTable {
     fn row_filter_refusal(&self) -> Option<&'static str> {
-        matches!(self.storage, StorageBackend::Adls { .. }).then_some(
+        // An account key signs one URL per file, which a row filter limits as it limits S3.
+        let sas = matches!(
+            self.storage,
+            StorageBackend::Adls {
+                cred: AdlsCred::Sas(_),
+                ..
+            }
+        );
+        sas.then_some(
             "an ADLS FILE_URL carries a SAS for the table's whole base location, so a row filter \
              cannot limit which files it reads",
         )

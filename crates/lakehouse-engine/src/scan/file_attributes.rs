@@ -10,8 +10,9 @@ use arrow::compute::{CastOptions, cast_with_options};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
 use exasol_udf_sdk::error::UdfError;
-use lakehouse_catalog::{AdlsCred, caching_client_options, redact_error_text, s3_builder};
-use object_store::aws::AmazonS3;
+use lakehouse_catalog::{
+    AdlsCred, adls_builder, caching_client_options, redact_error_text, s3_builder,
+};
 use object_store::signer::{Method, Signer};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -20,8 +21,8 @@ use crate::scan::field_id_projection::build_logical_arrow_schema;
 use crate::scan::spec::{LogicalField, ScanSpec, StorageBackend};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
-/// S3 also ends a URL when the vended session that signed it expires, whichever comes first.
-const S3_URL_LIFETIME: Duration = Duration::from_secs(3_600);
+/// A URL signed with an S3 session also ends when that session expires, whichever comes first.
+const URL_LIFETIME: Duration = Duration::from_secs(3_600);
 
 /// Each key segment escaped for a URL path; the unreserved characters stay.
 const URL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -57,49 +58,59 @@ pub(crate) fn file_table_fields() -> [(LogicalField, Option<usize>); 5] {
     ]
 }
 
-/// Signs each file's URL with the table's vended credential: an S3 presigned `GET` for the one
-/// object, or on ADLS the object's blob URL followed by the directory-scoped vended SAS.
+/// Signs each file's URL with the table's storage credential: a presigned `GET` for the one
+/// object, signed by the S3 keys or the ADLS account key. A SAS can sign no other SAS, so an
+/// ADLS table read with one gets the object's blob URL followed by that SAS.
 enum FileUrlSigner {
-    S3(AmazonS3),
-    Adls { sas: String },
+    PerObject(Box<dyn Signer>),
+    AdlsSas { sas: String },
 }
 
 impl FileUrlSigner {
     fn new(storage: &StorageBackend, table_root: &ObjectLocation) -> Result<Self, UdfError> {
-        match storage {
+        let unconfigurable = |error: object_store::Error| {
+            UdfError::User(format!(
+                "file table at '{table_root}': the URL signer cannot be configured: {}",
+                redact_error_text(&error.to_string(), &storage.secret_values())
+            ))
+        };
+        let root = table_root.store_root();
+        Ok(match storage {
             StorageBackend::S3(props) => {
-                let bucket = table_root.store_root().host_str().unwrap_or_default();
-                let store = s3_builder(props, bucket, caching_client_options())
-                    .build()
-                    .map_err(|error| {
-                        UdfError::User(format!(
-                            "file table at '{table_root}': the S3 URL signer cannot be configured: {}",
-                            redact_error_text(&error.to_string(), &storage.secret_values())
-                        ))
-                    })?;
-                Ok(Self::S3(store))
+                let bucket = root.host_str().unwrap_or_default();
+                let options = caching_client_options();
+                Self::PerObject(Box::new(
+                    s3_builder(props, bucket, options)
+                        .build()
+                        .map_err(unconfigurable)?,
+                ))
             }
-            StorageBackend::Adls { cred, .. } => match cred {
-                AdlsCred::Sas(sas) => Ok(Self::Adls { sas: sas.clone() }),
-                AdlsCred::AccountKey(_) => Err(UdfError::User(format!(
-                    "file table at '{table_root}': an ADLS FILE_URL needs a vended SAS, but the \
-                     storage credential is an account key"
-                ))),
-            },
-        }
+            StorageBackend::Adls {
+                cred: AdlsCred::Sas(sas),
+                ..
+            } => Self::AdlsSas { sas: sas.clone() },
+            StorageBackend::Adls { cred, .. } => {
+                let options = caching_client_options();
+                Self::PerObject(Box::new(
+                    adls_builder(root.as_str(), cred, options)
+                        .build()
+                        .map_err(unconfigurable)?,
+                ))
+            }
+        })
     }
 
     /// The error names the object, never the URL or the credential.
     async fn url(&self, file: &ObjectLocation) -> Result<String, UdfError> {
         match self {
-            Self::S3(store) => store
-                .signed_url(Method::GET, file.key(), S3_URL_LIFETIME)
+            Self::PerObject(signer) => signer
+                .signed_url(Method::GET, file.key(), URL_LIFETIME)
                 .await
                 .map(String::from)
                 .map_err(|_| {
                     UdfError::User(format!("the URL of the file '{file}' cannot be signed"))
                 }),
-            Self::Adls { sas } => adls_url(file, sas),
+            Self::AdlsSas { sas } => adls_url(file, sas),
         }
     }
 }

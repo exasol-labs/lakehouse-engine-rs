@@ -1,5 +1,5 @@
 use super::*;
-use crate::adapter::pushdown::test_support::UNREACHABLE_CATALOG;
+use crate::adapter::pushdown::test_support::sample_storage;
 use lakehouse_catalog::exported_test_support::spawn_server;
 
 const PREFIX: &str = "wh-id";
@@ -53,6 +53,7 @@ fn client(uri: &str, use_vended_credentials: bool) -> LakekeeperCatalogClient {
             concurrency,
         ),
         creds,
+        sample_storage(),
         true,
         DirectoryOptions {
             merge_mode: crate::adapter::parquet_directory::MergeMode::FoldEveryFile,
@@ -147,22 +148,6 @@ async fn a_failing_catalog_or_storage_fails_the_request_without_the_credential()
     }
 }
 
-/// Scenario: A generic table is read only with the credential Lakekeeper vends for it
-#[tokio::test]
-async fn without_vending_no_generic_table_is_loaded() {
-    let ident = CatalogTableIdent {
-        namespace: vec!["ns".into()],
-        name: "sales".into(),
-    };
-    let opened = client(UNREACHABLE_CATALOG, false)
-        .open_generic(&ident)
-        .await;
-    assert_eq!(
-        opened.unwrap().err(),
-        Some(GenericTableFault::Refused(NEEDS_VENDING.into()))
-    );
-}
-
 /// Scenario: A generic note the virtual schema cannot plan is refused with a refresh hint
 #[tokio::test]
 async fn a_load_refused_with_403_is_no_stale_table() {
@@ -209,7 +194,7 @@ fn an_adls_file_url_needs_a_sas_that_permits_only_read_and_list() {
             Some(sp) => format!("?sv=2023-11-03&sr=d&sp={sp}&sig=SECRETSIG"),
             None => "sv=2023-11-03&sr=d&sig=SECRETSIG".to_string(),
         };
-        let verdict = admits_file_urls(&AdlsCred::Sas(sas.clone()));
+        let verdict = admits_vended_sas(&sas);
         match refused {
             None => assert_eq!(verdict, Ok(()), "{sas}"),
             Some(expected) => {
@@ -222,9 +207,4 @@ fn an_adls_file_url_needs_a_sas_that_permits_only_read_and_list() {
             }
         }
     }
-    let account_key = admits_file_urls(&AdlsCred::AccountKey("ACCOUNT-KEY".into()));
-    assert!(
-        account_key
-            .is_err_and(|reason| reason.contains("no SAS") && !reason.contains("ACCOUNT-KEY"))
-    );
 }

@@ -42,19 +42,32 @@ async fn an_adls_url_is_the_blob_url_of_the_object_with_the_vended_sas() {
     );
 }
 
-#[test]
-fn an_adls_signer_needs_a_sas() {
-    let storage = adls_storage(AdlsCred::AccountKey("ACCOUNT-KEY".into()));
+#[tokio::test]
+async fn an_adls_account_key_signs_a_read_only_url_for_the_one_object() {
+    let key = "QUNDT1VOVC1LRVk="; // base64 of "ACCOUNT-KEY"
+    let storage = adls_storage(AdlsCred::AccountKey(key.into()));
     let root = ObjectLocation::from_raw("abfss://fs@acct.dfs.core.windows.net/docs").unwrap();
-    let Err(error) = FileUrlSigner::new(&storage, &root) else {
-        panic!("an account key signs no FILE_URL");
-    };
-    let error = error.to_string();
-    assert!(
-        error.contains("abfss://fs@acct.dfs.core.windows.net/docs")
-            && !error.contains("ACCOUNT-KEY"),
-        "{error}"
+    let signer = FileUrlSigner::new(&storage, &root).expect("an account key signs");
+    let file = ObjectLocation::from_raw(
+        "abfss://fs@acct.dfs.core.windows.net/docs/scans/2026/my scan#1 é.pdf",
+    )
+    .unwrap();
+
+    let url = signer.url(&file).await.expect("the URL signs");
+
+    let parsed = url::Url::parse(&url).unwrap();
+    assert_eq!(parsed.host_str(), Some("acct.blob.core.windows.net"));
+    assert_eq!(
+        parsed.path(),
+        "/fs/docs/scans/2026/my%20scan%231%20%C3%A9.pdf"
     );
+    let query: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        (query["sr"].as_str(), query["sp"].as_str()),
+        ("b", "r"),
+        "{url}"
+    );
+    assert!(query.contains_key("sig") && !url.contains(key), "{url}");
 }
 
 #[tokio::test]

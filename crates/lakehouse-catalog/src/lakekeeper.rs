@@ -409,8 +409,8 @@ pub enum GenericTableFault {
     Refused(String),
 }
 
-/// Loads one generic table with `X-Iceberg-Access-Delegation: vended-credentials`. A 404 and a
-/// 403 are faults of this one table.
+/// Loads one generic table, with `X-Iceberg-Access-Delegation: vended-credentials` when `creds`
+/// vend. A 404 and a 403 are faults of this one table.
 pub async fn load_generic_table(
     session: &CatalogSession,
     ident: &CatalogTableIdent,
@@ -422,7 +422,8 @@ pub async fn load_generic_table(
     let ns = NamespaceIdent::from_vec(ident.namespace.clone())
         .map_err(|error| UdfError::User(failed(&error)))?;
     let url = generic_tables_url(session, &ns, Some(&ident.name))?;
-    match authed_get_json(session.http(), &url, session.auth(), true, creds).await {
+    let vend = creds.use_vended_credentials;
+    match authed_get_json(session.http(), &url, session.auth(), vend, creds).await {
         Ok(table) => Ok(Ok(table)),
         Err(error) if error.is_not_found() => Ok(Err(GenericTableFault::Stale(
             "catalog reported it is not a loadable generic table".into(),

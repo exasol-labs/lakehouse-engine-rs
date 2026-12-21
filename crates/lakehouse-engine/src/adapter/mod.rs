@@ -464,6 +464,7 @@ fn client_of_kind(
                 metadata_read_concurrency,
             ),
             creds.clone(),
+            storage.clone(),
             config.allow_http,
             direct_storage_properties::resolve_direct_storage_properties(props, catalog_uri)?
                 .directory_options(),

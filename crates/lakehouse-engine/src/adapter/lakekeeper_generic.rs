@@ -34,12 +34,17 @@ use crate::scan::{ObjectLocation, build_admission_limited_store};
 #[path = "lakekeeper_generic_tests.rs"]
 mod tests;
 
-const NEEDS_VENDING: &str = "generic tables need use_vended_credentials in the CONNECTION";
+/// A CONNECTION SAS may reach beyond the table, and an ADLS `FILE_URL` would carry it whole.
+const CONNECTION_SAS: &str = "a file table on ADLS needs an account key or vended \
+                              credentials in the CONNECTION: a FILE_URL would carry the CONNECTION's SAS, \
+                              which may reach beyond the table";
 
 /// The Iceberg REST client of the same CONNECTION serves the Iceberg tables and the session.
 pub struct LakekeeperCatalogClient {
     iceberg: IcebergRestCatalogClient,
     creds: ConnectionCreds,
+    /// The CONNECTION's static or assumed-role storage, which a table reads without vending.
+    storage: StorageBackend,
     allow_http: bool,
     options: DirectoryOptions,
     metadata_read_concurrency: NonZeroUsize,
@@ -48,7 +53,7 @@ pub struct LakekeeperCatalogClient {
     listed_generic: Mutex<HashMap<String, Option<String>>>,
 }
 
-/// A loaded generic table, and the store its vended credential reads its files through.
+/// A loaded generic table, and the store its files are read through.
 pub(crate) struct GenericTable {
     pub(crate) format: GenericFormat,
     pub(crate) root: String,
@@ -61,6 +66,7 @@ impl LakekeeperCatalogClient {
     pub fn new(
         iceberg: IcebergRestCatalogClient,
         creds: ConnectionCreds,
+        storage: StorageBackend,
         allow_http: bool,
         options: DirectoryOptions,
         metadata_read_concurrency: NonZeroUsize,
@@ -68,6 +74,7 @@ impl LakekeeperCatalogClient {
         Self {
             iceberg,
             creds,
+            storage,
             allow_http,
             options,
             metadata_read_concurrency,
@@ -85,17 +92,14 @@ impl LakekeeperCatalogClient {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Loads the generic table and opens its storage with the vended credential only, never the
-    /// CONNECTION's own keys. The inner error is a fault of this table alone, which a listing
-    /// skips and a query reports; a failing catalog or storage is the outer error.
+    /// Loads the generic table and opens its storage as an Iceberg table's: with the vended
+    /// credential when the CONNECTION vends, else with the CONNECTION's own storage. The inner
+    /// error is a fault of this table alone, which a listing skips and a query reports; a
+    /// failing catalog or storage is the outer error.
     pub(crate) async fn open_generic(
         &self,
         ident: &CatalogTableIdent,
     ) -> Result<Result<GenericTable, GenericTableFault>, UdfError> {
-        // Checked first, so a CONNECTION without vending sends no request.
-        if !self.creds.use_vended_credentials {
-            return Ok(Err(GenericTableFault::Refused(NEEDS_VENDING.into())));
-        }
         let session = Box::pin(self.iceberg.session()).await?;
         let loaded = match Box::pin(load_generic_table(session, ident, &self.creds)).await? {
             Ok(loaded) => loaded,
@@ -112,19 +116,26 @@ impl LakekeeperCatalogClient {
                 "its base-location is empty".into(),
             )));
         }
-        let address = StaticStoreAddress::from(&self.creds);
-        let backend = match loaded.vended_storage(self.allow_http, &address) {
-            Ok(backend) => backend,
-            Err(UdfError::User(reason)) => return Ok(Err(GenericTableFault::Refused(reason))),
-            Err(error) => return Err(error),
-        };
-        if let (GenericFormat::Files, StorageBackend::Adls { cred, .. }) = (format, &backend)
-            && let Err(reason) = admits_file_urls(cred)
-        {
-            return Ok(Err(GenericTableFault::Refused(reason)));
-        }
         let named = |error| generic_table_error(ident, root, error, &[]);
-        let backend = with_bucket_region(backend, root).await.map_err(named)?;
+        let backend = if self.creds.use_vended_credentials {
+            let address = StaticStoreAddress::from(&self.creds);
+            let backend = match loaded.vended_storage(self.allow_http, &address) {
+                Ok(backend) => backend,
+                Err(UdfError::User(reason)) => return Ok(Err(GenericTableFault::Refused(reason))),
+                Err(error) => return Err(error),
+            };
+            if let (GenericFormat::Files, Some(sas)) = (format, adls_sas(&backend))
+                && let Err(reason) = admits_vended_sas(sas)
+            {
+                return Ok(Err(GenericTableFault::Refused(reason)));
+            }
+            with_bucket_region(backend, root).await.map_err(named)?
+        } else {
+            if format == GenericFormat::Files && adls_sas(&self.storage).is_some() {
+                return Ok(Err(GenericTableFault::Refused(CONNECTION_SAS.into())));
+            }
+            self.storage.clone()
+        };
         let store = build_admission_limited_store(
             &backend,
             ObjectLocation::from_raw(root).map_err(named)?.store_root(),
@@ -149,9 +160,7 @@ impl LakekeeperCatalogClient {
         listed_format: Option<String>,
         reads: &RwLock<()>,
     ) -> Result<TableAdmission, UdfError> {
-        if self.creds.use_vended_credentials
-            && GenericFormat::of_catalog(listed_format.as_deref().unwrap_or_default()).is_none()
-        {
+        if GenericFormat::of_catalog(listed_format.as_deref().unwrap_or_default()).is_none() {
             return Ok(skipped(ident, unlisted_format(listed_format.as_deref())));
         }
         let load = reads.read().await;
@@ -275,13 +284,20 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
     }
 }
 
+fn adls_sas(backend: &StorageBackend) -> Option<&str> {
+    match backend {
+        StorageBackend::Adls {
+            cred: AdlsCred::Sas(sas),
+            ..
+        } => Some(sas),
+        _ => None,
+    }
+}
+
 /// An ADLS `FILE_URL` carries the vended SAS, so it may grant nothing beyond what a `SELECT` on
 /// the table does: read and list. The reason names the permission letters, never the SAS.
-fn admits_file_urls(cred: &AdlsCred) -> Result<(), String> {
+fn admits_vended_sas(sas: &str) -> Result<(), String> {
     const NEEDS_READ_ONLY: &str = "a file table on ADLS needs a read-only Lakekeeper principal";
-    let AdlsCred::Sas(sas) = cred else {
-        return Err(format!("no SAS was vended; {NEEDS_READ_ONLY}"));
-    };
     let permissions = sas
         .trim_start_matches('?')
         .split('&')
