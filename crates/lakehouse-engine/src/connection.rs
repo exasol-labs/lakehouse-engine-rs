@@ -5,14 +5,16 @@
 use crate::exasol::suggestion;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{ConnectionCreds, StorageCreds};
+pub(crate) use lakehouse_catalog::{
+    OPA_POLICY_URI_FIELD as OPA_URI_FIELD, OPA_ROW_FILTERS_URI_FIELD as OPA_ROW_FILTERS_FIELD,
+};
 
 pub(crate) const CHECK_FIELD: &str = "permission_check";
 pub(crate) const MAPPING_FIELD: &str = "user_mapping";
-pub(crate) const OPA_URI_FIELD: &str = "opa_policy_uri";
 pub(crate) const OPA_CATALOG_FIELD: &str = "opa_trino_catalog";
 
 /// Every field a CONNECTION password may hold, the same under every catalog kind and reader.
-const FIELD_NAMES: [&str; 24] = [
+const FIELD_NAMES: [&str; 25] = [
     "warehouse",
     "endpoint",
     "region",
@@ -36,6 +38,7 @@ const FIELD_NAMES: [&str; 24] = [
     CHECK_FIELD,
     MAPPING_FIELD,
     OPA_URI_FIELD,
+    OPA_ROW_FILTERS_FIELD,
     OPA_CATALOG_FIELD,
 ];
 

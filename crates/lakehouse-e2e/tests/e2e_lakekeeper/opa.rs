@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::generic_tables::{delta_generic, grant_on_vended_warehouse};
 use super::{
@@ -23,8 +23,9 @@ use crate::common::lakekeeper_authz::{
 use crate::common::lakekeeper_generic::ensure_namespace;
 use crate::common::opa_fixture::{
     CONN_OPA, OPA_ALLOWED, OPA_BRIDGE_POLICY_URI_INTERNAL, OPA_COLUMNS, OPA_DENIED,
-    OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL, VS_OPA,
-    ensure_opa_virtual_schema, opa_rows,
+    OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_FILTERED, OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL,
+    OPA_ROW_FILTERS_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema, opa_rows,
+    set_probe_row_filters,
 };
 use crate::common::seed::{E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
 use crate::common::stack::{
@@ -197,6 +198,12 @@ fn opa_fixture_tables_read_in_full_without_a_permission_check() {
         let sql = select(&OPA_COLUMNS, VS_OPA, table);
         assert_eq!(conn.query_columns(&sql), seeded(&OPA_COLUMNS), "{sql}");
     }
+    // The CONNECTION also sets `opa_row_filters_uri`, so a filter would drop rows.
+    let filtered = format!(
+        "SELECT COUNT(*) FROM {}",
+        virtual_table(VS_OPA, OPA_FILTERED)
+    );
+    assert_eq!(conn.query_scalar_i64(&filtered), 6, "{filtered}");
 }
 
 /// Scenario: The OPA policy decides a live Exasol user's query
@@ -645,5 +652,397 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
         // `COUNT(*)` reads no column.
         let message = assert_refused_for(WIDE_READER, sql, &denial(table, &[]));
         assert!(message.contains("denies SelectFromColumns"), "{message}");
+    }
+}
+
+const VS_FILTERED: &str = "LK_OPA_FILTERED";
+const CONN_FILTERED: &str = "LK_OPA_FILTERED_CREDS";
+const VS_FILTERED_PROXY: &str = "LK_OPA_FILTERED_PROXY";
+const VS_UNFILTERED_PROXY: &str = "LK_OPA_UNFILTERED_PROXY";
+/// Native copies of `filtered`, of its `EU` rows, and of `allowed`.
+const NATIVE_SCHEMA: &str = "LK_OPA_NATIVE";
+
+/// The policy filters this user's reads of `filtered` with `region = 'EU'`.
+const ROW_READER: ExasolUser = ("LK_OPA_ROW_READER", "LkOpaRowReader2026x");
+/// The policy filters this user's reads of `filtered` with `secret = 's-1'` and denies `secret`.
+const SECRET_FILTERED: ExasolUser = ("LK_OPA_SECRET_FILTERED", "LkOpaSecretFiltered2026x");
+/// The policy filters this user's reads of `filtered` with what [`set_probe_row_filters`] set.
+const PROBE: ExasolUser = ("LK_OPA_PROBE", "LkOpaProbe2026x");
+const FILTERED_USERS: [ExasolUser; 3] = [ROW_READER, SECRET_FILTERED, PROBE];
+
+fn filtered_password(row_filters_uri: &str) -> CatalogConnectionPassword {
+    checked_password(OPA_POLICY_URI_INTERNAL).with_field("opa_row_filters_uri", row_filters_uri)
+}
+
+/// The rule of `scripts/opa/lakehouse/row_filters.rego` named `rule`.
+fn row_filters_rule(rule: &str) -> String {
+    let package = OPA_ROW_FILTERS_URI_INTERNAL
+        .strip_suffix("/rowFilters")
+        .expect("the row filters are the package's rule `rowFilters`");
+    format!("{package}/{rule}")
+}
+
+fn row_filter_setup() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        opa_setup();
+        let mut sys = exa_conn();
+        recreate_users(&mut sys, &FILTERED_USERS);
+        create_virtual_schema_with_password(
+            &mut sys,
+            &VsProps::new(VS_FILTERED, OPA_NAMESPACE).with_catalog_conn_name(CONN_FILTERED),
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            &filtered_password(OPA_ROW_FILTERS_URI_INTERNAL),
+        );
+        for user in FILTERED_USERS {
+            for vs in [VS_FILTERED, VS_CHECKED, VS_SWAPPED] {
+                sys.execute(&format!("GRANT SELECT ON SCHEMA {vs} TO {}", user.0));
+            }
+            grant_only(
+                user,
+                &[select_table(OPA_FILTERED), select_table(OPA_ALLOWED)],
+            );
+        }
+        sys.execute(&format!("DROP SCHEMA IF EXISTS {NATIVE_SCHEMA} CASCADE"));
+        sys.execute(&format!("CREATE SCHEMA {NATIVE_SCHEMA}"));
+        let filtered = virtual_table(VS_OPA, OPA_FILTERED);
+        for (native, source) in [
+            ("FILTERED", filtered.clone()),
+            ("FILTERED_EU", format!("{filtered} WHERE region = 'EU'")),
+            ("ALLOWED", virtual_table(VS_OPA, OPA_ALLOWED)),
+        ] {
+            sys.execute(&format!(
+                "CREATE TABLE {NATIVE_SCHEMA}.{native} AS SELECT * FROM {source}"
+            ));
+        }
+    });
+}
+
+/// The ids of `filtered` that `user` reads through `vs`.
+fn filtered_ids(user: ExasolUser, vs: &str) -> Vec<Vec<String>> {
+    sorted_rows(&mut connect_as(user), &select(&["id"], vs, OPA_FILTERED))
+}
+
+fn ids(ids: &[u32]) -> Vec<Vec<String>> {
+    ids.iter().map(|id| vec![id.to_string()]).collect()
+}
+
+/// Scenario: Row filters restrict the rows of every pushdown shape
+#[test]
+fn opa_row_filters_restrict_every_query_shape() {
+    row_filter_setup();
+    let shapes = [
+        "SELECT id FROM {t}",
+        "SELECT * FROM {t}",
+        "SELECT COUNT(*), SUM(score) FROM {t}",
+        "SELECT active, COUNT(*) FROM {t} GROUP BY active",
+        "SELECT COUNT(DISTINCT active) FROM {t}",
+        "SELECT DISTINCT active FROM {t}",
+        "SELECT id FROM {t} ORDER BY id LIMIT 2",
+        "SELECT id FROM {t} LIMIT 3",
+        // The scan declines a LIKE over a DOUBLE, so Exasol's qualified wrapper applies it.
+        "SELECT id FROM {t} WHERE score LIKE '1%'",
+        "SELECT COUNT(DISTINCT id), COUNT(DISTINCT active) FROM {t}",
+        "SELECT t.id, a.name FROM {t} t JOIN {a} a ON t.id = a.id",
+        "SELECT a.id, t.region FROM {a} a LEFT JOIN {t} t ON a.id = t.id",
+        "SELECT t.id, a.name FROM {t} t LEFT JOIN {a} a ON t.id = a.id",
+        "SELECT x.id, y.score FROM {t} x JOIN {t} y ON x.id = y.id",
+        "SELECT id FROM {t} WHERE id < 3 UNION ALL SELECT id FROM {t} WHERE id > 2",
+    ];
+
+    for shape in shapes {
+        let over = |t: &str, a: &str| shape.replace("{t}", t).replace("{a}", a);
+        let checked = over(
+            &virtual_table(VS_FILTERED, OPA_FILTERED),
+            &virtual_table(VS_FILTERED, OPA_ALLOWED),
+        );
+        let native = over(
+            &format!("{NATIVE_SCHEMA}.FILTERED_EU"),
+            &format!("{NATIVE_SCHEMA}.ALLOWED"),
+        );
+        let expected = sorted_rows(&mut exa_conn(), &native);
+        assert!(
+            !expected.is_empty(),
+            "{shape}: the native copy returns rows"
+        );
+
+        assert_eq!(
+            sorted_rows(&mut connect_as(ROW_READER), &checked),
+            expected,
+            "{shape}"
+        );
+        let pushdown = explain_virtual_sql(&mut connect_as(ROW_READER), &checked);
+        assert!(
+            pushdown.contains("''EU''"),
+            "{shape}: the row filter is in the pushdown SQL: {pushdown}"
+        );
+    }
+}
+
+/// Scenario: Several row filters combine with AND, and an empty list restricts nothing
+/// Scenario: Row filters restrict the rows of every pushdown shape
+/// Scenario: OPA decides every table before the statement first reads it
+#[test]
+fn opa_row_filters_combine_with_and_and_an_empty_list_filters_nothing() {
+    row_filter_setup();
+    let count = |vs: &str| {
+        let sql = format!("SELECT COUNT(*) FROM {}", virtual_table(vs, OPA_FILTERED));
+        connect_as(PROBE).query_scalar_i64(&sql)
+    };
+    let pushdown = |vs: &str, conn: &str| {
+        let sql = format!(
+            "SELECT id FROM {} WHERE id > 1",
+            virtual_table(vs, OPA_FILTERED)
+        );
+        explain_virtual_sql(&mut connect_as(PROBE), &sql)
+            .replace(conn, CONN_CHECKED)
+            .replace(vs, VS_CHECKED)
+    };
+
+    set_probe_row_filters(json!([
+        {"expression": "region = 'EU'"},
+        {"expression": "id > 1"},
+    ]));
+    assert_eq!(filtered_ids(PROBE, VS_FILTERED), ids(&[2, 5]));
+
+    set_probe_row_filters(json!([{"expression": "region = 'NOWHERE'"}]));
+    assert_eq!(filtered_ids(PROBE, VS_FILTERED), ids(&[]));
+    assert_eq!(count(VS_FILTERED), 0);
+
+    let unfiltered = pushdown(VS_CHECKED, CONN_CHECKED);
+    for result in [json!([]), Value::Null] {
+        set_probe_row_filters(result.clone());
+        assert_eq!(count(VS_FILTERED), 6, "{result}");
+        assert_eq!(pushdown(VS_FILTERED, CONN_FILTERED), unfiltered, "{result}");
+    }
+    swap_connection(&filtered_password(&row_filters_rule("noRowFilters")));
+    assert_eq!(count(VS_SWAPPED), 6, "an answer without result");
+    assert_eq!(pushdown(VS_SWAPPED, CONN_SWAPPED), unfiltered);
+}
+
+/// Scenario: The supported expressions filter as a WHERE clause does
+#[test]
+fn supported_row_filter_expressions_filter_as_a_where_clause() {
+    row_filter_setup();
+    // Past DataFusion's 50-level SQL parser limit, were each term a level.
+    let any_of = (0..200)
+        .map(|id| format!("id = {id}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let filters = [
+        any_of.as_str(),
+        "region = 'EU'",
+        "region <> 'EU'",
+        "score < 2.5",
+        "score <= 2.5",
+        "score > 2.5",
+        "score >= 2.5",
+        "score = 1.5e0",
+        "id = 1.0",
+        "id > -1 AND id < 3",
+        "active = TRUE",
+        "active",
+        "NOT active",
+        "region = 'US' OR score < 0",
+        "(region = 'EU' OR region = 'US') AND NOT (id = 1)",
+        "region IN ('EU', 'US')",
+        "region NOT IN ('EU', 'US')",
+        "id BETWEEN 2 AND 4",
+        "id NOT BETWEEN 2 AND 4",
+        "region IS NULL",
+        "region IS NOT NULL",
+        "region = NULL",
+        "region = ''",
+        "SECRET = 'x'",
+        "\"SECRET\" = 'x'",
+    ];
+
+    for filter in filters {
+        let native = format!("SELECT id FROM {NATIVE_SCHEMA}.FILTERED WHERE {filter}");
+        let expected = sorted_rows(&mut exa_conn(), &native);
+
+        set_probe_row_filters(json!([{ "expression": filter }]));
+
+        assert_eq!(filtered_ids(PROBE, VS_FILTERED), expected, "{filter}");
+    }
+}
+
+/// Scenario: A row filter the adapter cannot apply refuses the query
+#[test]
+fn an_unsupported_row_filter_refuses_the_query() {
+    row_filter_setup();
+    let sql = select(&["id"], VS_FILTERED, OPA_FILTERED);
+
+    // The parser's unit tests cover every construct; these prove that a refusal reaches the user.
+    for (filter, fault) in [
+        ("lower(region) = 'eu'", "a function call"),
+        ("nope = 1", "names no declared column 'nope'"),
+    ] {
+        set_probe_row_filters(json!([{ "expression": filter }]));
+
+        let message = error_text(&connect_as(PROBE).try_execute(&sql), filter);
+
+        for part in [
+            "Exasol user 'LK_OPA_PROBE'",
+            &opa_table(OPA_FILTERED),
+            "opa_row_filters_uri",
+            fault,
+        ] {
+            assert!(
+                message.contains(part),
+                "{filter}: needs {part:?}: {message}"
+            );
+        }
+        assert!(!message.contains(filter), "{filter}: {message}");
+    }
+}
+
+/// Scenario: A row-filter answer the adapter cannot read refuses the query
+#[test]
+fn an_unreadable_row_filter_answer_refuses_the_query() {
+    row_filter_setup();
+    let unreadable = row_filters_rule("rowFiltersUnreadable");
+    let closed = format!("{}/v1/data/rowFilters", stack::closed_proxy_url_internal());
+    let sql = select(&["id"], VS_SWAPPED, OPA_ALLOWED);
+
+    for (row_filters_uri, parts) in [
+        (
+            unreadable.as_str(),
+            &["HTTP 200", "neither an array nor null", "region = 'EU'"][..],
+        ),
+        (closed.as_str(), &["could not be completed"]),
+    ] {
+        swap_connection(&filtered_password(row_filters_uri));
+
+        let message = error_text(&connect_as(READER).try_execute(&sql), row_filters_uri);
+
+        let named = format!("opa_row_filters_uri '{row_filters_uri}'");
+        let table = opa_table(OPA_ALLOWED);
+        let user = "Exasol user 'LK_OPA_READER'";
+        for part in parts.iter().copied().chain([named.as_str(), &table, user]) {
+            assert!(message.contains(part), "needs {part:?}: {message}");
+        }
+        assert_no_secret_or_token(&message);
+    }
+}
+
+/// Scenario: A row filter that names another identity refuses the query
+#[test]
+fn a_row_filter_for_another_identity_refuses_the_query() {
+    row_filter_setup();
+    let eu = |identity: Value| json!([{"expression": "region = 'EU'", "identity": identity}]);
+
+    for identity in [json!(trino_user(PROBE)), Value::Null] {
+        set_probe_row_filters(eu(identity.clone()));
+        assert_eq!(
+            filtered_ids(PROBE, VS_FILTERED),
+            ids(&[1, 2, 5]),
+            "{identity}"
+        );
+    }
+
+    set_probe_row_filters(eu(json!(trino_user(ROW_READER))));
+    let sql = select(&["id"], VS_FILTERED, OPA_FILTERED);
+    let message = error_text(&connect_as(PROBE).try_execute(&sql), &sql);
+    for part in [
+        opa_table(OPA_FILTERED).as_str(),
+        "only as the querying user",
+    ] {
+        assert!(message.contains(part), "needs {part:?}: {message}");
+    }
+}
+
+/// Scenario: A row filter's columns join the table's SelectFromColumns column set
+/// Scenario: The adapter sends Trino's authorization input for reading a table
+#[test]
+fn a_row_filters_columns_join_the_select_from_columns_set() {
+    row_filter_setup();
+    let t = virtual_table(VS_FILTERED, OPA_FILTERED);
+
+    // The policy denies this user `secret`, which their own row filter reads.
+    for (sql, asked) in [
+        (format!("SELECT id FROM {t}"), &["id", "secret"][..]),
+        (format!("SELECT COUNT(*) FROM {t}"), &["secret"]),
+    ] {
+        assert_refused(SECRET_FILTERED, &sql, &[(OPA_FILTERED, asked)]);
+    }
+
+    set_probe_row_filters(json!([{"expression": "secret = 'x'"}]));
+    assert_eq!(filtered_ids(PROBE, VS_FILTERED), ids(&[4]));
+}
+
+/// Scenario: The adapter asks OPA for each table's row filters with Trino's input
+/// Scenario: OPA decides every table before the statement first reads it
+#[test]
+fn opa_row_filters_are_asked_once_per_table_with_trinos_input() {
+    row_filter_setup();
+    create_proxy_virtual_schema();
+    let row_filters_uri = via_proxy(OPA_ROW_FILTERS_URI_INTERNAL);
+    assert_resolves_only_through_proxy(url_host(&row_filters_uri));
+    let policy_uri = via_proxy(OPA_POLICY_URI_INTERNAL);
+    let mut sys = exa_conn();
+    for (vs, conn, password) in [
+        (
+            VS_FILTERED_PROXY,
+            "LK_OPA_FILTERED_PROXY_CREDS",
+            checked_password(&policy_uri)
+                .with_field("opa_row_filters_uri", row_filters_uri.as_str()),
+        ),
+        (
+            VS_UNFILTERED_PROXY,
+            "LK_OPA_UNFILTERED_PROXY_CREDS",
+            checked_password(&policy_uri),
+        ),
+    ] {
+        create_virtual_schema_with_password(
+            &mut sys,
+            &VsProps::new(vs, OPA_NAMESPACE).proxied(conn),
+            &proxy_catalog_uri(),
+            &password.via_proxy(),
+        );
+        sys.execute(&format!("GRANT SELECT ON SCHEMA {vs} TO {}", ROW_READER.0));
+    }
+    let filters_post = format!("POST {row_filters_uri}");
+    let decision_post = format!("POST {policy_uri}");
+    // The rows, the GetRowFilters POSTs, the decision POSTs, and whether the first GetRowFilters
+    // POST precedes the first decision POST.
+    let asked = |vs: &str, shape: &str| {
+        let sql = shape
+            .replace("{t}", &virtual_table(vs, OPA_FILTERED))
+            .replace("{a}", &virtual_table(vs, OPA_ALLOWED));
+        let mut rows = 0;
+        let log = stack::proxy_log_during(|| rows = connect_as(ROW_READER).query_row_count(&sql));
+        let first = |request: &str| log.find(request).unwrap_or(usize::MAX);
+        (
+            rows,
+            stack::request_count(&log, &filters_post),
+            stack::request_count(&log, &decision_post),
+            first(&filters_post) < first(&decision_post),
+        )
+    };
+
+    // Both `filtered` branches read `[id, region]`, the second through its row filter only, so
+    // only the first asks for a decision: one AccessCatalog and one SelectFromColumns per table.
+    for (shape, expected_rows, filter_requests, decisions) in [
+        ("SELECT x.id FROM {t} x JOIN {t} y ON x.id = y.id", 3, 1, 2),
+        (
+            "SELECT id FROM {t} WHERE id < 3 UNION ALL SELECT id FROM {t} WHERE id > 2 \
+             UNION ALL SELECT id FROM {a}",
+            7,
+            2,
+            4,
+        ),
+    ] {
+        assert_eq!(
+            asked(VS_FILTERED_PROXY, shape),
+            (expected_rows, filter_requests, decisions, true),
+            "{shape}: the rows, one GetRowFilters POST per table, the decision POSTs, and \
+             GetRowFilters first"
+        );
+        assert_eq!(
+            asked(VS_UNFILTERED_PROXY, shape).1,
+            0,
+            "{shape}: no GetRowFilters POST without opa_row_filters_uri"
+        );
     }
 }

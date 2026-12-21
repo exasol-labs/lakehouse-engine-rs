@@ -1,19 +1,25 @@
 //! The adapter's pushdown state for the statement its VM serves: per virtual schema, the catalog
-//! client, what the statement's permission checks admitted of each table, and the tables it loaded.
+//! client, what the statement's permission checks admitted of each table, each table's OPA row
+//! filter, and the tables it loaded.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use exasol_udf_sdk::error::UdfError;
+use futures::future::try_join_all;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
-use crate::adapter::permission::{Admission, PermissionCheck, PermissionSettings, TableRead};
+use crate::adapter::permission::{
+    Admission, PermissionCheck, PermissionGate, PermissionSettings, TableRead,
+};
 use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
+use crate::adapter::virtual_table::VirtualTable;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
 use lakehouse_catalog::TableIdentifier;
+use vs_expression::Expr;
 
 #[cfg(test)]
 #[path = "statement_state_tests.rs"]
@@ -90,6 +96,7 @@ pub(crate) struct StatementCatalog {
     connection: ResolvedConnectionConfig,
     client: Box<dyn ScanCatalog>,
     admitted: Mutex<HashMap<String, Admitted>>,
+    row_filters: Mutex<HashMap<String, SharedRowFilter>>,
     loaded: Mutex<HashMap<String, SharedLoad>>,
 }
 
@@ -137,6 +144,20 @@ fn record_admissions(
 /// One identifier's load, which every reference to the table awaits.
 type SharedLoad = Arc<OnceCell<Arc<dyn LoadedTable>>>;
 
+/// One identifier's parsed row filter, asked of OPA once per statement.
+type SharedRowFilter = Arc<OnceCell<Option<Expr>>>;
+
+/// The cell of `key` in `cells`, created empty on first use, which every caller for `key` shares.
+fn shared_cell<T>(cells: &Mutex<HashMap<String, Arc<OnceCell<T>>>>, key: &str) -> Arc<OnceCell<T>> {
+    Arc::clone(
+        cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.to_string())
+            .or_default(),
+    )
+}
+
 impl StatementCatalog {
     /// Builds `connection`'s catalog client, which issues no request, with no table admitted or
     /// loaded yet.
@@ -150,6 +171,7 @@ impl StatementCatalog {
             connection,
             client,
             admitted: Mutex::default(),
+            row_filters: Mutex::default(),
             loaded: Mutex::default(),
         })
     }
@@ -160,16 +182,28 @@ impl StatementCatalog {
 
     /// Runs right after a request is parsed, before it is planned. Every involved table's identifier
     /// passes its kind's rule before any request, so a malformed one surfaces its own error. An
-    /// enforced `check` then asks once about each table whose read columns no earlier request of
-    /// the statement was admitted for.
+    /// enforced `check` that filters rows then gives each table its row filter, whose columns join
+    /// the table's read columns, and asks once about each table whose read columns no earlier
+    /// request of the statement was admitted for. Returns `request` with its row filters.
     pub(crate) async fn admit(
         &self,
-        request: &AdapterRequest,
+        request: AdapterRequest,
         check: &PermissionCheck,
-    ) -> Result<(), UdfError> {
-        let mut unchecked: Vec<TableRead> = Vec::new();
+    ) -> Result<AdapterRequest, UdfError> {
         for table in request.involved_tables() {
             self.client.check_identifier(&table.source.name)?;
+        }
+        let request = match check {
+            PermissionCheck::Enforced(gate) if gate.filters_rows() => {
+                let tables = request.involved_tables().iter();
+                let filters =
+                    try_join_all(tables.map(|table| self.row_filter(gate, table))).await?;
+                request.with_row_filters(filters)?
+            }
+            _ => request,
+        };
+        let mut unchecked: Vec<TableRead> = Vec::new();
+        for table in request.involved_tables() {
             let columns = request.read_columns(table);
             if needs_check(self.admitted_tables().get(&table.source.name), &columns) {
                 unchecked.push(TableRead { table, columns });
@@ -178,11 +212,30 @@ impl StatementCatalog {
         if let PermissionCheck::Enforced(gate) = check
             && !unchecked.is_empty()
         {
-            let creds = &self.connection.creds;
-            let admissions = self.client.authorize(gate, &unchecked, creds).await?;
+            let session = self.client.check_session().await?;
+            let admissions = gate
+                .authorize(session, &unchecked, &self.connection.creds)
+                .await?;
             record_admissions(&mut self.admitted_tables(), admissions);
         }
-        Ok(())
+        Ok(request)
+    }
+
+    /// The first request of the statement that reads `table` asks for its row filter, and every
+    /// later one reuses it. A failed request keeps nothing.
+    async fn row_filter(
+        &self,
+        gate: &PermissionGate,
+        table: &VirtualTable,
+    ) -> Result<Option<Expr>, UdfError> {
+        let cell = shared_cell(&self.row_filters, &table.source.name);
+        cell.get_or_try_init(|| async {
+            let session = self.client.check_session().await?;
+            gate.row_filter(session, table, &self.connection.creds)
+                .await
+        })
+        .await
+        .cloned()
     }
 
     fn admitted_tables(&self) -> MutexGuard<'_, HashMap<String, Admitted>> {
@@ -207,13 +260,7 @@ impl StatementCatalog {
             )));
         }
         // Keyed by name alone: generic and Iceberg tables share one identifier space.
-        let cell = Arc::clone(
-            self.loaded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(table.name.clone())
-                .or_default(),
-        );
+        let cell = shared_cell(&self.loaded, &table.name);
         let connection = self.connection.connection_storage();
         cell.get_or_try_init(|| self.client.load_for_scan(table, connection))
             .await

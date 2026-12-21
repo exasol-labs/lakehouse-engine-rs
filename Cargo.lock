@@ -6325,6 +6325,7 @@ dependencies = [
  "exasol-udf-sdk",
  "regex",
  "serde_json",
+ "sqlparser",
 ]
 
 [[package]]

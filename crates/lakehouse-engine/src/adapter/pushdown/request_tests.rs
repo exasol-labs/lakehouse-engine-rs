@@ -1,8 +1,9 @@
 use super::*;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::pushdown::test_support::{
-    adapter_request, is_not_null, nullable_field, order_by_element, parse_pushdown, table_col,
-    table_ref,
+    adapter_request, aliased_col, and, ast, col, compare, inner_join, is_not_null, join,
+    left_outer_join, nullable_field, order_by_element, parse_pushdown, predicate_equal, str_lit,
+    table_col, table_ref, table_ref_as,
 };
 use crate::adapter::virtual_table::test_support::virtual_table;
 use crate::types::exasol_type::exasol_type_to_json;
@@ -124,5 +125,221 @@ fn the_read_columns_of_a_table_are_the_columns_its_clauses_reference() {
         let table = request.involved_table("SALES").expect("an involved table");
 
         assert_eq!(request.read_columns(table), expected, "{case}");
+    }
+}
+
+/// Each case pairs a request under row filters with the request a user writes to get the same rows
+/// by hand, the way Trino applies a row filter: on the table, before any join.
+#[test]
+fn a_row_filter_applies_to_each_reference_before_any_join() {
+    let text = ExasolType::WIDEST_VARCHAR;
+    let table = |name: &str| virtual_table(name).columns(&[("ID", text), ("REGION", text)]);
+    let tables = [table("CUSTOMER"), table("ORDERS"), table("ITEM")];
+    let eu = || ast(&compare("predicate_equal", col("REGION"), str_lit("EU")));
+    let on_region = |table: &str, alias: Option<&str>| {
+        let column = match alias {
+            Some(alias) => aliased_col(table, alias, "REGION"),
+            None => table_col(table, "REGION"),
+        };
+        predicate_equal(column, str_lit("EU"))
+    };
+    let ids =
+        |left: &str, right: &str| predicate_equal(table_col(left, "ID"), table_col(right, "ID"));
+    let request = |from: Json, filter: Option<Json>| {
+        let mut pushdown = json!({
+            "type": "select", "from": from, "selectList": [], "selectListDataTypes": [],
+        });
+        if let Some(filter) = filter {
+            pushdown["filter"] = filter;
+        }
+        json!({
+            "involvedTables": tables.iter().map(|t| t.involved_json()).collect::<Vec<_>>(),
+            "pushdownRequest": pushdown,
+        })
+    };
+    let only = |name: &str| {
+        let position = ["CUSTOMER", "ORDERS", "ITEM"]
+            .iter()
+            .position(|t| *t == name);
+        (0..3)
+            .map(|i| (Some(i) == position).then(eu))
+            .collect::<Vec<_>>()
+    };
+    let every = || vec![Some(eu()), Some(eu()), Some(eu())];
+    let user_filter = compare("predicate_less", table_col("ORDERS", "ID"), str_lit("9"));
+
+    for (case, under, filters, by_hand) in [
+        (
+            "one table: the WHERE",
+            request(table_ref("ORDERS"), None),
+            only("ORDERS"),
+            request(table_ref("ORDERS"), Some(on_region("ORDERS", None))),
+        ),
+        (
+            "one table with a WHERE: after the user's conjunct",
+            request(table_ref("ORDERS"), Some(user_filter.clone())),
+            only("ORDERS"),
+            request(
+                table_ref("ORDERS"),
+                Some(and([user_filter.clone(), on_region("ORDERS", None)])),
+            ),
+        ),
+        (
+            "an inner join: the WHERE, for both sides",
+            request(
+                inner_join(
+                    table_ref("CUSTOMER"),
+                    table_ref("ORDERS"),
+                    ids("CUSTOMER", "ORDERS"),
+                ),
+                None,
+            ),
+            every(),
+            request(
+                inner_join(
+                    table_ref("CUSTOMER"),
+                    table_ref("ORDERS"),
+                    ids("CUSTOMER", "ORDERS"),
+                ),
+                Some(and([
+                    on_region("CUSTOMER", None),
+                    on_region("ORDERS", None),
+                ])),
+            ),
+        ),
+        (
+            "a left outer join: the preserved side in the WHERE, the padded side in the ON",
+            request(
+                left_outer_join(
+                    table_ref("CUSTOMER"),
+                    table_ref("ORDERS"),
+                    ids("CUSTOMER", "ORDERS"),
+                ),
+                None,
+            ),
+            every(),
+            request(
+                left_outer_join(
+                    table_ref("CUSTOMER"),
+                    table_ref("ORDERS"),
+                    and([ids("CUSTOMER", "ORDERS"), on_region("ORDERS", None)]),
+                ),
+                Some(on_region("CUSTOMER", None)),
+            ),
+        ),
+        (
+            "a self left outer join: each reference under its own alias",
+            request(
+                left_outer_join(
+                    table_ref_as("ORDERS", Some("X")),
+                    table_ref_as("ORDERS", Some("Y")),
+                    predicate_equal(
+                        aliased_col("ORDERS", "X", "ID"),
+                        aliased_col("ORDERS", "Y", "ID"),
+                    ),
+                ),
+                None,
+            ),
+            only("ORDERS"),
+            request(
+                left_outer_join(
+                    table_ref_as("ORDERS", Some("X")),
+                    table_ref_as("ORDERS", Some("Y")),
+                    and([
+                        predicate_equal(
+                            aliased_col("ORDERS", "X", "ID"),
+                            aliased_col("ORDERS", "Y", "ID"),
+                        ),
+                        on_region("ORDERS", Some("Y")),
+                    ]),
+                ),
+                Some(on_region("ORDERS", Some("X"))),
+            ),
+        ),
+        (
+            "a padded join of a join: each padded table in its innermost padding join's ON",
+            request(
+                left_outer_join(
+                    table_ref("CUSTOMER"),
+                    left_outer_join(
+                        table_ref("ORDERS"),
+                        table_ref("ITEM"),
+                        ids("ORDERS", "ITEM"),
+                    ),
+                    ids("CUSTOMER", "ORDERS"),
+                ),
+                None,
+            ),
+            every(),
+            request(
+                left_outer_join(
+                    table_ref("CUSTOMER"),
+                    left_outer_join(
+                        table_ref("ORDERS"),
+                        table_ref("ITEM"),
+                        and([ids("ORDERS", "ITEM"), on_region("ITEM", None)]),
+                    ),
+                    and([ids("CUSTOMER", "ORDERS"), on_region("ORDERS", None)]),
+                ),
+                Some(on_region("CUSTOMER", None)),
+            ),
+        ),
+        (
+            "no row filter: the request unchanged",
+            request(table_ref("ORDERS"), Some(user_filter.clone())),
+            vec![None, None, None],
+            request(table_ref("ORDERS"), Some(user_filter.clone())),
+        ),
+    ] {
+        let filtered = adapter_request(&under)
+            .with_row_filters(filters)
+            .expect("an inner or left outer join takes row filters");
+        let by_hand = adapter_request(&by_hand);
+
+        assert_eq!(
+            filtered.pushdown().from(),
+            by_hand.pushdown().from(),
+            "{case}"
+        );
+        assert_eq!(
+            filtered.pushdown().filter(),
+            by_hand.pushdown().filter(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_row_filter_beside_a_right_or_full_outer_join_is_refused() {
+    let text = ExasolType::WIDEST_VARCHAR;
+    let tables = [
+        virtual_table("CUSTOMER").columns(&[("ID", text)]),
+        virtual_table("ORDERS").columns(&[("ID", text)]),
+    ];
+    for join_type in ["right_outer", "full_outer"] {
+        let from = join(
+            join_type,
+            table_ref("CUSTOMER"),
+            table_ref("ORDERS"),
+            predicate_equal(table_col("CUSTOMER", "ID"), table_col("ORDERS", "ID")),
+        );
+        let request = json!({
+            "involvedTables": tables.iter().map(|t| t.involved_json()).collect::<Vec<_>>(),
+            "pushdownRequest": {
+                "type": "select", "from": from, "selectList": [], "selectListDataTypes": [],
+            },
+        });
+        let filter = ast(&is_not_null(col("ID")));
+
+        let message = adapter_request(&request)
+            .with_row_filters(vec![None, Some(filter)])
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+
+        assert!(
+            message.contains("inner and left outer"),
+            "{join_type}: {message}"
+        );
     }
 }

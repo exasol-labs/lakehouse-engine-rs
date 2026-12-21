@@ -4,7 +4,7 @@
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::TableIdentifier;
-use vs_expression::InvolvedTable;
+use vs_expression::{Column, FilterColumn, InvolvedTable, OperandKind};
 
 use crate::adapter::column_notes::{ColumnDeclaration, DeclaredSchema};
 use crate::adapter::table_identity::read_identifier;
@@ -28,6 +28,26 @@ pub(crate) struct VirtualColumn {
     pub exa_type: ExasolType,
     /// The column note.
     pub source: ColumnDeclaration,
+}
+
+impl VirtualColumn {
+    fn operand_kind(&self) -> Option<OperandKind> {
+        if self.source.refused.is_some() {
+            return None;
+        }
+        let field = &self.source.source_type;
+        match self.exa_type {
+            ExasolType::Boolean => Some(OperandKind::Boolean),
+            ExasolType::Decimal(_) | ExasolType::DoublePrecision => Some(OperandKind::Numeric),
+            ExasolType::Char { .. } | ExasolType::Varchar { .. }
+                if field.nested.is_none()
+                    && matches!(field.arrow_type.as_str(), "utf8" | "large_utf8") =>
+            {
+                Some(OperandKind::String)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl VirtualTable {
@@ -69,6 +89,20 @@ impl VirtualTable {
         self.columns
             .iter()
             .find(|column| column.name.to_uppercase() == upper_name)
+    }
+
+    /// The columns a Trino row filter may name, by source name, as Trino names them. Only a
+    /// readable numeric, text, or boolean column has a kind: binary and nested columns declare
+    /// Exasol text but hold no Trino `varchar`.
+    pub(crate) fn filter_columns(&self) -> Vec<FilterColumn> {
+        self.columns
+            .iter()
+            .map(|column| FilterColumn {
+                name: column.source.source_type.name.clone(),
+                column: Column::new(column.name.clone()),
+                kind: column.operand_kind(),
+            })
+            .collect()
     }
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
+use crate::adapter::permission::test_support::{lakekeeper, opa};
 use crate::adapter::permission::{Admission, PolicyFields};
 use crate::adapter::properties::Check;
 use crate::adapter::pushdown::test_support::{
@@ -14,12 +15,7 @@ fn built(value: u32) -> impl FnOnce() -> Result<u32, String> {
 }
 
 fn lakekeeper_settings() -> PermissionSettings {
-    let fields = PolicyFields {
-        permission_check: Some("LAKEKEEPER"),
-        user_mapping: Some("oidc~{{ user }}"),
-        ..PolicyFields::default()
-    };
-    PermissionSettings::parse(fields).unwrap()
+    PermissionSettings::parse(lakekeeper("oidc~{{ user }}")).unwrap()
 }
 
 #[tokio::test]
@@ -65,7 +61,7 @@ async fn a_malformed_identifier_anywhere_in_the_request_is_refused_by_its_kinds_
             .check_for(|| Some("ALICE".into()))
             .unwrap();
         let err = statement
-            .admit(&adapter_request(&request), &check)
+            .admit(adapter_request(&request), &check)
             .await
             .err()
             .unwrap_or_else(|| panic!("{kind:?}: a malformed identifier must be refused"));
@@ -86,7 +82,55 @@ async fn a_malformed_identifier_anywhere_in_the_request_is_refused_by_its_kinds_
 }
 
 #[tokio::test]
-async fn a_kind_that_runs_no_check_admits_no_table_so_none_is_read() {
+async fn a_kind_that_runs_no_check_refuses_a_checked_request() {
+    let opa_filtering = || {
+        PermissionSettings::parse(PolicyFields {
+            opa_row_filters_uri: Some("http://opa:8181/v1/data/trino/rowFilters"),
+            ..opa("{{ user }}")
+        })
+        .unwrap()
+    };
+    let id = [("ID", ExasolType::decimal(18, 0))];
+    let request = with_identifier_notes(
+        serde_json::json!({
+            "involvedTables": [involved_table_json("EVENTS", &id)],
+            "pushdownRequest": {"selectListDataTypes": []},
+        }),
+        &[("EVENTS", "events")],
+    );
+
+    for (case, settings) in [
+        (
+            "a table check",
+            lakekeeper_settings as fn() -> PermissionSettings,
+        ),
+        ("a row filter", opa_filtering),
+    ] {
+        let mut connection = resolved_connection(
+            CatalogKind::DirectStorage,
+            "s3://warehouse",
+            endpoint_storage(UNREACHABLE_CATALOG),
+            unauthenticated_creds(),
+        );
+        connection.permission = settings();
+        let props = VsProperties::parse(&Json::Null, Check::Lenient).unwrap();
+        let statement = StatementCatalog::open(connection, &props, None).unwrap();
+        let check = settings().check_for(|| Some("ALICE".into())).unwrap();
+
+        let err = statement
+            .admit(adapter_request(&request), &check)
+            .await
+            .expect_err(case);
+
+        assert!(
+            err.to_string().contains("runs no permission check"),
+            "{case}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_checked_statement_reads_no_table_that_no_check_admitted() {
     let mut connection = resolved_connection(
         CatalogKind::DirectStorage,
         "s3://warehouse",
@@ -96,21 +140,6 @@ async fn a_kind_that_runs_no_check_admits_no_table_so_none_is_read() {
     connection.permission = lakekeeper_settings();
     let props = VsProperties::parse(&Json::Null, Check::Lenient).unwrap();
     let statement = StatementCatalog::open(connection, &props, None).unwrap();
-    let id = [("ID", ExasolType::decimal(18, 0))];
-    let request = with_identifier_notes(
-        serde_json::json!({
-            "involvedTables": [involved_table_json("EVENTS", &id)],
-            "pushdownRequest": {"selectListDataTypes": []},
-        }),
-        &[("EVENTS", "events")],
-    );
-    let check = lakekeeper_settings()
-        .check_for(|| Some("ALICE".into()))
-        .unwrap();
-    statement
-        .admit(&adapter_request(&request), &check)
-        .await
-        .unwrap();
 
     let err = statement
         .loaded_table(&TableIdentifier::iceberg("events"))

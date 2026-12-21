@@ -49,6 +49,10 @@ pub fn lakekeeper_port() -> u16 {
     port_from_env("LH_LAKEKEEPER_PORT", 28181)
 }
 
+pub fn opa_port() -> u16 {
+    port_from_env("LH_OPA_PORT", 28191)
+}
+
 pub fn catalog_uri_host() -> String {
     format!("http://localhost:{}/catalog", lakekeeper_port())
 }

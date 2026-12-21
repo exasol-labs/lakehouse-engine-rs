@@ -17,8 +17,8 @@ use super::lakekeeper::{
     keycloak_client_credentials_token_for, management_base,
 };
 use super::opa_fixture::{
-    OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_NAMESPACE, OPA_TABLES,
-    seed_opa_tables,
+    OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_FILTERED, OPA_NAMESPACE,
+    OPA_TABLES, seed_opa_tables,
 };
 use super::seed::{
     E2E_DIM_TABLE, E2E_FACT_TABLE, E2E_NAMESPACE, E2E_TABLE, SeedCatalogAuth,
@@ -208,7 +208,7 @@ pub struct Grant {
 
 /// Every scope a fixture grant can reach a fixture table through, so reconciling them all
 /// leaves no stale inherited grant behind.
-const ALL_SCOPES: [Scope; 15] = [
+const ALL_SCOPES: [Scope; 16] = [
     Scope::Server,
     Scope::Project,
     Scope::Warehouse,
@@ -224,6 +224,7 @@ const ALL_SCOPES: [Scope; 15] = [
     Scope::Table(OPA_DENIED),
     Scope::Table(OPA_DENIED_COLUMN),
     Scope::Table(OPA_DENIED_MIXED),
+    Scope::Table(OPA_FILTERED),
 ];
 
 pub struct AuthzFixture {
