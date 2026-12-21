@@ -80,7 +80,7 @@ start() {
       up --wait seaweedfs iceberg-rest
       up spark-iceberg-fixtures
       ;;
-    lakekeeper) lakekeeper_start seaweedfs keycloak lakekeeper-db openfga-db openfga lakekeeper opa proxy ;;
+    lakekeeper) lakekeeper_start seaweedfs keycloak lakekeeper-db openfga-db openfga lakekeeper opa proxy script-output ;;
     azure) lakekeeper_start keycloak lakekeeper-db openfga-db openfga lakekeeper proxy ;;
     unity)
       up exasol script-output

@@ -2,7 +2,7 @@
 //! the test principals and for the ids the permission check's `user_mapping` derives,
 //! `batch-check` calls, and the fixture normalizer.
 //! Helpers panic, never skip, and never put a secret or token in a panic message.
-#![cfg(feature = "lakekeeper-e2e")]
+#![cfg(any(feature = "lakekeeper-e2e", feature = "azure-e2e"))]
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -178,6 +178,24 @@ pub fn whoami_id(principal: &Principal) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("Lakekeeper whoami answered no id: {}", exchange.body))
         .to_string()
+}
+
+/// Registers `principal` and gives it `select` on the warehouse `warehouse_id` and no other grant,
+/// so the storage credential Lakekeeper vends it permits reads only.
+pub fn grant_select_on_warehouse(principal: &Principal, warehouse_id: &str) {
+    register(principal);
+    let user = whoami_id(principal);
+    let url = format!(
+        "{}/permissions/warehouse/{warehouse_id}/assignments",
+        management_base()
+    );
+    let body = json!({"writes": [{"type": "select", "user": user}], "deletes": []});
+    let exchange = post(&url, &keycloak_client_credentials_token(), &body);
+    expect_status(
+        &exchange,
+        &format!("Lakekeeper POST {url} for '{}'", principal.client_id),
+        &[200, 204],
+    );
 }
 
 /// A principal exists in Lakekeeper only after it registers itself.

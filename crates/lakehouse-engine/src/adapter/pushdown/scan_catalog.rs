@@ -11,7 +11,7 @@ use lakehouse_catalog::{
 };
 
 use super::format::{
-    CatalogParquetTable, DeltaTable, IcebergTable, ParquetDirectoryTable, UdfFuture,
+    CatalogParquetTable, DeltaTable, FileTable, IcebergTable, ParquetDirectoryTable, UdfFuture,
     UnityTableStorage,
 };
 use super::{ConnectionStorage, LoadedTable};
@@ -20,6 +20,7 @@ use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::ObjectLocation;
+use crate::scan::spec::FileListLeg;
 
 #[cfg(test)]
 #[path = "scan_catalog_tests.rs"]
@@ -101,35 +102,72 @@ impl ScanCatalog for LakekeeperCatalogClient {
         connection: ConnectionStorage<'a>,
     ) -> UdfFuture<'a, Arc<dyn LoadedTable>> {
         if table.generic {
-            Box::pin(open_generic_table(self, &table.name))
+            Box::pin(open_generic_table(self, table))
         } else {
             self.iceberg().load_for_scan(table, connection)
         }
     }
 }
 
-/// Loads the generic table again and plans it by the format that load reports.
+/// Loads the generic table again and plans it by the format that load reports. A note that
+/// declares a file table must meet a file table, and a Delta or Parquet note must not, because
+/// the two declare unrelated columns.
 async fn open_generic_table(
     client: &LakekeeperCatalogClient,
-    table_identifier: &str,
+    table: &TableIdentifier,
 ) -> Result<Arc<dyn LoadedTable>, UdfError> {
+    let table_identifier = table.name.as_str();
     let (namespace, name) = parse_table_ident(table_identifier)?;
     let ident = CatalogTableIdent {
         namespace: namespace.inner(),
         name,
     };
     // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
+    let note_declares_files = table.file_table;
     let table = Box::pin(client.open_generic(&ident))
         .await?
         .map_err(|fault| unplannable_generic_table(table_identifier, fault))?;
-    Ok(match table.format {
-        GenericFormat::Delta => {
-            Arc::new(DeltaTable::open_in_storage(&table.root, table.backend, table.store).await?)
-        }
-        GenericFormat::Parquet => {
-            let location = ObjectLocation::from_raw(&table.root)?;
-            Arc::new(ParquetDirectoryTable::open(&table.store, &location, &table.backend).await?)
-        }
+    if note_declares_files != (table.format == GenericFormat::Files) {
+        return Err(unplannable_generic_table(
+            table_identifier,
+            GenericTableFault::Stale(format!(
+                "its declared columns no longer match its format: it is now {}",
+                match table.format {
+                    GenericFormat::Delta => "a delta table",
+                    GenericFormat::Parquet => "a parquet table",
+                    GenericFormat::Files => "a file table",
+                }
+            )),
+        ));
+    }
+    let opened: Result<Arc<dyn LoadedTable>, UdfError> = async {
+        Ok(match table.format {
+            GenericFormat::Delta => Arc::new(
+                DeltaTable::open_in_storage(&table.root, table.backend, table.store).await?,
+            ) as Arc<dyn LoadedTable>,
+            GenericFormat::Parquet => {
+                let location = ObjectLocation::from_raw(&table.root)?;
+                Arc::new(
+                    ParquetDirectoryTable::open(&table.store, &location, &table.backend).await?,
+                )
+            }
+            GenericFormat::Files => {
+                let location = ObjectLocation::from_raw(&table.root)?;
+                let leg = FileListLeg {
+                    table: table_identifier.to_string(),
+                    url_expires_at_ms: table.s3_expires_at_ms,
+                };
+                Arc::new(FileTable::open(&table.store, &location, &table.backend, leg).await?)
+            }
+        })
+    }
+    .await;
+    // A storage fault names the source table, since a query may read several.
+    opened.map_err(|error| match error {
+        UdfError::User(reason) => UdfError::User(format!(
+            "pushdown: generic table '{table_identifier}' cannot be read: {reason}"
+        )),
+        other => other,
     })
 }
 
@@ -219,7 +257,9 @@ async fn open_unity_table(
     Ok(match table.format {
         TableFormat::Delta => Arc::new(DeltaTable::open(storage).await?),
         TableFormat::Parquet => Arc::new(CatalogParquetTable::from_unity(storage).await?),
-        TableFormat::Iceberg => return Err(unplanned_format("Unity Catalog", table)),
+        TableFormat::Iceberg | TableFormat::Files => {
+            return Err(unplanned_format("Unity Catalog", table));
+        }
     })
 }
 
@@ -241,8 +281,8 @@ async fn open_glue_table(
         TableFormat::Parquet => {
             Arc::new(CatalogParquetTable::from_glue(session, table, storage).await?)
         }
-        // The Glue client tags no table Delta; the arm keeps the match exhaustive.
-        TableFormat::Delta => return Err(unplanned_format("Glue", table)),
+        // The Glue client tags no table Delta or Files; the arm keeps the match exhaustive.
+        TableFormat::Delta | TableFormat::Files => return Err(unplanned_format("Glue", table)),
     })
 }
 

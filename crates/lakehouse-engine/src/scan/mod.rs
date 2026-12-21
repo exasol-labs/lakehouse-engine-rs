@@ -1,6 +1,7 @@
 pub mod convert;
 pub mod diagnostics;
 pub mod emit;
+pub(crate) mod file_list;
 pub mod runtime;
 pub(crate) mod sealed;
 pub mod spec;

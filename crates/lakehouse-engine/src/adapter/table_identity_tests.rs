@@ -68,3 +68,41 @@ fn a_note_format_other_than_iceberg_loads_a_generic_table() {
         assert_eq!(read.map(|table| table.generic), generic, "{note}");
     }
 }
+
+/// Scenario: A generic table of another format is listed as a file table
+#[test]
+fn every_generic_format_but_iceberg_delta_and_parquet_is_a_file_table() {
+    for (format, expected) in [
+        ("delta", Some(GenericFormat::Delta)),
+        ("PARQUET", Some(GenericFormat::Parquet)),
+        ("pdf", Some(GenericFormat::Files)),
+        ("Files", Some(GenericFormat::Files)),
+        ("lance", Some(GenericFormat::Files)),
+        ("iceberg", None),
+        ("ICEBERG", None),
+        ("", None),
+        ("  ", None),
+    ] {
+        assert_eq!(GenericFormat::of_catalog(format), expected, "{format:?}");
+    }
+}
+
+/// Scenario: A generic table of another format is listed as a file table
+#[test]
+fn a_file_table_note_records_format_files_and_reads_back_as_a_file_table() {
+    let ident = CatalogTableIdent {
+        namespace: vec!["docs".into()],
+        name: "scans".into(),
+    };
+    let note = encode_identifier_note(CatalogKind::Lakekeeper, TableFormat::Files, &ident);
+    assert_eq!(
+        serde_json::from_str::<Json>(&note).unwrap(),
+        json!({"name": "docs.scans", "format": "files"})
+    );
+    let read = read_identifier(&table_with_note("SCANS", Json::String(note))).unwrap();
+    assert!(read.generic && read.file_table, "{read:?}");
+
+    let delta = json!({"name": "docs.sales", "format": "delta"}).to_string();
+    let read = read_identifier(&table_with_note("SALES", Json::String(delta))).unwrap();
+    assert!(read.generic && !read.file_table, "{read:?}");
+}

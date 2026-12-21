@@ -15,10 +15,10 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 
 ### Scenario: A generic table of another format is listed as a file table
 
-* *GIVEN* a `LAKEKEEPER` virtual schema and vending, over a namespace that holds an Iceberg table, a generic table of format `pdf` whose `base-location` holds objects, and a generic table of format `Files` whose `base-location` holds no object
+* *GIVEN* a `LAKEKEEPER` virtual schema and vending, over a namespace that holds an Iceberg table, a generic table of format `pdf` whose `base-location` holds objects, and a generic table of format `files` whose `base-location` holds no object
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the response SHALL list both generic tables as file tables, each named by the rule that names an Iceberg table (`vs-adapter/create-virtual-schema`)
-* *AND* each file table SHALL declare, in this order, `FILE_PATH VARCHAR(2000000) UTF8`, `FILE_SIZE DECIMAL(18,0)`, `LAST_MODIFIED` as the `TIMESTAMP` that `scan-types/type-mapping-timestamp-precision` declares for a microsecond timestamp, `CONTENT_TYPE VARCHAR(2000000) UTF8`, and `FILE_URL VARCHAR(2000000) UTF8`, none nullable
+* *AND* each file table SHALL declare, in this order, `FILE_PATH VARCHAR(2000000) UTF8`, `FILE_SIZE DECIMAL(18,0)`, `LAST_MODIFIED` as the `TIMESTAMP` that `scan-types/type-mapping-timestamp-precision` declares for a microsecond timestamp, `CONTENT_TYPE VARCHAR(2000000) UTF8`, and `FILE_URL VARCHAR(2000000) UTF8`, with `FILE_SIZE` and `LAST_MODIFIED` not nullable and the character columns nullable, as `vs-adapter/column-nullability` reports every character column
 * *AND* the table without objects SHALL be listed and SHALL return no row
 * *AND* each file table's identifier note SHALL be `{"name": <dotted catalog identifier>, "format": "files"}`, and its comment SHALL be the table's `doc`
 * *AND* the adapter MUST NOT read any object's bytes or the generic table's `schema` field to declare a file table

@@ -984,6 +984,10 @@ pub struct CommonScanSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_columns: Vec<String>,
 
+    /// Present, the leg's files are rows, each with a URL that reads it, and no file is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_list: Option<FileListLeg>,
+
     pub storage: ScanStorage,
 
     #[serde(flatten)]
@@ -993,6 +997,16 @@ pub struct CommonScanSpec {
     /// instead of hex (`vs-adapter/binary-column-rendering`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub binary_as_string: bool,
+}
+
+/// A leg whose files are its rows: one per file entry, with a URL that reads the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListLeg {
+    /// The virtual table, which an error of the leg names.
+    pub table: String,
+    /// When the URL credential expires, in epoch milliseconds; `None` when none is stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_expires_at_ms: Option<u64>,
 }
 
 impl CommonScanSpec {
@@ -1039,6 +1053,7 @@ impl Default for CommonScanSpec {
             name_mapping: Vec::new(),
             join: None,
             partition_columns: Vec::new(),
+            file_list: None,
             storage: ScanStorage::Inline(StorageBackend::S3(StorageProps::default())),
             tuning: ScanTuning::default(),
             binary_as_string: false,

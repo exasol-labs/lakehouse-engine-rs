@@ -6,7 +6,8 @@ use crate::namespace::{list_pages, list_tables, parse_table_ident, walk_namespac
 use crate::redaction::redact_credentials;
 use crate::session::path_segment;
 use crate::storage::StaticStoreAddress;
-use crate::vended::resolve_vended_storage_in;
+use crate::storage::{VendedBackendKind, classify_vended_scheme, scheme_of};
+use crate::vended::{resolve_vended_storage_in, s3_credentials, vended_credential_config};
 use crate::{CatalogSession, CatalogTableIdent, ConnectionCreds, StorageBackend};
 use exasol_udf_sdk::error::UdfError;
 use iceberg::NamespaceIdent;
@@ -23,11 +24,13 @@ const READ_CHECK_ID: &str = "read-data";
 const CANNOT_INSPECT_ERROR_TYPE: &str = "CannotInspectPermissions";
 const NEEDS_LAKEKEEPER: &str = "The catalog must be a Lakekeeper server.";
 
-/// A table's dotted catalog identifier, and whether Lakekeeper catalogs it as a generic table.
+/// A table's dotted catalog identifier, whether Lakekeeper catalogs it as a generic table, and
+/// whether its note declares it as a file table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableIdentifier {
     pub name: String,
     pub generic: bool,
+    pub file_table: bool,
 }
 
 impl TableIdentifier {
@@ -35,6 +38,7 @@ impl TableIdentifier {
         Self {
             name: name.into(),
             generic: false,
+            file_table: false,
         }
     }
 }
@@ -333,6 +337,25 @@ impl LoadedGenericTable {
             allow_http,
             address,
         )
+    }
+
+    /// When the S3 credential the load vends for `base-location` expires, in epoch milliseconds;
+    /// `None` when the load states none or vends no S3 credential.
+    pub fn s3_vended_expires_at_ms(&self) -> Option<u64> {
+        let location = self.table.base_location.as_str();
+        if !matches!(
+            classify_vended_scheme(&scheme_of(location)),
+            Some(VendedBackendKind::S3)
+        ) {
+            return None;
+        }
+        let empty = HashMap::new();
+        let vended = vended_credential_config(
+            self.config.as_ref().unwrap_or(&empty),
+            self.storage_credentials.as_deref(),
+            location,
+        );
+        s3_credentials(vended, location).ok()?.expires_at_ms
     }
 }
 

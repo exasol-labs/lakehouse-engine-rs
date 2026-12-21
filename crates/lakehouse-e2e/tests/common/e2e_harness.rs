@@ -841,6 +841,17 @@ pub fn skip_reason(conn: &mut ExaConn, vs_name: &str, table: &str) -> Option<Str
 /// `SYS.EXA_ALL_VIRTUAL_TABLES.ADAPTER_NOTES`, or `None` when the table has no note or no virtual
 /// table. Every identifier-note assertion goes through it, so no test parses the note.
 pub fn identifier_note(conn: &mut ExaConn, vs_name: &str, table: &str) -> Option<String> {
+    identifier_note_json(conn, vs_name, table)?["name"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The whole identifier note on `table`, for an assertion on a member other than `name`.
+pub fn identifier_note_json(
+    conn: &mut ExaConn,
+    vs_name: &str,
+    table: &str,
+) -> Option<serde_json::Value> {
     let notes = conn.query_columns(&format!(
         "SELECT ADAPTER_NOTES FROM SYS.EXA_ALL_VIRTUAL_TABLES \
          WHERE TABLE_SCHEMA = '{vs_name}' AND TABLE_NAME = '{table}'"
@@ -848,7 +859,7 @@ pub fn identifier_note(conn: &mut ExaConn, vs_name: &str, table: &str) -> Option
     let note = notes[0].first().filter(|note| !note.is_null())?;
     let note: serde_json::Value = serde_json::from_str(&value_to_string(note))
         .unwrap_or_else(|e| panic!("the identifier note of {vs_name}.{table} must be JSON: {e}"));
-    note["name"].as_str().map(str::to_string)
+    Some(note)
 }
 
 pub fn note_of<'a>(

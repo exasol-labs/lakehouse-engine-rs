@@ -162,6 +162,7 @@ every other table on its own. A pair of tables is a broadcast join when:
 - The smaller table's files are at most `JOIN_BROADCAST_MAX_BYTES` ([Tuning](tuning.md)),
   128 MiB by default.
 - The smaller table passes the column rule below, when that rule applies.
+- Neither table is a [file table](file-tables.md).
 
 The column rule applies when Exasol works on the joined rows further: the query has a third table,
 a filter the engine can't run (see [Filters](#filters)), or an aggregation that can leave about one

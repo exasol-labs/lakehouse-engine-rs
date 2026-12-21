@@ -6,6 +6,7 @@ use exasol_udf_sdk::error::UdfError;
 use crate::scan::spec::{ColumnRef, ScanSpec};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
+use super::file_list::register_file_rows;
 use super::join_scan::{join_source, register_join_tables};
 use super::raw_scan::{SCAN_TARGET, register_files};
 use super::sql_support::aliased_select;
@@ -33,7 +34,10 @@ impl ScanSource {
             register_join_tables(ctx, spec, storage).await?;
             join_source(ctx, spec).await
         } else {
-            register_files(ctx, SCAN_TARGET, spec, storage).await?;
+            match &spec.common.file_list {
+                Some(leg) => register_file_rows(ctx, SCAN_TARGET, spec, leg, storage).await?,
+                None => register_files(ctx, SCAN_TARGET, spec, storage).await?,
+            }
             Self::table(ctx, SCAN_TARGET, spec.common.binary_as_string).await
         }
     }

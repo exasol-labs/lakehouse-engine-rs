@@ -2901,3 +2901,41 @@ fn a_fileless_padded_leg_is_the_empty_relation_and_is_never_broadcast() {
         "{sql}"
     );
 }
+
+/// Scenario: A file table answers every pushdown shape as a native copy does
+#[test]
+fn no_broadcast_pair_includes_a_file_table_in_either_direction() {
+    let request = top_customer_request(
+        agg_item_expr("MIN", table_col("ORDERS", "O_ORDERDATE"), false),
+        ExasolType::Date,
+    );
+    assert!(
+        broadcast_plan(&request, 10, 100).is_some(),
+        "without a file table the pair broadcasts"
+    );
+    for file_table in [0, 1] {
+        let fixture = parsed(&request);
+        let mut sides = customer_orders_sides(&fixture, 10, 100);
+        sides[file_table].scan.file_list = Some(crate::scan::spec::FileListLeg {
+            table: "docs.scans".into(),
+            url_expires_at_ms: None,
+        });
+        let sql = render_resolved_join(
+            &parsed_pushdown(&request),
+            &fixture.join(),
+            &sides,
+            &PushdownContext {
+                tuning: Tuning {
+                    join_broadcast_max_bytes: u64::MAX,
+                    ..two_scan_tuning().tuning
+                },
+                ..two_scan_tuning()
+            },
+        )
+        .expect("a join with a file table plans");
+        assert!(
+            !sql.contains(r#""join":{"#),
+            "leg {file_table} is a file table, so no pair broadcasts: {sql}"
+        );
+    }
+}
