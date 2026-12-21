@@ -69,7 +69,7 @@ fn add_in(
 ) -> Result<ArrayRef, DataFusionError> {
     let rows = argument.len();
     let args = vec![ColumnarValue::Array(argument), ColumnarValue::Array(count)];
-    let udf = DatetimeAddUdf::new(unit, arithmetic, Arc::default());
+    let udf = DatetimeAddUdf::new(unit, arithmetic, false, Arc::default());
     invoke_scalar_udf(&udf, args, rows)?.to_array(rows)
 }
 
@@ -721,7 +721,7 @@ fn result_types_follow_the_argument_and_the_unit() {
         (Unit::Minutes, DataType::Date32, timestamp_type.clone()),
     ];
     for (unit, argument, expected) in cases {
-        let udf = DatetimeAddUdf::new(unit, CountArithmetic::default(), Arc::default());
+        let udf = DatetimeAddUdf::new(unit, CountArithmetic::default(), false, Arc::default());
         assert_eq!(
             udf.return_type(&[argument.clone(), DataType::Int64])
                 .unwrap(),
@@ -774,7 +774,7 @@ fn a_nanosecond_timestamp_keeps_its_nanoseconds() {
     }
 }
 
-/// Scenario: A result outside the nanosecond range fails the query
+/// Scenario: Every failure at the nanosecond limit reports one message
 #[test]
 fn a_nanosecond_result_outside_the_arrow_range_fails() {
     let cases = [
@@ -836,7 +836,7 @@ fn other_argument_and_count_types_fail_planning() {
         vec![date_type.clone(), DataType::Int64, DataType::Int64],
     ];
     for unit in Unit::ALL {
-        let udf = DatetimeAddUdf::new(unit, CountArithmetic::default(), Arc::default());
+        let udf = DatetimeAddUdf::new(unit, CountArithmetic::default(), false, Arc::default());
         for arguments in &rejected {
             assert!(
                 matches!(udf.return_type(arguments), Err(DataFusionError::Plan(_))),
@@ -848,7 +848,12 @@ fn other_argument_and_count_types_fail_planning() {
 
 #[test]
 fn an_argument_count_other_than_two_fails() {
-    let udf = DatetimeAddUdf::new(Unit::Days, CountArithmetic::default(), Arc::default());
+    let udf = DatetimeAddUdf::new(
+        Unit::Days,
+        CountArithmetic::default(),
+        false,
+        Arc::default(),
+    );
     let args = ScalarFunctionArgs {
         arg_fields: vec![Arc::new(Field::new("arg0", DataType::Date32, true))],
         args: vec![ColumnarValue::Array(date("2024-01-10"))],
@@ -1000,4 +1005,28 @@ async fn the_session_extension_selects_the_count_arithmetic() {
         let recorded = session_raised_failure(&ctx).expect("the session must hold the failure");
         assert_eq!(class(&recorded), expected, "{arithmetic:?}: {recorded}");
     }
+}
+
+/// Scenario: A comparison over a result with more than 6 fractional digits runs in the scan
+#[test]
+fn the_count_variant_returns_nanoseconds_past_the_arrow_range() {
+    let counted = |argument: ArrayRef, count: ArrayRef| {
+        let udf = DatetimeAddUdf::new(Unit::Days, CountArithmetic::default(), true, Arc::default());
+        invoke_scalar_udf(
+            &udf,
+            vec![ColumnarValue::Array(argument), ColumnarValue::Array(count)],
+            1,
+        )
+        .and_then(|result| result.to_array(1))
+    };
+    let last_nanosecond: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![i64::MAX]));
+    let after = counted(last_nanosecond, integer(1)).expect("Exasol's range holds the result");
+    assert_eq!(
+        after.as_primitive::<Decimal128Type>().value(0),
+        i128::from(i64::MAX) + NANOS_PER_DAY
+    );
+    let beyond = counted(date("9999-12-31"), integer(1))
+        .unwrap_err()
+        .to_string();
+    assert!(beyond.contains(DATETIME_OVERFLOW), "{beyond}");
 }

@@ -52,6 +52,16 @@ pub const ADD_MINUTES_FN: &str = "vs_add_minutes";
 /// and returns `Timestamp(Microsecond, None)` for up to 6 digits, else nanoseconds.
 pub const TO_TIMESTAMP_FN: &str = "vs_to_timestamp";
 
+/// The suffix of the scan function that returns, in place of the timestamp of its base function
+/// (`vs_add_*` or `vs_to_timestamp`), the exact `Decimal128(38, 0)` count of nanoseconds from
+/// 1970-01-01, which spans Exasol's whole range.
+pub const NANOSECOND_COUNT_SUFFIX: &str = "_ns_count";
+
+/// `call`, a call of a scan function, as a call of its nanosecond count variant.
+pub(crate) fn nanosecond_count_call(call: &str) -> String {
+    call.replacen('(', &format!("{NANOSECOND_COUNT_SUFFIX}("), 1)
+}
+
 /// The scalar UDF the scan renders `DATE_TRUNC` to a `'month'`, `'quarter'`, or `'year'` as,
 /// registered by `lakehouse-engine`. It takes the unit and a `Date32` or a timestamp of any unit,
 /// and returns `Date32` or `Timestamp(Microsecond, None)`.

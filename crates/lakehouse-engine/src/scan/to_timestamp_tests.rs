@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::nanosecond_limit::DATETIME_OVERFLOW;
 use arrow::array::Array;
 use arrow::datatypes::{TimestampMicrosecondType, TimestampNanosecondType};
 
@@ -123,4 +124,24 @@ fn keeps_up_to_six_digits_in_microseconds_and_more_in_nanoseconds() {
         nanos.as_primitive::<TimestampNanosecondType>().value(0),
         1_706_695_872_123_456_789
     );
+}
+
+/// Scenario: A comparison over a result with more than 6 fractional digits runs in the scan
+#[test]
+fn a_parse_past_the_arrow_range_counts_its_nanoseconds() {
+    let texts: ArrayRef = Arc::new(arrow::array::StringArray::from(vec![
+        Some("9999-12-31 23:59:59.123456789"),
+        None,
+    ]));
+    let counts = ToTimestampUdf::count(&texts, FRACTION, 9).expect("Exasol's range holds it");
+    let counts = counts.as_primitive::<arrow::datatypes::Decimal128Type>();
+    let seconds = NaiveDateTime::parse_from_str("9999-12-31 23:59:59", SECONDS)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    assert_eq!(
+        counts.value(0),
+        i128::from(seconds) * 1_000_000_000 + 123_456_789
+    );
+    assert!(counts.is_null(1));
 }

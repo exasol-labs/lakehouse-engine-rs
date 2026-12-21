@@ -37,6 +37,7 @@ pub use sql_support::build_alias_items;
 mod checked_numeric;
 mod date_trunc;
 mod datetime_add;
+mod nanosecond_limit;
 mod to_timestamp;
 pub use datetime_add::CountArithmetic;
 mod exasol_numeric;
@@ -155,8 +156,10 @@ pub fn scan_session_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> 
     checked_numeric::register_checked_numeric_udfs(&ctx, raised.clone());
     date_trunc::register_date_trunc_udf(&ctx);
     datetime_add::register_datetime_add_udfs(&ctx, count_arithmetic, raised.clone());
-    to_timestamp::register_to_timestamp_udf(&ctx, raised);
+    to_timestamp::register_to_timestamp_udf(&ctx, raised.clone());
     json_value::register_json_value_udfs(&ctx);
+    // Last, after every rule `register_json_value_udfs` appends, so it sees every conversion.
+    ctx.add_analyzer_rule(Arc::new(nanosecond_limit::NanosecondGuard::new(raised)));
     ctx
 }
 
