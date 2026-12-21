@@ -2114,3 +2114,26 @@ fn repeated_column_takes_positional_alias() {
         Some("_LH_PROJ_2")
     );
 }
+
+/// Scenario: A file table returns one row per file with a URL that reads it
+#[test]
+fn a_file_list_leg_round_trips_and_is_absent_from_every_other_spec() {
+    let plain = CommonScanSpec::default();
+    let encoded = serde_json::to_value(&plain).unwrap();
+    assert!(encoded.get("file_list").is_none(), "{encoded}");
+
+    let spec = CommonScanSpec {
+        file_list: Some(FileListLeg {
+            table: "docs.scans".into(),
+            url_expires_at_ms: Some(1_767_225_600_000),
+        }),
+        ..CommonScanSpec::default()
+    };
+    let encoded = serde_json::to_value(&spec).unwrap();
+    assert_eq!(
+        encoded["file_list"],
+        serde_json::json!({"table": "docs.scans", "url_expires_at_ms": 1_767_225_600_000_u64})
+    );
+    let decoded: CommonScanSpec = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, spec);
+}

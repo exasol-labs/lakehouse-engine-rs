@@ -2,7 +2,7 @@
 //! namespace `opa` of the `lakehouse_authz` warehouse, the virtual schema over them that checks no
 //! permission, and the row filters the stack's OPA serves for one probe user.
 //! `lakekeeper_authz` owns their grants, so one reconciliation covers the whole warehouse.
-#![cfg(feature = "lakekeeper-e2e")]
+#![cfg(any(feature = "lakekeeper-e2e", feature = "azure-e2e"))]
 
 use std::sync::{Arc, OnceLock};
 

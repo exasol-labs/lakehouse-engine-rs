@@ -300,6 +300,7 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
     ensure_namespace(WAREHOUSE_VENDED, &ns);
     delta_generic(&ns, "readable", "basic_partitioned", None);
     register_generic_table(WAREHOUSE_VENDED, &ns, "lance_t", "lance", None);
+    register_generic_table(WAREHOUSE_VENDED, &ns, "ice_t", "iceberg", None);
     register_generic_table(WAREHOUSE_VENDED, &ns, "empty_parquet", "parquet", None);
     let no_log = register_generic_table(WAREHOUSE_VENDED, &ns, "no_log", "delta", None);
     write_object_under(&no_log, "README.txt", "not a delta table");
@@ -317,7 +318,13 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
 
     create_lakekeeper_vs(&mut conn, "GT_SKIPS", "gt_skips");
 
-    assert_eq!(enumerated_table_names(&mut conn, "GT_SKIPS"), ["READABLE"]);
+    let mut tables = enumerated_table_names(&mut conn, "GT_SKIPS");
+    tables.sort();
+    assert_eq!(
+        tables,
+        ["LANCE_T", "READABLE"],
+        "a lance table is a file table"
+    );
     let mut skipped = skipped_entries(&mut conn, "GT_SKIPS");
     skipped.sort();
     let names: Vec<&str> = skipped.iter().map(|(t, _)| t.as_str()).collect();
@@ -326,7 +333,7 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
         [
             "gt_skips.empty_parquet",
             "gt_skips.future_feature",
-            "gt_skips.lance_t",
+            "gt_skips.ice_t",
             "gt_skips.no_log"
         ],
         "{skipped:?}"
@@ -339,7 +346,8 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
     );
     assert_eq!(
         skipped[2].1,
-        "generic table format 'lance' is not readable; readable formats are delta and parquet"
+        "generic table format 'iceberg' is not readable as a generic table; register it as an \
+         Iceberg table"
     );
     assert!(
         skipped[3].1.starts_with("Delta log cannot be read: "),
@@ -358,6 +366,17 @@ fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
     ensure_namespace(WAREHOUSE_VENDED, &load_ns);
     delta_generic(&load_ns, "forbidden", "basic_partitioned", None);
     delta_generic(&load_ns, "readable", "basic_partitioned", None);
+    let files = register_generic_table(WAREHOUSE_VENDED, &load_ns, "files_t", "pdf", None);
+    write_object_under(&files, "a.pdf", "a file");
+    let files_ns = ["gt_fail_files"];
+    ensure_namespace(WAREHOUSE_VENDED, &files_ns);
+    register_generic_table_at(
+        WAREHOUSE_VENDED,
+        &files_ns,
+        "unreachable_files",
+        "pdf",
+        "s3://warehouse/lakehouse_vended/gt_fail_storage_root_files",
+    );
     let storage_ns = ["gt_fail_storage"];
     ensure_namespace(WAREHOUSE_VENDED, &storage_ns);
     let root = register_generic_table_at(
@@ -380,10 +399,9 @@ fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
         &proxy_catalog_uri(),
         &vended().via_proxy(),
     );
-    assert_eq!(
-        enumerated_table_names(&mut conn, "GT_FAIL_LOAD"),
-        ["READABLE"]
-    );
+    let mut tables = enumerated_table_names(&mut conn, "GT_FAIL_LOAD");
+    tables.sort();
+    assert_eq!(tables, ["FILES_T", "READABLE"]);
     let skipped = skipped_entries(&mut conn, "GT_FAIL_LOAD");
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert_eq!(skipped[0].0, "gt_fail_load.forbidden");
@@ -400,6 +418,20 @@ fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
     );
     let message = error_text(&resp, "CREATE VIRTUAL SCHEMA GT_FAIL_STORAGE");
     for part in ["gt_fail_storage.unreachable", "gt_fail_storage_root"] {
+        assert!(message.contains(part), "must name {part}: {message}");
+    }
+    assert!(!message.contains("eyJ"), "leaks a token: {message}");
+
+    // A file table declares fixed columns without touching storage, so its listing fails the query.
+    create_virtual_schema_with_password(
+        &mut conn,
+        &props("GT_FAIL_FILES", "gt_fail_files"),
+        &proxy_catalog_uri(),
+        &vended().via_proxy(),
+    );
+    let sql = "SELECT * FROM GT_FAIL_FILES.UNREACHABLE_FILES";
+    let message = error_text(&conn.try_execute(sql), sql);
+    for part in ["gt_fail_files.unreachable_files", "gt_fail_storage_root"] {
         assert!(message.contains(part), "must name {part}: {message}");
     }
     assert!(!message.contains("eyJ"), "leaks a token: {message}");
@@ -520,8 +552,10 @@ fn generic_tables_read_only_with_vended_credentials() {
     let ns = [E2E_NAMESPACE, "gt_vending"];
     ensure_namespace(WAREHOUSE_VENDED, &ns);
     delta_generic(&ns, "sales", "basic_partitioned", None);
+    let scans = register_generic_table(WAREHOUSE_VENDED, &ns, "scans", "pdf", None);
+    write_object_under(&scans, "a.pdf", "a file");
     let events = E2E_TABLE.to_uppercase();
-    let include = format!("{events},GT_VENDING__SALES");
+    let include = format!("{events},GT_VENDING__SALES,GT_VENDING__SCANS");
 
     create_virtual_schema_with_password(
         &mut conn,
@@ -537,13 +571,15 @@ fn generic_tables_read_only_with_vended_credentials() {
         std::slice::from_ref(&events)
     );
     let skipped = skipped_entries(&mut conn, "GT_VENDING_STATIC");
-    assert!(
-        skipped.contains(&(
-            format!("{E2E_NAMESPACE}.gt_vending.sales"),
-            "generic tables need use_vended_credentials in the CONNECTION".to_string()
-        )),
-        "{skipped:?}"
-    );
+    for table in ["sales", "scans"] {
+        assert!(
+            skipped.contains(&(
+                format!("{E2E_NAMESPACE}.gt_vending.{table}"),
+                "generic tables need use_vended_credentials in the CONNECTION".to_string()
+            )),
+            "{skipped:?}"
+        );
+    }
 
     // The vended CONNECTION holds no storage key, so the rows come through the vended credential.
     let password = vended();
@@ -557,6 +593,10 @@ fn generic_tables_read_only_with_vended_credentials() {
     assert_eq!(
         conn.query_scalar_i64("SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SALES"),
         6
+    );
+    assert_eq!(
+        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SCANS"),
+        1
     );
 
     // A refresh would drop the table, so the error must not ask for one.
@@ -583,7 +623,7 @@ fn stale_generic_note_is_refused_with_refresh_hint() {
     let mut conn = exa_conn();
     let ns = ["gt_stale"];
     ensure_namespace(WAREHOUSE_VENDED, &ns);
-    for table in ["dropped", "reformatted", "relanced"] {
+    for table in ["dropped", "reformatted", "repdf"] {
         drop_generic_table(WAREHOUSE_VENDED, &ns, table);
         delta_generic(&ns, table, "basic_partitioned", None);
     }
@@ -591,18 +631,18 @@ fn stale_generic_note_is_refused_with_refresh_hint() {
     let count = "SELECT COUNT(*) FROM GT_STALE.REFORMATTED";
     let as_delta = sorted_rows(&mut conn, count);
 
-    for table in ["dropped", "reformatted", "relanced"] {
+    for table in ["dropped", "reformatted", "repdf"] {
         drop_generic_table(WAREHOUSE_VENDED, &ns, table);
     }
     let base = register_generic_table(WAREHOUSE_VENDED, &ns, "reformatted", "parquet", None);
     upload_vendored_data_files("basic_partitioned", &base);
-    register_generic_table(WAREHOUSE_VENDED, &ns, "relanced", "lance", None);
+    register_generic_table(WAREHOUSE_VENDED, &ns, "repdf", "pdf", None);
 
     // The load's format picks the reader: the same data files, recreated as Parquet, still read.
     assert_eq!(sorted_rows(&mut conn, count), as_delta);
     for (table, cause) in [
         ("DROPPED", "not a loadable generic table"),
-        ("RELANCED", "'lance'"),
+        ("REPDF", "no longer match its format"),
     ] {
         let sql = format!("SELECT * FROM GT_STALE.{table}");
         let message = error_text(&conn.try_execute(&sql), &sql);
@@ -683,6 +723,7 @@ fn generic_tables_report_doc_as_comment() {
 
 /// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked
 /// Scenario: The check is accepted only for an Iceberg REST catalog URI that ends in /catalog
+/// Scenario: A file table is permission-checked as a generic table
 #[test]
 fn permission_check_covers_generic_tables() {
     setup();
@@ -691,6 +732,8 @@ fn permission_check_covers_generic_tables() {
     let ns = ["gt_permission"];
     ensure_namespace(WAREHOUSE_VENDED, &ns);
     delta_generic(&ns, "sales", "basic_partitioned", None);
+    let scans = register_generic_table(WAREHOUSE_VENDED, &ns, "scans", "pdf", None);
+    write_object_under(&scans, "a.pdf", "a file");
     let vs = "GT_PERMISSION";
     create_virtual_schema_with_password(
         &mut sys,
@@ -708,6 +751,9 @@ fn permission_check_covers_generic_tables() {
     let sql = format!("SELECT COUNT(*) FROM {vs}.SALES");
     assert_eq!(connect_as(ALLOWED_USER).query_scalar_i64(&sql), 6);
     assert_refused(DENIED_USER, &sql, &["gt_permission.sales"], &[]);
+    let files = format!("SELECT FILE_URL FROM {vs}.SCANS");
+    assert_eq!(connect_as(ALLOWED_USER).query_columns(&files)[0].len(), 1);
+    assert_refused(DENIED_USER, &files, &["gt_permission.scans"], &[]);
 }
 
 /// Gives `user_id` `relation` on the whole vended warehouse; a held grant is left as it is.

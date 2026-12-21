@@ -1,6 +1,7 @@
-//! The `LAKEKEEPER` catalog kind: the Iceberg REST kind plus Lakekeeper's Delta and Parquet
-//! generic tables. Lives in the engine, not in `lakehouse-catalog`, because a generic table's
-//! columns come from its Delta log or Parquet footers, which that crate may not read.
+//! The `LAKEKEEPER` catalog kind: the Iceberg REST kind plus Lakekeeper's generic tables, Delta,
+//! Parquet, and file tables of every other format. Lives in the engine, not in
+//! `lakehouse-catalog`, because a generic table's columns come from its Delta log, its Parquet
+//! footers, or the engine's fixed file-table columns, which that crate may not know.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,19 +12,22 @@ use std::sync::{Arc, Mutex, PoisonError};
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
-    CatalogClient, CatalogListing, CatalogTableIdent, ConnectionCreds, GenericTableFault,
+    AdlsCred, CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
+    CatalogTableType, ColumnSourceType, ConnectionCreds, GenericTableFault,
     IcebergRestCatalogClient, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend,
-    TableAdmission, list_lakekeeper_tables, load_generic_table, redact_secret_values,
+    TableAdmission, TableFormat, list_lakekeeper_tables, load_generic_table, redact_secret_values,
     with_bucket_region,
 };
 use object_store::ObjectStore;
 use tokio::sync::RwLock;
 
+use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::direct_storage::admit_directory;
 use crate::adapter::parquet_directory::DirectoryOptions;
 use crate::adapter::pushdown::{DeltaDeclaration, declare_from_storage};
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
+use crate::scan::file_list::file_table_fields;
 use crate::scan::{ObjectLocation, build_admission_limited_store};
 
 #[cfg(test)]
@@ -50,6 +54,8 @@ pub(crate) struct GenericTable {
     pub(crate) root: String,
     pub(crate) backend: StorageBackend,
     pub(crate) store: Arc<dyn ObjectStore>,
+    /// When the vended S3 credential expires, in epoch milliseconds, as the load states it.
+    pub(crate) s3_expires_at_ms: Option<u64>,
     doc: Option<String>,
 }
 
@@ -98,7 +104,7 @@ impl LakekeeperCatalogClient {
             Err(fault) => return Ok(Err(fault)),
         };
         let Some(format) = GenericFormat::of_catalog(&loaded.table.format) else {
-            return Ok(Err(GenericTableFault::Stale(unreadable_format(Some(
+            return Ok(Err(GenericTableFault::Stale(unlisted_format(Some(
                 &loaded.table.format,
             )))));
         };
@@ -114,6 +120,11 @@ impl LakekeeperCatalogClient {
             Err(UdfError::User(reason)) => return Ok(Err(GenericTableFault::Refused(reason))),
             Err(error) => return Err(error),
         };
+        if let (GenericFormat::Files, StorageBackend::Adls { cred, .. }) = (format, &backend)
+            && let Err(reason) = admits_file_urls(cred)
+        {
+            return Ok(Err(GenericTableFault::Refused(reason)));
+        }
         let named = |error| generic_table_error(ident, root, error, &[]);
         let backend = with_bucket_region(backend, root).await.map_err(named)?;
         let store = build_admission_limited_store(
@@ -127,6 +138,7 @@ impl LakekeeperCatalogClient {
             root: root.to_string(),
             backend,
             store,
+            s3_expires_at_ms: loaded.s3_vended_expires_at_ms(),
             doc: loaded.table.doc,
         }))
     }
@@ -143,7 +155,7 @@ impl LakekeeperCatalogClient {
         if self.creds.use_vended_credentials
             && GenericFormat::of_catalog(listed_format.as_deref().unwrap_or_default()).is_none()
         {
-            return Ok(skipped(ident, unreadable_format(listed_format.as_deref())));
+            return Ok(skipped(ident, unlisted_format(listed_format.as_deref())));
         }
         let load = reads.read().await;
         let table = match Box::pin(self.open_generic(&ident)).await? {
@@ -194,6 +206,7 @@ impl LakekeeperCatalogClient {
                 )
                 .await?
             }
+            GenericFormat::Files => TableAdmission::Admitted(file_table(ident, &table.root)),
         };
         if let TableAdmission::Admitted(declared) = &mut admission {
             declared.comment = table.doc.clone();
@@ -222,12 +235,78 @@ fn skipped(ident: CatalogTableIdent, detail: String) -> TableAdmission {
     })
 }
 
-fn unreadable_format(format: Option<&str>) -> String {
-    match format {
+/// Only a missing format and `iceberg` are no generic table this kind reads.
+fn unlisted_format(format: Option<&str>) -> String {
+    match format.map(str::trim).filter(|format| !format.is_empty()) {
         Some(format) => format!(
-            "generic table format '{format}' is not readable; readable formats are delta and parquet"
+            "generic table format '{format}' is not readable as a generic table; register it as \
+             an Iceberg table"
         ),
-        None => "generic table reports no format; readable formats are delta and parquet".into(),
+        None => "generic table reports no format".into(),
+    }
+}
+
+/// A file table's fixed columns; its files are listed only when a query reads it.
+fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
+    let columns = file_table_fields()
+        .into_iter()
+        .map(|(field, partition)| CatalogColumn {
+            name: field.name.clone(),
+            source_type: ColumnSourceType::Parquet(field.arrow_type.clone()),
+            declaration: Some(
+                ColumnDeclaration {
+                    source_type: field,
+                    partition,
+                    refused: None,
+                }
+                .encode(),
+            ),
+            comment: None,
+        })
+        .collect();
+    CatalogTable {
+        ident,
+        table_type: CatalogTableType::Table,
+        storage_location: Some(root.to_string()),
+        format: TableFormat::Files,
+        vended_credential_key: None,
+        partition_columns: Vec::new(),
+        columns,
+        metadata_location: None,
+        properties: Default::default(),
+        comment: None,
+    }
+}
+
+/// An ADLS `FILE_URL` carries the vended SAS, so it may grant nothing beyond what a `SELECT` on
+/// the table does: read and list. The reason names the permission letters, never the SAS.
+pub(crate) fn admits_file_urls(cred: &AdlsCred) -> Result<(), String> {
+    const NEEDS_READ_ONLY: &str = "a file table on ADLS needs a read-only Lakekeeper principal";
+    let AdlsCred::Sas(sas) = cred else {
+        return Err(format!("no SAS was vended; {NEEDS_READ_ONLY}"));
+    };
+    let permissions = sas
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("sp="));
+    match permissions {
+        // The Azure SAS permission letters; any other character makes `sp` unreadable.
+        Some(letters)
+            if !letters.is_empty() && letters.chars().all(|c| "racwdxyltfmeopi".contains(c)) =>
+        {
+            if letters.chars().all(|c| matches!(c, 'r' | 'l')) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the vended SAS permits more than read and list (permissions '{letters}'); \
+                     {NEEDS_READ_ONLY}"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "the permissions of the vended SAS cannot be read, so it may permit more than read \
+             and list; {NEEDS_READ_ONLY}"
+        )),
     }
 }
 

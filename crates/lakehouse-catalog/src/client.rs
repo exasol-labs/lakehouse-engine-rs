@@ -56,6 +56,8 @@ pub enum TableFormat {
     Iceberg,
     Delta,
     Parquet,
+    /// A Lakekeeper generic table of any other format, read as a list of files.
+    Files,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -15,6 +15,9 @@ pub(crate) struct RecordingStore {
     listings: Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
+    /// Zero-length `<key>/` objects, listed as S3 lists them: the parsed location drops the
+    /// trailing `/`, and a delimiter listing of `<key>/` returns the marker itself.
+    markers: Vec<StorePath>,
 }
 
 impl RecordingStore {
@@ -34,7 +37,28 @@ impl RecordingStore {
             listings: Mutex::default(),
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            markers: Vec::new(),
         })
+    }
+
+    /// [`Self::reversing`] that also holds an S3 directory marker at each of `markers`.
+    pub(crate) fn reversing_with_markers(
+        inner: Arc<dyn ObjectStore>,
+        markers: &[&str],
+    ) -> Arc<Self> {
+        let mut store = Arc::into_inner(Self::listing_in_order(inner, true)).expect("fresh store");
+        store.markers = markers.iter().map(|key| StorePath::from(*key)).collect();
+        Arc::new(store)
+    }
+
+    fn marker_meta(location: &StorePath) -> ObjectMeta {
+        ObjectMeta {
+            location: location.clone(),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 0,
+            e_tag: None,
+            version: None,
+        }
     }
 
     pub(crate) fn reads(&self) -> Vec<String> {
@@ -132,10 +156,19 @@ impl ObjectStore for RecordingStore {
             return self.inner.list(prefix);
         }
         let inner = Arc::clone(&self.inner);
+        let markers: Vec<ObjectMeta> = self
+            .markers
+            .iter()
+            .filter(|marker| prefix.is_none_or(|prefix| marker.prefix_match(prefix).is_some()))
+            .map(Self::marker_meta)
+            .collect();
         let prefix = prefix.cloned();
         futures::stream::once(async move {
             match inner.list(prefix.as_ref()).try_collect::<Vec<_>>().await {
-                Ok(metas) => metas.into_iter().rev().map(Ok).collect::<Vec<_>>(),
+                Ok(mut metas) => {
+                    metas.extend(markers);
+                    metas.into_iter().rev().map(Ok).collect::<Vec<_>>()
+                }
                 Err(error) => vec![Err(error)],
             }
         })
@@ -154,6 +187,9 @@ impl ObjectStore for RecordingStore {
         let listing = self.inner.list_with_delimiter(prefix).await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         let mut listing = listing?;
+        if let Some(marker) = prefix.filter(|prefix| self.markers.contains(prefix)) {
+            listing.objects.push(Self::marker_meta(marker));
+        }
         if self.reversed {
             listing.objects.reverse();
         }

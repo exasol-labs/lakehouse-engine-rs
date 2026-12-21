@@ -13,21 +13,26 @@ const NOTE_NAME: &str = "name";
 const NOTE_FORMAT: &str = "format";
 const DELTA: &str = "delta";
 const PARQUET: &str = "parquet";
+const FILES: &str = "files";
+const ICEBERG: &str = "iceberg";
 
 /// A readable format of a Lakekeeper generic table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GenericFormat {
     Delta,
     Parquet,
+    Files,
 }
 
 impl GenericFormat {
-    /// The catalog's `format` string, compared without regard to case.
+    /// The catalog's `format` string, compared without regard to case. Every format but
+    /// `iceberg`, `delta`, and `parquet` is a file table; an empty one is none.
     pub(crate) fn of_catalog(format: &str) -> Option<Self> {
-        match format.to_ascii_lowercase().as_str() {
+        match format.trim().to_ascii_lowercase().as_str() {
+            "" | ICEBERG => None,
             DELTA => Some(Self::Delta),
             PARQUET => Some(Self::Parquet),
-            _ => None,
+            _ => Some(Self::Files),
         }
     }
 }
@@ -43,6 +48,7 @@ pub(crate) fn encode_identifier_note(
     let format = match format {
         TableFormat::Delta => Some(DELTA),
         TableFormat::Parquet => Some(PARQUET),
+        TableFormat::Files => Some(FILES),
         TableFormat::Iceberg => None,
     };
     if let (CatalogKind::Lakekeeper, Some(format)) = (kind, format) {
@@ -62,12 +68,18 @@ pub(crate) fn read_identifier(table: &InvolvedTable) -> Result<TableIdentifier, 
         .and_then(|note| serde_json::from_str::<Json>(note).ok())
         .and_then(|note| {
             let name = note.get(NOTE_NAME)?.as_str()?.to_string();
-            let generic = match note.get(NOTE_FORMAT) {
-                None => false,
-                // `iceberg` loads through the Iceberg REST `loadTable`, as an absent format does.
-                Some(value) => !value.as_str()?.eq_ignore_ascii_case("iceberg"),
+            let format = match note.get(NOTE_FORMAT) {
+                None => None,
+                Some(value) => Some(value.as_str()?.to_ascii_lowercase()),
             };
-            Some(TableIdentifier { name, generic })
+            // `iceberg` loads through the Iceberg REST `loadTable`, as an absent format does.
+            let generic = format.as_deref().is_some_and(|format| format != ICEBERG);
+            let file_table = format.as_deref() == Some(FILES);
+            Some(TableIdentifier {
+                name,
+                generic,
+                file_table,
+            })
         })
         .ok_or_else(|| no_identifier_note(&table.name))
 }
