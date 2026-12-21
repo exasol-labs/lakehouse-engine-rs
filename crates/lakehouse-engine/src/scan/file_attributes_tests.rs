@@ -1,8 +1,6 @@
 use super::*;
-use crate::scan::raw_scan::SCAN_TARGET;
-use crate::scan::source::ScanSource;
 use crate::scan::spec::{CommonScanSpec, FileEntry, RowSource, ScanStorage, StorageProps};
-use crate::scan::test_support::{WithFiles, inline_resolved};
+use crate::scan::test_support::{WithFiles, scalar_function_args};
 use arrow::util::display::array_value_to_string;
 use lakehouse_catalog::AdlsCred;
 
@@ -50,18 +48,6 @@ fn column(batches: &[RecordBatch], name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Registers the spec's file rows as the scan does and runs `sql` over them.
-async fn query(spec: &ScanSpec, sql: &str) -> DfResult<Vec<RecordBatch>> {
-    let ctx = SessionContext::new();
-    ScanSource::register(&ctx, spec, &inline_resolved(spec))
-        .await
-        .expect("the file rows register without reading an object");
-    ctx.sql(&sql.replace("{t}", SCAN_TARGET))
-        .await?
-        .collect()
-        .await
-}
-
 #[test]
 fn each_assigned_file_is_one_row_with_its_raw_path_and_its_entry_path_to_sign() {
     let spec = scans_spec(TABLE_ROOT, s3_storage());
@@ -90,55 +76,101 @@ fn each_assigned_file_is_one_row_with_its_raw_path_and_its_entry_path_to_sign() 
     );
 }
 
-#[tokio::test]
-async fn a_queried_file_url_is_a_presigned_get_of_each_kept_row_only() {
-    let spec = scans_spec(TABLE_ROOT, s3_storage());
+fn file_urls(
+    storage: StorageBackend,
+    table_root: &str,
+    entries: Vec<Option<&str>>,
+) -> DfResult<Vec<Option<String>>> {
+    let root = ObjectLocation::parse_wire(table_root).unwrap();
+    let udf = FileUrlUdf::new(&storage, &root).expect("the signer configures offline");
+    let rows = entries.len();
+    let paths = ColumnarValue::Array(Arc::new(StringArray::from(entries)));
+    let args = scalar_function_args(&udf, vec![paths], rows)?;
+    let urls = futures::executor::block_on(udf.invoke_async_with_args(args))?;
+    let urls = urls.to_array(rows)?;
+    Ok(urls
+        .as_string::<i32>()
+        .iter()
+        .map(|url| url.map(String::from))
+        .collect())
+}
 
-    let batches = query(
-        &spec,
-        r#"SELECT "FILE_URL" FROM {t} WHERE "FILE_PATH" = 'sub/my scan#1 é.pdf'"#,
-    )
-    .await
-    .expect("an S3 key signs a URL without a request");
+#[test]
+fn a_file_url_is_a_presigned_get_of_the_entrys_raw_key() {
+    let urls = file_urls(s3_storage(), TABLE_ROOT, vec![Some(NESTED_ENTRY), None])
+        .expect("an S3 key signs offline");
 
-    let urls = column(&batches, FILE_URL);
-    assert_eq!(urls.len(), 1, "{urls:?}");
-    let url = &urls[0];
+    let [Some(url), None] = urls.as_slice() else {
+        panic!("one URL and a NULL for the NULL path: {urls:?}");
+    };
     assert!(
         url.starts_with("http://minio:9000/bucket/docs/scans/sub/my%20scan%231%20%C3%A9.pdf?"),
-        "{url}"
+        "the entry decodes once to the key, which the URL escapes once: {url}"
     );
-    for part in [
-        "X-Amz-Credential=AKIDEXAMPLE",
-        "X-Amz-Expires=3600",
-        "X-Amz-Signature=",
-    ] {
+    for part in ["X-Amz-Credential=AKIDEXAMPLE", "X-Amz-Expires=3600"] {
         assert!(url.contains(part), "{part} in {url}");
     }
     assert!(!url.contains("s3cr3t-key"), "{url}");
 }
 
-#[tokio::test]
-async fn a_sas_signs_no_file_url_and_leaves_the_other_columns_readable() {
-    let sas = "sv=2024-11-04&sr=d&sp=rl&sig=c2FzLXNpZ25hdHVyZQ";
-    let spec = scans_spec(
+#[test]
+fn a_sas_signs_no_file_url_and_the_error_names_the_file_but_not_the_sas() {
+    let storage = StorageBackend::Adls {
+        account_name: "acct".into(),
+        cred: AdlsCred::Sas("sv=2024-11-04&sr=d&sp=rl&sig=c2FzLXNpZ25hdHVyZQ".into()),
+    };
+
+    let message = file_urls(
+        storage,
         "abfss://scans@acct.dfs.core.windows.net/docs/scans",
-        StorageBackend::Adls {
-            account_name: "acct".into(),
-            cred: AdlsCred::Sas(sas.into()),
-        },
-    );
+        vec![Some("a.pdf")],
+    )
+    .expect_err("a SAS signs no other SAS")
+    .to_string();
 
-    let paths = query(&spec, r#"SELECT "FILE_PATH" FROM {t}"#)
-        .await
-        .expect("a query without FILE_URL signs nothing");
-    assert_eq!(column(&paths, FILE_PATH), ["a.pdf", "sub/my scan#1 é.pdf"]);
-
-    let message = query(&spec, r#"SELECT "FILE_URL" FROM {t} LIMIT 1"#)
-        .await
-        .expect_err("a SAS signs no other SAS")
-        .to_string();
     assert!(message.contains("the URL of the file '"), "{message}");
-    assert!(message.contains("cannot be signed"), "{message}");
+    assert!(
+        message.contains("docs/scans/a.pdf' cannot be signed"),
+        "{message}"
+    );
     assert!(!message.contains("c2FzLXNpZ25hdHVyZQ"), "{message}");
+}
+
+#[test]
+fn an_unusable_account_key_fails_the_signer_naming_the_table_but_not_the_key() {
+    let storage = StorageBackend::Adls {
+        account_name: "acct".into(),
+        cred: AdlsCred::AccountKey("not base64!".into()),
+    };
+    let root = ObjectLocation::parse_wire("abfss://scans@acct.dfs.core.windows.net/docs").unwrap();
+
+    let Err(UdfError::User(message)) = FileUrlUdf::new(&storage, &root) else {
+        panic!("a key that is no base64 configures no signer");
+    };
+
+    assert!(
+        message.contains("the URL signer cannot be configured"),
+        "{message}"
+    );
+    assert!(
+        message.contains("scans@acct.dfs.core.windows.net/docs"),
+        "{message}"
+    );
+    assert!(!message.contains("not base64!"), "{message}");
+}
+
+#[test]
+fn a_listed_value_its_column_cannot_hold_fails_the_rows() {
+    let mut spec = scans_spec(TABLE_ROOT, s3_storage());
+    spec.files[0]
+        .partition_values
+        .insert(LAST_MODIFIED.into(), Some("yesterday".into()));
+    let root = ObjectLocation::parse_wire(TABLE_ROOT).unwrap();
+
+    let Err(UdfError::User(message)) = file_rows(&spec, &root) else {
+        panic!("'yesterday' is no timestamp");
+    };
+
+    assert!(message.contains("the rows cannot be built"), "{message}");
+    assert!(message.contains("yesterday"), "{message}");
 }

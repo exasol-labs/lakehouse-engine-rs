@@ -12,7 +12,7 @@ use object_store::{ObjectStoreExt, PutPayload};
 
 /// The prefix every fixture is written under, so a test also pins that objects OUTSIDE it are
 /// never listed.
-const TABLE_ROOT: &str = "warehouse/direct/events";
+pub(crate) const TABLE_ROOT: &str = "warehouse/direct/events";
 
 fn under_root(key: &str) -> String {
     format!("{TABLE_ROOT}/{key}")
@@ -456,7 +456,7 @@ async fn listing_answer_keep_predicate_narrows_files_without_a_footer_read() {
     );
 }
 
-fn listed(key: &str) -> ListedFile {
+pub(crate) fn listed(key: &str) -> ListedFile {
     let segments: Vec<String> = key.split('/').map(str::to_string).collect();
     ListedFile {
         path: StorePath::from(under_root(key)),

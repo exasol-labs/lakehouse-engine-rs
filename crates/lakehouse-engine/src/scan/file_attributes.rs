@@ -92,6 +92,21 @@ struct FileUrlUdf {
     signature: Signature,
 }
 
+impl FileUrlUdf {
+    fn new(storage: &StorageBackend, table_root: &ObjectLocation) -> Result<Self, UdfError> {
+        Ok(Self {
+            signer: url_signer(storage, table_root)?,
+            table_root: table_root.to_wire(),
+            secrets: storage
+                .secret_values()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            signature: Signature::exact(vec![DataType::Utf8], Volatility::Volatile),
+        })
+    }
+}
+
 impl PartialEq for FileUrlUdf {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.signer, &other.signer)
@@ -165,18 +180,8 @@ pub(super) async fn register_file_rows(
     storage: &ResolvedScanStorage,
 ) -> Result<(), UdfError> {
     let table_root = ObjectLocation::parse_wire(&spec.common.table_root)?;
-    let storage = storage.primary();
-    let file_url = AsyncScalarUDF::new(Arc::new(FileUrlUdf {
-        signer: url_signer(storage, &table_root)?,
-        table_root: spec.common.table_root.clone(),
-        secrets: storage
-            .secret_values()
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        signature: Signature::exact(vec![DataType::Utf8], Volatility::Volatile),
-    }))
-    .into_scalar_udf();
+    let file_url = AsyncScalarUDF::new(Arc::new(FileUrlUdf::new(storage.primary(), &table_root)?))
+        .into_scalar_udf();
     let batch = file_rows(spec, &table_root)?;
     let columns: Vec<_> = (batch.schema().fields().iter())
         .map(|field| match field.name().as_str() {

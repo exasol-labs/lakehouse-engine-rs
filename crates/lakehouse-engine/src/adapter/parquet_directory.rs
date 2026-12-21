@@ -599,4 +599,4 @@ fn colliding_names(column: &FoldedColumn, field: &Field, path: &StorePath) -> Ud
 
 #[cfg(test)]
 #[path = "parquet_directory_tests.rs"]
-mod tests;
+pub(crate) mod tests;
