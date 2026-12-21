@@ -20,7 +20,6 @@ use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::ObjectLocation;
-use crate::scan::spec::FileListLeg;
 
 #[cfg(test)]
 #[path = "scan_catalog_tests.rs"]
@@ -153,10 +152,7 @@ async fn open_generic_table(
             }
             GenericFormat::Files => {
                 let location = ObjectLocation::from_raw(&table.root)?;
-                let leg = FileListLeg {
-                    table: table_identifier.to_string(),
-                };
-                Arc::new(FileTable::open(&table.store, &location, &table.backend, leg).await?)
+                Arc::new(FileTable::open(&table.store, &location, &table.backend).await?)
             }
         })
     }

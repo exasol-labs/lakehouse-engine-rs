@@ -1,13 +1,11 @@
 use super::*;
 use crate::adapter::pushdown::test_support::sample_storage;
-use crate::scan::test_support::file_list_leg;
 
 fn table(storage: StorageBackend) -> FileTable {
     FileTable {
         files: Vec::new(),
         table_root: ObjectLocation::from_raw("s3://bucket/docs/scans").unwrap(),
         storage,
-        leg: file_list_leg(),
     }
 }
 

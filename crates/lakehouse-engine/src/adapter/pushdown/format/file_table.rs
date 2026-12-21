@@ -11,8 +11,8 @@ use super::{LoadedTable, PlannedFiles, UdfFuture, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::parquet_directory::{FilePattern, ListedFile, list_location_files};
 use crate::scan::ObjectLocation;
-use crate::scan::file_list::{CONTENT_TYPE, FILE_PATH, FILE_SIZE, LAST_MODIFIED};
-use crate::scan::spec::{FileEntry, FileListLeg};
+use crate::scan::file_attributes::{CONTENT_TYPE, FILE_PATH, FILE_SIZE, LAST_MODIFIED};
+use crate::scan::spec::{FileEntry, RowSource};
 use crate::types::mapping::arrow_type_from_tag;
 
 #[cfg(test)]
@@ -25,7 +25,6 @@ pub(in crate::adapter::pushdown) struct FileTable {
     files: Vec<FileAttributes>,
     table_root: ObjectLocation,
     storage: StorageBackend,
-    leg: FileListLeg,
 }
 
 /// One listed file and the attribute values a filter compares, keyed by column name.
@@ -40,7 +39,6 @@ impl FileTable {
         store: &Arc<dyn ObjectStore>,
         table_root: &ObjectLocation,
         storage: &StorageBackend,
-        leg: FileListLeg,
     ) -> Result<Self, UdfError> {
         let listed = list_location_files(store, table_root.key(), FilePattern::AnyFileAtAnyDepth)
             .await
@@ -52,7 +50,6 @@ impl FileTable {
                 .collect(),
             table_root: table_root.clone(),
             storage: storage.clone(),
-            leg,
         })
     }
 }
@@ -117,7 +114,7 @@ impl LoadedTable for FileTable {
                 effective_storage: self.storage.clone(),
                 table_root: self.table_root.to_wire(),
                 name_mapping: Vec::new(),
-                file_list: Some(self.leg.clone()),
+                row_source: RowSource::FileAttributes,
             })
         })
     }

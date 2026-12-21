@@ -12,7 +12,7 @@ use vs_expression::Expr;
 
 use crate::adapter::column_notes::{ColumnDeclaration, DeclaredSchema};
 use crate::adapter::tables::catalog_identifier_string;
-use crate::scan::spec::{FileEntry, FileListLeg, LogicalField, NameMappingEntry};
+use crate::scan::spec::{FileEntry, LogicalField, NameMappingEntry, RowSource};
 use crate::types::mapping::arrow_type_from_tag;
 
 pub use crate::adapter::column_notes::RefusedColumn;
@@ -122,7 +122,7 @@ pub struct ResolvedScan {
     pub name_mapping: Vec<NameMappingEntry>,
     pub partition_columns: Vec<String>,
     pub refused_columns: Vec<RefusedColumn>,
-    pub file_list: Option<FileListLeg>,
+    pub row_source: RowSource,
 }
 
 impl ResolvedScan {
@@ -146,7 +146,7 @@ impl ResolvedScan {
             name_mapping: planned.name_mapping,
             partition_columns: declared.partition_columns,
             refused_columns: declared.refused_columns,
-            file_list: planned.file_list,
+            row_source: planned.row_source,
         }
     }
 }
@@ -164,8 +164,7 @@ pub struct PlannedFiles {
     pub table_root: String,
     /// Physical-name-to-field-id entries for data files carrying no embedded id.
     pub name_mapping: Vec<NameMappingEntry>,
-    /// Present for a table whose files are its rows.
-    pub file_list: Option<FileListLeg>,
+    pub row_source: RowSource,
 }
 
 /// A table's filter-independent state (catalog answer, credential, metadata, log, or listing),

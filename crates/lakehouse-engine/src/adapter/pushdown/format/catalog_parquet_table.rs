@@ -122,7 +122,7 @@ impl ParquetFileSource {
                     effective_storage: storage.clone(),
                     files,
                     name_mapping: Vec::new(),
-                    file_list: None,
+                    row_source: crate::scan::spec::RowSource::FileContents,
                 })
             }
         }

@@ -1,7 +1,6 @@
 use super::*;
 use crate::scan::ObjectLocation;
-use crate::scan::spec::{CommonScanSpec, FileEntry, StorageBackend, StorageProps};
-use crate::scan::test_support::file_list_leg;
+use crate::scan::spec::{CommonScanSpec, FileEntry, RowSource, StorageBackend, StorageProps};
 use arrow::util::display::array_value_to_string;
 use lakehouse_catalog::AdlsCred;
 use std::collections::BTreeMap;
@@ -23,7 +22,7 @@ fn s3_storage() -> StorageBackend {
 
 fn s3_signer() -> FileUrlSigner {
     let root = ObjectLocation::from_raw(TABLE_ROOT).unwrap();
-    FileUrlSigner::new(&s3_storage(), &root, &file_list_leg()).expect("an S3 signer builds")
+    FileUrlSigner::new(&s3_storage(), &root).expect("an S3 signer builds")
 }
 
 #[tokio::test]
@@ -33,7 +32,7 @@ async fn an_adls_url_is_the_blob_url_of_the_object_with_the_vended_sas() {
         cred: AdlsCred::Sas("sv=2023-11-03&sr=d&sp=rl&sig=abc%3D".into()),
     };
     let root = ObjectLocation::from_raw("abfss://fs@acct.dfs.core.windows.net/docs").unwrap();
-    let signer = FileUrlSigner::new(&storage, &root, &file_list_leg()).expect("ADLS builds");
+    let signer = FileUrlSigner::new(&storage, &root).expect("ADLS builds");
     let file = ObjectLocation::from_raw(
         "abfss://fs@acct.dfs.core.windows.net/docs/scans/2026/my scan#1 é.pdf",
     )
@@ -53,12 +52,13 @@ fn an_adls_signer_needs_a_sas() {
         cred: AdlsCred::AccountKey("ACCOUNT-KEY".into()),
     };
     let root = ObjectLocation::from_raw("abfss://fs@acct.dfs.core.windows.net/docs").unwrap();
-    let Err(error) = FileUrlSigner::new(&storage, &root, &file_list_leg()) else {
+    let Err(error) = FileUrlSigner::new(&storage, &root) else {
         panic!("an account key signs no FILE_URL");
     };
     let error = error.to_string();
     assert!(
-        error.contains("docs.scans") && !error.contains("ACCOUNT-KEY"),
+        error.contains("abfss://fs@acct.dfs.core.windows.net/docs")
+            && !error.contains("ACCOUNT-KEY"),
         "{error}"
     );
 }
@@ -82,7 +82,7 @@ async fn each_assigned_file_is_one_row_with_its_raw_path_and_a_url() {
                 .map(|(field, _)| field)
                 .collect(),
             partition_columns: vec![LAST_MODIFIED.into(), CONTENT_TYPE.into()],
-            file_list: Some(file_list_leg()),
+            row_source: RowSource::FileAttributes,
             ..CommonScanSpec::default()
         },
         files: vec![
@@ -102,7 +102,7 @@ async fn each_assigned_file_is_one_row_with_its_raw_path_and_a_url() {
     };
     let root = ObjectLocation::parse_wire(TABLE_ROOT).unwrap();
 
-    let batch = file_rows(&spec, &file_list_leg(), &root, &s3_signer())
+    let batch = file_rows(&spec, &root, &s3_signer())
         .await
         .expect("the rows build without reading an object");
 

@@ -27,7 +27,7 @@ use crate::adapter::parquet_directory::DirectoryOptions;
 use crate::adapter::pushdown::{DeltaDeclaration, declare_from_storage};
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
-use crate::scan::file_list::file_table_fields;
+use crate::scan::file_attributes::file_table_fields;
 use crate::scan::{ObjectLocation, build_admission_limited_store};
 
 #[cfg(test)]

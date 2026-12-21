@@ -1,5 +1,6 @@
-//! A file-list leg: a Lakekeeper file table's fixed columns, and the scan source that turns the
-//! assigned file entries into one row each, with a URL that reads the file. It reads no object.
+//! A Lakekeeper file table's fixed columns, and the scan source that turns the assigned file
+//! entries into one row each of their attributes, with a URL that reads the file. It reads no
+//! object.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +17,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::scan::ObjectLocation;
 use crate::scan::field_id_projection::build_logical_arrow_schema;
-use crate::scan::spec::{FileListLeg, LogicalField, ScanSpec, StorageBackend};
+use crate::scan::spec::{LogicalField, ScanSpec, StorageBackend};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
 /// S3 also ends a URL when the vended session that signed it expires, whichever comes first.
@@ -56,7 +57,7 @@ pub(crate) fn file_table_fields() -> [(LogicalField, Option<usize>); 5] {
     ]
 }
 
-/// Signs each file's URL with the leg's vended credential: an S3 presigned `GET` for the one
+/// Signs each file's URL with the table's vended credential: an S3 presigned `GET` for the one
 /// object, or on ADLS the object's blob URL followed by the directory-scoped vended SAS.
 pub(crate) enum FileUrlSigner {
     S3(AmazonS3),
@@ -67,7 +68,6 @@ impl FileUrlSigner {
     pub(crate) fn new(
         storage: &StorageBackend,
         table_root: &ObjectLocation,
-        leg: &FileListLeg,
     ) -> Result<Self, UdfError> {
         match storage {
             StorageBackend::S3(props) => {
@@ -76,8 +76,7 @@ impl FileUrlSigner {
                     .build()
                     .map_err(|error| {
                         UdfError::User(format!(
-                            "file table '{}': the S3 URL signer cannot be configured: {}",
-                            leg.table,
+                            "file table at '{table_root}': the S3 URL signer cannot be configured: {}",
                             redact_error_text(&error.to_string(), &storage.secret_values())
                         ))
                     })?;
@@ -86,9 +85,8 @@ impl FileUrlSigner {
             StorageBackend::Adls { cred, .. } => match cred {
                 AdlsCred::Sas(sas) => Ok(Self::Adls { sas: sas.clone() }),
                 AdlsCred::AccountKey(_) => Err(UdfError::User(format!(
-                    "file table '{}': an ADLS FILE_URL needs a vended SAS, but the storage \
-                     credential is an account key",
-                    leg.table
+                    "file table at '{table_root}': an ADLS FILE_URL needs a vended SAS, but the \
+                     storage credential is an account key"
                 ))),
             },
         }
@@ -147,14 +145,13 @@ pub(super) async fn register_file_rows(
     ctx: &SessionContext,
     table_name: &str,
     spec: &ScanSpec,
-    leg: &FileListLeg,
     storage: &ResolvedScanStorage,
 ) -> Result<(), UdfError> {
     let table_root = ObjectLocation::parse_wire(&spec.common.table_root)?;
-    let signer = FileUrlSigner::new(storage.primary(), &table_root, leg)?;
-    let batch = file_rows(spec, leg, &table_root, &signer).await?;
+    let signer = FileUrlSigner::new(storage.primary(), &table_root)?;
+    let batch = file_rows(spec, &table_root, &signer).await?;
     let table = MemTable::try_new(batch.schema(), vec![vec![batch]])
-        .map_err(|error| rows_error(leg, error))?;
+        .map_err(|error| rows_error(&table_root, error))?;
     ctx.register_table(table_name, Arc::new(table))
         .map_err(|error| UdfError::User(format!("failed to register table: {error}")))?;
     Ok(())
@@ -164,7 +161,6 @@ pub(super) async fn register_file_rows(
 /// text as a partition value is, so a value its column's type cannot hold fails.
 async fn file_rows(
     spec: &ScanSpec,
-    leg: &FileListLeg,
     table_root: &ObjectLocation,
     signer: &FileUrlSigner,
 ) -> Result<RecordBatch, UdfError> {
@@ -196,16 +192,15 @@ async fn file_rows(
         })
         .collect::<Result<Vec<ArrayRef>, _>>()
         .and_then(|arrays| RecordBatch::try_new(schema, arrays))
-        .map_err(|error| rows_error(leg, error))
+        .map_err(|error| rows_error(table_root, error))
 }
 
-fn rows_error(leg: &FileListLeg, cause: impl std::fmt::Display) -> UdfError {
+fn rows_error(table_root: &ObjectLocation, cause: impl std::fmt::Display) -> UdfError {
     UdfError::User(format!(
-        "file table '{}': the rows cannot be built: {cause}",
-        leg.table
+        "file table at '{table_root}': the rows cannot be built: {cause}"
     ))
 }
 
 #[cfg(test)]
-#[path = "file_list_tests.rs"]
+#[path = "file_attributes_tests.rs"]
 mod tests;
