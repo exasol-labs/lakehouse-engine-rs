@@ -6,7 +6,7 @@ The adapter enforces the row filters that a Trino deployment keeps in Open Polic
 
 * `opa_row_filters_uri` is an optional field of the CONNECTION payload, the address Trino reads as `opa.policy.row-filters-uri`, such as `https://opa.internal:8181/v1/data/trino/rowFilters`. It takes effect only with `permission_check` set to `OPA_TRINO` (`access-control/opa-permission-check`). Absent or empty, no table is filtered.
 * OPA answers HTTP 200 with `{"result": [...]}`, each element an object with a string `expression` and an optional string `identity`, and HTTP 200 with `{}` when the address names no decision.
-* A row filter is a Trino SQL boolean expression over the table's columns. The adapter applies the Exasol form of each Trino construct and evaluates it as Exasol evaluates a WHERE clause, with Exasol's semantics, so a stored empty string or NaN reads as NULL (`pushdown-types/pushdown-planning-scan-empty-string`, `pushdown-types/pushdown-planning-scan-double-nan`).
+* A row filter is a Trino SQL boolean expression over the table's columns. The adapter applies the Exasol form of each Trino construct and evaluates it as a WHERE clause on the virtual schema, with the virtual schema's semantics, so a stored empty string or NaN reads as NULL (`pushdown-types/pushdown-planning-scan-empty-string`, `pushdown-types/pushdown-planning-scan-double-nan`).
 
 ## Scenarios
 
@@ -47,7 +47,7 @@ The adapter enforces the row filters that a Trino deployment keeps in Open Polic
 
 * *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO` and `opa_row_filters_uri` set, and a row filter built only from column references of numeric, string, boolean, date, and timestamp columns; string, exact numeric, approximate numeric, boolean, NULL, `DATE`, and `TIMESTAMP` literals; `=`, `<>`, `<`, `<=`, `>`, `>=`; `AND`, `OR`, `NOT`; `IN` and `NOT IN` lists; `BETWEEN` and `NOT BETWEEN`; `IS NULL` and `IS NOT NULL`; `LIKE` and `NOT LIKE`, with or without `ESCAPE`; `+`, `-`, `*`, `/`, `%`, and `||`; `CAST`; `CASE`; parentheses; `current_date`, `current_timestamp`, `localtimestamp`, `now()`, and `current_user`; and the functions `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `substr`, `substring`, `replace`, `reverse`, `lpad`, `rpad`, `strpos`, `position`, `concat`, `abs`, `mod`, `coalesce`, `nullif`, `if`, `year`, `month`, `day`, `hour`, `minute`, `second`, `EXTRACT`, `date_add`, `date_diff`, and `date_trunc`
 * *WHEN* the user queries the table
-* *THEN* the query SHALL return the rows that `WHERE <Exasol form of the filter>` returns over a native copy of the table
+* *THEN* the query SHALL return the rows that `WHERE <Exasol form of the filter>` returns over a native copy of the table, except where a documented semantic difference of the virtual schema from native Exasol applies, so `CAST(region AS varchar(2)) = 'EU'` keeps only the rows whose whole `region` is `'EU'`
 * *AND* an identifier SHALL resolve to the declared column whose name matches without regard to letter case, quoted or not, so `SECRET = 'x'` and `"SECRET" = 'x'` filter on `secret`
 * *AND* an exact numeric literal SHALL compare with a column of any numeric type, so `id = 1.0` keeps the row whose integer `id` is 1
 * *AND* a date and a timestamp SHALL compare with each other
@@ -69,6 +69,7 @@ The adapter enforces the row filters that a Trino deployment keeps in Open Polic
 * *WHEN* a row filter of a table holds a function, cast type, interval, or other construct outside the supported list, such as `split_part`, `regexp_like`, `TRY_CAST`, a cast to `json`, `ILIKE`, an interval of seconds, months, or years or of a fractional number of days, or a subquery; a `date_add`, `date_diff`, or `date_trunc` unit that is no string literal or names an unsupported unit; a `TIMESTAMP` literal with a named time zone such as `Asia/Tokyo`; names no declared column, or a name that matches two declared columns without regard to letter case; references a column whose type is not numeric, string, boolean, date, or timestamp; compares operands that are not all numeric, all string, all boolean, or all date and timestamp, such as `id = 'x'` over an integer `id`; passes a function an argument of another kind than Trino takes, such as `lower(id)`; or does not parse as one expression
 * *THEN* the adapter SHALL refuse the query before it reads the metadata of any table
 * *AND* the error SHALL name the Exasol user, the table, and the construct or column at fault, and MUST NOT contain the whole filter expression
+* *AND* only a type mismatch the adapter proves SHALL refuse the query, so an operand of unproven type, such as `coalesce(joined, seen)` over a date column and a timestamp column, SHALL NOT refuse it
 
 ### Scenario: A row-filter answer the adapter cannot read refuses the query
 
