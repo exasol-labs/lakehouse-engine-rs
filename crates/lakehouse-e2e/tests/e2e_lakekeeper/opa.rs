@@ -824,7 +824,13 @@ fn opa_row_filters_combine_with_and_and_an_empty_list_filters_nothing() {
 #[test]
 fn supported_row_filter_expressions_filter_as_a_where_clause() {
     row_filter_setup();
+    // Past DataFusion's 50-level SQL parser limit, were each term a level.
+    let any_of = (0..200)
+        .map(|id| format!("id = {id}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
     let filters = [
+        any_of.as_str(),
         "region = 'EU'",
         "region <> 'EU'",
         "score < 2.5",
@@ -911,7 +917,9 @@ fn an_unreadable_row_filter_answer_refuses_the_query() {
         let message = error_text(&connect_as(READER).try_execute(&sql), row_filters_uri);
 
         let named = format!("opa_row_filters_uri '{row_filters_uri}'");
-        for part in parts.iter().copied().chain([named.as_str()]) {
+        let table = opa_table(OPA_ALLOWED);
+        let user = "Exasol user 'LK_OPA_READER'";
+        for part in parts.iter().copied().chain([named.as_str(), &table, user]) {
             assert!(message.contains(part), "needs {part:?}: {message}");
         }
         assert_no_secret_or_token(&message);

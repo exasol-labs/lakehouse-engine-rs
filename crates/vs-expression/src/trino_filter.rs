@@ -55,6 +55,15 @@ struct FilterParser<'a> {
     columns: &'a [FilterColumn],
 }
 
+/// `side`'s operands when it is a chain of `op` itself: the scan SQL nests a parenthesis per
+/// level, and DataFusion's SQL parser refuses more than 50 levels.
+fn splice(op: &BinaryOperator, side: Expr) -> Vec<Expr> {
+    match (op, side) {
+        (BinaryOperator::And, Expr::And(items)) | (BinaryOperator::Or, Expr::Or(items)) => items,
+        (_, side) => vec![side],
+    }
+}
+
 /// A value operand and its kind, `None` for NULL, which compares with any kind.
 type Operand = (Expr, Option<OperandKind>);
 
@@ -63,14 +72,14 @@ impl FilterParser<'_> {
         match ast {
             Ast::Nested(inner) => self.predicate(inner),
             Ast::BinaryOp { left, op, right } => match op {
-                BinaryOperator::And => Ok(Expr::And(vec![
-                    self.predicate(left)?,
-                    self.predicate(right)?,
-                ])),
-                BinaryOperator::Or => Ok(Expr::Or(vec![
-                    self.predicate(left)?,
-                    self.predicate(right)?,
-                ])),
+                BinaryOperator::And | BinaryOperator::Or => {
+                    let mut items = splice(op, self.predicate(left)?);
+                    items.extend(splice(op, self.predicate(right)?));
+                    Ok(match op {
+                        BinaryOperator::And => Expr::And(items),
+                        _ => Expr::Or(items),
+                    })
+                }
                 _ => {
                     let op = compare_op(op).ok_or_else(|| uses(&format!("the operator {op}")))?;
                     let [left, right] = self.same_kind([left.as_ref(), right.as_ref()])?;

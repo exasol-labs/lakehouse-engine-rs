@@ -50,6 +50,7 @@ The adapter enforces the row filters that a Trino deployment keeps in Open Polic
 * *THEN* the query SHALL return the rows that `WHERE <filter>` returns over a native copy of the table
 * *AND* an identifier SHALL resolve to the declared column whose name matches without regard to letter case, quoted or not, so `SECRET = 'x'` and `"SECRET" = 'x'` filter on `secret`
 * *AND* an exact numeric literal SHALL compare with a column of any numeric type, so `id = 1.0` keeps the row whose integer `id` is 1
+* *AND* a chain of 200 `OR` terms SHALL filter as the same `WHERE` clause does
 
 ### Scenario: A row filter the adapter cannot apply refuses the query
 
@@ -63,7 +64,7 @@ The adapter enforces the row filters that a Trino deployment keeps in Open Polic
 * *GIVEN* a virtual schema with `permission_check` set to `OPA_TRINO` and `opa_row_filters_uri` set
 * *WHEN* the row-filter address cannot be reached, stays silent, rejects the token, or answers a non-2xx status; or answers a 2xx body that is not a JSON object, whose `result` is neither an array nor null, or that holds an element that is not an object, lacks a string `expression`, or has an `identity` that is neither a string nor null
 * *THEN* the adapter SHALL refuse the query and MUST NOT read the metadata of any table
-* *AND* the error SHALL name `opa_row_filters_uri`, the HTTP status, if any, and the redacted answer body, if any
+* *AND* the error SHALL name the Exasol user, the table, `opa_row_filters_uri`, the HTTP status, if any, and the redacted answer body, if any
 * *AND* no error or log line SHALL contain the CONNECTION's `token`, `client_id`, `client_secret`, `oauth2_server_uri`, or `scope`, or the session's bearer token, even when the answer body echoes them
 
 ### Scenario: A row filter that names another identity refuses the query

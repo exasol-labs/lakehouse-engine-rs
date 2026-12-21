@@ -369,7 +369,15 @@ impl PermissionGate {
         };
         let check = self.opa_check(trino_catalog, creds);
         let name = &table.source.name;
-        let filters = opa_row_filters(session, row_filters_uri, &check, name, creds).await?;
+        let filters = opa_row_filters(session, row_filters_uri, &check, name, creds)
+            .await
+            .map_err(|error| {
+                UdfError::User(format!(
+                    "the OPA row filters for table '{name}' and Exasol user '{}' cannot be read: \
+                     {error}",
+                    self.user
+                ))
+            })?;
         let columns = table.filter_columns();
         let parsed = filters
             .into_iter()
