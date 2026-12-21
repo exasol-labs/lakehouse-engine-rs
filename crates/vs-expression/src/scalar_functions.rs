@@ -159,6 +159,8 @@ pub(crate) enum ScanForm {
     Rewrite(ScanRewrite),
     /// See [`ExasolForm::Folded`]: per shard, a clock would differ.
     Folded,
+    /// Declined: only Exasol computes it ([`EXASOL_ONLY_FUNCTIONS`]).
+    ExasolOnly,
 }
 
 /// The scan form of a function that no shared shape fits. Each closes one difference between
@@ -537,6 +539,38 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::clock("SYSTIMESTAMP", 0..=1, Clock::Systimestamp),
     ]
 };
+
+/// Functions a Trino row filter may use that the adapter never advertises, because the scan does
+/// not compute them as Exasol does. The request parse never reads this list, and the scan declines
+/// each call, so the Exasol wrapper applies it.
+pub(crate) static EXASOL_ONLY_FUNCTIONS: &[ScalarFunction] = {
+    use DateResult as D;
+    use ResultRule as R;
+    use ScalarFunction as F;
+    use ScanForm as S;
+    use TextArgs as T;
+    &[
+        F::call("ADD_SECONDS", 2..=2, S::ExasolOnly).typed(T::Never, R::DateAddition(D::Timestamp)),
+        F::call("ADD_MONTHS", 2..=2, S::ExasolOnly).typed(T::Never, R::DateAddition(D::Date)),
+        F::call("ADD_YEARS", 2..=2, S::ExasolOnly).typed(T::Never, R::DateAddition(D::Date)),
+        F::new(
+            "REGEXP_LIKE",
+            2..=2,
+            ExasolForm::Infix("REGEXP_LIKE"),
+            S::ExasolOnly,
+        ),
+    ]
+};
+
+/// The function of this name that a Trino row filter calls: a translated one, or one of
+/// [`EXASOL_ONLY_FUNCTIONS`].
+pub(crate) fn row_filter_function(name: &str) -> Option<&'static ScalarFunction> {
+    scalar_function(name).or_else(|| {
+        EXASOL_ONLY_FUNCTIONS
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+    })
+}
 
 pub(crate) fn scalar_function(name: &str) -> Option<&'static ScalarFunction> {
     SCALAR_FUNCTIONS

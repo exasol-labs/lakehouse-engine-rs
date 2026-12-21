@@ -24,8 +24,8 @@ use crate::common::lakekeeper_generic::ensure_namespace;
 use crate::common::opa_fixture::{
     CONN_OPA, OPA_ALLOWED, OPA_BRIDGE_POLICY_URI_INTERNAL, OPA_COLUMNS, OPA_DENIED,
     OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_FILTERED, OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL,
-    OPA_ROW_FILTERS_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema, opa_rows,
-    set_probe_row_filters,
+    OPA_PROBE_TRINO_USER, OPA_ROW_FILTERS_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema,
+    opa_rows, set_probe_row_filters,
 };
 use crate::common::seed::{E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
 use crate::common::stack::{
@@ -821,6 +821,7 @@ fn opa_row_filters_combine_with_and_and_an_empty_list_filters_nothing() {
 }
 
 /// Scenario: The supported expressions filter as a WHERE clause does
+/// Scenario: Each Trino form runs as its Exasol form
 #[test]
 fn supported_row_filter_expressions_filter_as_a_where_clause() {
     row_filter_setup();
@@ -829,41 +830,216 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
         .map(|id| format!("id = {id}"))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let filters = [
-        any_of.as_str(),
-        "region = 'EU'",
-        "region <> 'EU'",
-        "score < 2.5",
-        "score <= 2.5",
-        "score > 2.5",
-        "score >= 2.5",
-        "score = 1.5e0",
-        "id = 1.0",
-        "id > -1 AND id < 3",
-        "active = TRUE",
-        "active",
-        "NOT active",
-        "region = 'US' OR score < 0",
-        "(region = 'EU' OR region = 'US') AND NOT (id = 1)",
-        "region IN ('EU', 'US')",
-        "region NOT IN ('EU', 'US')",
-        "id BETWEEN 2 AND 4",
-        "id NOT BETWEEN 2 AND 4",
-        "region IS NULL",
-        "region IS NOT NULL",
-        "region = NULL",
-        "region = ''",
-        "SECRET = 'x'",
-        "\"SECRET\" = 'x'",
+    let probe = format!("'{OPA_PROBE_TRINO_USER}'");
+    let owner_is_probe = format!("owner = {probe}");
+    let lower_owner_is_probe = format!("lower(owner) = {probe}");
+    // The Trino filter, and the filter whose rows over the native copy it must return when that
+    // differs from the Trino text.
+    let filters: Vec<(&str, Option<&str>)> = vec![
+        (any_of.as_str(), None),
+        ("region = 'EU'", None),
+        ("region <> 'EU'", None),
+        ("score < 2.5", None),
+        ("score <= 2.5", None),
+        ("score > 2.5", None),
+        ("score >= 2.5", None),
+        ("score = 1.5e0", None),
+        ("id = 1.0", None),
+        ("id > -1 AND id < 3", None),
+        ("active = TRUE", None),
+        ("active", None),
+        ("NOT active", None),
+        ("region = 'US' OR score < 0", None),
+        ("(region = 'EU' OR region = 'US') AND NOT (id = 1)", None),
+        ("region IN ('EU', 'US')", None),
+        ("region NOT IN ('EU', 'US')", None),
+        ("id BETWEEN 2 AND 4", None),
+        ("id NOT BETWEEN 2 AND 4", None),
+        ("region IS NULL", None),
+        ("region IS NOT NULL", None),
+        ("region = NULL", None),
+        ("region = ''", None),
+        ("SECRET = 'x'", None),
+        ("\"SECRET\" = 'x'", None),
+        // LIKE
+        ("secret LIKE 's-%'", None),
+        ("secret NOT LIKE 's-%'", None),
+        ("secret LIKE 's#-_' ESCAPE '#'", None),
+        // String functions
+        ("lower(region) = 'eu'", None),
+        ("upper(lower(region)) = 'EU'", None),
+        (
+            "trim(BOTH 'E' FROM region) = 'U'",
+            Some("TRIM(region, 'E') = 'U'"),
+        ),
+        ("length(secret) = 3", None),
+        ("substr(secret, 3) = '1'", None),
+        (
+            "substring(secret FROM 3 FOR 1) = '5'",
+            Some("SUBSTR(secret, 3, 1) = '5'"),
+        ),
+        ("replace(secret, 's-', '') = '3'", None),
+        ("strpos(region, 'U') = 2", Some("INSTR(region, 'U') = 2")),
+        (
+            "position('U' IN region) = 2",
+            Some("INSTR(region, 'U') = 2"),
+        ),
+        ("region || secret = 'EUs-1'", None),
+        (
+            "concat(region, '-', secret) = 'EU-s-5'",
+            Some("region || '-' || secret = 'EU-s-5'"),
+        ),
+        // Arithmetic and CAST
+        ("id + 1 = 3", None),
+        ("id * 2 > 5", None),
+        ("id / 4 = 0.5", None),
+        ("id % 2 = 1", Some("MOD(id, 2) = 1")),
+        ("-score < -2", None),
+        ("abs(score) < 2", None),
+        (
+            "CAST(id AS varchar) = '2'",
+            Some("CAST(id AS VARCHAR(2000000)) = '2'"),
+        ),
+        (
+            "CAST(score AS integer) = 3",
+            Some("CAST(score AS DECIMAL(18,0)) = 3"),
+        ),
+        ("CAST(seen AS date) = DATE '2024-01-01'", None),
+        // CASE, COALESCE, NULLIF, if
+        (
+            "CASE WHEN score > 2 THEN 'high' ELSE 'low' END = 'high'",
+            None,
+        ),
+        ("CASE region WHEN 'EU' THEN 1 ELSE 0 END = 0", None),
+        ("coalesce(region, 'none') = 'none'", None),
+        ("nullif(region, 'EU') IS NULL", None),
+        (
+            "if(active, id, 0) > 1",
+            Some("CASE WHEN active THEN id ELSE 0 END > 1"),
+        ),
+        // Dates and timestamps
+        ("joined = DATE '2024-02-29'", None),
+        ("joined >= DATE '2024-01-31'", None),
+        ("joined IN (DATE '2024-02-29', DATE '2023-12-31')", None),
+        (
+            "joined BETWEEN DATE '2024-01-01' AND DATE '2024-02-29'",
+            None,
+        ),
+        ("seen = TIMESTAMP '2024-01-01 00:00:00.000001'", None),
+        ("seen < TIMESTAMP '2024-01-01 00:00:00.000001'", None),
+        ("seen >= DATE '2024-01-01'", None),
+        (
+            "seen >= TIMESTAMP '2024-01-01 09:00:00 +09:00'",
+            Some("seen >= TIMESTAMP '2024-01-01 00:00:00'"),
+        ),
+        (
+            "joined + INTERVAL '1' DAY = DATE '2024-03-01'",
+            Some("ADD_DAYS(joined, 1) = DATE '2024-03-01'"),
+        ),
+        (
+            "joined - INTERVAL '30' DAY < DATE '2024-01-15'",
+            Some("ADD_DAYS(joined, -30) < DATE '2024-01-15'"),
+        ),
+        (
+            "seen + INTERVAL '30' MINUTE = TIMESTAMP '2024-01-01 00:00:00'",
+            Some("ADD_MINUTES(seen, 30) = TIMESTAMP '2024-01-01 00:00:00'"),
+        ),
+        (
+            "seen + INTERVAL '1' SECOND > TIMESTAMP '2024-02-29 12:00:00'",
+            Some("ADD_SECONDS(seen, 1) > TIMESTAMP '2024-02-29 12:00:00'"),
+        ),
+        (
+            "joined + INTERVAL '1' MONTH = DATE '2024-03-31'",
+            Some("ADD_MONTHS(joined, 1) = DATE '2024-03-31'"),
+        ),
+        (
+            "date_add('year', 1, joined) = DATE '2025-03-01'",
+            Some("ADD_YEARS(joined, 1) = DATE '2025-03-01'"),
+        ),
+        (
+            "date_diff('day', joined, DATE '2024-03-01') = 1",
+            Some("DAYS_BETWEEN(DATE '2024-03-01', joined) = 1"),
+        ),
+        ("date_trunc('month', joined) = DATE '2024-01-01'", None),
+        ("year(joined) = 2024", None),
+        ("EXTRACT(MONTH FROM joined) = 2", None),
+        ("joined < current_date", None),
+        (
+            "joined > current_date - INTERVAL '3650' DAY",
+            Some("joined > ADD_DAYS(CURRENT_DATE, -3650)"),
+        ),
+        // current_user is the mapped Trino user.
+        ("owner = current_user", Some(owner_is_probe.as_str())),
+        (
+            "lower(owner) = current_user",
+            Some(lower_owner_is_probe.as_str()),
+        ),
+        // Exasol's REGEXP_LIKE matches the whole value, Trino's regexp_like any part of it.
+        (
+            "regexp_like(region, 'U')",
+            Some("region REGEXP_LIKE '.*U.*'"),
+        ),
+        (
+            "regexp_like(owner, '^lk')",
+            Some("owner REGEXP_LIKE 'lk.*'"),
+        ),
     ];
 
-    for filter in filters {
-        let native = format!("SELECT id FROM {NATIVE_SCHEMA}.FILTERED WHERE {filter}");
+    for (filter, oracle) in filters {
+        let native = format!(
+            "SELECT id FROM {NATIVE_SCHEMA}.FILTERED WHERE {}",
+            oracle.unwrap_or(filter)
+        );
         let expected = sorted_rows(&mut exa_conn(), &native);
 
         set_probe_row_filters(json!([{ "expression": filter }]));
 
         assert_eq!(filtered_ids(PROBE, VS_FILTERED), expected, "{filter}");
+    }
+}
+
+/// Scenario: A function the scan does not compute runs in the Exasol wrapper
+#[test]
+fn a_row_filter_runs_in_the_scan_or_in_the_exasol_wrapper() {
+    row_filter_setup();
+    let sql = select(&["id"], VS_FILTERED, OPA_FILTERED);
+    for (filter, marker, in_scan) in [
+        ("lower(region) = 'eu'", "lower(", true),
+        ("regexp_like(region, 'U')", " REGEXP_LIKE ", false),
+        (
+            "joined + INTERVAL '1' MONTH = DATE '2024-03-31'",
+            "ADD_MONTHS(",
+            false,
+        ),
+        (
+            "seen + INTERVAL '1' SECOND > TIMESTAMP '2024-02-29 12:00:00'",
+            "ADD_SECONDS(",
+            false,
+        ),
+        (
+            "date_add('year', 1, joined) = DATE '2025-03-01'",
+            "ADD_YEARS(",
+            false,
+        ),
+    ] {
+        set_probe_row_filters(json!([{ "expression": filter }]));
+
+        let pushdown = explain_virtual_sql(&mut connect_as(PROBE), &sql);
+        let scan_filter = pushdown
+            .split(r#""filter":""#)
+            .nth(1)
+            .map(|rest| rest.split('"').next().unwrap_or_default());
+        if in_scan {
+            assert!(
+                scan_filter.is_some_and(|scan| scan.contains(marker)),
+                "{filter}: the scan filters: {pushdown}"
+            );
+        } else {
+            assert!(
+                scan_filter.is_none() && pushdown.contains(marker),
+                "{filter}: Exasol filters, not the scan: {pushdown}"
+            );
+        }
     }
 }
 
@@ -875,7 +1051,10 @@ fn an_unsupported_row_filter_refuses_the_query() {
 
     // The parser's unit tests cover every construct; these prove that a refusal reaches the user.
     for (filter, fault) in [
-        ("lower(region) = 'eu'", "a function call"),
+        (
+            "split_part(region, '-', 1) = 'EU'",
+            "the function split_part",
+        ),
         ("nope = 1", "names no declared column 'nope'"),
     ] {
         set_probe_row_filters(json!([{ "expression": filter }]));

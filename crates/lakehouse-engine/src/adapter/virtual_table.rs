@@ -39,6 +39,7 @@ impl VirtualColumn {
         match self.exa_type {
             ExasolType::Boolean => Some(OperandKind::Boolean),
             ExasolType::Decimal(_) | ExasolType::DoublePrecision => Some(OperandKind::Numeric),
+            ExasolType::Date | ExasolType::Timestamp { .. } => Some(OperandKind::Datetime),
             ExasolType::Char { .. } | ExasolType::Varchar { .. }
                 if field.nested.is_none()
                     && matches!(field.arrow_type.as_str(), "utf8" | "large_utf8") =>
@@ -92,8 +93,8 @@ impl VirtualTable {
     }
 
     /// The columns a Trino row filter may name, by source name, as Trino names them. Only a
-    /// readable numeric, text, or boolean column has a kind: binary and nested columns declare
-    /// Exasol text but hold no Trino `varchar`.
+    /// readable numeric, text, boolean, date, or timestamp column has a kind: binary and nested
+    /// columns declare Exasol text but hold no Trino `varchar`.
     pub(crate) fn filter_columns(&self) -> Vec<FilterColumn> {
         self.columns
             .iter()

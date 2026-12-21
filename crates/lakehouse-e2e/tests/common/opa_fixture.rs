@@ -8,9 +8,10 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use arrow::array::{
-    BooleanArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
+    BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
-use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
 use serde_json::{Value, json};
 
@@ -47,6 +48,9 @@ pub const OPA_ROW_FILTERS_URI_INTERNAL: &str = "http://opa:8181/v1/data/lakehous
 /// The decision that Trino uses: the bridge with `scripts/opa/lakehouse/allow_managed.rego`.
 pub const OPA_BRIDGE_POLICY_URI_INTERNAL: &str = "http://opa:8181/v1/data/trino/allow";
 
+/// The Trino user the stack's `user_mapping` gives the probe Exasol user `LK_OPA_PROBE`.
+pub const OPA_PROBE_TRINO_USER: &str = "lk.opa_probe@lakehouse.test";
+
 pub const OPA_COLUMNS: [&str; 4] = ["id", "name", "amount", "secret"];
 
 /// Every table holds these rows, in Exasol's JSON: a NULL in each nullable column.
@@ -70,6 +74,9 @@ fn filtered_schema() -> Result<IcebergSchema> {
             optional(3, "score", PrimitiveType::Double).into(),
             optional(4, "active", PrimitiveType::Boolean).into(),
             optional(5, "secret", PrimitiveType::String).into(),
+            optional(6, "joined", PrimitiveType::Date).into(),
+            optional(7, "seen", PrimitiveType::Timestamp).into(),
+            optional(8, "owner", PrimitiveType::String).into(),
         ])
         .build()?)
 }
@@ -81,6 +88,13 @@ fn filtered_batch() -> Result<RecordBatch> {
         Field::new("score", DataType::Float64, true),
         Field::new("active", DataType::Boolean, true),
         Field::new("secret", DataType::Utf8, true),
+        Field::new("joined", DataType::Date32, true),
+        Field::new(
+            "seen",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new("owner", DataType::Utf8, true),
     ]);
     Ok(RecordBatch::try_new(
         Arc::new(schema),
@@ -117,6 +131,33 @@ fn filtered_batch() -> Result<RecordBatch> {
                 Some("x"),
                 Some("s-5"),
                 Some("s-6"),
+            ])),
+            // 2024-01-31, 2024-02-29, 2023-12-31, NULL, 2024-03-01, 2024-01-01.
+            Arc::new(Date32Array::from(vec![
+                Some(19753),
+                Some(19782),
+                Some(19722),
+                None,
+                Some(19783),
+                Some(19723),
+            ])),
+            // 2024-01-01 00:00:00, 2024-01-01 00:00:00.000001, 2023-12-31 23:30:00, NULL,
+            // 2024-06-30 22:00:00, 2024-02-29 12:00:00.
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(1_704_067_200_000_000),
+                Some(1_704_067_200_000_001),
+                Some(1_704_065_400_000_000),
+                None,
+                Some(1_719_784_800_000_000),
+                Some(1_709_208_000_000_000),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some(OPA_PROBE_TRINO_USER),
+                Some("LK.OPA_PROBE@lakehouse.test"),
+                Some("bob@lakehouse.test"),
+                None,
+                Some(OPA_PROBE_TRINO_USER),
+                Some(""),
             ])),
         ],
     )?)

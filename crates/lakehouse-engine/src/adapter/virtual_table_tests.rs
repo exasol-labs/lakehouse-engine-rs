@@ -16,7 +16,7 @@ fn a_column_is_found_by_its_upper_cased_exasol_name_only() {
 }
 
 #[test]
-fn a_row_filter_compares_numeric_text_and_boolean_columns_by_source_name_only() {
+fn a_row_filter_compares_numeric_text_boolean_and_datetime_columns_by_source_name_only() {
     use crate::adapter::pushdown::test_support::nullable_field;
     use vs_expression::{Column, OperandKind};
 
@@ -30,6 +30,11 @@ fn a_row_filter_compares_numeric_text_and_boolean_columns_by_source_name_only() 
         .column("REGION", text)
         .column("ACTIVE", ExasolType::Boolean)
         .column("DAY", ExasolType::Date)
+        .column("SEEN", ExasolType::timestamp(6))
+        .column(
+            "NOTED",
+            ExasolType::TimestampWithLocalTimeZone { precision: 3 },
+        )
         .declared("PAYLOAD", text, nullable_field("payload", "binary"))
         .refused("GEOM", text, "geospatial")
         .build();
@@ -48,7 +53,9 @@ fn a_row_filter_compares_numeric_text_and_boolean_columns_by_source_name_only() 
             column("SCORE", Some(OperandKind::Numeric)),
             column("REGION", Some(OperandKind::String)),
             column("ACTIVE", Some(OperandKind::Boolean)),
-            column("DAY", None),
+            column("DAY", Some(OperandKind::Datetime)),
+            column("SEEN", Some(OperandKind::Datetime)),
+            column("NOTED", None),
             column("PAYLOAD", None),
             column("GEOM", None),
         ]

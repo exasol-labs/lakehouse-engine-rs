@@ -392,6 +392,12 @@ pub(crate) fn scalar(call: &ScalarCall, args: &[String]) -> Result<String, UdfEr
         ScanForm::DateTrunc => format!("date_trunc({})", args.join(", ")),
         ScanForm::Rewrite(rewrite) => scalar_rewrite(rewrite, call, args)?,
         ScanForm::Folded => return Err(unfolded_clock(call)),
+        ScanForm::ExasolOnly => {
+            return Err(UdfError::User(format!(
+                "{} runs only in Exasol",
+                call.name()
+            )));
+        }
     })
 }
 

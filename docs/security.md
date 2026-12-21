@@ -283,14 +283,20 @@ The columns of a row filter join the table's `columns` in its `SelectFromColumns
 
 A row filter may use only these constructs:
 
-- column references, unquoted or in double quotes, matched to the declared columns without regard to letter case
-- string, exact numeric, approximate numeric, boolean, and `NULL` literals
+- column references to numeric, string, boolean, date, and timestamp columns, unquoted or in double quotes, matched to the declared columns without regard to letter case
+- string, exact numeric, approximate numeric, boolean, `NULL`, `DATE`, and `TIMESTAMP` literals
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, and parentheses
-- `IN` and `NOT IN` lists, `BETWEEN` and `NOT BETWEEN`, `IS NULL` and `IS NOT NULL`
+- `IN` and `NOT IN` lists, `BETWEEN` and `NOT BETWEEN`, `IS NULL` and `IS NOT NULL`, `LIKE` and `NOT LIKE` with or without `ESCAPE`
+- `+`, `-`, `*`, `/`, `%`, `||`, `CAST`, and `CASE`
+- `current_date`, `current_timestamp`, `localtimestamp`, `now()`, and `current_user`, which reads as the mapped Trino user
+- the functions `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `substr`, `substring`, `replace`, `reverse`, `lpad`, `rpad`, `strpos`, `position`, `concat`, `abs`, `mod`, `coalesce`, `nullif`, `if`, `year`, `month`, `day`, `hour`, `minute`, `second`, `EXTRACT`, `date_add`, `date_diff`, `date_trunc`, and `regexp_like`
+- `INTERVAL 'n' unit` added to or subtracted from a date or timestamp, for a whole number of days, hours, minutes, months, or years, or a number of seconds
 
-The operands of one comparison, `IN`, or `BETWEEN` must be all numeric, all string, or all boolean, and a filter may read only numeric, string, and boolean columns. Any other construct, such as a function call, a cast, arithmetic, `LIKE`, `CASE`, a subquery, or a date, time, or interval literal, refuses every query over the table. So does a name that matches no declared column or two of them. The error names the Exasol user, the table, and the construct or column at fault, never the whole filter. Keep the filters of a policy inside this list.
+The adapter applies the Exasol form of each construct, such as `ADD_DAYS(joined, 1)` for `joined + INTERVAL '1' DAY` and `INSTR(s, t)` for `strpos(s, t)`. `CAST` accepts `varchar`, `tinyint`, `smallint`, `integer`, `bigint`, `decimal(p,s)`, `real`, `double`, `boolean`, `date`, and `timestamp`. A `TIMESTAMP` literal may carry `UTC` or a fixed offset such as `+09:00`, and then reads as its UTC wall clock. `regexp_like` needs a string literal pattern that is a valid regular expression, which matches any part of the value, as in Trino. Filters that use `regexp_like` or add seconds, months, or years run in Exasol over the scanned rows.
 
-A row filter runs with Exasol semantics, where a stored empty string or NaN reads as NULL. `region IS NULL` therefore also keeps the rows that store `''`, which Trino would not keep, and the literal `''` reads as NULL.
+The operands of one comparison, `IN`, `BETWEEN`, `CASE`, or `coalesce` must be all numeric, all string, all boolean, or all date and timestamp, and each function argument must have the kind Trino takes. Any other construct refuses every query over the table, such as `split_part`, `TRY_CAST`, `ILIKE`, a subquery, or a `TIMESTAMP` literal with a named time zone. So does a name that matches no declared column or two of them. The error names the Exasol user, the table, and the construct or column at fault, never the whole filter. Keep the filters of a policy inside this list.
+
+A row filter runs with Exasol semantics, as a `WHERE` clause in Exasol would. A stored empty string or NaN reads as NULL, so `region IS NULL` also keeps the rows that store `''`, which Trino would not keep, and the literal `''` reads as NULL. `/` of two integers keeps its fraction, so `id / 2 = 0` keeps only the row with `id` 0, and `current_date` takes the date of the session's time zone. `||` and `concat` skip a NULL operand instead of returning NULL, so a filter over a concatenation can keep rows that Trino drops. `date_diff` with `hour`, `minute`, or `second` returns a fractional count, and with `day` counts calendar days between two timestamps. `date_trunc('week', x)` starts the week on the session's first day of the week, Sunday by default. `second(x)` keeps the fraction of the second. `CAST(x AS varchar(n))` of a longer value fails the query instead of truncating it.
 
 An element may set `identity`, under which Trino checks the filter's columns. The adapter applies an element whose `identity` is absent, `null`, or the mapped Trino user, and refuses the query for any other identity.
 

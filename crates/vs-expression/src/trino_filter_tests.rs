@@ -1,5 +1,7 @@
 use super::*;
-use crate::{CompareOp, Literal};
+use crate::{Clock, CompareOp, Literal};
+
+const USER: &str = "alice@corp.net";
 
 fn declared(name: &str, kind: Option<OperandKind>) -> FilterColumn {
     FilterColumn {
@@ -15,8 +17,20 @@ fn columns() -> Vec<FilterColumn> {
         declared("score", Some(OperandKind::Numeric)),
         declared("region", Some(OperandKind::String)),
         declared("active", Some(OperandKind::Boolean)),
+        declared("day", Some(OperandKind::Datetime)),
+        declared("seen", Some(OperandKind::Datetime)),
         declared("payload", None),
     ]
+}
+
+fn parse(filter: &str) -> Result<Expr, String> {
+    parse_trino_row_filter(filter, &columns(), USER)
+}
+
+/// The Exasol SQL of the parsed `filter`.
+fn exasol(filter: &str) -> String {
+    let expr = parse(filter).unwrap_or_else(|reason| panic!("{filter}: {reason}"));
+    crate::exasol_sql(&expr).unwrap_or_else(|e| panic!("{filter}: {e}"))
 }
 
 fn col(name: &str) -> Expr {
@@ -120,11 +134,278 @@ fn every_supported_construct_parses_to_its_expression() {
             Expr::compare(CompareOp::Equal, col("region"), string("it's")),
         ),
     ] {
-        assert_eq!(
-            parse_trino_row_filter(filter, &columns()),
-            Ok(expected),
-            "{filter}"
-        );
+        assert_eq!(parse(filter), Ok(expected), "{filter}");
+    }
+}
+
+#[test]
+fn each_trino_form_renders_as_its_exasol_form() {
+    for (filter, expected) in [
+        // LIKE
+        ("region LIKE 'E%'", r#"("REGION" LIKE 'E%')"#),
+        ("region NOT LIKE 'E_'", r#"(NOT ("REGION" LIKE 'E_'))"#),
+        (
+            "region LIKE 'E#%' ESCAPE '#'",
+            r#"("REGION" LIKE 'E#%' ESCAPE '#')"#,
+        ),
+        // String functions
+        ("lower(region) = 'eu'", r#"(LOWER("REGION") = 'eu')"#),
+        (
+            "upper(trim(region)) = 'EU'",
+            r#"(UPPER(TRIM("REGION")) = 'EU')"#,
+        ),
+        ("ltrim(region) = 'EU'", r#"(LTRIM("REGION") = 'EU')"#),
+        ("rtrim(region) = 'EU'", r#"(RTRIM("REGION") = 'EU')"#),
+        (
+            "trim(BOTH 'x' FROM region) = 'EU'",
+            r#"(TRIM("REGION", 'x') = 'EU')"#,
+        ),
+        (
+            "trim(LEADING 'x' FROM region) = 'EU'",
+            r#"(LTRIM("REGION", 'x') = 'EU')"#,
+        ),
+        (
+            "trim(TRAILING 'x' FROM region) = 'EU'",
+            r#"(RTRIM("REGION", 'x') = 'EU')"#,
+        ),
+        ("length(region) = 2", r#"(LENGTH("REGION") = 2)"#),
+        (
+            "substr(region, 1, 1) = 'E'",
+            r#"(SUBSTR("REGION", 1, 1) = 'E')"#,
+        ),
+        ("substr(region, 2) = 'U'", r#"(SUBSTR("REGION", 2) = 'U')"#),
+        (
+            "substring(region FROM 2 FOR 1) = 'U'",
+            r#"(SUBSTR("REGION", 2, 1) = 'U')"#,
+        ),
+        (
+            "replace(region, 'E', 'e') = 'eU'",
+            r#"(REPLACE("REGION", 'E', 'e') = 'eU')"#,
+        ),
+        ("reverse(region) = 'UE'", r#"(REVERSE("REGION") = 'UE')"#),
+        (
+            "lpad(region, 3, '*') = '*EU'",
+            r#"(LPAD("REGION", 3, '*') = '*EU')"#,
+        ),
+        (
+            "rpad(region, 3, '*') = 'EU*'",
+            r#"(RPAD("REGION", 3, '*') = 'EU*')"#,
+        ),
+        ("strpos(region, 'U') = 2", r#"(INSTR("REGION", 'U') = 2)"#),
+        (
+            "position('U' IN region) = 2",
+            r#"(INSTR("REGION", 'U') = 2)"#,
+        ),
+        ("region || 'x' = 'EUx'", r#"(("REGION" || 'x') = 'EUx')"#),
+        (
+            "concat(region, 'x', 'y') = 'EUxy'",
+            r#"(("REGION" || 'x' || 'y') = 'EUxy')"#,
+        ),
+        // Arithmetic
+        ("id + 1 = 2", r#"(("ID" + 1) = 2)"#),
+        ("id - 1 = 0", r#"(("ID" - 1) = 0)"#),
+        ("-id = -1", r#"((-"ID") = -1)"#),
+        ("id * 2 = 2", r#"(("ID" * 2) = 2)"#),
+        ("id / 2 = 0.5", r#"(("ID" / 2) = 0.5)"#),
+        ("id % 2 = 1", r#"(MOD("ID", 2) = 1)"#),
+        ("mod(id, 2) = 1", r#"(MOD("ID", 2) = 1)"#),
+        ("abs(score) > 1", r#"(ABS("SCORE") > 1)"#),
+        // CAST
+        (
+            "CAST(id AS varchar) = '1'",
+            r#"(CAST("ID" AS VARCHAR(2000000)) = '1')"#,
+        ),
+        (
+            "CAST(id AS varchar(3)) = '1'",
+            r#"(CAST("ID" AS VARCHAR(3)) = '1')"#,
+        ),
+        (
+            "CAST(score AS integer) = 1",
+            r#"(CAST("SCORE" AS DECIMAL(18,0)) = 1)"#,
+        ),
+        (
+            "CAST(score AS bigint) = 1",
+            r#"(CAST("SCORE" AS DECIMAL(36,0)) = 1)"#,
+        ),
+        (
+            "CAST(score AS smallint) = 1",
+            r#"(CAST("SCORE" AS DECIMAL(9,0)) = 1)"#,
+        ),
+        (
+            "CAST(score AS tinyint) = 1",
+            r#"(CAST("SCORE" AS DECIMAL(3,0)) = 1)"#,
+        ),
+        (
+            "CAST(score AS decimal(5,2)) = 1",
+            r#"(CAST("SCORE" AS DECIMAL(5,2)) = 1)"#,
+        ),
+        (
+            "CAST(id AS double) = 1",
+            r#"(CAST("ID" AS DOUBLE PRECISION) = 1)"#,
+        ),
+        (
+            "CAST(id AS real) = 1",
+            r#"(CAST("ID" AS DOUBLE PRECISION) = 1)"#,
+        ),
+        ("CAST(id AS boolean)", r#"CAST("ID" AS BOOLEAN)"#),
+        (
+            "CAST(seen AS date) = DATE '2024-01-01'",
+            r#"(CAST("SEEN" AS DATE) = DATE '2024-01-01')"#,
+        ),
+        (
+            "CAST(day AS timestamp) = TIMESTAMP '2024-01-01 00:00:00'",
+            r#"(CAST("DAY" AS TIMESTAMP) = TIMESTAMP '2024-01-01 00:00:00')"#,
+        ),
+        (
+            "CAST(day AS timestamp(6)) = TIMESTAMP '2024-01-01 00:00:00'",
+            r#"(CAST("DAY" AS TIMESTAMP(6)) = TIMESTAMP '2024-01-01 00:00:00')"#,
+        ),
+        // CASE, COALESCE, NULLIF, if
+        (
+            "CASE WHEN id > 1 THEN 'a' ELSE 'b' END = 'a'",
+            r#"((CASE WHEN ("ID" > 1) THEN 'a' ELSE 'b' END) = 'a')"#,
+        ),
+        (
+            "CASE id WHEN 1 THEN TRUE ELSE FALSE END",
+            r#"(CASE "ID" WHEN 1 THEN TRUE ELSE FALSE END)"#,
+        ),
+        (
+            "coalesce(region, 'x') = 'x'",
+            r#"((CASE WHEN ("REGION" IS NOT NULL) THEN "REGION" ELSE 'x' END) = 'x')"#,
+        ),
+        (
+            "coalesce(id, score, 0) = 0",
+            r#"((CASE WHEN ("ID" IS NOT NULL) THEN "ID" WHEN ("SCORE" IS NOT NULL) THEN "SCORE" ELSE 0 END) = 0)"#,
+        ),
+        ("nullif(id, 0) IS NULL", r#"(NULLIF("ID", 0) IS NULL)"#),
+        (
+            "if(active, 1, 0) = 1",
+            r#"((CASE WHEN "ACTIVE" THEN 1 ELSE 0 END) = 1)"#,
+        ),
+        (
+            "if(id > 1, 'y') = 'y'",
+            r#"((CASE WHEN ("ID" > 1) THEN 'y' END) = 'y')"#,
+        ),
+        // Dates and timestamps
+        ("day = DATE '2024-02-29'", r#"("DAY" = DATE '2024-02-29')"#),
+        (
+            "seen >= TIMESTAMP '2024-01-01 00:00:00.000001'",
+            r#"("SEEN" >= TIMESTAMP '2024-01-01 00:00:00.000001')"#,
+        ),
+        (
+            "seen >= TIMESTAMP '2024-01-01'",
+            r#"("SEEN" >= TIMESTAMP '2024-01-01 00:00:00')"#,
+        ),
+        (
+            "seen >= TIMESTAMP '2024-01-01 09:00:00 +09:00'",
+            r#"("SEEN" >= TIMESTAMP '2024-01-01 00:00:00')"#,
+        ),
+        (
+            "seen >= TIMESTAMP '2024-01-01 00:30:00.5 UTC'",
+            r#"("SEEN" >= TIMESTAMP '2024-01-01 00:30:00.5')"#,
+        ),
+        (
+            "seen >= TIMESTAMP '2024-01-01 01:00:00 -02:00'",
+            r#"("SEEN" >= TIMESTAMP '2024-01-01 03:00:00')"#,
+        ),
+        (
+            "seen >= DATE '2024-01-01'",
+            r#"("SEEN" >= DATE '2024-01-01')"#,
+        ),
+        (
+            "day IN (DATE '2024-01-01', DATE '2024-01-02')",
+            r#"("DAY" IN (DATE '2024-01-01', DATE '2024-01-02'))"#,
+        ),
+        (
+            "day + INTERVAL '1' DAY = DATE '2024-03-01'",
+            r#"(ADD_DAYS("DAY", 1) = DATE '2024-03-01')"#,
+        ),
+        (
+            "day - INTERVAL '30' DAY < DATE '2024-03-01'",
+            r#"(ADD_DAYS("DAY", -30) < DATE '2024-03-01')"#,
+        ),
+        (
+            "seen + INTERVAL '2' HOUR > seen",
+            r#"(ADD_HOURS("SEEN", 2) > "SEEN")"#,
+        ),
+        (
+            "seen - INTERVAL '5' MINUTE > seen",
+            r#"(ADD_MINUTES("SEEN", -5) > "SEEN")"#,
+        ),
+        (
+            "seen + INTERVAL '0.5' SECOND > seen",
+            r#"(ADD_SECONDS("SEEN", 0.5) > "SEEN")"#,
+        ),
+        (
+            "day + INTERVAL '1' MONTH = DATE '2024-03-31'",
+            r#"(ADD_MONTHS("DAY", 1) = DATE '2024-03-31')"#,
+        ),
+        (
+            "day - INTERVAL '1' YEAR = DATE '2023-03-01'",
+            r#"(ADD_YEARS("DAY", -1) = DATE '2023-03-01')"#,
+        ),
+        (
+            "date_add('week', 1, day) = DATE '2024-03-07'",
+            r#"(ADD_WEEKS("DAY", 1) = DATE '2024-03-07')"#,
+        ),
+        (
+            "date_add('month', -1, day) = DATE '2024-01-29'",
+            r#"(ADD_MONTHS("DAY", -1) = DATE '2024-01-29')"#,
+        ),
+        (
+            "date_diff('day', day, DATE '2024-03-01') = 1",
+            r#"(DAYS_BETWEEN(DATE '2024-03-01', "DAY") = 1)"#,
+        ),
+        (
+            "date_diff('hour', seen, TIMESTAMP '2024-01-01 02:00:00') = 2",
+            r#"(HOURS_BETWEEN(TIMESTAMP '2024-01-01 02:00:00', "SEEN") = 2)"#,
+        ),
+        (
+            "date_trunc('month', day) = DATE '2024-01-01'",
+            r#"(DATE_TRUNC('month', "DAY") = DATE '2024-01-01')"#,
+        ),
+        ("year(day) = 2024", r#"(YEAR("DAY") = 2024)"#),
+        ("hour(seen) = 23", r#"(HOUR("SEEN") = 23)"#),
+        (
+            "EXTRACT(MONTH FROM day) = 2",
+            r#"(EXTRACT(MONTH FROM "DAY") = 2)"#,
+        ),
+        // current_user is the mapped Trino user.
+        ("region = current_user", r#"("REGION" = 'alice@corp.net')"#),
+        (
+            "region IN (current_user, 'bob')",
+            r#"("REGION" IN ('alice@corp.net', 'bob'))"#,
+        ),
+        // Exasol's REGEXP_LIKE matches the whole value, Trino's regexp_like any part of it.
+        (
+            "regexp_like(region, 'E.')",
+            r#"("REGION" REGEXP_LIKE '(?s:.*)(?:E.)(?s:.*)')"#,
+        ),
+        (
+            "NOT regexp_like(region, '^E')",
+            r#"(NOT ("REGION" REGEXP_LIKE '(?s:.*)(?:^E)(?s:.*)'))"#,
+        ),
+    ] {
+        assert_eq!(exasol(filter), expected, "{filter}");
+    }
+}
+
+#[test]
+fn a_clock_function_parses_to_the_call_the_adapter_folds() {
+    for (filter, clock) in [
+        ("day < current_date", Clock::CurrentDate),
+        ("seen < current_timestamp", Clock::CurrentTimestamp),
+        ("seen < localtimestamp", Clock::LocalTimestamp),
+        ("seen < now()", Clock::CurrentTimestamp),
+    ] {
+        let Ok(Expr::Compare { right, .. }) = parse(filter) else {
+            panic!("{filter} parses to a comparison");
+        };
+        let Expr::Scalar(call) = *right else {
+            panic!("{filter}: the right operand is a call");
+        };
+        assert_eq!(call.clock(), Some(clock), "{filter}");
+        assert!(call.arguments().is_empty(), "{filter}");
     }
 }
 
@@ -139,7 +420,7 @@ fn an_identifier_resolves_without_regard_to_letter_case_quoted_or_not() {
         "\"Secret\" = 'x'",
     ] {
         assert_eq!(
-            parse_trino_row_filter(filter, &secret),
+            parse_trino_row_filter(filter, &secret, USER),
             Ok(expected.clone()),
             "{filter}"
         );
@@ -149,21 +430,64 @@ fn an_identifier_resolves_without_regard_to_letter_case_quoted_or_not() {
 #[test]
 fn each_unsupported_construct_is_refused_by_name() {
     for (filter, named) in [
-        ("lower(region) = 'eu'", "a function call"),
-        ("CAST(id AS VARCHAR) = '1'", "a cast"),
-        ("id + 1 = 2", "the operator +"),
-        ("region LIKE 'E%'", "LIKE"),
-        ("CASE WHEN active THEN TRUE ELSE FALSE END", "CASE"),
-        ("id IN (SELECT 1)", "a subquery"),
-        ("EXISTS (SELECT 1)", "a subquery"),
         (
-            "region = DATE '2024-01-01'",
-            "a date, time, or interval literal",
+            "split_part(region, '-', 1) = 'E'",
+            "the function split_part",
         ),
+        ("lower(region, 1) = 'eu'", "calls lower with 2 arguments"),
+        (
+            "regexp_like(region, region)",
+            "a regular expression that is no string literal",
+        ),
+        ("TRY_CAST(id AS varchar) = '1'", "TRY_CAST"),
+        ("CAST(id AS json) IS NULL", "a cast to JSON"),
+        ("CAST(id AS decimal) = 1", "a cast to DECIMAL"),
+        (
+            "date_add('quarter', 1, day) = day",
+            "the unit 'quarter' of date_add",
+        ),
+        (
+            "date_add(region, 1, day) = day",
+            "a unit that is no string literal",
+        ),
+        (
+            "day + INTERVAL '1-2' YEAR TO MONTH = day",
+            "an interval other than",
+        ),
+        ("day + INTERVAL '1.5' DAY = day", "an interval other than"),
         (
             "region = INTERVAL '1' DAY",
-            "a date, time, or interval literal",
+            "an interval outside date arithmetic",
         ),
+        (
+            "seen = TIMESTAMP '2024-01-01 00:00:00 Asia/Tokyo'",
+            "a time zone other than UTC or a fixed offset",
+        ),
+        ("day = DATE '2024-13-01'", "a date or timestamp literal"),
+        (
+            "seen = TIMESTAMP '+262142-12-31 23:59:59 -14:00'",
+            "a date or timestamp literal",
+        ),
+        (
+            "seen = TIMESTAMP '2024-01-01 23:59:60.5 +01:00'",
+            "a date or timestamp literal",
+        ),
+        (
+            "seen = TIMESTAMP '2024-01-01 00:00:00 +14:59'",
+            "a time zone other than UTC or a fixed offset",
+        ),
+        (
+            "regexp_like(region, 'a)|(b')",
+            "a regular expression the adapter cannot verify",
+        ),
+        (
+            "regexp_like(region, 'a\\')",
+            "a regular expression the adapter cannot verify",
+        ),
+        ("concat(region) = 'x'", "calls concat with 1 arguments"),
+        ("region ILIKE 'e%'", "ILIKE"),
+        ("id IN (SELECT 1)", "a subquery"),
+        ("EXISTS (SELECT 1)", "a subquery"),
         ("t.region = 'EU'", "a qualified column name"),
         (
             "active IS TRUE",
@@ -184,7 +508,7 @@ fn each_unsupported_construct_is_refused_by_name() {
             "a predicate where a value is expected",
         ),
     ] {
-        let reason = parse_trino_row_filter(filter, &columns()).expect_err(filter);
+        let reason = parse(filter).expect_err(filter);
         assert!(reason.contains(named), "{filter}: {reason}");
         assert!(
             filter.is_empty() || !reason.contains(filter),
@@ -206,7 +530,7 @@ fn a_column_the_filter_cannot_resolve_or_compare_is_refused_by_name() {
         ),
         ("payload = 'x'", columns(), "column 'payload', whose type"),
     ] {
-        let reason = parse_trino_row_filter(filter, &declared).expect_err(filter);
+        let reason = parse_trino_row_filter(filter, &declared, USER).expect_err(filter);
         assert!(reason.contains(named), "{filter}: {reason}");
     }
 }
@@ -220,10 +544,16 @@ fn operands_of_one_comparison_must_share_a_kind() {
         "region IN ('EU', 1)",
         "id BETWEEN 1 AND 'x'",
         "id = region",
+        "region = DATE '2024-01-01'",
+        "day = 1",
+        "CASE WHEN active THEN 1 ELSE 'x' END = 1",
+        "coalesce(id, 'x') = 1",
     ] {
-        let reason = parse_trino_row_filter(filter, &columns()).expect_err(filter);
+        let reason = parse(filter).expect_err(filter);
         assert!(
-            reason.contains("operands that are not all numeric, all string, or all boolean"),
+            reason.contains(
+                "operands that are not all numeric, all string, all boolean, or all date"
+            ),
             "{filter}: {reason}"
         );
     }
@@ -231,10 +561,71 @@ fn operands_of_one_comparison_must_share_a_kind() {
         "id = score",
         "id IN (1, 2.5, NULL)",
         "region BETWEEN NULL AND 'Z'",
+        "day = seen",
+        "seen BETWEEN DATE '2024-01-01' AND TIMESTAMP '2024-02-01 00:00:00'",
     ] {
         assert!(
-            parse_trino_row_filter(filter, &columns()).is_ok(),
+            parse(filter).is_ok(),
             "{filter} compares operands of one kind"
         );
     }
+}
+
+#[test]
+fn a_function_argument_must_have_the_kind_trino_takes() {
+    for (filter, named) in [
+        (
+            "lower(id) = 'x'",
+            "passes lower a numeric argument where a string is expected",
+        ),
+        (
+            "length(day) = 1",
+            "passes length a date or timestamp argument where a string is expected",
+        ),
+        (
+            "abs(region) = 1",
+            "passes abs a string argument where a numeric is expected",
+        ),
+        (
+            "year(region) = 2024",
+            "passes year a string argument where a date or timestamp is expected",
+        ),
+        (
+            "id + region = 1",
+            "passes + a string argument where a numeric is expected",
+        ),
+        (
+            "region LIKE 1",
+            "passes LIKE a numeric argument where a string is expected",
+        ),
+        (
+            "day + 1 = day",
+            "passes + a date or timestamp argument where a numeric is expected",
+        ),
+    ] {
+        let reason = parse(filter).expect_err(filter);
+        assert!(reason.contains(named), "{filter}: {reason}");
+    }
+}
+
+#[test]
+fn a_bare_now_names_a_column_and_now_with_parentheses_the_clock() {
+    let mut declared_now = columns();
+    declared_now.push(declared("now", Some(OperandKind::Datetime)));
+    let filter = "now > TIMESTAMP '2024-01-01 00:00:00'";
+    let expr = parse_trino_row_filter(filter, &declared_now, USER).expect(filter);
+    assert_eq!(
+        crate::exasol_sql(&expr).expect(filter),
+        r#"("NOW" > TIMESTAMP '2024-01-01 00:00:00')"#
+    );
+
+    let Ok(Expr::Compare { left, .. }) =
+        parse_trino_row_filter("now() > seen", &declared_now, USER)
+    else {
+        panic!("now() > seen parses to a comparison");
+    };
+    let Expr::Scalar(call) = *left else {
+        panic!("now() is a call");
+    };
+    assert_eq!(call.clock(), Some(Clock::CurrentTimestamp));
 }
