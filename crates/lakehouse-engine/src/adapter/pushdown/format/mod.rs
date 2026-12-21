@@ -94,6 +94,16 @@ pub(super) fn redacted(error: UdfError, secrets: &[&str]) -> UdfError {
 
 /// A Delta or Hive partition value is a string, so a binary column's value travels as the lowercase
 /// hex of its UTF-8 bytes, the form the Iceberg reader writes and `scan::partition_scalar` decodes.
+/// Each field's name with the Arrow type of its tag, exactly as the scan types the column.
+pub(super) fn column_types<'f>(
+    fields: impl IntoIterator<Item = &'f LogicalField>,
+) -> Vec<(String, arrow::datatypes::DataType)> {
+    fields
+        .into_iter()
+        .map(|field| (field.name.clone(), arrow_type_from_tag(&field.arrow_type)))
+        .collect()
+}
+
 fn hex_binary_partition_values(files: &mut [FileEntry], logical_schema: &[LogicalField]) {
     let binary: Vec<&str> = logical_schema
         .iter()

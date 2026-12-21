@@ -1,9 +1,9 @@
 use super::*;
 use crate::scan::ObjectLocation;
 use crate::scan::spec::{CommonScanSpec, FileEntry, RowSource, StorageBackend, StorageProps};
+use crate::scan::test_support::{WithFiles, adls_storage};
 use arrow::util::display::array_value_to_string;
 use lakehouse_catalog::AdlsCred;
-use std::collections::BTreeMap;
 
 const SECRET: &str = "VENDED-SECRET-KEY";
 const TABLE_ROOT: &str = "s3://bucket/docs/scans";
@@ -27,10 +27,7 @@ fn s3_signer() -> FileUrlSigner {
 
 #[tokio::test]
 async fn an_adls_url_is_the_blob_url_of_the_object_with_the_vended_sas() {
-    let storage = StorageBackend::Adls {
-        account_name: "acct".into(),
-        cred: AdlsCred::Sas("sv=2023-11-03&sr=d&sp=rl&sig=abc%3D".into()),
-    };
+    let storage = adls_storage(AdlsCred::Sas("sv=2023-11-03&sr=d&sp=rl&sig=abc%3D".into()));
     let root = ObjectLocation::from_raw("abfss://fs@acct.dfs.core.windows.net/docs").unwrap();
     let signer = FileUrlSigner::new(&storage, &root).expect("ADLS builds");
     let file = ObjectLocation::from_raw(
@@ -47,10 +44,7 @@ async fn an_adls_url_is_the_blob_url_of_the_object_with_the_vended_sas() {
 
 #[test]
 fn an_adls_signer_needs_a_sas() {
-    let storage = StorageBackend::Adls {
-        account_name: "acct".into(),
-        cred: AdlsCred::AccountKey("ACCOUNT-KEY".into()),
-    };
+    let storage = adls_storage(AdlsCred::AccountKey("ACCOUNT-KEY".into()));
     let root = ObjectLocation::from_raw("abfss://fs@acct.dfs.core.windows.net/docs").unwrap();
     let Err(error) = FileUrlSigner::new(&storage, &root) else {
         panic!("an account key signs no FILE_URL");
@@ -65,41 +59,26 @@ fn an_adls_signer_needs_a_sas() {
 
 #[tokio::test]
 async fn each_assigned_file_is_one_row_with_its_raw_path_and_a_url() {
-    let entry = |path: &str, size, modified: &str, media: &str| FileEntry {
-        path: path.into(),
-        size,
-        deletes: Vec::new(),
-        partition_values: BTreeMap::from([
-            (LAST_MODIFIED.to_string(), Some(modified.to_string())),
-            (CONTENT_TYPE.to_string(), Some(media.to_string())),
-        ]),
+    let entry = |path: &str, size, modified: &str| {
+        let values = [(LAST_MODIFIED, modified), (CONTENT_TYPE, "application/pdf")];
+        let values = values.map(|(name, value)| (name.to_string(), Some(value.to_string())));
+        FileEntry::with_partition_values(path, size, values.into())
     };
-    let spec = ScanSpec {
-        common: CommonScanSpec {
-            table_root: TABLE_ROOT.into(),
-            logical_schema: file_table_fields()
-                .into_iter()
-                .map(|(field, _)| field)
-                .collect(),
-            partition_columns: vec![LAST_MODIFIED.into(), CONTENT_TYPE.into()],
-            row_source: RowSource::FileAttributes,
-            ..CommonScanSpec::default()
-        },
-        files: vec![
-            entry(
-                "a.pdf",
-                2_500_000,
-                "2026-12-01T10:00:00.123456",
-                "application/pdf",
-            ),
-            entry(
-                "sub/my%20scan%231%20%C3%A9.pdf",
-                4,
-                "2026-12-03T00:00:00.000000",
-                "application/pdf",
-            ),
-        ],
-    };
+    let spec = CommonScanSpec {
+        table_root: TABLE_ROOT.into(),
+        logical_schema: file_table_fields().map(|(field, _)| field).into(),
+        partition_columns: vec![LAST_MODIFIED.into(), CONTENT_TYPE.into()],
+        row_source: RowSource::FileAttributes,
+        ..CommonScanSpec::default()
+    }
+    .with_files(vec![
+        entry("a.pdf", 2_500_000, "2026-12-01T10:00:00.123456"),
+        entry(
+            "sub/my%20scan%231%20%C3%A9.pdf",
+            4,
+            "2026-12-03T00:00:00.000000",
+        ),
+    ]);
     let root = ObjectLocation::parse_wire(TABLE_ROOT).unwrap();
 
     let batch = file_rows(&spec, &root, &s3_signer())

@@ -3,9 +3,9 @@
 //! namespace in the vended warehouse, its virtual schema, and a native copy of its rows.
 
 use super::common::e2e_harness::{
-    VsProps, create_virtual_schema_with_password, declared_types, enumerated_table_names, exa_conn,
-    explain_virtual_sql, has_broadcast_join_block, identifier_note_json, runtime, skipped_entries,
-    sorted_rows, table_comment,
+    VsProps, case_failures, create_virtual_schema_with_password, declared_types,
+    enumerated_table_names, exa_conn, explain_virtual_sql, has_broadcast_join_block,
+    identifier_note_json, runtime, skipped_entries, sorted_rows, table_comment,
 };
 use super::common::exasol_ws::ExaConn;
 use super::common::lakekeeper::{
@@ -19,6 +19,7 @@ use super::common::lakekeeper_generic::{
 use super::common::raw_parquet::delete_fixture_prefix;
 use super::common::script_output::{ScriptOutput, create_debug_adapter_schema};
 use super::common::seed::{SeedCatalogAuth, build_seed_catalog_with_auth, create_and_append};
+use super::common::timestamp_precision::expected_timestamp_precision;
 use super::setup;
 
 use arrow::array::StringArray;
@@ -157,13 +158,14 @@ fn file_tables_are_listed_with_fixed_columns() {
     tables.sort();
     assert_eq!(tables, ["DOCS", "NOTHING", "PATHS"]);
     assert_eq!(skipped_entries(&mut conn, VS), []);
+    let timestamp = expected_timestamp_precision(&mut conn).declared_column_type;
     for table in ["DOCS", "NOTHING"] {
         assert_eq!(
             declared_types(&mut conn, VS, table),
             [
                 ("FILE_PATH", "VARCHAR(2000000)"),
                 ("FILE_SIZE", "DECIMAL(18,0)"),
-                ("LAST_MODIFIED", "TIMESTAMP(6)"),
+                ("LAST_MODIFIED", timestamp),
                 ("CONTENT_TYPE", "VARCHAR(2000000)"),
                 ("FILE_URL", "VARCHAR(2000000)"),
             ]
@@ -260,22 +262,27 @@ fn file_table_rows_read_each_file_and_match_the_native_copy_under_every_shape() 
     );
     assert_eq!(text, [[ODD_BODY]]);
 
-    for (virtual_sql, oracle_sql) in shape_queries(VS) {
-        let expected = sorted_rows(&mut conn, &oracle_sql);
-        assert!(!expected.is_empty(), "{oracle_sql} returns rows");
-        assert_eq!(
-            sorted_rows(&mut conn, &virtual_sql),
-            expected,
-            "{virtual_sql}"
-        );
-        if virtual_sql.contains(" JOIN ") {
-            let pushed = explain_virtual_sql(&mut conn, &virtual_sql);
-            assert!(
-                !has_broadcast_join_block(&pushed),
-                "{virtual_sql}: {pushed}"
-            );
-        }
-    }
+    let failures = case_failures(
+        &shape_queries(VS),
+        exa_conn,
+        |conn, (virtual_sql, oracle_sql)| {
+            let mut failures = Vec::new();
+            let expected = sorted_rows(conn, oracle_sql);
+            if expected.is_empty() {
+                failures.push(format!("{oracle_sql} returns no rows"));
+            }
+            let got = sorted_rows(conn, virtual_sql);
+            if got != expected {
+                failures.push(format!("{virtual_sql}: got {got:?}, expected {expected:?}"));
+            }
+            let pushed = explain_virtual_sql(conn, virtual_sql);
+            if virtual_sql.contains(" JOIN ") && has_broadcast_join_block(&pushed) {
+                failures.push(format!("{virtual_sql} broadcasts a file table: {pushed}"));
+            }
+            failures
+        },
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Scenario: A filter on a file attribute drops files before the scan
@@ -283,7 +290,7 @@ fn file_table_rows_read_each_file_and_match_the_native_copy_under_every_shape() 
 fn file_attribute_filters_drop_files_at_plan_time() {
     let mut conn = docs_fixture();
 
-    for (filter, files) in [
+    let cases = [
         ("FILE_PATH LIKE '%.pdf'", 2),
         ("FILE_SIZE < 11", 1),
         (
@@ -294,17 +301,23 @@ fn file_attribute_filters_drop_files_at_plan_time() {
         ("CONTENT_TYPE = 'application/pdf' AND FILE_SIZE < 100", 1),
         ("CONTENT_TYPE = 'image/png' OR FILE_PATH = 'notes/c'", 2),
         ("NOT (CONTENT_TYPE = 'application/pdf')", 2),
-    ] {
+    ];
+    let failures = case_failures(&cases, exa_conn, |conn, &(filter, files)| {
+        let mut failures = Vec::new();
         let virtual_sql = format!(
             "SELECT FILE_PATH, FILE_SIZE, LAST_MODIFIED, CONTENT_TYPE FROM {VS}.DOCS WHERE {filter}"
         );
         let oracle_sql = virtual_sql.replace(&format!("{VS}.DOCS"), &format!("{ORACLE}.DOCS"));
-        let got = sorted_rows(&mut conn, &virtual_sql);
-        assert_eq!(got, sorted_rows(&mut conn, &oracle_sql), "{filter}");
-        assert_eq!(got.len(), files, "{filter}");
+        let got = sorted_rows(conn, &virtual_sql);
+        let expected = sorted_rows(conn, &oracle_sql);
+        if got != expected || got.len() != files {
+            failures.push(format!(
+                "{filter}: got {got:?}, expected {files} rows {expected:?}"
+            ));
+        }
         if !filter.contains("SELECT") {
             // A dropped file reaches no shard, so the pushdown lists only the kept ones.
-            let pushed = explain_virtual_sql(&mut conn, &virtual_sql);
+            let pushed = explain_virtual_sql(conn, &virtual_sql);
             let listed = DOCS_ROWS
                 .iter()
                 .map(|(path, ..)| {
@@ -316,9 +329,15 @@ fn file_attribute_filters_drop_files_at_plan_time() {
                 })
                 .filter(|path| pushed.contains(path))
                 .count();
-            assert_eq!(listed, files, "{filter}: {pushed}");
+            if listed != files {
+                failures.push(format!(
+                    "{filter}: the pushdown lists {listed} files: {pushed}"
+                ));
+            }
         }
-    }
+        failures
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
     let url_filter = format!("SELECT FILE_PATH FROM {VS}.DOCS WHERE FILE_URL LIKE '%a.pdf?%'");
     assert_eq!(sorted_rows(&mut conn, &url_filter), [["a.pdf"]]);
 }
@@ -389,10 +408,15 @@ fn file_url_is_signed_for_one_hour_and_no_secret_leaves_it() {
     }
     for (sql, _) in shape_queries("FT_SECRETS") {
         let pushed = explain_virtual_sql(&mut conn, &sql);
-        for value in ["X-Amz-", "Signature", &token, &access_key] {
+        for (what, value) in [
+            ("a FILE_URL", "X-Amz-"),
+            ("a signature", "Signature"),
+            ("the session token", &token),
+            ("the access key", &access_key),
+        ] {
             assert!(
                 !pushed.contains(value),
-                "{sql}: the pushdown SQL holds {value}"
+                "{sql}: the pushdown SQL holds {what}"
             );
         }
     }

@@ -672,7 +672,7 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
     // The row filter drops the private file at plan time, so the scan signs no URL for it.
     let file_sql = format!("SELECT FILE_PATH, FILE_URL FROM {VS}.GT_OPA__OPA_FILES");
     let rows = reader.query_columns(&file_sql);
-    assert_eq!(rows[0], [json!("public/a.pdf")], "{rows:?}");
+    assert_eq!(rows[0], [json!("public/a.pdf")], "FILE_PATH {:?}", rows[0]);
     let pushed = explain_virtual_sql(&mut reader, &file_sql);
     assert!(
         pushed.contains("public/a.pdf") && !pushed.contains("private/b.pdf"),

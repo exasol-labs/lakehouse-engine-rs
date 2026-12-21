@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::pushdown::test_support::sample_storage;
+use crate::scan::test_support::adls_storage;
 
 fn table(storage: StorageBackend) -> FileTable {
     FileTable {
@@ -28,12 +29,12 @@ fn the_media_type_comes_from_the_extension_without_regard_to_case() {
     }
 }
 
+/// Scenario: An ADLS file table under a row filter is refused
 #[test]
 fn only_an_adls_file_table_refuses_a_row_filter() {
-    let adls = StorageBackend::Adls {
-        account_name: "acct".into(),
-        cred: lakehouse_catalog::AdlsCred::Sas("sv=2025-01-05&sr=d&sp=rl&sig=x".into()),
-    };
+    let adls = adls_storage(lakehouse_catalog::AdlsCred::Sas(
+        "sv=2025-01-05&sr=d&sp=rl&sig=x".into(),
+    ));
 
     assert_eq!(
         table(sample_storage()).row_filter_refusal(),

@@ -175,7 +175,7 @@ impl LakekeeperCatalogClient {
             })
     }
 
-    /// The table's columns, read from its files.
+    /// The table's columns: a Delta or Parquet table's read from its files, a file table's fixed.
     async fn declare_files(
         &self,
         table: &GenericTable,
@@ -277,7 +277,7 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
 
 /// An ADLS `FILE_URL` carries the vended SAS, so it may grant nothing beyond what a `SELECT` on
 /// the table does: read and list. The reason names the permission letters, never the SAS.
-pub(crate) fn admits_file_urls(cred: &AdlsCred) -> Result<(), String> {
+fn admits_file_urls(cred: &AdlsCred) -> Result<(), String> {
     const NEEDS_READ_ONLY: &str = "a file table on ADLS needs a read-only Lakekeeper principal";
     let AdlsCred::Sas(sas) = cred else {
         return Err(format!("no SAS was vended; {NEEDS_READ_ONLY}"));

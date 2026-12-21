@@ -59,16 +59,13 @@ pub(crate) fn file_table_fields() -> [(LogicalField, Option<usize>); 5] {
 
 /// Signs each file's URL with the table's vended credential: an S3 presigned `GET` for the one
 /// object, or on ADLS the object's blob URL followed by the directory-scoped vended SAS.
-pub(crate) enum FileUrlSigner {
+enum FileUrlSigner {
     S3(AmazonS3),
     Adls { sas: String },
 }
 
 impl FileUrlSigner {
-    pub(crate) fn new(
-        storage: &StorageBackend,
-        table_root: &ObjectLocation,
-    ) -> Result<Self, UdfError> {
+    fn new(storage: &StorageBackend, table_root: &ObjectLocation) -> Result<Self, UdfError> {
         match storage {
             StorageBackend::S3(props) => {
                 let bucket = table_root.store_root().host_str().unwrap_or_default();
@@ -93,7 +90,7 @@ impl FileUrlSigner {
     }
 
     /// The error names the object, never the URL or the credential.
-    pub(crate) async fn url(&self, file: &ObjectLocation) -> Result<String, UdfError> {
+    async fn url(&self, file: &ObjectLocation) -> Result<String, UdfError> {
         match self {
             Self::S3(store) => store
                 .signed_url(Method::GET, file.key(), S3_URL_LIFETIME)

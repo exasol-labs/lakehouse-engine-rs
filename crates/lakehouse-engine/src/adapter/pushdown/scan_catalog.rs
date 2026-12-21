@@ -121,8 +121,8 @@ async fn open_generic_table(
         namespace: namespace.inner(),
         name,
     };
-    // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
     let note_declares_files = table.file_table;
+    // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
     let table = Box::pin(client.open_generic(&ident))
         .await?
         .map_err(|fault| unplannable_generic_table(table_identifier, fault))?;

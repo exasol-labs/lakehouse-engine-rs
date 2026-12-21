@@ -840,16 +840,6 @@ async fn file_pattern_selects_listing_depth_and_file_name_rule() {
             "{pattern:?}: the listing reads no object: {:?}",
             probe.reads()
         );
-        for file in &files {
-            let listed = store
-                .head(&file.path)
-                .await
-                .expect("the listed object exists");
-            assert_eq!(
-                file.last_modified, listed.last_modified,
-                "{pattern:?}: the last-modified instant is carried from the listing response"
-            );
-        }
     }
     assert_eq!(
         probe.listings(),

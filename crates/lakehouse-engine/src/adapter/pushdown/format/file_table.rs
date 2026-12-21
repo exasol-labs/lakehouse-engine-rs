@@ -7,13 +7,12 @@ use object_store::ObjectStore;
 use vs_expression::Expr;
 
 use super::partition_predicate::PartitionPredicate;
-use super::{LoadedTable, PlannedFiles, UdfFuture, redacted};
+use super::{LoadedTable, PlannedFiles, UdfFuture, column_types, redacted};
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::parquet_directory::{FilePattern, ListedFile, list_location_files};
 use crate::scan::ObjectLocation;
 use crate::scan::file_attributes::{CONTENT_TYPE, FILE_PATH, FILE_SIZE, LAST_MODIFIED};
 use crate::scan::spec::{FileEntry, RowSource};
-use crate::types::mapping::arrow_type_from_tag;
 
 #[cfg(test)]
 #[path = "file_table_tests.rs"]
@@ -73,12 +72,11 @@ impl FileAttributes {
         let mut values = partition_values.clone();
         values.insert(FILE_PATH.to_string(), Some(raw_path));
         values.insert(FILE_SIZE.to_string(), Some(file.size.to_string()));
-        let entry = FileEntry {
-            path: location.relative_to(table_root)?,
-            size: file.size,
-            deletes: Vec::new(),
+        let entry = FileEntry::with_partition_values(
+            location.relative_to(table_root)?,
+            file.size,
             partition_values,
-        };
+        );
         Some(Self { entry, values })
     }
 }
@@ -98,11 +96,7 @@ impl LoadedTable for FileTable {
         filter: Option<&'a Expr>,
     ) -> UdfFuture<'a, PlannedFiles> {
         Box::pin(async move {
-            let types: Vec<_> = declared
-                .logical_schema
-                .iter()
-                .map(|field| (field.name.clone(), arrow_type_from_tag(&field.arrow_type)))
-                .collect();
+            let types = column_types(&declared.logical_schema);
             let predicate = PartitionPredicate::from_filter(filter, &types);
             Ok(PlannedFiles {
                 files: self
