@@ -14,7 +14,7 @@ Lets the Virtual Schema read its catalog address and object-storage credentials 
 * The Azure-and-S3 mixed-fields rejection applies under vending too, because a CONNECTION that supplies both sets declares two incompatible intents.
 * A vended-only CONNECTION supplies no Azure field. `storage_block` returns an S3 backend with every field empty and the vended resolution never reads it. The table location's `abfss://` scheme selects the ADLS backend.
 * `path_style` is optional: absent means unstated. `storage_block` resolves an unstated value to `false`, which addresses the bucket virtual-hosted as an AWS S3 client does.
-* A resolved `path_style` of `false` discards a configured `endpoint`, because the object-store builder takes `endpoint` only when `path_style` is true. A non-vended CONNECTION with an `endpoint` and no stated `path_style` is therefore rejected.
+* A resolved `path_style` of `false` discards a configured `endpoint`, because the object-store builder takes `endpoint` only when `path_style` is true. A non-vended CONNECTION with an `endpoint` and no stated `path_style` is therefore rejected. A path-style store is reached only through its `endpoint`, so a non-vended CONNECTION that sets `path_style` to `true` without an `endpoint` is rejected too.
 * The storage-backend selection rule: Azure when `account_name` is present with exactly one of `account_key` and `sas_token`, S3 otherwise.
 
 ## Scenarios
@@ -94,6 +94,14 @@ Lets the Virtual Schema read its catalog address and object-storage credentials 
 * *AND* the error message SHALL state that `true` reaches a path-style store such as SeaweedFS or Ceph and `false` addresses the bucket virtual-hosted, so the operator can choose without reading the source
 * *AND* the adapter SHALL accept the same CONNECTION once it states `path_style`, under EITHER value
 * *AND* the adapter MUST NOT apply this guard when `use_vended_credentials` is true or when the CONNECTION supplies no `endpoint`
+* *AND* the error message MUST NOT contain any supplied credential value
+
+### Scenario: A non-vended CONNECTION stating path_style true without an endpoint is rejected
+
+* *GIVEN* a CONNECTION whose JSON password supplies a non-empty `warehouse`, sets `path_style` to `true`, omits `endpoint`, and omits `use_vended_credentials` or sets it to false
+* *WHEN* the adapter resolves the connection
+* *THEN* the adapter SHALL return an error naming the CONNECTION, `path_style`, and `endpoint`, and asking for `endpoint`
+* *AND* the adapter MUST NOT apply this guard when `use_vended_credentials` is true, because the catalog can supply the endpoint
 * *AND* the error message MUST NOT contain any supplied credential value
 
 ### Scenario: Static storage credentials are ignored, not rejected, when vending is requested

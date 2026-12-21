@@ -445,6 +445,42 @@ fn the_path_style_guard_does_not_fire_without_an_endpoint_or_under_vending() {
         .expect("an endpoint under vending must not trigger the path_style guard");
 }
 
+/// Scenario: A non-vended CONNECTION stating path_style true without an endpoint is rejected
+#[test]
+fn path_style_true_without_an_endpoint_is_rejected_asking_for_the_endpoint() {
+    let password = |use_vended_credentials: bool| {
+        serde_json::json!({
+            "warehouse": "wh",
+            "region": "us-east-1",
+            "access_key": "AKID_SENTINEL",
+            "secret_key": "SECRET_SENTINEL",
+            "path_style": true,
+            "use_vended_credentials": use_vended_credentials,
+        })
+        .to_string()
+    };
+
+    let err = read_connection(
+        &with_conn("http://catalog.example.com", &password(false)),
+        Some("MY_CONN"),
+        CatalogKind::IcebergRest,
+    )
+    .expect_err("a path-style store without its endpoint must be rejected")
+    .to_string();
+    assert!(
+        err.contains("'MY_CONN'") && err.contains("path_style") && err.contains("endpoint"),
+        "{err}"
+    );
+    assert!(!err.contains("SECRET_SENTINEL"), "{err}");
+
+    read_connection(
+        &with_conn("http://catalog.example.com", &password(true)),
+        Some("MY_CONN"),
+        CatalogKind::IcebergRest,
+    )
+    .expect("under vending the catalog can supply the endpoint");
+}
+
 #[test]
 fn the_path_style_rejection_names_no_credential_value() {
     let password = serde_json::json!({

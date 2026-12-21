@@ -299,12 +299,22 @@ fn validate_oauth2_creds(name: &str, creds: &ConnectionCreds) -> Result<(), UdfE
     }
 }
 
+/// Vending is exempt, because the catalog can supply the endpoint.
 fn validate_path_style_with_endpoint(name: &str, creds: &ConnectionCreds) -> Result<(), UdfError> {
-    if !creds.endpoint.is_empty() && creds.path_style.is_none() && !creds.use_vended_credentials {
+    if creds.use_vended_credentials {
+        return Ok(());
+    }
+    if !creds.endpoint.is_empty() && creds.path_style.is_none() {
         return Err(UdfError::User(format!(
             "CONNECTION '{name}' supplies a storage endpoint but states no path_style; \
              an absent path_style resolves to false, which discards the endpoint and \
              derives an AWS host from region instead — set path_style to true or false"
+        )));
+    }
+    if creds.endpoint.is_empty() && creds.path_style == Some(true) {
+        return Err(UdfError::User(format!(
+            "CONNECTION '{name}' sets path_style to true but supplies no storage endpoint; \
+             a path-style store is reached only through its endpoint — set endpoint"
         )));
     }
     Ok(())

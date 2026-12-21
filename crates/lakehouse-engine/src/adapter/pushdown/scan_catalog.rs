@@ -20,7 +20,6 @@ use crate::adapter::lakekeeper_generic::LakekeeperCatalogClient;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::ObjectLocation;
-use crate::scan::spec::FileListLeg;
 
 #[cfg(test)]
 #[path = "scan_catalog_tests.rs"]
@@ -122,8 +121,8 @@ async fn open_generic_table(
         namespace: namespace.inner(),
         name,
     };
-    // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
     let note_declares_files = table.file_table;
+    // Boxed: the nested catalog futures otherwise exceed clippy's layout query depth.
     let table = Box::pin(client.open_generic(&ident))
         .await?
         .map_err(|fault| unplannable_generic_table(table_identifier, fault))?;
@@ -153,11 +152,7 @@ async fn open_generic_table(
             }
             GenericFormat::Files => {
                 let location = ObjectLocation::from_raw(&table.root)?;
-                let leg = FileListLeg {
-                    table: table_identifier.to_string(),
-                    url_expires_at_ms: table.s3_expires_at_ms,
-                };
-                Arc::new(FileTable::open(&table.store, &location, &table.backend, leg).await?)
+                Arc::new(FileTable::open(&table.store, &location, &table.backend).await?)
             }
         })
     }

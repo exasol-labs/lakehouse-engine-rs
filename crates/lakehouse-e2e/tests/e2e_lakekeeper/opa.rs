@@ -610,7 +610,6 @@ fn an_opa_checked_statement_asks_once_per_new_table() {
 /// Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
 /// Scenario: The OPA policy decides a live Exasol user's query
 /// Scenario: A file table is permission-checked as a generic table
-/// Scenario: An ADLS file table under a row filter is refused
 /// Scenario: A filter on a file attribute drops files before the scan
 #[test]
 fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
@@ -672,7 +671,7 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
     // The row filter drops the private file at plan time, so the scan signs no URL for it.
     let file_sql = format!("SELECT FILE_PATH, FILE_URL FROM {VS}.GT_OPA__OPA_FILES");
     let rows = reader.query_columns(&file_sql);
-    assert_eq!(rows[0], [json!("public/a.pdf")], "{rows:?}");
+    assert_eq!(rows[0], [json!("public/a.pdf")], "FILE_PATH {:?}", rows[0]);
     let pushed = explain_virtual_sql(&mut reader, &file_sql);
     assert!(
         pushed.contains("public/a.pdf") && !pushed.contains("private/b.pdf"),

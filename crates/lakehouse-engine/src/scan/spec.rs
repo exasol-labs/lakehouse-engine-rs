@@ -984,9 +984,9 @@ pub struct CommonScanSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_columns: Vec<String>,
 
-    /// Present, the leg's files are rows, each with a URL that reads it, and no file is read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_list: Option<FileListLeg>,
+    /// Where the scan takes its rows from.
+    #[serde(default, skip_serializing_if = "RowSource::is_file_contents")]
+    pub row_source: RowSource,
 
     pub storage: ScanStorage,
 
@@ -999,14 +999,21 @@ pub struct CommonScanSpec {
     pub binary_as_string: bool,
 }
 
-/// A leg whose files are its rows: one per file entry, with a URL that reads the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileListLeg {
-    /// The virtual table, which an error of the leg names.
-    pub table: String,
-    /// When the URL credential expires, in epoch milliseconds; `None` when none is stated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url_expires_at_ms: Option<u64>,
+/// Where a scan takes its rows from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSource {
+    /// The rows inside each assigned data file.
+    #[default]
+    FileContents,
+    /// One row per assigned file: its attributes and a URL that reads it. No file is read.
+    FileAttributes,
+}
+
+impl RowSource {
+    fn is_file_contents(&self) -> bool {
+        *self == Self::FileContents
+    }
 }
 
 impl CommonScanSpec {
@@ -1053,7 +1060,7 @@ impl Default for CommonScanSpec {
             name_mapping: Vec::new(),
             join: None,
             partition_columns: Vec::new(),
-            file_list: None,
+            row_source: RowSource::FileContents,
             storage: ScanStorage::Inline(StorageBackend::S3(StorageProps::default())),
             tuning: ScanTuning::default(),
             binary_as_string: false,

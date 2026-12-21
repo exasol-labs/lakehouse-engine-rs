@@ -684,7 +684,7 @@ pub(crate) fn resolved_side<'r>(
             name_mapping: Vec::new(),
             partition_columns: Vec::new(),
             refused_columns: table.declared_schema().refused_columns,
-            file_list: None,
+            row_source: crate::scan::spec::RowSource::FileContents,
         },
         ColumnTypes::of(table, false),
     )
@@ -2139,7 +2139,7 @@ pub(crate) fn resolved_table(table_root: &str) -> ResolvedScan {
         name_mapping: Vec::new(),
         partition_columns: Vec::new(),
         refused_columns: Vec::new(),
-        file_list: None,
+        row_source: crate::scan::spec::RowSource::FileContents,
     }
 }
 

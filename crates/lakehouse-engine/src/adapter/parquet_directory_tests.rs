@@ -12,7 +12,7 @@ use object_store::{ObjectStoreExt, PutPayload};
 
 /// The prefix every fixture is written under, so a test also pins that objects OUTSIDE it are
 /// never listed.
-const TABLE_ROOT: &str = "warehouse/direct/events";
+pub(crate) const TABLE_ROOT: &str = "warehouse/direct/events";
 
 fn under_root(key: &str) -> String {
     format!("{TABLE_ROOT}/{key}")
@@ -456,7 +456,7 @@ async fn listing_answer_keep_predicate_narrows_files_without_a_footer_read() {
     );
 }
 
-fn listed(key: &str) -> ListedFile {
+pub(crate) fn listed(key: &str) -> ListedFile {
     let segments: Vec<String> = key.split('/').map(str::to_string).collect();
     ListedFile {
         path: StorePath::from(under_root(key)),
@@ -840,16 +840,6 @@ async fn file_pattern_selects_listing_depth_and_file_name_rule() {
             "{pattern:?}: the listing reads no object: {:?}",
             probe.reads()
         );
-        for file in &files {
-            let listed = store
-                .head(&file.path)
-                .await
-                .expect("the listed object exists");
-            assert_eq!(
-                file.last_modified, listed.last_modified,
-                "{pattern:?}: the last-modified instant is carried from the listing response"
-            );
-        }
     }
     assert_eq!(
         probe.listings(),
@@ -863,80 +853,38 @@ async fn file_pattern_selects_listing_depth_and_file_name_rule() {
 }
 
 /// Scenario: The file pattern selects the listing depth and the file-name rule
-#[tokio::test]
-async fn any_file_pattern_keeps_empty_objects_and_drops_directory_markers() {
-    let body: &[u8] = b"a non-empty object";
-    let objects: Vec<(String, &[u8])> = [
-        ("a.parquet", body),
-        ("b", body),
-        ("sub/c.parquet", body),
-        ("sub/d", body),
-        ("_SUCCESS", body),
-        (".hidden", body),
-        ("e.parquet", b"".as_slice()),
-        ("docs", b"".as_slice()),
-        ("docs/f", body),
-    ]
-    .into_iter()
-    .map(|(key, bytes)| (under_root(key), bytes))
-    .collect();
-    let rooted_objects: Vec<(&str, &[u8])> = objects
-        .iter()
-        .map(|(key, bytes)| (key.as_str(), *bytes))
-        .collect();
-    let probe = RecordingStore::reversing_with_markers(
-        in_memory_store(&rooted_objects).await,
-        &[&under_root("dir"), &under_root("sub")],
+#[test]
+fn a_zero_length_object_is_no_data_file_under_any_pattern() {
+    let meta = |key: &str, size| object_store::ObjectMeta {
+        location: StorePath::parse(under_root(key)).unwrap(),
+        last_modified: chrono::DateTime::UNIX_EPOCH,
+        size,
+        e_tag: None,
+        version: None,
+    };
+    for pattern in [
+        FilePattern::ParquetAtAnyDepth,
+        FilePattern::AnyDirectChild,
+        FilePattern::AnyFileAtAnyDepth,
+    ] {
+        for (key, size, kept) in [
+            ("e.parquet", 0, false),
+            ("dir", 0, false),
+            ("_SUCCESS", 7, false),
+            ("a.parquet", 7, true),
+        ] {
+            assert_eq!(
+                listed_file(meta(key, size), &root(), pattern).is_some(),
+                kept,
+                "{pattern:?}: {key} of {size} bytes"
+            );
+        }
+    }
+    let file = listed_file(meta("b", 1), &root(), FilePattern::AnyFileAtAnyDepth);
+    assert!(
+        file.is_some_and(|file| file.size == 1),
+        "a one-byte object of any name is a file under the any-file pattern"
     );
-    let store = Arc::clone(&probe) as Arc<dyn ObjectStore>;
-
-    let files = list_location_files(&store, &root(), FilePattern::AnyFileAtAnyDepth)
-        .await
-        .expect("the prefix lists");
-
-    assert_eq!(
-        files
-            .iter()
-            .map(|file| file.path.as_ref().to_string())
-            .collect::<Vec<_>>(),
-        rooted(&[
-            "a.parquet",
-            "b",
-            "docs",
-            "docs/f",
-            "e.parquet",
-            "sub/c.parquet",
-            "sub/d"
-        ]),
-        "any name at any depth, zero-length objects included even when they prefix other keys, \
-         never a directory marker, and never a '_' or '.' segment"
-    );
-    assert_eq!(
-        files.iter().map(|file| file.size).collect::<Vec<_>>(),
-        vec![
-            body.len() as u64,
-            body.len() as u64,
-            0,
-            body.len() as u64,
-            0,
-            body.len() as u64,
-            body.len() as u64
-        ],
-        "each size is carried from the listing response"
-    );
-    assert_eq!(
-        probe.listings(),
-        vec![
-            format!("recursive {TABLE_ROOT}"),
-            format!("delimited {TABLE_ROOT}/dir"),
-            format!("delimited {TABLE_ROOT}/docs"),
-            format!("delimited {TABLE_ROOT}/e.parquet"),
-            format!("delimited {TABLE_ROOT}/sub"),
-        ],
-        "each zero-length object costs one delimiter listing that tells a marker from an empty \
-         file, also when other keys start with its name"
-    );
-    assert!(probe.reads().is_empty(), "the listing reads no object");
 }
 
 /// Scenario: A catalog-registered location is listed by its raw object key

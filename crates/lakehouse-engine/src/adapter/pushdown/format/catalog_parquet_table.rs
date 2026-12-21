@@ -1,7 +1,6 @@
 use std::iter;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType as ArrowType;
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
@@ -17,13 +16,12 @@ use super::partition_predicate::PartitionPredicate;
 use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{
     LoadedTable, ParquetDirectoryTable, PlannedFiles, UdfFuture, checked_storage_location,
-    hex_binary_partition_values, redacted,
+    column_types, hex_binary_partition_values, redacted,
 };
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::parquet_directory::{FilePattern, PartitionKeepPredicate, list_location_files};
 use crate::scan::spec::{DEFAULT_S3_MAX_CONNECTIONS, FileEntry, LogicalField};
 use crate::scan::{ObjectLocation, build_table_root_store};
-use crate::types::mapping::arrow_type_from_tag;
 
 #[cfg(test)]
 #[path = "catalog_parquet_table_tests.rs"]
@@ -122,7 +120,7 @@ impl ParquetFileSource {
                     effective_storage: storage.clone(),
                     files,
                     name_mapping: Vec::new(),
-                    file_list: None,
+                    row_source: crate::scan::spec::RowSource::FileContents,
                 })
             }
         }
@@ -231,7 +229,10 @@ impl LoadedTable for CatalogParquetTable {
             let partition_columns = &declared.partition_columns;
             let predicate = PartitionPredicate::from_filter(
                 filter,
-                &partition_column_types(&declared.logical_schema, partition_columns),
+                &column_types(
+                    (declared.logical_schema.iter())
+                        .filter(|field| partition_columns.contains(&field.name)),
+                ),
             );
             let keep = move |values: &_| predicate.keeps(values);
             let mut planned = self.files.plan(partition_columns, &keep).await?;
@@ -255,16 +256,4 @@ impl LoadedTable for CatalogParquetTable {
             }
         })
     }
-}
-
-/// Typed from the logical schema's tags, exactly as the scan types each partition column.
-fn partition_column_types(
-    logical_schema: &[LogicalField],
-    partition_columns: &[String],
-) -> Vec<(String, ArrowType)> {
-    logical_schema
-        .iter()
-        .filter(|field| partition_columns.contains(&field.name))
-        .map(|field| (field.name.clone(), arrow_type_from_tag(&field.arrow_type)))
-        .collect()
 }

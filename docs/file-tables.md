@@ -20,7 +20,7 @@ Every file table has the same five columns. The adapter declares them without re
 
 `FILE_SIZE` and `LAST_MODIFIED` are never NULL. The character columns are reported nullable, as every Exasol character column is, because Exasol reads an empty string as NULL.
 
-The listing covers every object at any depth under the base location, zero-length objects included. It leaves out an object whose name or directory starts with `_` or `.`, such as `_tmp/d.pdf` or `.keep`, and a directory marker, a zero-length object whose key ends in `/`.
+The listing covers every object at any depth under the base location. It leaves out an object whose name or directory starts with `_` or `.`, such as `_tmp/d.pdf` or `.keep`, and every zero-length object, an empty file or a directory marker alike.
 
 ## Register a file table
 
@@ -32,7 +32,7 @@ curl -X POST "$LAKEKEEPER/lakekeeper/v1/$WAREHOUSE_ID/namespaces/docs/generic-ta
   -d '{"name": "scans", "format": "pdf", "doc": "Scanned invoices"}'
 ```
 
-The virtual schema needs the [Lakekeeper generic tables](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) setup: `CATALOG_KIND = 'LAKEKEEPER'`, `"use_vended_credentials": true` in the CONNECTION, and a `select` grant for the CONNECTION's identity. A `REFRESH` picks up a newly registered table. Files added later need no refresh: every query lists the base location again.
+The virtual schema needs the [Lakekeeper generic tables](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) setup: `CATALOG_KIND = 'LAKEKEEPER'`, a storage credential in the CONNECTION (vended, static keys, or an assumed role), and a `select` grant for the CONNECTION's identity. A `REFRESH` picks up a newly registered table. Files added later need no refresh: every query lists the base location again.
 
 ## Query a file table
 
@@ -42,7 +42,7 @@ FROM my_lakehouse.scans
 WHERE CONTENT_TYPE = 'application/pdf' AND FILE_SIZE < 10000000;
 ```
 
-A filter on `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, or `CONTENT_TYPE` drops files before the scan, as a partition filter does. The scan then signs no URL for a dropped file. A filter on `FILE_URL` drops no file in advance.
+A filter on `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, or `CONTENT_TYPE` drops files before the scan, as a partition filter does. The scan then signs no URL for a dropped file, and a query that does not read `FILE_URL` signs none at all. A filter on `FILE_URL` drops no file in advance.
 
 A file table takes part in filters, aggregates, `ORDER BY ... LIMIT`, and joins as any table does. It is never one of the pair of a [broadcast join](query-guide.md#joins).
 
@@ -127,15 +127,16 @@ RETURNS VARCHAR(64) AS
 SELECT FILE_PATH, udfs.FILE_SHA256(FILE_URL) FROM my_lakehouse.scans;
 ```
 
-## How long a URL lives
+## How a URL is signed
 
-- **S3-compatible storage.** `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed with the storage credential Lakekeeper vends for the table. It expires when that credential expires, at most after 7 days, or after one hour when Lakekeeper states no expiry. A query that starts after the credential expired fails and names the table: run it again.
-- **ADLS Gen2.** `FILE_URL` is the object's blob URL followed by the SAS Lakekeeper vends for the table, and it expires with that SAS.
+- **S3-compatible storage.** `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed for one hour with the table's storage credential. Signed with a vended or assumed-role session, the storage refuses it earlier, with HTTP 403, once that session expires. Run the query again for fresh URLs.
+- **ADLS Gen2 with `account_key`.** `FILE_URL` is a read-only SAS URL for the one blob, signed for one hour.
+- **ADLS Gen2 with a SAS**, such as the one Lakekeeper vends. A SAS cannot sign a URL, so a query that reads `FILE_URL` fails with `the URL of the file '...' cannot be signed: ...`. Queries on the other columns work. Read the table with `account_key` for URLs.
 
 ## Security
 
 `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, also outside Exasol. Treat query results that hold it like the files themselves. See [File-table URLs](security.md#file-table-urls).
 
-- An S3 URL carries the vended session's access key ID and session token in plaintext, but never its secret key.
-- An ADLS URL carries the vended SAS, which reads and lists every file of the table. The adapter admits an ADLS file table only when that SAS permits nothing beyond read (`r`) and list (`l`), so the URL grants no more than a `SELECT` on the table. Read ADLS file tables with a Lakekeeper principal that holds only read grants. Under a principal with write grants, the table is skipped with the reason `the vended SAS permits more than read and list (...); a file table on ADLS needs a read-only Lakekeeper principal`, and a query on a table listed earlier fails with the same reason.
-- The [Lakekeeper](security.md#lakekeeper-permission-check) and [OPA](security.md#opa-permission-check) permission checks decide a file table as any generic table, before the scan signs a URL. An OPA row filter on a file column drops files as a user's filter does, so the scan signs no URL for a file the policy hides. On ADLS Gen2 the vended SAS reads every file of the table, so a query on an ADLS file table that an OPA row filter applies to fails with `pushdown: table '<name>' has an OPA row filter, which the adapter cannot apply: ...`.
+- An S3 URL carries the access key ID, and a session's token, in plaintext, but never the secret key.
+- An ADLS URL signed with `account_key` reads its one blob only.
+- The [Lakekeeper](security.md#lakekeeper-permission-check) and [OPA](security.md#opa-permission-check) permission checks decide a file table as any generic table, before the scan signs a URL. An OPA row filter on a file column drops files as a user's filter does, so the scan signs no URL for a file the policy hides.

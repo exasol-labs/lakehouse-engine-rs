@@ -1,5 +1,6 @@
 use crate::adapter::statement_state::StatementCatalog;
 use crate::adapter::virtual_table::VirtualTable;
+use crate::scan::spec::RowSource;
 use exasol_udf_sdk::error::UdfError;
 use futures::future::try_join_all;
 use serde_json::Value as Json;
@@ -270,7 +271,7 @@ fn broadcast_candidates(
     pairs.retain(|pair| {
         pair.legs()
             .into_iter()
-            .all(|leg| sides[leg].scan.file_list.is_none())
+            .all(|leg| sides[leg].scan.row_source == RowSource::FileContents)
     });
     Ok(pairs)
 }

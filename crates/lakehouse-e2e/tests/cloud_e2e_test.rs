@@ -9,16 +9,11 @@
 
 mod common;
 use aws_credential_types::Credentials;
-use aws_sigv4::http_request::{
-    PayloadChecksumKind, SignableBody, SignableRequest, SigningParams, SigningSettings, sign,
-};
-use aws_sigv4::sign::v4;
-use aws_smithy_runtime_api::client::identity::Identity;
 use common::exasol_ws::{ExaConn, error_text, profiled_export_counts};
+use common::sigv4::sigv4_headers;
 use common::stack::{CatalogConnectionPassword, build_create_connection_sql};
 use iceberg_catalog_rest::LoadTableResult;
 use std::collections::HashMap;
-use std::time::SystemTime;
 
 const ENV_GLUE_CATALOG_URI: &str = "GLUE_CATALOG_URI";
 const ENV_GLUE_WAREHOUSE: &str = "GLUE_WAREHOUSE";
@@ -698,7 +693,14 @@ fn glue_load_table_with_vended_credentials(env: &CloudEnv) -> LoadTableResult {
         ("x-iceberg-access-delegation", "vended-credentials"),
     ];
     let mut request = reqwest::blocking::Client::new().get(&url);
-    for (name, value) in sigv4_headers(env, &url, &headers)
+    let credentials = Credentials::new(
+        &env.aws_access_key_id,
+        &env.aws_secret_access_key,
+        env.aws_session_token.clone(),
+        None,
+        "cloud-e2e",
+    );
+    for (name, value) in sigv4_headers(credentials, &env.aws_region, "glue", "GET", &url, &headers)
         .into_iter()
         .chain(headers.map(|(n, v)| (n.to_string(), v.to_string())))
     {
@@ -714,51 +716,6 @@ fn glue_load_table_with_vended_credentials(env: &CloudEnv) -> LoadTableResult {
     );
     resp.json()
         .unwrap_or_else(|e| panic!("Glue loadTable {url} is not a LoadTableResult: {e}"))
-}
-
-/// The SigV4 headers for an empty-body GET to Glue, signed with the environment's keys.
-fn sigv4_headers(env: &CloudEnv, url: &str, headers: &[(&str, &str)]) -> Vec<(String, String)> {
-    let identity: Identity = Credentials::new(
-        &env.aws_access_key_id,
-        &env.aws_secret_access_key,
-        env.aws_session_token.clone(),
-        None,
-        "cloud-e2e",
-    )
-    .into();
-    let mut settings = SigningSettings::default();
-    // Without `x-amz-content-sha256`, Glue computes a different payload hash and returns 403.
-    settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
-    let params: SigningParams<'_> = v4::SigningParams::builder()
-        .identity(&identity)
-        .region(&env.aws_region)
-        .name("glue")
-        .time(SystemTime::now())
-        .settings(settings)
-        .build()
-        .expect("every SigV4 signing parameter is set")
-        .into();
-
-    let parsed = reqwest::Url::parse(url).unwrap_or_else(|e| panic!("parse {url}: {e}"));
-    // reqwest adds `host` only on the wire, but SigV4 signs it.
-    let host = match parsed.port() {
-        Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or_default()),
-        None => parsed.host_str().unwrap_or_default().to_string(),
-    };
-    let signable = SignableRequest::new(
-        "GET",
-        url,
-        std::iter::once(("host", host.as_str())).chain(headers.iter().copied()),
-        SignableBody::Bytes(&[]),
-    )
-    .expect("a GET with ASCII headers is signable");
-    let (instructions, _signature) = sign(signable, &params)
-        .expect("SigV4 signing of the Glue loadTable GET")
-        .into_parts();
-    instructions
-        .headers()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect()
 }
 
 /// Mirrors the resolver's longest-prefix selection (scheme lowercased, RFC 3986
