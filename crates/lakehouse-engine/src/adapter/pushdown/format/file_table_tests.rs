@@ -188,3 +188,31 @@ fn the_media_type_comes_from_the_extension_without_regard_to_case() {
         assert_eq!(content_type(path), expected, "{path}");
     }
 }
+
+/// Scenario: An ADLS file table under a row filter is refused
+#[tokio::test]
+async fn only_an_adls_file_table_refuses_a_row_filter() {
+    let root = ObjectLocation::from_raw(TABLE_ROOT).unwrap();
+    let store = store().await;
+    let s3 = FileTable::open(&store, &root, &sample_storage(), leg())
+        .await
+        .expect("an S3 file table opens");
+    let adls_storage = StorageBackend::Adls {
+        account_name: "acct".into(),
+        cred: lakehouse_catalog::AdlsCred::Sas("sv=2025-01-05&sr=d&sp=rl&sig=x".into()),
+    };
+    let adls = FileTable::open(&store, &root, &adls_storage, leg())
+        .await
+        .expect("an ADLS file table opens");
+
+    assert_eq!(
+        s3.row_filter_refusal(),
+        None,
+        "an S3 FILE_URL signs one object, so a row filter limits what it reads"
+    );
+    assert!(
+        adls.row_filter_refusal()
+            .is_some_and(|reason| reason.contains("whole base location")),
+        "an ADLS FILE_URL carries the directory-scoped SAS, which a row filter cannot narrow"
+    );
+}

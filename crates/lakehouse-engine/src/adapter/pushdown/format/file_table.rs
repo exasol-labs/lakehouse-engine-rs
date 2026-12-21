@@ -93,6 +93,13 @@ impl FileAttributes {
 }
 
 impl LoadedTable for FileTable {
+    fn row_filter_refusal(&self) -> Option<&'static str> {
+        matches!(self.storage, StorageBackend::Adls { .. }).then_some(
+            "an ADLS FILE_URL carries a SAS for the table's whole base location, so a row filter \
+             cannot limit which files it reads",
+        )
+    }
+
     /// A conjunct over `FILE_URL` names no attribute value, so it keeps every file.
     fn prune<'a>(
         &'a self,

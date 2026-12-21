@@ -874,6 +874,8 @@ async fn any_file_pattern_keeps_empty_objects_and_drops_directory_markers() {
         ("_SUCCESS", body),
         (".hidden", body),
         ("e.parquet", b"".as_slice()),
+        ("docs", b"".as_slice()),
+        ("docs/f", body),
     ]
     .into_iter()
     .map(|(key, bytes)| (under_root(key), bytes))
@@ -897,14 +899,24 @@ async fn any_file_pattern_keeps_empty_objects_and_drops_directory_markers() {
             .iter()
             .map(|file| file.path.as_ref().to_string())
             .collect::<Vec<_>>(),
-        rooted(&["a.parquet", "b", "e.parquet", "sub/c.parquet", "sub/d"]),
-        "any name at any depth, zero-length objects included, never a directory marker, and \
-         never a '_' or '.' segment"
+        rooted(&[
+            "a.parquet",
+            "b",
+            "docs",
+            "docs/f",
+            "e.parquet",
+            "sub/c.parquet",
+            "sub/d"
+        ]),
+        "any name at any depth, zero-length objects included even when they prefix other keys, \
+         never a directory marker, and never a '_' or '.' segment"
     );
     assert_eq!(
         files.iter().map(|file| file.size).collect::<Vec<_>>(),
         vec![
             body.len() as u64,
+            body.len() as u64,
+            0,
             body.len() as u64,
             0,
             body.len() as u64,
@@ -917,10 +929,12 @@ async fn any_file_pattern_keeps_empty_objects_and_drops_directory_markers() {
         vec![
             format!("recursive {TABLE_ROOT}"),
             format!("delimited {TABLE_ROOT}/dir"),
+            format!("delimited {TABLE_ROOT}/docs"),
             format!("delimited {TABLE_ROOT}/e.parquet"),
+            format!("delimited {TABLE_ROOT}/sub"),
         ],
-        "a marker that holds files is dropped without a request, and each other zero-length \
-         object costs one delimiter listing that tells a marker from an empty file"
+        "each zero-length object costs one delimiter listing that tells a marker from an empty \
+         file, also when other keys start with its name"
     );
     assert!(probe.reads().is_empty(), "the listing reads no object");
 }

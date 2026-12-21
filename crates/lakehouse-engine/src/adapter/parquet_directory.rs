@@ -262,25 +262,15 @@ pub async fn list_location_files(
 }
 
 /// An S3 key `dir/` lists as the zero-length object `dir`, because the parsed location drops the
-/// trailing `/`. One that holds files is the directory of another listed file; for any other
-/// zero-length object, a delimiter listing of `<key>/` returns the marker itself and never a file.
+/// trailing `/`. A delimiter listing of `<key>/` returns that marker itself, and never an empty
+/// object `dir` that only shares its name with the prefix of other keys.
 async fn without_directory_markers(
     store: &Arc<dyn ObjectStore>,
     files: Vec<ListedFile>,
 ) -> Result<Vec<ListedFile>, UdfError> {
-    let directories: HashSet<StorePath> = files
-        .iter()
-        .flat_map(|file| {
-            let parts: Vec<_> = file.path.parts().collect();
-            (1..parts.len()).map(move |depth| StorePath::from_iter(parts[..depth].iter().cloned()))
-        })
-        .collect();
     let mut kept = Vec::with_capacity(files.len());
     for file in files {
         if file.size == 0 {
-            if directories.contains(&file.path) {
-                continue;
-            }
             let below = store
                 .list_with_delimiter(Some(&file.path))
                 .await

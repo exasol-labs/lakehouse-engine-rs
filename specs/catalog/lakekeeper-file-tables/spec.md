@@ -9,7 +9,7 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, outside Exasol too. The scan signs it at query time, so it never appears in pushdown SQL.
 * A `FILE_URL` lives as long as the vended credential it comes from. On S3-compatible storage it is a SigV4 presigned `GET` URL for the one object, signed with the vended session credential, and it carries that session's token in plaintext (`X-Amz-Security-Token`).
 * Both backends' `FILE_URL`s are a scoped exception to vended credentials travelling only inside the sealed envelope (`storage-access/scan-spec-credential-reference`): an S3 URL carries the vended session token, and an ADLS URL carries the vended SAS. The exception covers `FILE_URL` values in query results only, never the scan spec, the pushdown SQL, an error, or the scan's debug output.
-* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's base location (`sr=d`), and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's URL followed by the vended SAS, so it reads and lists every file of the table. The adapter admits an ADLS file table only when the SAS permits nothing beyond read and list, so the URL grants no more than a `SELECT` on the table already does.
+* On ADLS Gen2, Lakekeeper vends a SAS scoped to the table's base location (`sr=d`), and no per-file SAS can be derived from a SAS. `FILE_URL` is the object's URL followed by the vended SAS, so it reads and lists every file of the table. The adapter admits an ADLS file table only when the SAS permits nothing beyond read and list, so the URL grants no more than a `SELECT` on the table already does. A row filter cannot narrow that SAS, so the adapter refuses an ADLS file table that a row filter applies to.
 
 ## Scenarios
 
@@ -71,6 +71,13 @@ A virtual schema with `CATALOG_KIND = 'LAKEKEEPER'` exposes each generic table o
 * *WHEN* a user whose principal holds no read grant on the file table, or whom the OPA policy denies it, queries it
 * *THEN* the query SHALL be refused as a query on a Delta or Parquet generic table is refused, before the scan signs any URL
 * *AND* no `FILE_URL` SHALL reach that user
+
+### Scenario: An ADLS file table under a row filter is refused
+
+* *GIVEN* a `LAKEKEEPER` virtual schema whose CONNECTION payload sets `permission_check` to `OPA_TRINO` and `opa_row_filters_uri`, and a file table on ADLS Gen2 for which OPA returns a row filter for the querying user
+* *WHEN* the user queries the file table
+* *THEN* the query SHALL fail with an error that names the table and states that the vended SAS covers the table's whole base location, before the scan signs any URL
+* *AND* the same row filter on a file table on S3-compatible storage SHALL drop the files it hides, and the scan SHALL sign no URL for them
 
 ### Scenario: A file table answers every pushdown shape as a native copy does
 

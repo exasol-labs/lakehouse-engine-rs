@@ -187,6 +187,11 @@ pub trait LoadedTable: Send + Sync {
     ) -> UdfFuture<'a, Vec<Option<u64>>> {
         Box::pin(async move { Ok(vec![None; columns.len()]) })
     }
+
+    /// Why a row filter cannot limit what a read of this table exposes, or `None` when it can.
+    fn row_filter_refusal(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Under vending, `allow_http` is still the operator's consent gate for plaintext transport.
