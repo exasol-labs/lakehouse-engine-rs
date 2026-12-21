@@ -33,7 +33,7 @@ Find the row that matches your catalog. Then copy its recipe.
 | [AWS Glue Data Catalog (Iceberg and Hive Parquet tables)](#aws-glue-data-catalog-catalog_kind--glue) | Glue | SigV4 with static IAM credentials or an assumed IAM role | Supported |
 | [Generic REST with token / OAuth2](#generic-rest-with-static-token-or-oauth2) | Iceberg REST | bearer token or OAuth2 | Supported |
 | [Lakekeeper](#lakekeeper-oidc-via-keycloak--seaweedfs) | Iceberg REST | OAuth2 client-credentials (OIDC) | Supported |
-| [Lakekeeper with generic tables](#lakekeeper-generic-tables-catalog_kind--lakekeeper) | Lakekeeper | OAuth2 client-credentials (OIDC), vended credentials | Supported |
+| [Lakekeeper with generic tables](#lakekeeper-generic-tables-catalog_kind--lakekeeper) | Lakekeeper | OAuth2 client-credentials (OIDC) | Supported |
 | [Unity Catalog (Delta and Parquet tables)](#unity-catalog-delta-and-parquet-tables) | Unity Catalog | none, PAT, or Databricks OAuth M2M | Supported |
 | [Direct storage (raw Parquet, no catalog)](#direct-storage-raw-parquet-no-catalog) | Direct storage | none (storage credentials only) | Supported |
 

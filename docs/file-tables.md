@@ -42,7 +42,7 @@ FROM my_lakehouse.scans
 WHERE CONTENT_TYPE = 'application/pdf' AND FILE_SIZE < 10000000;
 ```
 
-A filter on `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, or `CONTENT_TYPE` drops files before the scan, as a partition filter does. The scan then signs no URL for a dropped file. A filter on `FILE_URL` drops no file in advance.
+A filter on `FILE_PATH`, `FILE_SIZE`, `LAST_MODIFIED`, or `CONTENT_TYPE` drops files before the scan, as a partition filter does. The scan then signs no URL for a dropped file, and a query that does not read `FILE_URL` signs none at all. A filter on `FILE_URL` drops no file in advance.
 
 A file table takes part in filters, aggregates, `ORDER BY ... LIMIT`, and joins as any table does. It is never one of the pair of a [broadcast join](query-guide.md#joins).
 
@@ -127,7 +127,7 @@ RETURNS VARCHAR(64) AS
 SELECT FILE_PATH, udfs.FILE_SHA256(FILE_URL) FROM my_lakehouse.scans;
 ```
 
-## How long a URL lives
+## How a URL is signed
 
 - **S3-compatible storage.** `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed for one hour with the table's storage credential. Signed with a vended or assumed-role session, the storage refuses it earlier, with HTTP 403, once that session expires. Run the query again for fresh URLs.
 - **ADLS Gen2 with `account_key`.** `FILE_URL` is a read-only SAS URL for the one blob, signed for one hour.
