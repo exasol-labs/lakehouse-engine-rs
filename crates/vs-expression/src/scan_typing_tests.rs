@@ -1195,6 +1195,17 @@ fn version_dependent_forms_take_each_versions_type() {
             [timestamp(3), timestamp(0), partial],
         ),
         (
+            "ADD_DAYS over a TIMESTAMP of unproven precision",
+            scalar_fn(
+                "ADD_DAYS",
+                [
+                    scalar_fn("TO_TIMESTAMP", [col("S"), str_lit("YYYY-MM-DD")]),
+                    num_lit(1),
+                ],
+            ),
+            [coarse(3, 0), coarse(9, 0), partial],
+        ),
+        (
             "a TIMESTAMP literal with 6 digits",
             timestamp_lit("2024-01-01 00:00:00.123456"),
             [timestamp(3), timestamp(6), partial],

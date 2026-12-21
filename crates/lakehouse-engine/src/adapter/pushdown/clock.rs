@@ -4,9 +4,9 @@
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use exasol_udf_sdk::error::UdfError;
-use vs_expression::timestamp::TimestampLiteral;
+use vs_expression::timestamp::{TimestampLiteral, timestamp_text};
 use vs_expression::{Clock, Expr, Literal, ScalarCall, short};
 
 use crate::adapter::time_zone::TimeZone;
@@ -17,7 +17,6 @@ use super::request::{Clause, PushdownRequest};
 /// Exasol's default fractional-seconds precision, and the only one Exasol 8 has.
 const DEFAULT_DIGITS: usize = 3;
 const MAX_DIGITS: usize = 9;
-const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Read once per adapter VM. Exasol runs one adapter VM per statement (#583), so every pushdown
 /// request and virtual schema the VM serves folds the same instant.
@@ -163,17 +162,6 @@ fn tstz_literal(tstz: Tstz) -> Expr {
         tstz.utc,
         tstz.digits,
     )))
-}
-
-/// Truncated, not rounded, to `digits`, as Exasol truncates its clock.
-fn timestamp_text(value: NaiveDateTime, digits: usize) -> String {
-    let seconds = value.format(TIMESTAMP_FORMAT).to_string();
-    if digits == 0 {
-        return seconds;
-    }
-    // A leap second carries more than 999_999_999 nanoseconds.
-    let nanos = format!("{:09}", value.nanosecond().min(999_999_999));
-    format!("{seconds}.{}", &nanos[..digits.min(MAX_DIGITS)])
 }
 
 #[cfg(test)]
