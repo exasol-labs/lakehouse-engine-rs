@@ -15,7 +15,7 @@ A `LAKEKEEPER` virtual schema exposes each generic table of a non-tabular format
 - The scan spec stays format-neutral (`AGENTS.md` § Architecture rules); a format-neutral file-list leg kind in a leg's `CommonScanSpec` selects the file-list source, so the scan dispatches on field content and not on format identity.
 - The Azure suite already provisions a Lakekeeper warehouse on ADLS Gen2 with SAS vending (`AzureFixture::provision`, `crates/lakehouse-e2e/tests/e2e_azure_test.rs`), which proves ADLS `FILE_URL`s end to end.
 - The Parquet directory seam's `ListedFile` carries only path, size, and partition segments (`adapter/parquet_directory.rs`), so it gains the listing's last-modified instant.
-- Issue: (#TBD). AGENTS.md requires a human-opened issue before implementation.
+- Issue: (#781).
 - Architecture delta: `architecture.md` in this plan directory.
 
 ## Features
