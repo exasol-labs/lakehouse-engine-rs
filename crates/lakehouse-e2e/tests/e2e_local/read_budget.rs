@@ -3,7 +3,7 @@
 
 use crate::common::e2e_harness::{
     PathCheck, SCAN_FILTER, VsProps, case_failures, create_virtual_schema_with_password, exa_conn,
-    explain_virtual_sql, value_to_string,
+    explain_virtual_sql, sorted_rows,
 };
 use crate::common::exasol_ws::ExaConn;
 use crate::common::raw_parquet::{encode_parquet_with, put_fixture_object, write_parquet_fixture};
@@ -157,16 +157,6 @@ fn timed_conn() -> ExaConn {
     let mut conn = exa_conn();
     conn.execute("ALTER SESSION SET QUERY_TIMEOUT = 300");
     conn
-}
-
-fn sorted_rows(conn: &mut ExaConn, sql: &str) -> Vec<Vec<String>> {
-    let columns = conn.query_columns(sql);
-    let rows = columns.first().map_or(0, Vec::len);
-    let mut rows: Vec<Vec<String>> = (0..rows)
-        .map(|row| columns.iter().map(|c| value_to_string(&c[row])).collect())
-        .collect();
-    rows.sort();
-    rows
 }
 
 fn rows<const N: usize>(rows: impl IntoIterator<Item = [String; N]>) -> Vec<Vec<String>> {

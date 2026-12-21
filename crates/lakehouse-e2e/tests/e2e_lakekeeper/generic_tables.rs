@@ -4,8 +4,8 @@
 
 use super::common::e2e_harness::{
     VsProps, create_virtual_schema_with_password, enumerated_table_names, error_text, exa_conn,
-    schema_notes, skipped_entries, table_comment, try_create_virtual_schema_with_password,
-    value_to_string,
+    schema_notes, skipped_entries, sorted_rows, table_comment,
+    try_create_virtual_schema_with_password, value_to_string,
 };
 use super::common::exasol_ws::ExaConn;
 use super::common::lakekeeper::{
@@ -55,21 +55,6 @@ fn create_lakekeeper_vs(conn: &mut ExaConn, vs: &str, namespace: &str) {
         LAKEKEEPER_CATALOG_URI_INTERNAL,
         &vended(),
     );
-}
-
-fn sorted_rows(conn: &mut ExaConn, sql: &str) -> Vec<Vec<String>> {
-    let columns = conn.query_columns(sql);
-    let height = columns.first().map_or(0, Vec::len);
-    let mut rows: Vec<Vec<String>> = (0..height)
-        .map(|row| {
-            columns
-                .iter()
-                .map(|col| value_to_string(&col[row]))
-                .collect()
-        })
-        .collect();
-    rows.sort();
-    rows
 }
 
 #[track_caller]
@@ -544,75 +529,88 @@ fn parquet_generic_table_matches_native_rows() {
     }
 }
 
-/// Scenario: A generic table is read only with the credential Lakekeeper vends for it
+/// Scenario: A generic table is read with the storage credential of an Iceberg table
 #[test]
-fn generic_tables_read_only_with_vended_credentials() {
+fn generic_tables_read_with_the_storage_credential_of_an_iceberg_table() {
     setup();
     let mut conn = exa_conn();
-    let ns = [E2E_NAMESPACE, "gt_vending"];
+    let ns = [E2E_NAMESPACE, "gt_creds"];
     ensure_namespace(WAREHOUSE_VENDED, &ns);
     delta_generic(&ns, "sales", "basic_partitioned", None);
     let scans = register_generic_table(WAREHOUSE_VENDED, &ns, "scans", "pdf", None);
     write_object_under(&scans, "a.pdf", "a file");
-    let events = E2E_TABLE.to_uppercase();
-    let include = format!("{events},GT_VENDING__SALES,GT_VENDING__SCANS");
-
-    create_virtual_schema_with_password(
-        &mut conn,
-        &VsProps::new("GT_VENDING_STATIC", E2E_NAMESPACE)
-            .with_catalog_conn_name(CONN_GT_STATIC)
-            .with_catalog_kind("LAKEKEEPER")
-            .with_property("TABLE_INCLUDE", &include),
-        LAKEKEEPER_CATALOG_URI_INTERNAL,
-        &lakekeeper_connection_password(WAREHOUSE_VENDED, false),
-    );
-    assert_eq!(
-        enumerated_table_names(&mut conn, "GT_VENDING_STATIC"),
-        std::slice::from_ref(&events)
-    );
-    let skipped = skipped_entries(&mut conn, "GT_VENDING_STATIC");
-    for table in ["sales", "scans"] {
-        assert!(
-            skipped.contains(&(
-                format!("{E2E_NAMESPACE}.gt_vending.{table}"),
-                "generic tables need use_vended_credentials in the CONNECTION".to_string()
-            )),
-            "{skipped:?}"
-        );
-    }
-
-    // The vended CONNECTION holds no storage key, so the rows come through the vended credential.
+    let include = "GT_CREDS__SALES,GT_CREDS__SCANS";
+    let static_keys = lakekeeper_connection_password(WAREHOUSE_VENDED, false);
     let password = vended();
+    // The vended CONNECTION holds no storage key, so its rows come through the vended credential.
     assert!(password.access_key.is_empty() && password.secret_key.is_empty());
-    create_virtual_schema_with_password(
-        &mut conn,
-        &lakekeeper_props("GT_VENDING", E2E_NAMESPACE).with_property("TABLE_INCLUDE", &include),
-        LAKEKEEPER_CATALOG_URI_INTERNAL,
-        &password,
+    let url_signer = |conn: &mut ExaConn, vs: &str| {
+        let sql = format!("SELECT FILE_URL FROM {vs}.GT_CREDS__SCANS");
+        let url = reqwest::Url::parse(&value_to_string(&conn.query_columns(&sql)[0][0]))
+            .expect("FILE_URL is a URL");
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        let credential = param("X-Amz-Credential").expect("FILE_URL is SigV4 presigned");
+        (
+            credential.split('/').next().unwrap_or_default().to_string(),
+            param("X-Amz-Security-Token").is_some(),
+        )
+    };
+
+    for (vs, conn_name, password) in [
+        ("GT_CREDS_STATIC", CONN_GT_STATIC, &static_keys),
+        ("GT_CREDS_VENDED", CONN_GT_VENDED, &password),
+    ] {
+        create_virtual_schema_with_password(
+            &mut conn,
+            &VsProps::new(vs, E2E_NAMESPACE)
+                .with_catalog_conn_name(conn_name)
+                .with_catalog_kind("LAKEKEEPER")
+                .with_property("TABLE_INCLUDE", include),
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            password,
+        );
+        assert_eq!(
+            enumerated_table_names(&mut conn, vs),
+            ["GT_CREDS__SALES", "GT_CREDS__SCANS"]
+        );
+        let count = |conn: &mut ExaConn, table: &str| {
+            conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {vs}.{table}"))
+        };
+        assert_eq!(count(&mut conn, "GT_CREDS__SALES"), 6, "{vs}");
+        assert_eq!(count(&mut conn, "GT_CREDS__SCANS"), 1, "{vs}");
+    }
+    let (static_key, static_session) = url_signer(&mut conn, "GT_CREDS_STATIC");
+    assert!(
+        static_key == static_keys.access_key && !static_session,
+        "signed with the static keys"
     );
-    assert_eq!(
-        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SALES"),
-        6
-    );
-    assert_eq!(
-        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SCANS"),
-        1
+    let (vended_key, vended_session) = url_signer(&mut conn, "GT_CREDS_VENDED");
+    assert!(
+        vended_key != static_keys.access_key && vended_session,
+        "signed with a vended session"
     );
 
-    // A refresh would drop the table, so the error must not ask for one.
+    // Listed under vending, then read after the CONNECTION switched to its static keys.
     conn.execute(
         &build_create_connection_sql(
             CONN_GT_VENDED,
             LAKEKEEPER_CATALOG_URI_INTERNAL,
-            &lakekeeper_connection_password(WAREHOUSE_VENDED, false),
+            &static_keys,
         )
         .replacen("CREATE OR REPLACE CONNECTION", "ALTER CONNECTION", 1),
     );
-    let sql = "SELECT COUNT(*) FROM GT_VENDING.GT_VENDING__SALES";
-    let message = error_text(&conn.try_execute(sql), sql);
+    assert_eq!(
+        conn.query_scalar_i64("SELECT COUNT(*) FROM GT_CREDS_VENDED.GT_CREDS__SALES"),
+        6
+    );
+    let (switched_key, switched_session) = url_signer(&mut conn, "GT_CREDS_VENDED");
     assert!(
-        message.contains("use_vended_credentials") && !message.contains("REFRESH"),
-        "{message}"
+        switched_key == static_keys.access_key && !switched_session,
+        "signed with the static keys"
     );
 }
 

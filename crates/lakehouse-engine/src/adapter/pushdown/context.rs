@@ -73,7 +73,7 @@ impl PushdownContext<'_> {
             name_mapping: table.name_mapping.clone(),
             join: None,
             partition_columns: table.partition_columns.clone(),
-            file_list: table.file_list.clone(),
+            row_source: table.row_source,
             storage: self.scan_storage(&table.effective_storage)?,
             tuning: self.tuning.scan,
             binary_as_string: self.binary_as_string,

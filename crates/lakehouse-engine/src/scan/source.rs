@@ -6,10 +6,11 @@ use exasol_udf_sdk::error::UdfError;
 use crate::scan::spec::{ColumnRef, ScanSpec};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
-use super::file_list::register_file_rows;
+use super::file_attributes::register_file_rows;
 use super::join_scan::{join_source, register_join_tables};
 use super::raw_scan::{SCAN_TARGET, register_files};
 use super::sql_support::aliased_select;
+use crate::scan::spec::RowSource;
 
 /// The relation a scan shape (rows, top-N, partial aggregate) reads: one table, or the broadcast
 /// join of two. A shape splices [`Self::relation`] and types its columns through
@@ -34,9 +35,11 @@ impl ScanSource {
             register_join_tables(ctx, spec, storage).await?;
             join_source(ctx, spec).await
         } else {
-            match &spec.common.file_list {
-                Some(leg) => register_file_rows(ctx, SCAN_TARGET, spec, leg, storage).await?,
-                None => register_files(ctx, SCAN_TARGET, spec, storage).await?,
+            match spec.common.row_source {
+                RowSource::FileContents => register_files(ctx, SCAN_TARGET, spec, storage).await?,
+                RowSource::FileAttributes => {
+                    register_file_rows(ctx, SCAN_TARGET, spec, storage).await?
+                }
             }
             Self::table(ctx, SCAN_TARGET, spec.common.binary_as_string).await
         }

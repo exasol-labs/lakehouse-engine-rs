@@ -266,24 +266,6 @@ impl StatementCatalog {
             .get_or_try_init(|| self.client.load_for_scan(table, connection))
             .await
             .map(Arc::clone)?;
-        if let Some(reason) = loaded.row_filter_refusal()
-            && self.has_row_filter(&table.name)
-        {
-            return Err(UdfError::User(format!(
-                "pushdown: table '{}' has an OPA row filter, which the adapter cannot apply: {reason}",
-                table.name
-            )));
-        }
         Ok(loaded)
-    }
-
-    /// Whether `admit` gave `name` a row filter in this statement.
-    fn has_row_filter(&self, name: &str) -> bool {
-        self.row_filters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .and_then(|cell| cell.get())
-            .is_some_and(Option::is_some)
     }
 }

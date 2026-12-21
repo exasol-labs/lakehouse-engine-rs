@@ -101,12 +101,27 @@ impl ObjectLocation {
     /// The wire path relative to `root`, when this object lies strictly below it in the same
     /// store; `<root>-archive/...` or the root itself is not below it.
     pub(crate) fn relative_to(&self, root: &Self) -> Option<String> {
+        Some(escape_parts(self.parts_below(root)?.into_iter()))
+    }
+
+    /// [`Self::relative_to`] as the raw key, with no escaping.
+    pub(crate) fn raw_relative_to(&self, root: &Self) -> Option<String> {
+        let parts = self.parts_below(root)?;
+        Some(
+            parts
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>()
+                .join("/"),
+        )
+    }
+
+    fn parts_below(&self, root: &Self) -> Option<Vec<PathPart<'_>>> {
         if self.store_root != root.store_root {
             return None;
         }
-        let mut below = self.key.prefix_match(&root.key)?.peekable();
-        below.peek()?;
-        Some(escape_parts(below))
+        let below: Vec<_> = self.key.prefix_match(&root.key)?.collect();
+        (!below.is_empty()).then_some(below)
     }
 
     /// The one escaping the scan spec carries: [`Self::parse_wire`] reads back the same raw key.

@@ -47,6 +47,15 @@ pub(super) fn invoke_scalar_udf(
     args: Vec<ColumnarValue>,
     rows: usize,
 ) -> datafusion::error::Result<ColumnarValue> {
+    udf.invoke_with_args(scalar_function_args(udf, args, rows)?)
+}
+
+/// The arguments DataFusion passes a scalar function for one batch of `rows` rows.
+pub(super) fn scalar_function_args(
+    udf: &dyn ScalarUDFImpl,
+    args: Vec<ColumnarValue>,
+    rows: usize,
+) -> datafusion::error::Result<ScalarFunctionArgs> {
     let arg_types: Vec<DataType> = args.iter().map(ColumnarValue::data_type).collect();
     let arg_fields = arg_types
         .iter()
@@ -60,7 +69,7 @@ pub(super) fn invoke_scalar_udf(
         })
         .collect();
     let return_type = udf.return_type(&arg_types)?;
-    udf.invoke_with_args(ScalarFunctionArgs {
+    Ok(ScalarFunctionArgs {
         arg_fields,
         args,
         number_rows: rows,
