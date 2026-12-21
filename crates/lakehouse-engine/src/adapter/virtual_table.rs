@@ -4,7 +4,7 @@
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::TableIdentifier;
-use vs_expression::{Column, FilterColumn, InvolvedTable, OperandKind};
+use vs_expression::{Column, FilterColumn, InvolvedTable};
 
 use crate::adapter::column_notes::{ColumnDeclaration, DeclaredSchema};
 use crate::adapter::table_identity::read_identifier;
@@ -31,20 +31,22 @@ pub(crate) struct VirtualColumn {
 }
 
 impl VirtualColumn {
-    fn operand_kind(&self) -> Option<OperandKind> {
+    fn filter_type(&self) -> Option<ExasolType> {
         if self.source.refused.is_some() {
             return None;
         }
         let field = &self.source.source_type;
         match self.exa_type {
-            ExasolType::Boolean => Some(OperandKind::Boolean),
-            ExasolType::Decimal(_) | ExasolType::DoublePrecision => Some(OperandKind::Numeric),
-            ExasolType::Date | ExasolType::Timestamp { .. } => Some(OperandKind::Datetime),
+            ExasolType::Boolean
+            | ExasolType::Decimal(_)
+            | ExasolType::DoublePrecision
+            | ExasolType::Date
+            | ExasolType::Timestamp { .. } => Some(self.exa_type),
             ExasolType::Char { .. } | ExasolType::Varchar { .. }
                 if field.nested.is_none()
                     && matches!(field.arrow_type.as_str(), "utf8" | "large_utf8") =>
             {
-                Some(OperandKind::String)
+                Some(self.exa_type)
             }
             _ => None,
         }
@@ -101,7 +103,7 @@ impl VirtualTable {
             .map(|column| FilterColumn {
                 name: column.source.source_type.name.clone(),
                 column: Column::new(column.name.clone()),
-                kind: column.operand_kind(),
+                ty: column.filter_type(),
             })
             .collect()
     }

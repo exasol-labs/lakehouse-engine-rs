@@ -271,6 +271,7 @@ pub(crate) enum ResultRule {
     Date,
     /// A TIMESTAMP whose precision differs by Exasol version.
     Timestamp,
+    Boolean,
     Other,
 }
 
@@ -532,11 +533,11 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
             .typed(T::Never, R::DateAddition(DateResult::Timestamp)),
         F::call("ADD_MINUTES", 2..=2, S::DateAddition(ADD_MINUTES_FN))
             .typed(T::Never, R::DateAddition(DateResult::Timestamp)),
-        F::clock("CURRENT_DATE", 0..=0, Clock::CurrentDate),
-        F::clock("SYSDATE", 0..=0, Clock::Sysdate),
-        F::clock("CURRENT_TIMESTAMP", 0..=1, Clock::CurrentTimestamp),
-        F::clock("LOCALTIMESTAMP", 0..=1, Clock::LocalTimestamp),
-        F::clock("SYSTIMESTAMP", 0..=1, Clock::Systimestamp),
+        F::clock("CURRENT_DATE", 0..=0, Clock::CurrentDate).typed(T::Never, R::Date),
+        F::clock("SYSDATE", 0..=0, Clock::Sysdate).typed(T::Never, R::Date),
+        F::clock("CURRENT_TIMESTAMP", 0..=1, Clock::CurrentTimestamp).typed(T::Never, R::Timestamp),
+        F::clock("LOCALTIMESTAMP", 0..=1, Clock::LocalTimestamp).typed(T::Never, R::Timestamp),
+        F::clock("SYSTIMESTAMP", 0..=1, Clock::Systimestamp).typed(T::Never, R::Timestamp),
     ]
 };
 
@@ -558,7 +559,8 @@ pub(crate) static EXASOL_ONLY_FUNCTIONS: &[ScalarFunction] = {
             2..=2,
             ExasolForm::Infix("REGEXP_LIKE"),
             S::ExasolOnly,
-        ),
+        )
+        .typed(T::Never, R::Boolean),
     ]
 };
 

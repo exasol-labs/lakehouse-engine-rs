@@ -1,24 +1,25 @@
 use super::*;
+use crate::exasol_type::ExasolType;
 use crate::{Clock, CompareOp, Literal};
 
 const USER: &str = "alice@corp.net";
 
-fn declared(name: &str, kind: Option<OperandKind>) -> FilterColumn {
+fn declared(name: &str, ty: Option<ExasolType>) -> FilterColumn {
     FilterColumn {
         name: name.to_string(),
         column: Column::new(name.to_uppercase()),
-        kind,
+        ty,
     }
 }
 
 fn columns() -> Vec<FilterColumn> {
     vec![
-        declared("id", Some(OperandKind::Numeric)),
-        declared("score", Some(OperandKind::Numeric)),
-        declared("region", Some(OperandKind::String)),
-        declared("active", Some(OperandKind::Boolean)),
-        declared("day", Some(OperandKind::Datetime)),
-        declared("seen", Some(OperandKind::Datetime)),
+        declared("id", Some(ExasolType::decimal(18, 0))),
+        declared("score", Some(ExasolType::DoublePrecision)),
+        declared("region", Some(ExasolType::WIDEST_VARCHAR)),
+        declared("active", Some(ExasolType::Boolean)),
+        declared("day", Some(ExasolType::Date)),
+        declared("seen", Some(ExasolType::timestamp(6))),
         declared("payload", None),
     ]
 }
@@ -411,7 +412,7 @@ fn a_clock_function_parses_to_the_call_the_adapter_folds() {
 
 #[test]
 fn an_identifier_resolves_without_regard_to_letter_case_quoted_or_not() {
-    let secret = vec![declared("secret", Some(OperandKind::String))];
+    let secret = vec![declared("secret", Some(ExasolType::WIDEST_VARCHAR))];
     let expected = Expr::compare(CompareOp::Equal, col("secret"), string("x"));
     for filter in [
         "secret = 'x'",
@@ -520,7 +521,7 @@ fn each_unsupported_construct_is_refused_by_name() {
 #[test]
 fn a_column_the_filter_cannot_resolve_or_compare_is_refused_by_name() {
     let mut twice = columns();
-    twice.push(declared("Region", Some(OperandKind::String)));
+    twice.push(declared("Region", Some(ExasolType::WIDEST_VARCHAR)));
     for (filter, declared, named) in [
         ("nope = 1", columns(), "names no declared column 'nope'"),
         (
@@ -548,6 +549,7 @@ fn operands_of_one_comparison_must_share_a_kind() {
         "day = 1",
         "CASE WHEN active THEN 1 ELSE 'x' END = 1",
         "coalesce(id, 'x') = 1",
+        "id < current_date",
     ] {
         let reason = parse(filter).expect_err(filter);
         assert!(
@@ -562,6 +564,8 @@ fn operands_of_one_comparison_must_share_a_kind() {
         "id IN (1, 2.5, NULL)",
         "region BETWEEN NULL AND 'Z'",
         "day = seen",
+        "seen > current_timestamp - INTERVAL '1' DAY",
+        "day >= current_date - INTERVAL '7' DAY",
         "seen BETWEEN DATE '2024-01-01' AND TIMESTAMP '2024-02-01 00:00:00'",
     ] {
         assert!(
@@ -611,7 +615,7 @@ fn a_function_argument_must_have_the_kind_trino_takes() {
 #[test]
 fn a_bare_now_names_a_column_and_now_with_parentheses_the_clock() {
     let mut declared_now = columns();
-    declared_now.push(declared("now", Some(OperandKind::Datetime)));
+    declared_now.push(declared("now", Some(ExasolType::timestamp(6))));
     let filter = "now > TIMESTAMP '2024-01-01 00:00:00'";
     let expr = parse_trino_row_filter(filter, &declared_now, USER).expect(filter);
     assert_eq!(

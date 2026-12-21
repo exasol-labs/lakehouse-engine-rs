@@ -16,42 +16,51 @@ use sqlparser::tokenizer::Token;
 
 use crate::exasol_type::{Decimal, ExasolType};
 use crate::scalar_functions::row_filter_function;
+use crate::scan_typing::{ColumnTypeLookup, Inferred, ScanTyping};
 use crate::timestamp::{TimestampLiteral, timestamp_text};
-use crate::{CaseExpr, Column, CompareOp, Expr, ExtractField, Literal, ScalarCall};
-
-/// What a declared column or a computed value holds, as a row filter may use it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperandKind {
-    Numeric,
-    String,
-    Boolean,
-    /// A date or a timestamp, which compare with each other.
-    Datetime,
-}
-
-impl OperandKind {
-    fn describe(self) -> &'static str {
-        match self {
-            Self::Numeric => "a numeric",
-            Self::String => "a string",
-            Self::Boolean => "a boolean",
-            Self::Datetime => "a date or timestamp",
-        }
-    }
-}
+use crate::{CaseExpr, Column, CompareOp, ExasolVersion, Expr, ExtractField, Literal, ScalarCall};
 
 /// A declared column a row filter may name: its source name, the node the parsed tree holds for
-/// it, and its kind, `None` for a type no row filter may read.
+/// it, and its Exasol type, `None` for a column no row filter may read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterColumn {
     pub name: String,
     pub column: Column,
-    pub kind: Option<OperandKind>,
+    pub ty: Option<ExasolType>,
+}
+
+struct DeclaredTypes<'a>(&'a [FilterColumn]);
+
+impl ColumnTypeLookup for DeclaredTypes<'_> {
+    fn column_type(&self, column: &Column) -> Option<ExasolType> {
+        self.0
+            .iter()
+            .find(|declared| declared.column == *column)
+            .and_then(|declared| declared.ty)
+    }
+}
+
+/// A family of types Trino compares with each other or takes at one argument, and its name in a
+/// refusal.
+type Family = (fn(Inferred) -> bool, &'static str);
+
+const NUMBER: Family = (Inferred::is_numeric, "a numeric");
+const TEXT: Family = (Inferred::is_text, "a string");
+const BOOLEAN: Family = (Inferred::is_boolean, "a boolean");
+const DATETIME: Family = (Inferred::is_datetime, "a date or timestamp");
+const FAMILIES: [Family; 4] = [NUMBER, TEXT, BOOLEAN, DATETIME];
+
+fn family_name(ty: Inferred) -> &'static str {
+    FAMILIES
+        .iter()
+        .find(|(holds, _)| holds(ty))
+        .map_or("an untyped", |(_, name)| name)
 }
 
 /// The tree of `text`, or why the adapter cannot apply it, naming the construct or column at
-/// fault. Operands of one comparison, `IN`, `BETWEEN`, `CASE`, or `coalesce` must share a kind, and
-/// each function argument must have the kind Trino takes, as Trino refuses `integer = varchar`.
+/// fault. Operands of one comparison, `IN`, `BETWEEN`, `CASE`, or `coalesce` must share a type
+/// family, and each function argument must be of the family Trino takes, as Trino refuses
+/// `integer = varchar`.
 /// `current_user` reads as `current_user`, the mapped Trino user. A `''` literal reads as NULL, as
 /// Exasol reads it.
 pub fn parse_trino_row_filter(
@@ -67,9 +76,12 @@ pub fn parse_trino_row_filter(
     if parser.peek_token().token != Token::EOF {
         return Err(unparsable());
     }
+    let declared = DeclaredTypes(columns);
     FilterParser {
         columns,
         current_user,
+        // The version sets only timestamp precisions, which no family check reads.
+        typing: ScanTyping::new(&declared, ExasolVersion::Unknown),
     }
     .predicate(&ast)
 }
@@ -77,6 +89,7 @@ pub fn parse_trino_row_filter(
 struct FilterParser<'a> {
     columns: &'a [FilterColumn],
     current_user: &'a str,
+    typing: ScanTyping<'a>,
 }
 
 /// `side`'s operands when it is a chain of `op` itself: the scan SQL nests a parenthesis per
@@ -87,11 +100,6 @@ fn splice(op: &BinaryOperator, side: Expr) -> Vec<Expr> {
         (_, side) => vec![side],
     }
 }
-
-/// A value operand and its kind, `None` for NULL, which compares with any kind.
-type Operand = (Expr, Option<OperandKind>);
-
-use OperandKind::{Datetime, Numeric, String as Text};
 
 impl FilterParser<'_> {
     fn predicate(&self, ast: &Ast) -> Result<Expr, String> {
@@ -107,22 +115,22 @@ impl FilterParser<'_> {
             }
             Ast::BinaryOp { left, op, right } if compare_op(op).is_some() => {
                 let op = compare_op(op).unwrap_or_else(|| unreachable!("matched a comparison"));
-                let [left, right] = self.same_kind([left.as_ref(), right.as_ref()])?;
+                let [left, right] = self.same_family([left.as_ref(), right.as_ref()])?;
                 Ok(Expr::compare(op, left, right))
             }
             Ast::UnaryOp {
                 op: UnaryOperator::Not,
                 expr,
             } => Ok(Expr::Not(Box::new(self.predicate(expr)?))),
-            Ast::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.value(expr)?.0))),
-            Ast::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(self.value(expr)?.0))),
+            Ast::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.value(expr)?))),
+            Ast::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(self.value(expr)?))),
             Ast::InList {
                 expr,
                 list,
                 negated,
             } => {
                 let mut operands =
-                    self.same_kind_list(std::iter::once(expr.as_ref()).chain(list).collect())?;
+                    self.unified(std::iter::once(expr.as_ref()).chain(list).collect())?;
                 let expression = Box::new(operands.remove(0));
                 Ok(negate(
                     Expr::InList {
@@ -139,7 +147,7 @@ impl FilterParser<'_> {
                 high,
             } => {
                 let [expression, low, high] =
-                    self.same_kind([expr.as_ref(), low.as_ref(), high.as_ref()])?;
+                    self.same_family([expr.as_ref(), low.as_ref(), high.as_ref()])?;
                 Ok(negate(
                     Expr::Between {
                         expression: Box::new(expression),
@@ -158,26 +166,29 @@ impl FilterParser<'_> {
             } => {
                 let escape = escape_char
                     .as_deref()
-                    .map(|escape| self.typed(escape, Text, "LIKE"))
+                    .map(|escape| self.typed(escape, TEXT, "LIKE"))
                     .transpose()?;
                 let like = Expr::Like {
-                    expression: Box::new(self.typed(expr, Text, "LIKE")?),
-                    pattern: Box::new(self.typed(pattern, Text, "LIKE")?),
+                    expression: Box::new(self.typed(expr, TEXT, "LIKE")?),
+                    pattern: Box::new(self.typed(pattern, TEXT, "LIKE")?),
                     escape: escape.map(Box::new),
                 };
                 Ok(negate(like, *negated))
             }
-            _ => match self.value(ast)? {
-                (expr, None | Some(OperandKind::Boolean)) => Ok(expr),
-                (_, Some(kind)) => Err(uses(&format!(
-                    "{} operand where a boolean is expected",
-                    kind.describe()
-                ))),
-            },
+            _ => {
+                let expr = self.value(ast)?;
+                match self.typing.infer_type(&expr) {
+                    ty if ty == Inferred::Null || ty.is_boolean() => Ok(expr),
+                    ty => Err(uses(&format!(
+                        "{} operand where a boolean is expected",
+                        family_name(ty)
+                    ))),
+                }
+            }
         }
     }
 
-    fn value(&self, ast: &Ast) -> Result<Operand, String> {
+    fn value(&self, ast: &Ast) -> Result<Expr, String> {
         match ast {
             Ast::Nested(inner) => self.value(inner),
             Ast::Identifier(ident) => match ident.quote_style {
@@ -207,11 +218,8 @@ impl FilterParser<'_> {
                     };
                     Ok(number(&format!("{sign}{digits}")))
                 }
-                (UnaryOperator::Minus, _) => Ok((
-                    call("NEG", vec![self.typed(expr, Numeric, "-")?]),
-                    Some(Numeric),
-                )),
-                _ => Ok((self.typed(expr, Numeric, "+")?, Some(Numeric))),
+                (UnaryOperator::Minus, _) => Ok(call("NEG", vec![self.typed(expr, NUMBER, "-")?])),
+                _ => self.typed(expr, NUMBER, "+"),
             },
             Ast::BinaryOp { left, op, right } => self.binary(left, op, right),
             Ast::Cast {
@@ -223,9 +231,9 @@ impl FilterParser<'_> {
                 if !matches!(kind, CastKind::Cast) || format.is_some() {
                     return Err(uses("TRY_CAST or another cast than CAST"));
                 }
-                let (target, result) = cast_target(data_type)?;
-                let argument = Box::new(self.value(expr)?.0);
-                Ok((Expr::Cast { target, argument }, Some(result)))
+                let target = cast_target(data_type)?;
+                let argument = Box::new(self.value(expr)?);
+                Ok(Expr::Cast { target, argument })
             }
             Ast::Case {
                 operand,
@@ -240,22 +248,19 @@ impl FilterParser<'_> {
                 substring_for,
                 ..
             } => {
-                let mut arguments = vec![self.typed(expr, Text, "substr")?];
-                arguments.push(self.typed(from, Numeric, "substr")?);
+                let mut arguments = vec![self.typed(expr, TEXT, "substr")?];
+                arguments.push(self.typed(from, NUMBER, "substr")?);
                 if let Some(length) = substring_for {
-                    arguments.push(self.typed(length, Numeric, "substr")?);
+                    arguments.push(self.typed(length, NUMBER, "substr")?);
                 }
-                Ok((call("SUBSTR", arguments), Some(Text)))
+                Ok(call("SUBSTR", arguments))
             }
-            Ast::Position { expr, r#in } => Ok((
-                call(
-                    "INSTR",
-                    vec![
-                        self.typed(r#in, Text, "position")?,
-                        self.typed(expr, Text, "position")?,
-                    ],
-                ),
-                Some(Numeric),
+            Ast::Position { expr, r#in } => Ok(call(
+                "INSTR",
+                vec![
+                    self.typed(r#in, TEXT, "position")?,
+                    self.typed(expr, TEXT, "position")?,
+                ],
             )),
             Ast::Trim {
                 trim_where,
@@ -270,8 +275,8 @@ impl FilterParser<'_> {
             ),
             Ast::Extract { field, expr, .. } => {
                 let field = extract_field(field)?;
-                let argument = Box::new(self.typed(expr, Datetime, "EXTRACT")?);
-                Ok((Expr::Extract { field, argument }, Some(Numeric)))
+                let argument = Box::new(self.typed(expr, DATETIME, "EXTRACT")?);
+                Ok(Expr::Extract { field, argument })
             }
             Ast::TypedString(typed) => typed_literal(&typed.data_type, &typed.value.value),
             Ast::Interval(_) => Err(uses("an interval outside date arithmetic")),
@@ -285,14 +290,14 @@ impl FilterParser<'_> {
         }
     }
 
-    fn binary(&self, left: &Ast, op: &BinaryOperator, right: &Ast) -> Result<Operand, String> {
-        let arithmetic = |function: &str| -> Result<Operand, String> {
+    fn binary(&self, left: &Ast, op: &BinaryOperator, right: &Ast) -> Result<Expr, String> {
+        let arithmetic = |function: &str| -> Result<Expr, String> {
             let name = op.to_string();
             let operands = vec![
-                self.typed(left, Numeric, &name)?,
-                self.typed(right, Numeric, &name)?,
+                self.typed(left, NUMBER, &name)?,
+                self.typed(right, NUMBER, &name)?,
             ];
-            Ok((call(function, operands), Some(Numeric)))
+            Ok(call(function, operands))
         };
         match op {
             BinaryOperator::Plus | BinaryOperator::Minus if matches!(right, Ast::Interval(_)) => {
@@ -301,23 +306,20 @@ impl FilterParser<'_> {
                 };
                 let subtract = matches!(op, BinaryOperator::Minus);
                 let (function, amount) = interval_addition(interval, subtract)?;
-                let date = self.typed(left, Datetime, &op.to_string())?;
-                Ok((call(function, vec![date, amount]), Some(Datetime)))
+                let date = self.typed(left, DATETIME, &op.to_string())?;
+                Ok(call(function, vec![date, amount]))
             }
             BinaryOperator::Plus => arithmetic("ADD"),
             BinaryOperator::Minus => arithmetic("SUB"),
             BinaryOperator::Multiply => arithmetic("MULT"),
             BinaryOperator::Divide => arithmetic("FLOAT_DIV"),
             BinaryOperator::Modulo => arithmetic("MOD"),
-            BinaryOperator::StringConcat => Ok((
-                call(
-                    "CONCAT",
-                    vec![
-                        self.typed(left, Text, "||")?,
-                        self.typed(right, Text, "||")?,
-                    ],
-                ),
-                Some(Text),
+            BinaryOperator::StringConcat => Ok(call(
+                "CONCAT",
+                vec![
+                    self.typed(left, TEXT, "||")?,
+                    self.typed(right, TEXT, "||")?,
+                ],
             )),
             op if compare_op(op).is_some() || is_junction(op) => {
                 Err(uses("a predicate where a value is expected"))
@@ -331,12 +333,12 @@ impl FilterParser<'_> {
         operand: Option<&Ast>,
         conditions: &[CaseWhen],
         else_result: Option<&Ast>,
-    ) -> Result<Operand, String> {
+    ) -> Result<Expr, String> {
         let conditions_ast = conditions.iter().map(|when| &when.condition);
         let (basis, whens) = match operand {
             Some(basis) => {
                 let mut all =
-                    self.same_kind_list(std::iter::once(basis).chain(conditions_ast).collect())?;
+                    self.unified(std::iter::once(basis).chain(conditions_ast).collect())?;
                 let basis = all.remove(0);
                 (Some(Box::new(basis)), all)
             }
@@ -352,15 +354,12 @@ impl FilterParser<'_> {
             .map(|when| &when.result)
             .chain(else_result)
             .collect();
-        let (results, kind) = self.unified(results)?;
-        Ok((
-            Expr::Case(CaseExpr {
-                basis,
-                whens,
-                results,
-            }),
-            kind,
-        ))
+        let results = self.unified(results)?;
+        Ok(Expr::Case(CaseExpr {
+            basis,
+            whens,
+            results,
+        }))
     }
 
     fn trim(
@@ -369,7 +368,7 @@ impl FilterParser<'_> {
         characters: Option<&Ast>,
         subject: &Ast,
         listed: Option<&[Ast]>,
-    ) -> Result<Operand, String> {
+    ) -> Result<Expr, String> {
         let characters = match (characters, listed) {
             (None, None) => None,
             (Some(characters), None) => Some(characters),
@@ -381,14 +380,14 @@ impl FilterParser<'_> {
             Some(TrimWhereField::Leading) => "LTRIM",
             Some(TrimWhereField::Trailing) => "RTRIM",
         };
-        let mut arguments = vec![self.typed(subject, Text, "trim")?];
+        let mut arguments = vec![self.typed(subject, TEXT, "trim")?];
         if let Some(characters) = characters {
-            arguments.push(self.typed(characters, Text, "trim")?);
+            arguments.push(self.typed(characters, TEXT, "trim")?);
         }
-        Ok((call(function, arguments), Some(Text)))
+        Ok(call(function, arguments))
     }
 
-    fn function(&self, function: &Function) -> Result<Operand, String> {
+    fn function(&self, function: &Function) -> Result<Expr, String> {
         if function.over.is_some()
             || function.filter.is_some()
             || function.null_treatment.is_some()
@@ -410,7 +409,7 @@ impl FilterParser<'_> {
             return Ok(operand);
         }
         if name == "now" && arguments.is_empty() {
-            return Ok((call("CURRENT_TIMESTAMP", Vec::new()), Some(Datetime)));
+            return Ok(call("CURRENT_TIMESTAMP", Vec::new()));
         }
         let name = name.as_str();
         let count = |range: std::ops::RangeInclusive<usize>| {
@@ -420,47 +419,44 @@ impl FilterParser<'_> {
                 Err(format!("calls {name} with {} arguments", arguments.len()))
             }
         };
-        let simple = |exasol: &str, kinds: &[OperandKind], optional: usize, result| {
-            count(kinds.len() - optional..=kinds.len())?;
+        let simple = |exasol: &str, families: &[Family], optional: usize| {
+            count(families.len() - optional..=families.len())?;
             let typed = arguments
                 .iter()
-                .zip(kinds)
-                .map(|(argument, kind)| self.typed(argument, *kind, name))
+                .zip(families)
+                .map(|(argument, family)| self.typed(argument, *family, name))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok((call(exasol, typed), Some(result)))
+            Ok(call(exasol, typed))
         };
         match name {
-            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "reverse" => {
-                simple(&name.to_uppercase(), &[Text], 0, Text)
+            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "reverse" | "length" => {
+                simple(&name.to_uppercase(), &[TEXT], 0)
             }
-            "length" => simple("LENGTH", &[Text], 0, Numeric),
-            "replace" => simple("REPLACE", &[Text, Text, Text], 1, Text),
-            "lpad" | "rpad" => simple(&name.to_uppercase(), &[Text, Numeric, Text], 0, Text),
-            "substr" | "substring" => simple("SUBSTR", &[Text, Numeric, Numeric], 1, Text),
-            "strpos" => simple("INSTR", &[Text, Text], 0, Numeric),
+            "replace" => simple("REPLACE", &[TEXT, TEXT, TEXT], 1),
+            "lpad" | "rpad" => simple(&name.to_uppercase(), &[TEXT, NUMBER, TEXT], 0),
+            "substr" | "substring" => simple("SUBSTR", &[TEXT, NUMBER, NUMBER], 1),
+            "strpos" => simple("INSTR", &[TEXT, TEXT], 0),
             "concat" => {
                 count(2..=usize::MAX)?;
-                let kinds = vec![Text; arguments.len()];
-                simple("CONCAT", &kinds, 0, Text)
+                simple("CONCAT", &vec![TEXT; arguments.len()], 0)
             }
-            "abs" => simple("ABS", &[Numeric], 0, Numeric),
-            "mod" => simple("MOD", &[Numeric, Numeric], 0, Numeric),
+            "abs" => simple("ABS", &[NUMBER], 0),
+            "mod" => simple("MOD", &[NUMBER, NUMBER], 0),
             "year" | "month" | "day" | "hour" | "minute" | "second" => {
-                simple(&name.to_uppercase(), &[Datetime], 0, Numeric)
+                simple(&name.to_uppercase(), &[DATETIME], 0)
             }
             "nullif" => {
                 count(2..=2)?;
-                let (operands, kind) = self.unified(arguments)?;
-                Ok((call("NULLIF", operands), kind))
+                Ok(call("NULLIF", self.unified(arguments)?))
             }
             "coalesce" => {
                 count(1..=usize::MAX)?;
-                let (mut operands, kind) = self.unified(arguments)?;
+                let mut operands = self.unified(arguments)?;
                 let last = operands
                     .pop()
                     .unwrap_or_else(|| unreachable!("one argument or more"));
                 if operands.is_empty() {
-                    return Ok((last, kind));
+                    return Ok(last);
                 }
                 let whens = operands
                     .iter()
@@ -472,18 +468,18 @@ impl FilterParser<'_> {
                     whens,
                     results: operands,
                 };
-                Ok((Expr::Case(case), kind))
+                Ok(Expr::Case(case))
             }
             "if" => {
                 count(2..=3)?;
                 let condition = self.predicate(arguments[0])?;
-                let (results, kind) = self.unified(arguments[1..].to_vec())?;
+                let results = self.unified(arguments[1..].to_vec())?;
                 let case = CaseExpr {
                     basis: None,
                     whens: vec![condition],
                     results,
                 };
-                Ok((Expr::Case(case), kind))
+                Ok(Expr::Case(case))
             }
             "date_add" => {
                 count(3..=3)?;
@@ -497,9 +493,9 @@ impl FilterParser<'_> {
                     "year" => "ADD_YEARS",
                     unit => return Err(uses(&format!("the unit '{unit}' of date_add"))),
                 };
-                let amount = self.typed(arguments[1], Numeric, name)?;
-                let date = self.typed(arguments[2], Datetime, name)?;
-                Ok((call(function, vec![date, amount]), Some(Datetime)))
+                let amount = self.typed(arguments[1], NUMBER, name)?;
+                let date = self.typed(arguments[2], DATETIME, name)?;
+                Ok(call(function, vec![date, amount]))
             }
             "date_diff" => {
                 count(3..=3)?;
@@ -510,9 +506,9 @@ impl FilterParser<'_> {
                     "day" => "DAYS_BETWEEN",
                     unit => return Err(uses(&format!("the unit '{unit}' of date_diff"))),
                 };
-                let from = self.typed(arguments[1], Datetime, name)?;
-                let to = self.typed(arguments[2], Datetime, name)?;
-                Ok((call(function, vec![to, from]), Some(Numeric)))
+                let from = self.typed(arguments[1], DATETIME, name)?;
+                let to = self.typed(arguments[2], DATETIME, name)?;
+                Ok(call(function, vec![to, from]))
             }
             "date_trunc" => {
                 count(2..=2)?;
@@ -523,13 +519,13 @@ impl FilterParser<'_> {
                 ) {
                     return Err(uses(&format!("the unit '{unit}' of date_trunc")));
                 }
-                let date = self.typed(arguments[1], Datetime, name)?;
+                let date = self.typed(arguments[1], DATETIME, name)?;
                 let unit = Expr::Literal(Literal::String(unit));
-                Ok((call("DATE_TRUNC", vec![unit, date]), Some(Datetime)))
+                Ok(call("DATE_TRUNC", vec![unit, date]))
             }
             "regexp_like" => {
                 count(2..=2)?;
-                let subject = self.typed(arguments[0], Text, name)?;
+                let subject = self.typed(arguments[0], TEXT, name)?;
                 let Ast::Value(ValueWithSpan {
                     value: Value::SingleQuotedString(pattern),
                     ..
@@ -544,23 +540,19 @@ impl FilterParser<'_> {
                 // Exasol's REGEXP_LIKE matches the whole value; Trino's finds a match anywhere.
                 let anywhere = format!("(?s:.*)(?:{pattern})(?s:.*)");
                 let pattern = Expr::Literal(Literal::String(anywhere));
-                Ok((
-                    call("REGEXP_LIKE", vec![subject, pattern]),
-                    Some(OperandKind::Boolean),
-                ))
+                Ok(call("REGEXP_LIKE", vec![subject, pattern]))
             }
             other => Err(uses(&format!("the function {other}"))),
         }
     }
 
     /// The value of a call that takes no arguments, `None` for any other name.
-    fn niladic(&self, name: &str) -> Option<Operand> {
-        let clock = |function| Some((call(function, Vec::new()), Some(Datetime)));
+    fn niladic(&self, name: &str) -> Option<Expr> {
+        let clock = |function| Some(call(function, Vec::new()));
         match name.to_lowercase().as_str() {
-            "current_user" => Some((
-                Expr::Literal(Literal::String(self.current_user.to_string())),
-                Some(Text),
-            )),
+            "current_user" => Some(Expr::Literal(Literal::String(
+                self.current_user.to_string(),
+            ))),
             "current_date" => clock("CURRENT_DATE"),
             "current_timestamp" => clock("CURRENT_TIMESTAMP"),
             "localtimestamp" => clock("LOCALTIMESTAMP"),
@@ -581,7 +573,7 @@ impl FilterParser<'_> {
         }
     }
 
-    fn column(&self, name: &str) -> Result<Operand, String> {
+    fn column(&self, name: &str) -> Result<Expr, String> {
         let folded = name.to_lowercase();
         let matching: Vec<&FilterColumn> = self
             .columns
@@ -597,8 +589,8 @@ impl FilterParser<'_> {
                 ));
             }
         };
-        match column.kind {
-            Some(kind) => Ok((Expr::Column(column.column.clone()), Some(kind))),
+        match column.ty {
+            Some(_) => Ok(Expr::Column(column.column.clone())),
             None => Err(format!(
                 "reads column '{}', whose type a row filter cannot compare; only numeric, string, \
                  boolean, date, and timestamp columns can be filtered",
@@ -607,47 +599,45 @@ impl FilterParser<'_> {
         }
     }
 
-    /// `ast` as an argument of `function`, which takes `kind` there.
-    fn typed(&self, ast: &Ast, kind: OperandKind, function: &str) -> Result<Expr, String> {
-        match self.value(ast)? {
-            (_, Some(actual)) if actual != kind => Err(format!(
-                "passes {function} {} argument where {} is expected",
-                actual.describe(),
-                kind.describe()
+    /// `ast` as an argument of `function`, which takes `family` there.
+    fn typed(&self, ast: &Ast, (holds, name): Family, function: &str) -> Result<Expr, String> {
+        let expr = self.value(ast)?;
+        match self.typing.infer_type(&expr) {
+            ty if ty == Inferred::Null || holds(ty) => Ok(expr),
+            ty => Err(format!(
+                "passes {function} {} argument where {name} is expected",
+                family_name(ty)
             )),
-            (expr, _) => Ok(expr),
         }
     }
 
-    fn same_kind<const N: usize>(&self, asts: [&Ast; N]) -> Result<[Expr; N], String> {
-        let operands = self.same_kind_list(asts.to_vec())?;
+    fn same_family<const N: usize>(&self, asts: [&Ast; N]) -> Result<[Expr; N], String> {
+        let operands = self.unified(asts.to_vec())?;
         Ok(operands
             .try_into()
             .unwrap_or_else(|_| unreachable!("one operand per input")))
     }
 
-    fn same_kind_list(&self, asts: Vec<&Ast>) -> Result<Vec<Expr>, String> {
-        Ok(self.unified(asts)?.0)
-    }
-
-    /// The operands of `asts` and their one kind, `None` when every operand is NULL.
-    fn unified(&self, asts: Vec<&Ast>) -> Result<(Vec<Expr>, Option<OperandKind>), String> {
+    /// The operands of `asts`, whose types share one family; NULL belongs to every family.
+    fn unified(&self, asts: Vec<&Ast>) -> Result<Vec<Expr>, String> {
         let operands = asts
             .into_iter()
             .map(|ast| self.value(ast))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut kinds = operands.iter().filter_map(|(_, kind)| *kind);
-        let first = kinds.next();
-        if let Some(first) = first
-            && kinds.any(|kind| kind != first)
-        {
+        let types: Vec<Inferred> = operands
+            .iter()
+            .map(|operand| self.typing.infer_type(operand))
+            .filter(|ty| *ty != Inferred::Null)
+            .collect();
+        let shared = |(holds, _): &Family| types.iter().all(|ty| holds(*ty));
+        if !types.is_empty() && !FAMILIES.iter().any(shared) {
             return Err(
                 "compares operands that are not all numeric, all string, all boolean, \
-                        or all date and timestamp"
+                 or all date and timestamp"
                     .into(),
             );
         }
-        Ok((operands.into_iter().map(|(expr, _)| expr).collect(), first))
+        Ok(operands)
     }
 }
 
@@ -737,9 +727,9 @@ fn extract_field(field: &DateTimeField) -> Result<ExtractField, String> {
     })
 }
 
-/// The Exasol type of a Trino `CAST` target, and the kind of the cast value.
-fn cast_target(data_type: &DataType) -> Result<(ExasolType, OperandKind), String> {
-    let integer = |precision| Ok((ExasolType::decimal(precision, 0), Numeric));
+/// The Exasol type of a Trino `CAST` target.
+fn cast_target(data_type: &DataType) -> Result<ExasolType, String> {
+    let integer = |precision| Ok(ExasolType::decimal(precision, 0));
     match data_type {
         DataType::TinyInt(None) => integer(3),
         DataType::SmallInt(None) => integer(9),
@@ -755,26 +745,26 @@ fn cast_target(data_type: &DataType) -> Result<(ExasolType, OperandKind), String
                 .ok()
                 .zip(u8::try_from(scale).ok())
                 .and_then(|(precision, scale)| Decimal::new(precision, scale))
-                .map(|decimal| (ExasolType::Decimal(decimal), Numeric))
+                .map(ExasolType::Decimal)
                 .ok_or_else(|| uses(&format!("a cast to {data_type}")))
         }
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Real => {
-            Ok((ExasolType::DoublePrecision, Numeric))
+            Ok(ExasolType::DoublePrecision)
         }
-        DataType::Boolean | DataType::Bool => Ok((ExasolType::Boolean, OperandKind::Boolean)),
-        DataType::Date => Ok((ExasolType::Date, Datetime)),
+        DataType::Boolean | DataType::Bool => Ok(ExasolType::Boolean),
+        DataType::Date => Ok(ExasolType::Date),
         DataType::Timestamp(precision, TimezoneInfo::None) => match precision.unwrap_or(3) {
-            precision @ 0..=9 => Ok((ExasolType::timestamp(precision as u8), Datetime)),
+            precision @ 0..=9 => Ok(ExasolType::timestamp(precision as u8)),
             _ => Err(uses(&format!("a cast to {data_type}"))),
         },
         DataType::Varchar(None) | DataType::CharacterVarying(None) => {
-            Ok((ExasolType::WIDEST_VARCHAR, Text))
+            Ok(ExasolType::WIDEST_VARCHAR)
         }
         DataType::Varchar(Some(CharacterLength::IntegerLength { length, unit: None }))
         | DataType::CharacterVarying(Some(CharacterLength::IntegerLength { length, unit: None }))
             if (1..=u64::from(MAX_VARCHAR)).contains(length) =>
         {
-            Ok((ExasolType::varchar(*length as u32), Text))
+            Ok(ExasolType::varchar(*length as u32))
         }
         other => Err(uses(&format!("a cast to {other}"))),
     }
@@ -784,7 +774,7 @@ const MAX_VARCHAR: u32 = 2_000_000;
 
 /// A `DATE '…'` or `TIMESTAMP '…'` literal, in the text Exasol parses. A timestamp with a time
 /// zone becomes its UTC wall clock, as Exasol holds a `timestamp with time zone` column.
-fn typed_literal(data_type: &DataType, value: &Value) -> Result<Operand, String> {
+fn typed_literal(data_type: &DataType, value: &Value) -> Result<Expr, String> {
     let unreadable = || uses("a date or timestamp literal that is no valid Exasol value");
     let Value::SingleQuotedString(text) = value else {
         return Err(unreadable());
@@ -795,10 +785,9 @@ fn typed_literal(data_type: &DataType, value: &Value) -> Result<Operand, String>
                 .ok()
                 .filter(in_exasol_range)
                 .ok_or_else(unreadable)?;
-            Ok((
-                Expr::Literal(Literal::Date(date.format("%Y-%m-%d").to_string())),
-                Some(Datetime),
-            ))
+            Ok(Expr::Literal(Literal::Date(
+                date.format("%Y-%m-%d").to_string(),
+            )))
         }
         DataType::Timestamp(_, TimezoneInfo::None) => {
             let (local, offset) = timestamp_parts(text.trim())?;
@@ -811,10 +800,9 @@ fn typed_literal(data_type: &DataType, value: &Value) -> Result<Operand, String>
                 .filter(|utc| in_exasol_range(&utc.date()))
                 .ok_or_else(unreadable)?;
             let digits = TimestampLiteral(local).type_precision();
-            Ok((
-                Expr::Literal(Literal::Timestamp(timestamp_text(utc, digits))),
-                Some(Datetime),
-            ))
+            Ok(Expr::Literal(Literal::Timestamp(timestamp_text(
+                utc, digits,
+            ))))
         }
         _ => Err(uses("a date, time, or interval literal")),
     }
@@ -893,31 +881,24 @@ fn is_junction(op: &BinaryOperator) -> bool {
     matches!(op, BinaryOperator::And | BinaryOperator::Or)
 }
 
-fn literal(value: &Value) -> Result<Operand, String> {
-    match value {
-        Value::Null => Ok((Expr::Literal(Literal::Null), None)),
-        Value::SingleQuotedString(text) if text.is_empty() => {
-            Ok((Expr::Literal(Literal::Null), None))
-        }
-        Value::SingleQuotedString(text) => {
-            Ok((Expr::Literal(Literal::String(text.clone())), Some(Text)))
-        }
-        Value::Boolean(value) => Ok((
-            Expr::Literal(Literal::Bool(*value)),
-            Some(OperandKind::Boolean),
-        )),
-        Value::Number(digits, _) => Ok(number(digits)),
-        _ => Err(uses("a literal of an unsupported kind")),
-    }
+fn literal(value: &Value) -> Result<Expr, String> {
+    let literal = match value {
+        Value::Null => Literal::Null,
+        Value::SingleQuotedString(text) if text.is_empty() => Literal::Null,
+        Value::SingleQuotedString(text) => Literal::String(text.clone()),
+        Value::Boolean(value) => Literal::Bool(*value),
+        Value::Number(digits, _) => return Ok(number(digits)),
+        _ => return Err(uses("a literal of an unsupported kind")),
+    };
+    Ok(Expr::Literal(literal))
 }
 
 /// An exponent makes Trino's literal a `double`, any other number an exact numeric.
-fn number(digits: &str) -> Operand {
-    let literal = match digits.contains(['e', 'E']) {
+fn number(digits: &str) -> Expr {
+    Expr::Literal(match digits.contains(['e', 'E']) {
         true => Literal::Double(digits.to_string()),
         false => Literal::ExactNumeric(digits.to_string()),
-    };
-    (Expr::Literal(literal), Some(Numeric))
+    })
 }
 
 fn construct(ast: &Ast) -> &'static str {
