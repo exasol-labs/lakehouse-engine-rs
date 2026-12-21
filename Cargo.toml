@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/lakehouse-engine", "crates/lakehouse-catalog", "crates/lakehouse-catalog-write", "crates/vs-expression", "crates/lakehouse-e2e"]
-# Build the UDF .so only via `make cross-udf-build` (rust:1.98.1-trixie): the SDK
+# Build the UDF .so only via `make cross-udf-build` (rust:1.100.1-trixie): the SDK
 # fingerprint embeds the rustc hash, so a host-built .so is rejected at load.
 resolver = "2"
 
@@ -54,8 +54,8 @@ rand        = { version = "0.8" }
 
 # Also the SLC version (fingerprint must match). `make install-slc` and
 # deploy/scripts/install.sh scrape this line, so keep `version` inline.
-exasol-udf-sdk    = { version = "0.34.0", features = ["emit-arrow"] }
-exasol-udf-macros = { version = "0.34.0" }
+exasol-udf-sdk    = { version = "0.36.1", features = ["emit-arrow"] }
+exasol-udf-macros = { version = "0.36.1" }
 
 serde      = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }

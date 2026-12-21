@@ -74,7 +74,7 @@ Exasol has no arrays, lists, structs, or maps. `specs/scan-types/type-mapping/sp
 
 ## Build
 
-- Build the `.so` only with `make cross-udf-build`, inside `rust:1.98.1-trixie` (glibc 2.41, matching the SLC). A host `cargo build --release` writes a host-glibc `.so` that fails to load in Exasol. Host `cargo test` is fine.
+- Build the `.so` only with `make cross-udf-build`, inside `rust:1.100.1-trixie` (glibc 2.41, matching the SLC). A host `cargo build --release` writes a host-glibc `.so` that fails to load in Exasol. Host `cargo test` is fine.
 - `crates/lakehouse-catalog` and `crates/vs-expression` compile into `crates/lakehouse-engine`'s cdylib, so one `.so` exports all three entry points.
 - Pin `exasol-udf-sdk` and `exasol-udf-macros` only in the root `[workspace.dependencies]`. Enable `emit-arrow` for `ctx.emit_batch`.
 

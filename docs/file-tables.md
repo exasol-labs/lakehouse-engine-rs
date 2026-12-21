@@ -78,8 +78,8 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-exasol-udf-sdk = "0.34.0"
-exasol-udf-macros = "0.34.0"
+exasol-udf-sdk = "0.36.1"
+exasol-udf-macros = "0.36.1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 sha2 = "0.10"
 ```
@@ -115,7 +115,7 @@ fn file_sha256(ctx: &mut dyn UdfContext) -> Result<Option<String>, UdfError> {
 Build it with the engine's builder image, upload `target/release/libfetch_file.so` to BucketFS, and create the script:
 
 ```bash
-docker run --rm -v "$PWD:/src" -w /src rust:1.98.1-trixie cargo build --release
+docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-trixie cargo build --release
 ```
 
 ```sql
