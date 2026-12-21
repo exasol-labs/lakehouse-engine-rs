@@ -392,13 +392,15 @@ impl PermissionGate {
                          querying user"
                     )));
                 }
-                parse_trino_row_filter(&filter.expression, &columns).map_err(|reason| {
-                    UdfError::User(format!(
-                        "the OPA row filter at {OPA_ROW_FILTERS_FIELD} for table '{name}' and \
+                parse_trino_row_filter(&filter.expression, &columns, &self.principal).map_err(
+                    |reason| {
+                        UdfError::User(format!(
+                            "the OPA row filter at {OPA_ROW_FILTERS_FIELD} for table '{name}' and \
                          Exasol user '{}' refuses the query: the filter {reason}",
-                        self.user
-                    ))
-                })
+                            self.user
+                        ))
+                    },
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Expr::conjoin(parsed))

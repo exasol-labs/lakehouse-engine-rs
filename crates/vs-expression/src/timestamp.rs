@@ -35,6 +35,21 @@ impl TimestampUnit {
 pub const NANOSECOND_MIN: &str = "1677-09-21 00:12:43.145224192";
 pub const NANOSECOND_MAX: &str = "2262-04-11 23:47:16.854775807";
 
+/// `YYYY-MM-DD HH:MI:SS` with `digits` fractional digits, truncated, not rounded, as Exasol
+/// truncates its clock.
+pub fn timestamp_text(value: chrono::NaiveDateTime, digits: usize) -> String {
+    use crate::exasol_type::MAX_FRACTIONAL_DIGITS;
+    use chrono::Timelike;
+    let seconds = value.format("%Y-%m-%d %H:%M:%S").to_string();
+    if digits == 0 {
+        return seconds;
+    }
+    // A leap second carries more than 999_999_999 nanoseconds.
+    let nanos = format!("{:09}", value.nanosecond().min(999_999_999));
+    let digits = digits.min(usize::from(MAX_FRACTIONAL_DIGITS));
+    format!("{seconds}.{}", &nanos[..digits])
+}
+
 /// The value of a timestamp literal, `YYYY-MM-DD HH:MI:SS[.fraction]`.
 #[derive(Debug, Clone, Copy)]
 pub struct TimestampLiteral<'a>(pub &'a str);
