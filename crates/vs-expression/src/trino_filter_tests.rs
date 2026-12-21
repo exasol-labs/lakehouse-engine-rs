@@ -334,24 +334,12 @@ fn each_trino_form_renders_as_its_exasol_form() {
             r#"(ADD_MINUTES("SEEN", -5) > "SEEN")"#,
         ),
         (
-            "seen + INTERVAL '0.5' SECOND > seen",
-            r#"(ADD_SECONDS("SEEN", 0.5) > "SEEN")"#,
-        ),
-        (
-            "day + INTERVAL '1' MONTH = DATE '2024-03-31'",
-            r#"(ADD_MONTHS("DAY", 1) = DATE '2024-03-31')"#,
-        ),
-        (
-            "day - INTERVAL '1' YEAR = DATE '2023-03-01'",
-            r#"(ADD_YEARS("DAY", -1) = DATE '2023-03-01')"#,
-        ),
-        (
             "date_add('week', 1, day) = DATE '2024-03-07'",
             r#"(ADD_WEEKS("DAY", 1) = DATE '2024-03-07')"#,
         ),
         (
-            "date_add('month', -1, day) = DATE '2024-01-29'",
-            r#"(ADD_MONTHS("DAY", -1) = DATE '2024-01-29')"#,
+            "date_add('hour', -1, seen) < seen",
+            r#"(ADD_HOURS("SEEN", -1) < "SEEN")"#,
         ),
         (
             "date_diff('day', day, DATE '2024-03-01') = 1",
@@ -376,15 +364,6 @@ fn each_trino_form_renders_as_its_exasol_form() {
         (
             "region IN (current_user, 'bob')",
             r#"("REGION" IN ('alice@corp.net', 'bob'))"#,
-        ),
-        // Exasol's REGEXP_LIKE matches the whole value, Trino's regexp_like any part of it.
-        (
-            "regexp_like(region, 'E.')",
-            r#"("REGION" REGEXP_LIKE '(?s:.*)(?:E.)(?s:.*)')"#,
-        ),
-        (
-            "NOT regexp_like(region, '^E')",
-            r#"(NOT ("REGION" REGEXP_LIKE '(?s:.*)(?:^E)(?s:.*)'))"#,
         ),
     ] {
         assert_eq!(exasol(filter), expected, "{filter}");
@@ -436,9 +415,25 @@ fn each_unsupported_construct_is_refused_by_name() {
             "the function split_part",
         ),
         ("lower(region, 1) = 'eu'", "calls lower with 2 arguments"),
+        // The pushdown does not translate these Exasol functions, so no row filter reaches them.
+        ("regexp_like(region, 'E.')", "the function regexp_like"),
         (
-            "regexp_like(region, region)",
-            "a regular expression that is no string literal",
+            "seen + INTERVAL '1' SECOND > seen",
+            "an interval other than",
+        ),
+        ("day + INTERVAL '1' MONTH = day", "an interval other than"),
+        ("day - INTERVAL '1' YEAR = day", "an interval other than"),
+        (
+            "date_add('second', 1, seen) > seen",
+            "the unit 'second' of date_add",
+        ),
+        (
+            "date_add('month', 1, day) > day",
+            "the unit 'month' of date_add",
+        ),
+        (
+            "date_add('year', 1, day) > day",
+            "the unit 'year' of date_add",
         ),
         ("TRY_CAST(id AS varchar) = '1'", "TRY_CAST"),
         ("CAST(id AS json) IS NULL", "a cast to JSON"),
@@ -476,14 +471,6 @@ fn each_unsupported_construct_is_refused_by_name() {
         (
             "seen = TIMESTAMP '2024-01-01 00:00:00 +14:59'",
             "a time zone other than UTC or a fixed offset",
-        ),
-        (
-            "regexp_like(region, 'a)|(b')",
-            "a regular expression the adapter cannot verify",
-        ),
-        (
-            "regexp_like(region, 'a\\')",
-            "a regular expression the adapter cannot verify",
         ),
         ("concat(region) = 'x'", "calls concat with 1 arguments"),
         ("region ILIKE 'e%'", "ILIKE"),

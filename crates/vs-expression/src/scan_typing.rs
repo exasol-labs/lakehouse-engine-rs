@@ -413,7 +413,6 @@ impl ResultRule {
                 _ => Inferred::Unknown,
             },
             ResultRule::Date => DATE,
-            ResultRule::Boolean => BOOLEAN,
             ResultRule::Timestamp => match args.first().copied() {
                 Some(DATE) => derived_timestamp(0, version),
                 Some(source) => match source.timestamp_precision() {

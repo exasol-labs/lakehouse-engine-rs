@@ -15,7 +15,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::exasol_type::{Decimal, ExasolType};
-use crate::scalar_functions::row_filter_function;
+use crate::scalar_functions::scalar_function;
 use crate::scan_typing::{ColumnTypeLookup, Inferred, ScanTyping};
 use crate::timestamp::{TimestampLiteral, timestamp_text};
 use crate::{CaseExpr, Column, CompareOp, ExasolVersion, Expr, ExtractField, Literal, ScalarCall};
@@ -484,13 +484,10 @@ impl FilterParser<'_> {
             "date_add" => {
                 count(3..=3)?;
                 let function = match self.unit(arguments[0], name)?.as_str() {
-                    "second" => "ADD_SECONDS",
                     "minute" => "ADD_MINUTES",
                     "hour" => "ADD_HOURS",
                     "day" => "ADD_DAYS",
                     "week" => "ADD_WEEKS",
-                    "month" => "ADD_MONTHS",
-                    "year" => "ADD_YEARS",
                     unit => return Err(uses(&format!("the unit '{unit}' of date_add"))),
                 };
                 let amount = self.typed(arguments[1], NUMBER, name)?;
@@ -522,25 +519,6 @@ impl FilterParser<'_> {
                 let date = self.typed(arguments[1], DATETIME, name)?;
                 let unit = Expr::Literal(Literal::String(unit));
                 Ok(call("DATE_TRUNC", vec![unit, date]))
-            }
-            "regexp_like" => {
-                count(2..=2)?;
-                let subject = self.typed(arguments[0], TEXT, name)?;
-                let Ast::Value(ValueWithSpan {
-                    value: Value::SingleQuotedString(pattern),
-                    ..
-                }) = arguments[1]
-                else {
-                    return Err(uses("a regular expression that is no string literal"));
-                };
-                // A malformed pattern could splice into another valid regex, so refuse it.
-                if regex::Regex::new(pattern).is_err() {
-                    return Err(uses("a regular expression the adapter cannot verify"));
-                }
-                // Exasol's REGEXP_LIKE matches the whole value; Trino's finds a match anywhere.
-                let anywhere = format!("(?s:.*)(?:{pattern})(?s:.*)");
-                let pattern = Expr::Literal(Literal::String(anywhere));
-                Ok(call("REGEXP_LIKE", vec![subject, pattern]))
             }
             other => Err(uses(&format!("the function {other}"))),
         }
@@ -641,10 +619,10 @@ impl FilterParser<'_> {
     }
 }
 
-/// The call of a function the row-filter parser names, which [`row_filter_function`] declares.
+/// The call of a function the row-filter parser names, which the pushdown translates.
 fn call(name: &str, arguments: Vec<Expr>) -> Expr {
     let function =
-        row_filter_function(name).unwrap_or_else(|| unreachable!("{name} is a declared function"));
+        scalar_function(name).unwrap_or_else(|| unreachable!("{name} is a declared function"));
     Expr::Scalar(ScalarCall::new(function, arguments))
 }
 
@@ -669,12 +647,7 @@ fn function_arguments(arguments: &FunctionArguments) -> Result<Vec<&Ast>, String
 
 /// The Exasol function that adds `interval` to a date or timestamp, and the amount it adds.
 fn interval_addition(interval: &Interval, subtract: bool) -> Result<(&'static str, Expr), String> {
-    let refused = || {
-        uses(
-            "an interval other than a whole number of days, hours, minutes, months, or years, or \
-             a number of seconds,",
-        )
-    };
+    let refused = || uses("an interval other than a whole number of days, hours, or minutes,");
     if interval.last_field.is_some() || interval.fractional_seconds_precision.is_some() {
         return Err(refused());
     }
@@ -686,22 +659,16 @@ fn interval_addition(interval: &Interval, subtract: bool) -> Result<(&'static st
         return Err(refused());
     };
     let function = match interval.leading_field {
-        Some(DateTimeField::Second | DateTimeField::Seconds) => "ADD_SECONDS",
         Some(DateTimeField::Minute | DateTimeField::Minutes) => "ADD_MINUTES",
         Some(DateTimeField::Hour | DateTimeField::Hours) => "ADD_HOURS",
         Some(DateTimeField::Day | DateTimeField::Days) => "ADD_DAYS",
-        Some(DateTimeField::Month | DateTimeField::Months) => "ADD_MONTHS",
-        Some(DateTimeField::Year | DateTimeField::Years) => "ADD_YEARS",
         _ => return Err(refused()),
     };
     let (negative, digits) = match amount.strip_prefix('-') {
         Some(digits) => (true, digits),
         None => (false, amount.as_str()),
     };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let decimal = |part: &str| part.chars().all(|c| c.is_ascii_digit());
-    let fraction_allowed = function == "ADD_SECONDS" || fraction.is_empty();
-    if whole.is_empty() || !decimal(whole) || !decimal(fraction) || !fraction_allowed {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return Err(refused());
     }
     let sign = if negative != subtract { "-" } else { "" };

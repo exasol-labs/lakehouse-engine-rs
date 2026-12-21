@@ -945,16 +945,8 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
             Some("ADD_MINUTES(seen, 30) = TIMESTAMP '2024-01-01 00:00:00'"),
         ),
         (
-            "seen + INTERVAL '1' SECOND > TIMESTAMP '2024-02-29 12:00:00'",
-            Some("ADD_SECONDS(seen, 1) > TIMESTAMP '2024-02-29 12:00:00'"),
-        ),
-        (
-            "joined + INTERVAL '1' MONTH = DATE '2024-03-31'",
-            Some("ADD_MONTHS(joined, 1) = DATE '2024-03-31'"),
-        ),
-        (
-            "date_add('year', 1, joined) = DATE '2025-03-01'",
-            Some("ADD_YEARS(joined, 1) = DATE '2025-03-01'"),
+            "date_add('week', 1, joined) = DATE '2024-03-07'",
+            Some("ADD_WEEKS(joined, 1) = DATE '2024-03-07'"),
         ),
         (
             "date_diff('day', joined, DATE '2024-03-01') = 1",
@@ -974,15 +966,6 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
             "lower(owner) = current_user",
             Some(lower_owner_is_probe.as_str()),
         ),
-        // Exasol's REGEXP_LIKE matches the whole value, Trino's regexp_like any part of it.
-        (
-            "regexp_like(region, 'U')",
-            Some("region REGEXP_LIKE '.*U.*'"),
-        ),
-        (
-            "regexp_like(owner, '^lk')",
-            Some("owner REGEXP_LIKE 'lk.*'"),
-        ),
     ];
 
     for (filter, oracle) in filters {
@@ -995,51 +978,6 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
         set_probe_row_filters(json!([{ "expression": filter }]));
 
         assert_eq!(filtered_ids(PROBE, VS_FILTERED), expected, "{filter}");
-    }
-}
-
-/// Scenario: A function the scan does not compute runs in the Exasol wrapper
-#[test]
-fn a_row_filter_runs_in_the_scan_or_in_the_exasol_wrapper() {
-    row_filter_setup();
-    let sql = select(&["id"], VS_FILTERED, OPA_FILTERED);
-    for (filter, marker, in_scan) in [
-        ("lower(region) = 'eu'", "lower(", true),
-        ("regexp_like(region, 'U')", " REGEXP_LIKE ", false),
-        (
-            "joined + INTERVAL '1' MONTH = DATE '2024-03-31'",
-            "ADD_MONTHS(",
-            false,
-        ),
-        (
-            "seen + INTERVAL '1' SECOND > TIMESTAMP '2024-02-29 12:00:00'",
-            "ADD_SECONDS(",
-            false,
-        ),
-        (
-            "date_add('year', 1, joined) = DATE '2025-03-01'",
-            "ADD_YEARS(",
-            false,
-        ),
-    ] {
-        set_probe_row_filters(json!([{ "expression": filter }]));
-
-        let pushdown = explain_virtual_sql(&mut connect_as(PROBE), &sql);
-        let scan_filter = pushdown
-            .split(r#""filter":""#)
-            .nth(1)
-            .map(|rest| rest.split('"').next().unwrap_or_default());
-        if in_scan {
-            assert!(
-                scan_filter.is_some_and(|scan| scan.contains(marker)),
-                "{filter}: the scan filters: {pushdown}"
-            );
-        } else {
-            assert!(
-                scan_filter.is_none() && pushdown.contains(marker),
-                "{filter}: Exasol filters, not the scan: {pushdown}"
-            );
-        }
     }
 }
 
