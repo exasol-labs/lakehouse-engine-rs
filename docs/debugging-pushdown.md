@@ -34,7 +34,7 @@ scripts/capture-pushdown-payload.sh 'SELECT COUNT(*) FROM {table} WHERE c_date L
 The script replaces `{table}` with the name of the seeded probe table. It builds the UDF `.so`. If the local stack is not running, the script starts it. The script leaves the stack running afterwards, so follow-up queries are cheap. Remove the stack yourself when you are done:
 
 ```bash
-docker compose down -v
+make e2e-down
 ```
 
 ### The seeded table
