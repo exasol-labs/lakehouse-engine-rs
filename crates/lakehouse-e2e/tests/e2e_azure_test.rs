@@ -11,9 +11,9 @@ use common::azure::{self, AzureContainer};
 use common::e2e_harness::{
     ADAPTER_SCRIPT_NAME, ExportRoute, SCAN_SCRIPT_NAME, SCHEMA_NAME, SO_UDF_OBJECT_PATH, VsProps,
     assert_decimal_orders_numerically, create_proxied_schema_and_scripts,
-    create_schema_and_scripts, create_virtual_schema_with_password, declared_type, exa_conn,
-    exa_conn_redacting, explain_virtual_sql, exported_rows, install_slc, parse_int,
-    projection_rows, runtime, upload_so, value_to_string,
+    create_schema_and_scripts, create_virtual_schema_with_password, declared_type,
+    enumerated_table_names, exa_conn, exa_conn_redacting, explain_virtual_sql, exported_rows,
+    install_slc, parse_int, projection_rows, runtime, skipped_entries, upload_so, value_to_string,
 };
 use common::exasol_ws::{ExaConn, error_text};
 use common::lakekeeper::{
@@ -21,7 +21,9 @@ use common::lakekeeper::{
     lakekeeper_adls_connection_password, lakekeeper_connection_password,
     lakekeeper_create_adls_warehouse, lakekeeper_warehouse_storage_profile,
 };
-use common::raw_parquet::encode_parquet;
+use common::lakekeeper_authz::{READER_A, grant_select_on_warehouse, warehouse_id_by_name};
+use common::lakekeeper_generic::{create_url_fetch_udfs, ensure_namespace, register_generic_table};
+use common::raw_parquet::{encode_parquet, put_object};
 use common::seed::{
     E2E_NAMESPACE, E2E_TABLE, SEED_ROWS_SCORE_GT_15, SEED_TOTAL_ROWS, SeedCatalogAuth, SeedStorage,
     decimal_18_0_values, seed_events_table_with_auth,
@@ -880,4 +882,151 @@ fn azure_make_target_rebuilds_so_and_runs_serially() {
         "the recipe must pass --test-threads=1, because all azure-e2e tests share one Exasol \
          provisioning: {recipe}"
     );
+}
+
+const FILES_NAMESPACE: &str = "az_files";
+const FILES_UDFS: &str = "AZ_FILE_UDFS";
+const NESTED_FILE: &str = "scans/2026/a.pdf";
+const NESTED_FILE_BODY: &str = "the bytes of a nested scan";
+
+/// A `pdf` generic table in the vended warehouse holding `NESTED_FILE`; returns the key of its
+/// base location inside the container.
+fn adls_docs_table(fixture: &AzureFixture) -> String {
+    let warehouse = &fixture.vended_arm.warehouse;
+    let namespace = [FILES_NAMESPACE];
+    ensure_namespace(warehouse, &namespace);
+    let base = register_generic_table(warehouse, &namespace, "docs", "pdf", None);
+    let key = base
+        .strip_prefix(&fixture.abfss_prefix())
+        .unwrap_or_else(|| panic!("{base} lies outside the run's container"))
+        .trim_end_matches('/')
+        .to_string();
+    let store = azure_store(
+        &fixture.container_name,
+        &fixture.account_name,
+        &azure::account_key(),
+    );
+    runtime()
+        .block_on(put_object(
+            &store,
+            &format!("{key}/{NESTED_FILE}"),
+            bytes::Bytes::from_static(NESTED_FILE_BODY.as_bytes()),
+        ))
+        .unwrap_or_else(|e| panic!("upload {NESTED_FILE}: {e:#}"));
+    key
+}
+
+/// The vended CONNECTION of `READER_A`, which holds only `select` on the vended warehouse.
+fn reader_password(fixture: &AzureFixture) -> CatalogConnectionPassword {
+    grant_select_on_warehouse(
+        &READER_A,
+        &warehouse_id_by_name(&fixture.vended_arm.warehouse),
+    );
+    CatalogConnectionPassword {
+        client_id: Some(READER_A.client_id.to_string()),
+        client_secret: Some(READER_A.client_secret.to_string()),
+        ..fixture.vended_password.clone()
+    }
+}
+
+fn files_props<'a>(vs: &'a str, conn_name: &'a str) -> VsProps<'a> {
+    VsProps::new(vs, FILES_NAMESPACE)
+        .with_catalog_conn_name(conn_name)
+        .with_catalog_kind("LAKEKEEPER")
+}
+
+/// Scenario: An ADLS file table's URL carries the vended SAS
+#[test]
+fn adls_file_url_reads_a_nested_file() {
+    let fixture = AzureFixture::provision();
+    let key = adls_docs_table(&fixture);
+    let password = reader_password(&fixture);
+    let mut conn = exa_conn_redacting();
+    create_url_fetch_udfs(&mut conn, FILES_UDFS);
+    create_virtual_schema_with_password(
+        &mut conn,
+        &files_props("AZ_FILES_READER", "AZ_FILES_READER_CREDS"),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &password,
+    );
+
+    let rows = conn.query_columns(&format!(
+        "SELECT FILE_URL, {FILES_UDFS}.FETCH_TEXT(FILE_URL) FROM AZ_FILES_READER.DOCS \
+         WHERE FILE_PATH = '{NESTED_FILE}'"
+    ));
+    let url = value_to_string(&rows[0][0]);
+    let object = format!(
+        "https://{}.blob.core.windows.net/{}/{key}/{NESTED_FILE}?",
+        fixture.account_name, fixture.container_name
+    );
+    assert!(
+        url.starts_with(&object),
+        "FILE_URL is the blob URL of the object"
+    );
+    let permissions = reqwest::Url::parse(&url)
+        .expect("FILE_URL is a URL")
+        .query_pairs()
+        .find(|(name, _)| name == "sp")
+        .map(|(_, value)| value.into_owned())
+        .expect("the vended SAS states its permissions");
+    assert!(
+        !permissions.is_empty() && permissions.chars().all(|c| matches!(c, 'r' | 'l')),
+        "a select-only principal is vended a read and list SAS: {permissions}"
+    );
+    assert_eq!(value_to_string(&rows[1][0]), NESTED_FILE_BODY);
+}
+
+/// Scenario: An ADLS file table whose SAS permits writes is refused
+#[test]
+fn adls_file_table_with_writable_sas_is_refused() {
+    let fixture = AzureFixture::provision();
+    adls_docs_table(&fixture);
+    let reader = reader_password(&fixture);
+    let mut conn = exa_conn_redacting();
+    let reason = "permits more than read and list";
+
+    create_virtual_schema_with_password(
+        &mut conn,
+        &files_props("AZ_FILES_OPERATOR", "AZ_FILES_OPERATOR_CREDS"),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &fixture.vended_password,
+    );
+    let skipped = skipped_entries(&mut conn, "AZ_FILES_OPERATOR");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0].0, format!("{FILES_NAMESPACE}.docs"));
+    for part in [reason, "read-only Lakekeeper principal"] {
+        assert!(
+            skipped[0].1.contains(part),
+            "must state {part}: {}",
+            skipped[0].1
+        );
+    }
+    assert!(!skipped[0].1.contains("sig="), "the reason holds the SAS");
+
+    // Listed under the reader, then queried after its CONNECTION gained the operator's writes.
+    let conn_name = "AZ_FILES_SWAPPED_CREDS";
+    create_virtual_schema_with_password(
+        &mut conn,
+        &files_props("AZ_FILES_SWAPPED", conn_name),
+        LAKEKEEPER_CATALOG_URI_INTERNAL,
+        &reader,
+    );
+    assert_eq!(
+        enumerated_table_names(&mut conn, "AZ_FILES_SWAPPED"),
+        ["DOCS"]
+    );
+    conn.execute(
+        &build_create_connection_sql(
+            conn_name,
+            LAKEKEEPER_CATALOG_URI_INTERNAL,
+            &fixture.vended_password,
+        )
+        .replacen("CREATE OR REPLACE CONNECTION", "ALTER CONNECTION", 1),
+    );
+    let sql = "SELECT FILE_URL FROM AZ_FILES_SWAPPED.DOCS";
+    let message = error_text(&conn.try_execute(sql), sql);
+    for part in [reason, &format!("{FILES_NAMESPACE}.docs")] {
+        assert!(message.contains(part), "must state {part}: {message}");
+    }
+    assert!(!message.contains("sig="), "the error holds the SAS");
 }

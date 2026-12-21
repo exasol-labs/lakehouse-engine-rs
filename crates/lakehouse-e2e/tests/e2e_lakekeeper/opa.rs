@@ -20,13 +20,16 @@ use crate::common::lakekeeper::{
 use crate::common::lakekeeper_authz::{
     BRIDGE, CHECK_ID, Grant, READER_B, batch_check, ensure_authz_fixture,
 };
-use crate::common::lakekeeper_generic::ensure_namespace;
+use crate::common::lakekeeper_generic::{
+    ensure_namespace, register_generic_table, write_object_under,
+};
 use crate::common::opa_fixture::{
     CONN_OPA, OPA_ALLOWED, OPA_BRIDGE_POLICY_URI_INTERNAL, OPA_COLUMNS, OPA_DENIED,
     OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_FILTERED, OPA_NAMESPACE, OPA_POLICY_URI_INTERNAL,
     OPA_PROBE_TRINO_USER, OPA_ROW_FILTERS_URI_INTERNAL, VS_OPA, ensure_opa_virtual_schema,
     opa_rows, set_probe_row_filters,
 };
+use crate::common::raw_parquet::delete_fixture_prefix;
 use crate::common::seed::{E2E_NAMESPACE, E2E_TABLE, SEED_TOTAL_ROWS};
 use crate::common::stack::{
     self, CatalogConnectionPassword, assert_resolves_only_through_proxy,
@@ -606,6 +609,9 @@ fn an_opa_checked_statement_asks_once_per_new_table() {
 
 /// Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
 /// Scenario: The OPA policy decides a live Exasol user's query
+/// Scenario: A file table is permission-checked as a generic table
+/// Scenario: An ADLS file table under a row filter is refused
+/// Scenario: A filter on a file attribute drops files before the scan
 #[test]
 fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
     const VS: &str = "LK_OPA_GENERIC";
@@ -614,6 +620,11 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
     let ns = [E2E_NAMESPACE, "gt_opa"];
     ensure_namespace(WAREHOUSE_VENDED, &ns);
     delta_generic(&ns, "sales", "basic_partitioned", None);
+    let files = register_generic_table(WAREHOUSE_VENDED, &ns, "opa_files", "pdf", None);
+    delete_fixture_prefix(&files);
+    for key in ["public/a.pdf", "private/b.pdf"] {
+        write_object_under(&files, key, key);
+    }
     for relation in ["describe", "manage_grants"] {
         grant_on_vended_warehouse(ensure_authz_fixture().principal_id(&BRIDGE), relation);
     }
@@ -626,7 +637,10 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
         grant_on_vended_warehouse(&format!("oidc~{}", trino_user(user)), relation);
     }
     let mut sys = exa_conn();
-    let include = format!("{},GT_OPA__SALES", E2E_TABLE.to_uppercase());
+    let include = format!(
+        "{},GT_OPA__SALES,GT_OPA__OPA_FILES",
+        E2E_TABLE.to_uppercase()
+    );
     create_virtual_schema_with_password(
         &mut sys,
         &VsProps::new(VS, E2E_NAMESPACE)
@@ -635,7 +649,8 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
             .with_property("TABLE_INCLUDE", &include),
         LAKEKEEPER_CATALOG_URI_INTERNAL,
         &lakekeeper_connection_password(WAREHOUSE_VENDED, true)
-            .with_opa_check(TEMPLATE, OPA_BRIDGE_POLICY_URI_INTERNAL),
+            .with_opa_check(TEMPLATE, OPA_BRIDGE_POLICY_URI_INTERNAL)
+            .with_field("opa_row_filters_uri", OPA_ROW_FILTERS_URI_INTERNAL),
     );
     for (user, _) in [READER, WIDE_READER] {
         sys.execute(&format!("GRANT SELECT ON SCHEMA {VS} TO {user}"));
@@ -653,6 +668,23 @@ fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {
         let message = assert_refused_for(WIDE_READER, sql, &denial(table, &[]));
         assert!(message.contains("denies SelectFromColumns"), "{message}");
     }
+
+    // The row filter drops the private file at plan time, so the scan signs no URL for it.
+    let file_sql = format!("SELECT FILE_PATH, FILE_URL FROM {VS}.GT_OPA__OPA_FILES");
+    let rows = reader.query_columns(&file_sql);
+    assert_eq!(rows[0], [json!("public/a.pdf")], "{rows:?}");
+    let pushed = explain_virtual_sql(&mut reader, &file_sql);
+    assert!(
+        pushed.contains("public/a.pdf") && !pushed.contains("private/b.pdf"),
+        "{pushed}"
+    );
+    let message = assert_refused_for(
+        WIDE_READER,
+        &format!("SELECT COUNT(*) FROM {VS}.GT_OPA__OPA_FILES"),
+        // The row filter reads `file_path`, so the policy decides that column too.
+        &denial(&format!("{E2E_NAMESPACE}.gt_opa.opa_files"), &["file_path"]),
+    );
+    assert!(message.contains("denies SelectFromColumns"), "{message}");
 }
 
 const VS_FILTERED: &str = "LK_OPA_FILTERED";

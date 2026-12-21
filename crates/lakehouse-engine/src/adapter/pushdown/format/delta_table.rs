@@ -194,6 +194,7 @@ impl LoadedTable for DeltaTable {
                 effective_storage: self.effective_storage.clone(),
                 table_root: self.table_root.clone(),
                 name_mapping: Vec::new(),
+                file_list: None,
             })
         })
     }

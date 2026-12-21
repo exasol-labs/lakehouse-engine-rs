@@ -799,10 +799,10 @@ fn skipped_tables_are_recorded_with_reasons_for_every_kind() {
             },
         ),
         skipped_entry(
-            "lance_t",
+            "ice_t",
             SkipReason::GenericTable {
-                detail: "generic table format 'lance' is not readable; readable formats are \
-                         delta and parquet"
+                detail: "generic table format 'iceberg' is not readable as a generic table; \
+                         register it as an Iceberg table"
                     .to_string(),
             },
         ),
@@ -826,9 +826,10 @@ fn skipped_tables_are_recorded_with_reasons_for_every_kind() {
         ),
         ("sales.projected", "Glue table", "projection.enabled=true"),
         (
-            "sales.lance_t",
+            "sales.ice_t",
             "generic table",
-            "generic table format 'lance' is not readable; readable formats are delta and parquet",
+            "generic table format 'iceberg' is not readable as a generic table; register it as \
+             an Iceberg table",
         ),
     ];
     assert_eq!(recorded.len(), expected.len());

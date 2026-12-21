@@ -2,14 +2,24 @@
 //! Lakekeeper's own API, with their files uploaded under the base location Lakekeeper assigns.
 //! The vendored Delta tables are copied, never mutated (`specs/testing.md` § Fixtures).
 
+use super::e2e_harness::split_s3_bucket_and_key;
+use super::exasol_ws::ExaConn;
 use super::lakekeeper::{
     catalog_uri_host, http_client, keycloak_client_credentials_token, warehouse_prefix,
 };
 use super::raw_parquet::{encode_parquet, put_fixture_object};
+use super::stack::{local_stack_connection_password, seaweedfs_url};
 use arrow::record_batch::RecordBatch;
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, SignableBody, SignableRequest, SigningParams, SigningSettings, sign,
+};
+use aws_sigv4::sign::v4;
+use aws_smithy_runtime_api::client::identity::Identity;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Creates `namespace` and each of its parents; an existing one counts as created.
 pub fn ensure_namespace(warehouse: &str, namespace: &[&str]) {
@@ -183,4 +193,90 @@ pub fn write_object_under(base_location: &str, relative: &str, bytes: impl Into<
 pub fn vendored_file(fixture: &str, relative: &str) -> String {
     let path = vendored_fixture(fixture).join(relative);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+}
+
+/// The generic table's load as a reader sees it, with the credential Lakekeeper vends for it.
+pub fn load_generic_table_vended(warehouse: &str, namespace: &[&str], name: &str) -> Value {
+    let url = format!("{}/{name}", generic_tables_url(warehouse, namespace));
+    http_client()
+        .get(&url)
+        .bearer_auth(keycloak_client_credentials_token())
+        .header("X-Iceberg-Access-Delegation", "vended-credentials")
+        .send()
+        .and_then(|resp| resp.error_for_status())
+        .and_then(|resp| resp.json())
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+}
+
+/// Writes the zero-length object `<base_location>/<directory>`, whose key ends in `/`. An
+/// object-store path drops that `/`, so the PUT is signed here.
+pub fn put_directory_marker(base_location: &str, directory: &str) {
+    assert!(
+        directory.ends_with('/'),
+        "a directory marker key ends in '/'"
+    );
+    let uri = format!("{base_location}/{directory}");
+    let (bucket, key) = split_s3_bucket_and_key(&uri);
+    let creds = local_stack_connection_password();
+    let identity: Identity =
+        Credentials::new(&creds.access_key, &creds.secret_key, None, None, "e2e").into();
+    let mut settings = SigningSettings::default();
+    settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    let params: SigningParams<'_> = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(&creds.region)
+        .name("s3")
+        .time(SystemTime::now())
+        .settings(settings)
+        .build()
+        .expect("every SigV4 signing parameter is set")
+        .into();
+    let url = format!("{}/{bucket}/{key}", seaweedfs_url());
+    let parsed = reqwest::Url::parse(&url).unwrap_or_else(|e| panic!("parse {url}: {e}"));
+    let host = format!(
+        "{}:{}",
+        parsed.host_str().unwrap_or_default(),
+        parsed.port_or_known_default().unwrap_or(80)
+    );
+    let signable = SignableRequest::new(
+        "PUT",
+        &url,
+        std::iter::once(("host", host.as_str())),
+        SignableBody::Bytes(&[]),
+    )
+    .expect("a PUT with ASCII headers is signable");
+    let (instructions, _) = sign(signable, &params)
+        .expect("SigV4 signing of the marker PUT")
+        .into_parts();
+    let mut request = http_client().put(&url).body(Vec::new());
+    for (name, value) in instructions.headers() {
+        request = request.header(name, value);
+    }
+    let resp = request.send().unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+    let status = resp.status();
+    assert!(
+        status.is_success(),
+        "PUT of the directory marker {uri} returned {status}: {}",
+        resp.text().unwrap_or_default()
+    );
+}
+
+/// Python UDFs `FETCH_SIZE` and `FETCH_TEXT` in `schema` that fetch a URL from the cluster: its
+/// byte count, and its body as text.
+pub fn create_url_fetch_udfs(conn: &mut ExaConn, schema: &str) {
+    conn.execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"));
+    for (name, returns, body) in [
+        ("FETCH_SIZE", "DECIMAL(18,0)", "len(data)"),
+        ("FETCH_TEXT", "VARCHAR(2000000)", "data.decode('utf-8')"),
+    ] {
+        conn.execute(&format!(
+            "CREATE OR REPLACE PYTHON3 SCALAR SCRIPT {schema}.{name}(url VARCHAR(2000000)) \
+             RETURNS {returns} AS\n\
+             import urllib.request\n\
+             def run(ctx):\n    \
+                 with urllib.request.urlopen(ctx.url, timeout=60) as response:\n        \
+                     data = response.read()\n    \
+                 return {body}\n/"
+        ));
+    }
 }

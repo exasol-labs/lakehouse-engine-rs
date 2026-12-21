@@ -3,6 +3,7 @@
 use crate::scan::parquet_reader::SizedParquetReader;
 use crate::types::widening::widen;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use chrono::{DateTime, Utc};
 use datafusion::datasource::physical_plan::parquet::Int96Coercer;
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -44,6 +45,8 @@ pub enum FilePattern {
     /// A Glue partition location's data files: Trino writes extensionless ones, and a nested
     /// partition location must not be read twice.
     AnyDirectChild,
+    /// A Lakekeeper file table's files: any name at any depth, zero-length ones included.
+    AnyFileAtAnyDepth,
 }
 
 /// An object the plain listing step keeps as a data file.
@@ -51,6 +54,8 @@ pub struct ListedFile {
     pub path: StorePath,
     /// Carried from the listing response, so no consumer issues an object-store HEAD for it.
     pub size: u64,
+    /// Carried from the listing response, like `size`.
+    pub last_modified: DateTime<Utc>,
     /// Every `key=value` directory segment below the listed prefix, in path order.
     partition_segments: Vec<(String, Option<String>)>,
 }
@@ -217,7 +222,9 @@ pub async fn list_location_files(
 ) -> Result<Vec<ListedFile>, UdfError> {
     // A delimiter listing fetches no object below a subdirectory.
     let listed: Vec<object_store::ObjectMeta> = match pattern {
-        FilePattern::ParquetAtAnyDepth => store.list(Some(prefix)).try_collect().await,
+        FilePattern::ParquetAtAnyDepth | FilePattern::AnyFileAtAnyDepth => {
+            store.list(Some(prefix)).try_collect().await
+        }
         FilePattern::AnyDirectChild => store
             .list_with_delimiter(Some(prefix))
             .await
@@ -225,20 +232,22 @@ pub async fn list_location_files(
     }
     .map_err(|e| UdfError::User(format!("failed to list '{prefix}': {}", error_chain(&e))))?;
 
+    let keeps_empty = pattern == FilePattern::AnyFileAtAnyDepth;
     let mut files: Vec<ListedFile> = listed
         .into_iter()
-        .filter(|meta| meta.size > 0)
+        .filter(|meta| keeps_empty || meta.size > 0)
         .filter_map(|meta| {
             let mut segments = data_file_segments(&meta.location, prefix)?;
             let name = segments.pop()?;
             let is_data_file = match pattern {
                 FilePattern::ParquetAtAnyDepth => name.ends_with(".parquet"),
                 // The delimiter listing returns direct children only.
-                FilePattern::AnyDirectChild => true,
+                FilePattern::AnyDirectChild | FilePattern::AnyFileAtAnyDepth => true,
             };
             is_data_file.then(|| ListedFile {
                 path: meta.location,
                 size: meta.size,
+                last_modified: meta.last_modified,
                 partition_segments: parse_partition_segments(&segments),
             })
         })
@@ -246,7 +255,39 @@ pub async fn list_location_files(
 
     // Listing order isn't a contract; sort so SampleOneFile picks the same footer every time.
     files.sort_by(|left, right| left.path.as_ref().cmp(right.path.as_ref()));
+    if keeps_empty {
+        files = without_directory_markers(store, files).await?;
+    }
     Ok(files)
+}
+
+/// An S3 key `dir/` lists as the zero-length object `dir`, because the parsed location drops the
+/// trailing `/`. A delimiter listing of `<key>/` returns that marker itself, and never an empty
+/// object `dir` that only shares its name with the prefix of other keys.
+async fn without_directory_markers(
+    store: &Arc<dyn ObjectStore>,
+    files: Vec<ListedFile>,
+) -> Result<Vec<ListedFile>, UdfError> {
+    let mut kept = Vec::with_capacity(files.len());
+    for file in files {
+        if file.size == 0 {
+            let below = store
+                .list_with_delimiter(Some(&file.path))
+                .await
+                .map_err(|e| {
+                    UdfError::User(format!(
+                        "failed to list '{}/': {}",
+                        file.path,
+                        error_chain(&e)
+                    ))
+                })?;
+            if below.objects.iter().any(|meta| meta.location == file.path) {
+                continue;
+            }
+        }
+        kept.push(file);
+    }
+    Ok(kept)
 }
 
 fn data_file_segments(location: &StorePath, prefix: &StorePath) -> Option<Vec<String>> {

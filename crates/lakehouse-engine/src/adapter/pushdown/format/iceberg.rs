@@ -186,6 +186,7 @@ impl LoadedTable for IcebergTable {
                 effective_storage: self.effective_storage.clone(),
                 table_root: self.table_root.clone(),
                 name_mapping: self.name_mapping.clone(),
+                file_list: None,
             })
         })
     }

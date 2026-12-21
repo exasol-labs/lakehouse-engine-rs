@@ -266,6 +266,12 @@ fn broadcast_candidates(
     // A NULL-padded dimension without files has nothing to broadcast: its own fan-out is the
     // empty relation, and Exasol pads.
     pairs.retain(|pair| !sides[pair.broadcast[0]].scan.files.is_empty());
+    // A broadcast scan registers both legs through the Parquet reader, which reads no file list.
+    pairs.retain(|pair| {
+        pair.legs()
+            .into_iter()
+            .all(|leg| sides[leg].scan.file_list.is_none())
+    });
     Ok(pairs)
 }
 
