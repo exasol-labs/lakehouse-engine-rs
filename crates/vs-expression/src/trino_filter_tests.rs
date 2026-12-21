@@ -554,6 +554,12 @@ fn operands_of_one_comparison_must_share_a_kind() {
         "seen > current_timestamp - INTERVAL '1' DAY",
         "day >= current_date - INTERVAL '7' DAY",
         "seen BETWEEN DATE '2024-01-01' AND TIMESTAMP '2024-02-01 00:00:00'",
+        // Trino accepts these; the typed pass proves no exact type for them.
+        "coalesce(day, seen) > TIMESTAMP '2024-01-01 00:00:00'",
+        "CASE WHEN active THEN day ELSE seen END > TIMESTAMP '2024-01-01 00:00:00'",
+        "nullif(day, seen) > DATE '2024-01-01'",
+        "second(current_timestamp) < 30",
+        "EXTRACT(SECOND FROM current_timestamp) < 30",
     ] {
         assert!(
             parse(filter).is_ok(),

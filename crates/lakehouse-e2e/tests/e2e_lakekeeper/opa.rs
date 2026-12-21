@@ -960,6 +960,24 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
             "joined > current_date - INTERVAL '3650' DAY",
             Some("joined > ADD_DAYS(CURRENT_DATE, -3650)"),
         ),
+        // A time window back from the statement's clock, as a policy writes one.
+        (
+            "seen > current_timestamp - INTERVAL '1000' DAY",
+            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -1000)"),
+        ),
+        (
+            "seen > localtimestamp - INTERVAL '1000' DAY",
+            Some("seen > ADD_DAYS(LOCALTIMESTAMP, -1000)"),
+        ),
+        (
+            "seen > now() - INTERVAL '1000' DAY",
+            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -1000)"),
+        ),
+        // A date and a timestamp of one CASE, whose exact type the adapter does not prove.
+        (
+            "coalesce(joined, seen) >= TIMESTAMP '2024-02-29 00:00:00'",
+            Some("COALESCE(joined, seen) >= TIMESTAMP '2024-02-29 00:00:00'"),
+        ),
         // current_user is the mapped Trino user.
         ("owner = current_user", Some(owner_is_probe.as_str())),
         (

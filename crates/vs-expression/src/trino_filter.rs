@@ -50,6 +50,12 @@ const BOOLEAN: Family = (Inferred::is_boolean, "a boolean");
 const DATETIME: Family = (Inferred::is_datetime, "a date or timestamp");
 const FAMILIES: [Family; 4] = [NUMBER, TEXT, BOOLEAN, DATETIME];
 
+/// NULL, which belongs to every family, or a type the typed pass cannot prove. Only a proven
+/// mismatch refuses a filter, so a filter Trino accepts is never refused for want of a type.
+fn unproven(ty: Inferred) -> bool {
+    matches!(ty, Inferred::Null | Inferred::Unknown)
+}
+
 fn family_name(ty: Inferred) -> &'static str {
     FAMILIES
         .iter()
@@ -80,7 +86,7 @@ pub fn parse_trino_row_filter(
     FilterParser {
         columns,
         current_user,
-        // The version sets only timestamp precisions, which no family check reads.
+        // Any version will do: a type the typed pass leaves unproven passes every check.
         typing: ScanTyping::new(&declared, ExasolVersion::Unknown),
     }
     .predicate(&ast)
@@ -178,7 +184,7 @@ impl FilterParser<'_> {
             _ => {
                 let expr = self.value(ast)?;
                 match self.typing.infer_type(&expr) {
-                    ty if ty == Inferred::Null || ty.is_boolean() => Ok(expr),
+                    ty if unproven(ty) || ty.is_boolean() => Ok(expr),
                     ty => Err(uses(&format!(
                         "{} operand where a boolean is expected",
                         family_name(ty)
@@ -581,7 +587,7 @@ impl FilterParser<'_> {
     fn typed(&self, ast: &Ast, (holds, name): Family, function: &str) -> Result<Expr, String> {
         let expr = self.value(ast)?;
         match self.typing.infer_type(&expr) {
-            ty if ty == Inferred::Null || holds(ty) => Ok(expr),
+            ty if unproven(ty) || holds(ty) => Ok(expr),
             ty => Err(format!(
                 "passes {function} {} argument where {name} is expected",
                 family_name(ty)
@@ -596,7 +602,7 @@ impl FilterParser<'_> {
             .unwrap_or_else(|_| unreachable!("one operand per input")))
     }
 
-    /// The operands of `asts`, whose types share one family; NULL belongs to every family.
+    /// The operands of `asts`, whose proven types share one family.
     fn unified(&self, asts: Vec<&Ast>) -> Result<Vec<Expr>, String> {
         let operands = asts
             .into_iter()
@@ -605,7 +611,7 @@ impl FilterParser<'_> {
         let types: Vec<Inferred> = operands
             .iter()
             .map(|operand| self.typing.infer_type(operand))
-            .filter(|ty| *ty != Inferred::Null)
+            .filter(|ty| !unproven(*ty))
             .collect();
         let shared = |(holds, _): &Family| types.iter().all(|ty| holds(*ty));
         if !types.is_empty() && !FAMILIES.iter().any(shared) {
