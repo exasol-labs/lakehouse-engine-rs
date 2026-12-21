@@ -2,7 +2,7 @@
 
 ## Summary
 
-The engine moves to Rust SLC v0.36.1, the latest `language-container-rs` release, and with it to Rust 1.100.1. The `exasol-udf-sdk` and `exasol-udf-macros` pins, the Rust toolchain, the UDF builder image, and the CI toolchain steps change together, so the `.so` fingerprint matches the new SLC (#TBD).
+The engine moves to Rust SLC v0.36.1, the latest `language-container-rs` release, and with it to Rust 1.100.1. The `exasol-udf-sdk` and `exasol-udf-macros` pins, the Rust toolchain, the UDF builder image, and the CI toolchain steps change together, so the `.so` fingerprint matches the new SLC (#787).
 
 ## Context
 
@@ -91,6 +91,3 @@ No scenario is new or changed. The existing suites are the proof: every E2E suit
 | Format | `make fmt-check` | No changes |
 | No stale pin | `grep -rnI '1\.98\.1\|0\.34\.0' --exclude-dir={target,.git,_plans,_recorded,_decision} --exclude=Cargo.lock .` | No match |
 
-## Open Questions
-
-- The GitHub issue: its proposed text awaits the user's approval before the agent creates it. The implementing commit then replaces `(#TBD)` with `Closes #<n>`.
