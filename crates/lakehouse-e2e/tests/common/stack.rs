@@ -12,12 +12,19 @@ use std::time::{Duration, Instant};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Defaults match `docker-compose.yml`; overridable so a fresh stack can pick free ports.
-fn port_from_env(env_var: &str, default: u16) -> u16 {
+/// A host port of this checkout's stack. Only `make` exports the stack slot's ports, and a
+/// default would silently reach the slot-0 stack of another checkout.
+pub fn port_from_env(env_var: &str) -> u16 {
     std::env::var(env_var)
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(default)
+        .unwrap_or_else(|| {
+            panic!(
+                "{env_var} is not set to a port: run E2E tests through their make target, such as \
+                 `make test-e2e-lakekeeper E2E_TEST_ARGS=<filter>`, which exports the ports of this \
+                 checkout's stack slot (docs/developer_guide.md)"
+            )
+        })
 }
 
 pub fn exasol_host() -> String {
@@ -25,19 +32,19 @@ pub fn exasol_host() -> String {
 }
 
 pub fn exasol_sql_port() -> u16 {
-    port_from_env("LH_EXASOL_PORT", 28563)
+    port_from_env("LH_EXASOL_PORT")
 }
 
 pub fn bucketfs_port() -> u16 {
-    port_from_env("LH_BUCKETFS_PORT", 22581)
+    port_from_env("LH_BUCKETFS_PORT")
 }
 
 pub fn seaweedfs_port() -> u16 {
-    port_from_env("LH_SEAWEEDFS_PORT", 19000)
+    port_from_env("LH_SEAWEEDFS_PORT")
 }
 
 pub fn rest_port() -> u16 {
-    port_from_env("LH_REST_PORT", 18181)
+    port_from_env("LH_REST_PORT")
 }
 
 pub fn iceberg_catalog_url() -> String {

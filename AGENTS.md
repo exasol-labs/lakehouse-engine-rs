@@ -9,6 +9,7 @@ Spec-driven development with mission in: @specs/mission.md
 - Connection strings must set `validateservercertificate=0`, because the Docker image uses a self-signed certificate.
 - Read `specs/testing.md` before adding or changing any test or test helper. It holds the coverage rule, the testing strategy, the test code rules, the suite layout, and the ops rules for the orphan sweeps.
 - E2E for behavior, simple unit tests for logic, fake servers only for fault injection.
+- Run E2E tests only through their `make` target. To run the affected tests, pass filters in `E2E_TEST_ARGS`, for example `make test-e2e-lakekeeper E2E_TEST_ARGS='opa::supported_row_filter'`. A bare `cargo test` of a suite fails, because only `make` exports the ports of the checkout's stack slot (`docs/developer_guide.md`).
 - Pass `--workspace` to every host `cargo test`, `cargo check`, and `cargo clippy`, for example `cargo test --workspace --lib <filter>`. Narrow a run with `--lib`, `--test <name>`, or a test-name filter, never with `-p` or `--exclude`, because another package selection compiles a second copy of the dependency graph into `target/` (`specs/testing.md` § Test tiers).
 
 Project specifics:

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use iceberg_catalog_rest::LoadTableResult;
 
-use super::stack::{self, CatalogConnectionPassword, wait_for_url};
+use super::stack::{self, CatalogConnectionPassword, port_from_env, wait_for_url};
 
 const KEYCLOAK_REALM: &str = "iceberg";
 pub(super) const OAUTH_CLIENT_ID: &str = "lakehouse";
@@ -34,23 +34,16 @@ pub const LAKEKEEPER_CATALOG_URI_INTERNAL: &str = "http://lakekeeper:8181/catalo
 const READINESS_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn port_from_env(env_var: &str, default: u16) -> u16 {
-    std::env::var(env_var)
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(default)
-}
-
 pub fn keycloak_port() -> u16 {
-    port_from_env("LH_KEYCLOAK_PORT", 28080)
+    port_from_env("LH_KEYCLOAK_PORT")
 }
 
 pub fn lakekeeper_port() -> u16 {
-    port_from_env("LH_LAKEKEEPER_PORT", 28181)
+    port_from_env("LH_LAKEKEEPER_PORT")
 }
 
 pub fn opa_port() -> u16 {
-    port_from_env("LH_OPA_PORT", 28191)
+    port_from_env("LH_OPA_PORT")
 }
 
 pub fn catalog_uri_host() -> String {
