@@ -174,37 +174,3 @@ fn an_unlisted_format_is_named_in_its_skip_reason() {
         assert_eq!(unlisted_format(format), expected, "{format:?}");
     }
 }
-
-#[test]
-fn an_adls_file_url_needs_a_sas_that_permits_only_read_and_list() {
-    // Each `sp` value with the refusal it gets, or `None` when it is admitted.
-    for (sp, refused) in [
-        (Some("rl"), None),
-        (Some("r"), None),
-        (
-            Some("rawdl"),
-            Some("permits more than read and list (permissions 'rawdl')"),
-        ),
-        (None, Some("cannot be read")),
-        (Some(""), Some("cannot be read")),
-        (Some("r%3Fl"), Some("cannot be read")),
-        (Some("rz"), Some("cannot be read")),
-    ] {
-        let sas = match sp {
-            Some(sp) => format!("?sv=2023-11-03&sr=d&sp={sp}&sig=SECRETSIG"),
-            None => "sv=2023-11-03&sr=d&sig=SECRETSIG".to_string(),
-        };
-        let verdict = admits_file_urls(&sas);
-        match refused {
-            None => assert_eq!(verdict, Ok(()), "{sas}"),
-            Some(expected) => {
-                let reason = verdict.expect_err(&sas);
-                assert!(
-                    reason.contains(expected) && reason.contains("read-only"),
-                    "{sas}: {reason}"
-                );
-                assert!(!reason.contains("SECRETSIG"), "{reason}");
-            }
-        }
-    }
-}

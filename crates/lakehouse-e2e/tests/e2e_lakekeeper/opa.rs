@@ -610,7 +610,6 @@ fn an_opa_checked_statement_asks_once_per_new_table() {
 /// Scenario: OPA decides Iceberg and generic tables under the Lakekeeper kind
 /// Scenario: The OPA policy decides a live Exasol user's query
 /// Scenario: A file table is permission-checked as a generic table
-/// Scenario: An ADLS file table under a row filter is refused
 /// Scenario: A filter on a file attribute drops files before the scan
 #[test]
 fn opa_check_decides_iceberg_and_generic_tables_under_the_lakekeeper_kind() {

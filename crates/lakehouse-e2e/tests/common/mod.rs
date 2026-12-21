@@ -44,13 +44,13 @@ pub mod identity_partition_fixtures;
 pub mod int96_fixtures;
 #[cfg(any(feature = "lakekeeper-e2e", feature = "azure-e2e"))]
 pub mod lakekeeper;
-#[cfg(any(feature = "lakekeeper-e2e", feature = "azure-e2e"))]
+#[cfg(feature = "lakekeeper-e2e")]
 pub mod lakekeeper_authz;
 #[cfg(any(feature = "lakekeeper-e2e", feature = "azure-e2e"))]
 pub mod lakekeeper_generic;
 #[cfg(feature = "exasol-e2e")]
 pub mod name_mapping_fixtures;
-#[cfg(any(feature = "lakekeeper-e2e", feature = "azure-e2e"))]
+#[cfg(feature = "lakekeeper-e2e")]
 pub mod opa_fixture;
 #[cfg(feature = "exasol-e2e")]
 pub mod pos_delete_fixtures;

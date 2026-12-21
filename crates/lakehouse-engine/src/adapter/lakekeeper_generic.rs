@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
-    AdlsCred, CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
+    CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
     CatalogTableType, ColumnSourceType, ConnectionCreds, GenericTableFault,
     IcebergRestCatalogClient, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend,
     TableAdmission, TableFormat, list_lakekeeper_tables, load_generic_table, redact_secret_values,
@@ -123,12 +123,6 @@ impl LakekeeperCatalogClient {
         } else {
             self.storage.clone()
         };
-        if let (GenericFormat::Files, StorageBackend::Adls { cred, .. }) = (format, &backend)
-            && let AdlsCred::Sas(sas) = cred
-            && let Err(reason) = admits_file_urls(sas)
-        {
-            return Ok(Err(GenericTableFault::Refused(reason)));
-        }
         let store = build_admission_limited_store(
             &backend,
             ObjectLocation::from_raw(root).map_err(named)?.store_root(),
@@ -274,30 +268,6 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
         metadata_location: None,
         properties: Default::default(),
         comment: None,
-    }
-}
-
-/// An ADLS `FILE_URL` carries a SAS whole, so it may grant nothing beyond what a `SELECT` on the
-/// table does: read and list. The reason names the permission letters, never the SAS.
-fn admits_file_urls(sas: &str) -> Result<(), String> {
-    const NEEDS_READ_ONLY: &str = "a file table on ADLS needs a read-only SAS, such as one \
-                                   Lakekeeper vends to a read-only principal, or an account key";
-    let permissions = sas
-        .trim_start_matches('?')
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("sp="))
-        // The Azure SAS permission letters; any other character makes `sp` unreadable.
-        .filter(|sp| !sp.is_empty() && sp.chars().all(|c| "racwdxyltfmeopi".contains(c)));
-    match permissions {
-        Some(letters) if letters.chars().all(|c| matches!(c, 'r' | 'l')) => Ok(()),
-        Some(letters) => Err(format!(
-            "the SAS permits more than read and list (permissions '{letters}'); \
-             {NEEDS_READ_ONLY}"
-        )),
-        None => Err(format!(
-            "the permissions of the SAS cannot be read, so it may permit more than read \
-             and list; {NEEDS_READ_ONLY}"
-        )),
     }
 }
 

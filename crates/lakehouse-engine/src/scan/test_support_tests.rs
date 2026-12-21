@@ -150,14 +150,6 @@ pub(crate) fn column_binding_for(
     )
 }
 
-/// ADLS Gen2 storage of the account `acct` with `cred`.
-pub(crate) fn adls_storage(cred: lakehouse_catalog::AdlsCred) -> StorageBackend {
-    StorageBackend::Adls {
-        account_name: "acct".into(),
-        cred,
-    }
-}
-
 pub(super) fn minimal_spec() -> ScanSpec {
     CommonScanSpec {
         storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {

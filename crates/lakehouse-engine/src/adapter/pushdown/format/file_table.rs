@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
-use lakehouse_catalog::{AdlsCred, StorageBackend};
+use lakehouse_catalog::StorageBackend;
 use object_store::ObjectStore;
 use vs_expression::Expr;
 
@@ -82,20 +82,6 @@ impl FileAttributes {
 }
 
 impl LoadedTable for FileTable {
-    fn row_filter_refusal(&self) -> Option<&'static str> {
-        // A key signs one URL per file, which a row filter limits; a SAS reads every file.
-        let StorageBackend::Adls {
-            cred: AdlsCred::Sas(_),
-            ..
-        } = self.storage
-        else {
-            return None;
-        };
-        Some(
-            "an ADLS FILE_URL carries a SAS that reads every file, so a row filter cannot limit it",
-        )
-    }
-
     /// A conjunct over `FILE_URL` names no attribute value, so it keeps every file.
     fn prune<'a>(
         &'a self,
