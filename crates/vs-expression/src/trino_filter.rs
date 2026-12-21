@@ -4,7 +4,7 @@
 //! supported forms is refused by the name of its construct, never echoed, so a refusal reveals no
 //! more of the policy.
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CharacterLength, DataType, DateTimeField, ExactNumberInfo,
     Expr as Ast, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Interval,
@@ -29,12 +29,9 @@ pub struct FilterColumn {
     pub ty: Option<ExasolType>,
 }
 
-struct DeclaredTypes<'a>(&'a [FilterColumn]);
-
-impl ColumnTypeLookup for DeclaredTypes<'_> {
+impl ColumnTypeLookup for &[FilterColumn] {
     fn column_type(&self, column: &Column) -> Option<ExasolType> {
-        self.0
-            .iter()
+        self.iter()
             .find(|declared| declared.column == *column)
             .and_then(|declared| declared.ty)
     }
@@ -82,12 +79,11 @@ pub fn parse_trino_row_filter(
     if parser.peek_token().token != Token::EOF {
         return Err(unparsable());
     }
-    let declared = DeclaredTypes(columns);
     FilterParser {
         columns,
         current_user,
         // Any version will do: a type the typed pass leaves unproven passes every check.
-        typing: ScanTyping::new(&declared, ExasolVersion::Unknown),
+        typing: ScanTyping::new(&columns, ExasolVersion::Unknown),
     }
     .predicate(&ast)
 }
@@ -136,16 +132,10 @@ impl FilterParser<'_> {
                 list,
                 negated,
             } => {
-                let mut operands =
+                let mut values =
                     self.unified(std::iter::once(expr.as_ref()).chain(list).collect())?;
-                let expression = Box::new(operands.remove(0));
-                Ok(negate(
-                    Expr::InList {
-                        expression,
-                        values: operands,
-                    },
-                    *negated,
-                ))
+                let expression = Box::new(values.remove(0));
+                Ok(negate(Expr::InList { expression, values }, *negated))
             }
             Ast::Between {
                 expr,
@@ -153,16 +143,15 @@ impl FilterParser<'_> {
                 low,
                 high,
             } => {
-                let [expression, low, high] =
-                    self.same_family([expr.as_ref(), low.as_ref(), high.as_ref()])?;
-                Ok(negate(
-                    Expr::Between {
-                        expression: Box::new(expression),
-                        low: Box::new(low),
-                        high: Box::new(high),
-                    },
-                    *negated,
-                ))
+                let [expression, low, high] = self
+                    .same_family([expr.as_ref(), low.as_ref(), high.as_ref()])?
+                    .map(Box::new);
+                let between = Expr::Between {
+                    expression,
+                    low,
+                    high,
+                };
+                Ok(negate(between, *negated))
             }
             Ast::Like {
                 negated,
@@ -205,26 +194,19 @@ impl FilterParser<'_> {
             },
             Ast::Value(value) => literal(&value.value),
             Ast::UnaryOp {
-                op: op @ (UnaryOperator::Minus | UnaryOperator::Plus),
+                op: UnaryOperator::Minus,
                 expr,
-            } => match (op, expr.as_ref()) {
-                (
-                    _,
-                    Ast::Value(ValueWithSpan {
-                        value: Value::Number(digits, _),
-                        ..
-                    }),
-                ) => {
-                    let sign = if matches!(op, UnaryOperator::Minus) {
-                        "-"
-                    } else {
-                        ""
-                    };
-                    Ok(number(&format!("{sign}{digits}")))
-                }
-                (UnaryOperator::Minus, _) => Ok(call("NEG", vec![self.typed(expr, NUMBER, "-")?])),
-                _ => self.typed(expr, NUMBER, "+"),
+            } => match expr.as_ref() {
+                Ast::Value(ValueWithSpan {
+                    value: Value::Number(digits, _),
+                    ..
+                }) => Ok(number(&format!("-{digits}"))),
+                _ => Ok(call("NEG", vec![self.typed(expr, NUMBER, "-")?])),
             },
+            Ast::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => self.typed(expr, NUMBER, "+"),
             Ast::BinaryOp { left, op, right } => self.binary(left, op, right),
             Ast::Cast {
                 kind,
@@ -251,14 +233,14 @@ impl FilterParser<'_> {
                 substring_from: Some(from),
                 substring_for,
                 ..
-            } => {
-                let mut arguments = vec![self.typed(expr, TEXT, "substr")?];
-                arguments.push(self.typed(from, NUMBER, "substr")?);
-                if let Some(length) = substring_for {
-                    arguments.push(self.typed(length, NUMBER, "substr")?);
-                }
-                Ok(call("SUBSTR", arguments))
-            }
+            } => self.named(
+                "substr",
+                [expr, from]
+                    .into_iter()
+                    .chain(substring_for)
+                    .map(AsRef::as_ref)
+                    .collect(),
+            ),
             Ast::Position { expr, r#in } => Ok(call(
                 "INSTR",
                 vec![
@@ -271,12 +253,17 @@ impl FilterParser<'_> {
                 trim_what,
                 expr,
                 trim_characters,
-            } => self.trim(
-                trim_where.as_ref(),
-                trim_what.as_deref(),
-                expr,
-                trim_characters.as_deref(),
-            ),
+            } => {
+                let name = match trim_where {
+                    None | Some(TrimWhereField::Both) => "trim",
+                    Some(TrimWhereField::Leading) => "ltrim",
+                    Some(TrimWhereField::Trailing) => "rtrim",
+                };
+                let mut arguments = vec![expr.as_ref()];
+                arguments.extend(trim_what.as_deref());
+                arguments.extend(trim_characters.iter().flatten());
+                self.named(name, arguments)
+            }
             Ast::Extract { field, expr, .. } => {
                 let field = extract_field(&field.to_string()).ok_or_else(|| {
                     uses("EXTRACT of a field other than YEAR, MONTH, DAY, HOUR, MINUTE, or SECOND")
@@ -297,19 +284,19 @@ impl FilterParser<'_> {
     }
 
     fn binary(&self, left: &Ast, op: &BinaryOperator, right: &Ast) -> Result<Expr, String> {
-        let arithmetic = |function: &str| -> Result<Expr, String> {
-            let name = op.to_string();
-            let operands = vec![
-                self.typed(left, NUMBER, &name)?,
-                self.typed(right, NUMBER, &name)?,
-            ];
-            Ok(call(function, operands))
+        let name = op.to_string();
+        let operands = |family| -> Result<Vec<Expr>, String> {
+            Ok(vec![
+                self.typed(left, family, &name)?,
+                self.typed(right, family, &name)?,
+            ])
         };
+        let arithmetic = |function| Ok(call(function, operands(NUMBER)?));
         match (op, right) {
             (BinaryOperator::Plus | BinaryOperator::Minus, Ast::Interval(interval)) => {
                 let subtract = matches!(op, BinaryOperator::Minus);
                 let (function, amount) = interval_addition(interval, subtract)?;
-                let date = self.typed(left, DATETIME, &op.to_string())?;
+                let date = self.typed(left, DATETIME, &name)?;
                 Ok(call(function, vec![date, amount]))
             }
             (BinaryOperator::Plus, _) => arithmetic("ADD"),
@@ -317,13 +304,7 @@ impl FilterParser<'_> {
             (BinaryOperator::Multiply, _) => arithmetic("MULT"),
             (BinaryOperator::Divide, _) => arithmetic("FLOAT_DIV"),
             (BinaryOperator::Modulo, _) => arithmetic("MOD"),
-            (BinaryOperator::StringConcat, _) => Ok(call(
-                "CONCAT",
-                vec![
-                    self.typed(left, TEXT, "||")?,
-                    self.typed(right, TEXT, "||")?,
-                ],
-            )),
+            (BinaryOperator::StringConcat, _) => Ok(call("CONCAT", operands(TEXT)?)),
             (op, _) if compare_op(op).is_some() || is_junction(op) => {
                 Err(uses("a predicate where a value is expected"))
             }
@@ -365,31 +346,6 @@ impl FilterParser<'_> {
         }))
     }
 
-    fn trim(
-        &self,
-        side: Option<&TrimWhereField>,
-        characters: Option<&Ast>,
-        subject: &Ast,
-        listed: Option<&[Ast]>,
-    ) -> Result<Expr, String> {
-        let characters = match (characters, listed) {
-            (None, None) => None,
-            (Some(characters), None) => Some(characters),
-            (None, Some([characters])) if side.is_none() => Some(characters),
-            _ => return Err(uses("a TRIM form outside the supported subset")),
-        };
-        let function = match side {
-            None | Some(TrimWhereField::Both) => "TRIM",
-            Some(TrimWhereField::Leading) => "LTRIM",
-            Some(TrimWhereField::Trailing) => "RTRIM",
-        };
-        let mut arguments = vec![self.typed(subject, TEXT, "trim")?];
-        if let Some(characters) = characters {
-            arguments.push(self.typed(characters, TEXT, "trim")?);
-        }
-        Ok(call(function, arguments))
-    }
-
     fn function(&self, function: &Function) -> Result<Expr, String> {
         if function.over.is_some()
             || function.filter.is_some()
@@ -405,8 +361,11 @@ impl FilterParser<'_> {
             [ObjectNamePart::Identifier(ident)] => ident.value.to_lowercase(),
             _ => return Err(uses("a qualified function name")),
         };
-        let arguments = function_arguments(&function.args)?;
-        let name = name.as_str();
+        self.named(&name, function_arguments(&function.args)?)
+    }
+
+    /// The call of the Trino function `name`, lower-cased, over `arguments`.
+    fn named(&self, name: &str, arguments: Vec<&Ast>) -> Result<Expr, String> {
         if arguments.is_empty() {
             let clock = |function| Ok(call(function, Vec::new()));
             match name {
@@ -438,9 +397,8 @@ impl FilterParser<'_> {
             Ok(call(exasol, typed))
         };
         match name {
-            "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "reverse" | "length" => {
-                simple(&name.to_uppercase(), &[TEXT], 0)
-            }
+            "lower" | "upper" | "reverse" | "length" => simple(&name.to_uppercase(), &[TEXT], 0),
+            "trim" | "ltrim" | "rtrim" => simple(&name.to_uppercase(), &[TEXT, TEXT], 1),
             "replace" => simple("REPLACE", &[TEXT, TEXT, TEXT], 1),
             "lpad" | "rpad" => simple(&name.to_uppercase(), &[TEXT, NUMBER, TEXT], 0),
             "substr" | "substring" => simple("SUBSTR", &[TEXT, NUMBER, NUMBER], 1),
@@ -460,35 +418,21 @@ impl FilterParser<'_> {
             }
             "coalesce" => {
                 count(1..=usize::MAX)?;
-                let mut operands = self.unified(arguments)?;
-                let last = operands
-                    .pop()
-                    .unwrap_or_else(|| unreachable!("one argument or more"));
-                if operands.is_empty() {
-                    return Ok(last);
+                let mut results = self.unified(arguments)?;
+                if results.len() == 1 {
+                    return Ok(results.remove(0));
                 }
-                let whens = operands
-                    .iter()
-                    .map(|operand| Expr::IsNotNull(Box::new(operand.clone())))
-                    .collect();
-                operands.push(last);
-                let case = CaseExpr {
-                    basis: None,
-                    whens,
-                    results: operands,
-                };
-                Ok(Expr::Case(case))
+                let tested = &results[..results.len() - 1];
+                let whens = tested.iter().cloned().map(Box::new).map(Expr::IsNotNull);
+                Ok(searched_case(whens.collect(), results))
             }
             "if" => {
                 count(2..=3)?;
                 let condition = self.predicate(arguments[0])?;
-                let results = self.unified(arguments[1..].to_vec())?;
-                let case = CaseExpr {
-                    basis: None,
-                    whens: vec![condition],
-                    results,
-                };
-                Ok(Expr::Case(case))
+                Ok(searched_case(
+                    vec![condition],
+                    self.unified(arguments[1..].to_vec())?,
+                ))
             }
             "date_add" => {
                 count(3..=3)?;
@@ -614,6 +558,15 @@ impl FilterParser<'_> {
     }
 }
 
+fn searched_case(whens: Vec<Expr>, results: Vec<Expr>) -> Expr {
+    let case = CaseExpr {
+        basis: None,
+        whens,
+        results,
+    };
+    Expr::Case(case)
+}
+
 /// The call of a function the row-filter parser names, which the pushdown translates.
 fn call(name: &str, arguments: Vec<Expr>) -> Expr {
     let function =
@@ -659,18 +612,14 @@ fn interval_addition(interval: &Interval, subtract: bool) -> Result<(&'static st
         Some(DateTimeField::Day | DateTimeField::Days) => "ADD_DAYS",
         _ => return Err(refused()),
     };
-    let (negative, digits) = match amount.strip_prefix('-') {
-        Some(digits) => (true, digits),
-        None => (false, amount.as_str()),
+    let amount: i64 = amount.parse().map_err(|_| refused())?;
+    let amount = if subtract {
+        amount.checked_neg()
+    } else {
+        Some(amount)
     };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return Err(refused());
-    }
-    let sign = if negative != subtract { "-" } else { "" };
-    Ok((
-        function,
-        Expr::Literal(Literal::ExactNumeric(format!("{sign}{digits}"))),
-    ))
+    let amount = Literal::ExactNumeric(amount.ok_or_else(refused)?.to_string());
+    Ok((function, Expr::Literal(amount)))
 }
 
 /// The Exasol type of a Trino `CAST` target.
@@ -731,9 +680,8 @@ fn typed_literal(data_type: &DataType, value: &Value) -> Result<Expr, String> {
                 .ok()
                 .filter(in_exasol_range)
                 .ok_or_else(unreadable)?;
-            Ok(Expr::Literal(Literal::Date(
-                date.format("%Y-%m-%d").to_string(),
-            )))
+            let text = date.format("%Y-%m-%d").to_string();
+            Ok(Expr::Literal(Literal::Date(text)))
         }
         DataType::Timestamp(_, TimezoneInfo::None) => {
             let (local, offset) = timestamp_parts(text.trim())?;
@@ -746,16 +694,14 @@ fn typed_literal(data_type: &DataType, value: &Value) -> Result<Expr, String> {
                 .filter(|utc| in_exasol_range(&utc.date()))
                 .ok_or_else(unreadable)?;
             let digits = TimestampLiteral(local).type_precision();
-            Ok(Expr::Literal(Literal::Timestamp(timestamp_text(
-                utc, digits,
-            ))))
+            let text = timestamp_text(utc, digits);
+            Ok(Expr::Literal(Literal::Timestamp(text)))
         }
         _ => Err(uses("a date, time, or interval literal")),
     }
 }
 
 fn in_exasol_range(date: &NaiveDate) -> bool {
-    use chrono::Datelike;
     (1..=9999).contains(&date.year())
 }
 

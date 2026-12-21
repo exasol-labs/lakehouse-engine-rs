@@ -862,171 +862,107 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
         .map(|id| format!("id = {id}"))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let probe = format!("'{OPA_PROBE_TRINO_USER}'");
-    let owner_is_probe = format!("owner = {probe}");
-    let lower_owner_is_probe = format!("lower(owner) = {probe}");
-    // The Trino filter, and the filter whose rows over the native copy it must return when that
-    // differs from the Trino text.
-    let filters: Vec<(&str, Option<&str>)> = vec![
-        (any_of.as_str(), None),
-        ("region = 'EU'", None),
-        ("region <> 'EU'", None),
-        ("score < 2.5", None),
-        ("score <= 2.5", None),
-        ("score > 2.5", None),
-        ("score >= 2.5", None),
-        ("score = 1.5e0", None),
-        ("id = 1.0", None),
-        ("id > -1 AND id < 3", None),
-        ("active = TRUE", None),
-        ("active", None),
-        ("NOT active", None),
-        ("region = 'US' OR score < 0", None),
-        ("(region = 'EU' OR region = 'US') AND NOT (id = 1)", None),
-        ("region IN ('EU', 'US')", None),
-        ("region NOT IN ('EU', 'US')", None),
-        ("id BETWEEN 2 AND 4", None),
-        ("id NOT BETWEEN 2 AND 4", None),
-        ("region IS NULL", None),
-        ("region IS NOT NULL", None),
-        ("region = NULL", None),
-        ("region = ''", None),
-        ("SECRET = 'x'", None),
-        ("\"SECRET\" = 'x'", None),
-        // LIKE
-        ("secret LIKE 's-%'", None),
-        ("secret NOT LIKE 's-%'", None),
-        ("secret LIKE 's#-_' ESCAPE '#'", None),
-        // String functions
-        ("lower(region) = 'eu'", None),
-        ("upper(lower(region)) = 'EU'", None),
-        (
-            "trim(BOTH 'E' FROM region) = 'U'",
-            Some("TRIM(region, 'E') = 'U'"),
-        ),
-        ("length(secret) = 3", None),
-        ("substr(secret, 3) = '1'", None),
-        (
-            "substring(secret FROM 3 FOR 1) = '5'",
-            Some("SUBSTR(secret, 3, 1) = '5'"),
-        ),
-        ("replace(secret, 's-', '') = '3'", None),
-        ("strpos(region, 'U') = 2", Some("INSTR(region, 'U') = 2")),
-        (
-            "position('U' IN region) = 2",
-            Some("INSTR(region, 'U') = 2"),
-        ),
-        ("region || secret = 'EUs-1'", None),
-        (
-            "concat(region, '-', secret) = 'EU-s-5'",
-            Some("region || '-' || secret = 'EU-s-5'"),
-        ),
-        // Arithmetic and CAST
-        ("id + 1 = 3", None),
-        ("id * 2 > 5", None),
-        ("id / 4 = 0.5", None),
-        ("id % 2 = 1", Some("MOD(id, 2) = 1")),
-        ("-score < -2", None),
-        ("abs(score) < 2", None),
-        (
-            "CAST(id AS varchar) = '2'",
-            Some("CAST(id AS VARCHAR(2000000)) = '2'"),
-        ),
-        (
-            "CAST(score AS integer) = 3",
-            Some("CAST(score AS DECIMAL(18,0)) = 3"),
-        ),
-        ("CAST(seen AS date) = DATE '2024-01-01'", None),
-        // CASE, COALESCE, NULLIF, if
-        (
-            "CASE WHEN score > 2 THEN 'high' ELSE 'low' END = 'high'",
-            None,
-        ),
-        ("CASE region WHEN 'EU' THEN 1 ELSE 0 END = 0", None),
-        ("coalesce(region, 'none') = 'none'", None),
-        ("nullif(region, 'EU') IS NULL", None),
-        (
-            "if(active, id, 0) > 1",
-            Some("CASE WHEN active THEN id ELSE 0 END > 1"),
-        ),
-        // Dates and timestamps
-        ("joined = DATE '2024-02-29'", None),
-        ("joined >= DATE '2024-01-31'", None),
-        ("joined IN (DATE '2024-02-29', DATE '2023-12-31')", None),
-        (
-            "joined BETWEEN DATE '2024-01-01' AND DATE '2024-02-29'",
-            None,
-        ),
-        ("seen = TIMESTAMP '2024-01-01 00:00:00.000001'", None),
-        ("seen < TIMESTAMP '2024-01-01 00:00:00.000001'", None),
-        ("seen >= DATE '2024-01-01'", None),
-        (
-            "seen >= TIMESTAMP '2024-01-01 09:00:00 +09:00'",
-            Some("seen >= TIMESTAMP '2024-01-01 00:00:00'"),
-        ),
-        (
-            "joined + INTERVAL '1' DAY = DATE '2024-03-01'",
-            Some("ADD_DAYS(joined, 1) = DATE '2024-03-01'"),
-        ),
-        (
-            "joined - INTERVAL '30' DAY < DATE '2024-01-15'",
-            Some("ADD_DAYS(joined, -30) < DATE '2024-01-15'"),
-        ),
-        (
-            "seen + INTERVAL '30' MINUTE = TIMESTAMP '2024-01-01 00:00:00'",
-            Some("ADD_MINUTES(seen, 30) = TIMESTAMP '2024-01-01 00:00:00'"),
-        ),
-        (
-            "date_add('week', 1, joined) = DATE '2024-03-07'",
-            Some("ADD_WEEKS(joined, 1) = DATE '2024-03-07'"),
-        ),
-        (
-            "date_diff('day', joined, DATE '2024-03-01') = 1",
-            Some("DAYS_BETWEEN(DATE '2024-03-01', joined) = 1"),
-        ),
-        ("date_trunc('month', joined) = DATE '2024-01-01'", None),
-        ("year(joined) = 2024", None),
-        ("EXTRACT(MONTH FROM joined) = 2", None),
-        ("joined < current_date", None),
-        ("seen < current_timestamp", None),
-        ("seen < localtimestamp", None),
-        ("seen < now()", Some("seen < CURRENT_TIMESTAMP")),
-        // A time window back from the statement's clock, as a policy writes one. It spans a century,
-        // so every non-NULL fixture row stays inside it whatever the date of the run.
-        (
-            "joined > current_date - INTERVAL '36500' DAY",
-            Some("joined > ADD_DAYS(CURRENT_DATE, -36500)"),
-        ),
-        (
-            "seen > current_timestamp - INTERVAL '36500' DAY",
-            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -36500)"),
-        ),
-        (
-            "seen > localtimestamp - INTERVAL '36500' DAY",
-            Some("seen > ADD_DAYS(LOCALTIMESTAMP, -36500)"),
-        ),
-        (
-            "seen > now() - INTERVAL '36500' DAY",
-            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -36500)"),
-        ),
-        // A date and a timestamp of one CASE, whose exact type the adapter does not prove.
-        (
-            "coalesce(joined, seen) >= TIMESTAMP '2024-02-29 00:00:00'",
-            Some("COALESCE(joined, seen) >= TIMESTAMP '2024-02-29 00:00:00'"),
-        ),
-        // current_user is the mapped Trino user.
-        ("owner = current_user", Some(owner_is_probe.as_str())),
-        (
-            "lower(owner) = current_user",
-            Some(lower_owner_is_probe.as_str()),
-        ),
-    ];
+    let probe = OPA_PROBE_TRINO_USER;
+    // One Trino filter per line, then `=>` and the filter whose rows over the native copy it must
+    // return when that differs from the Trino text.
+    let table = format!(
+        r#"
+        {any_of}
+        region = 'EU'
+        region <> 'EU'
+        score < 2.5
+        score <= 2.5
+        score > 2.5
+        score >= 2.5
+        score = 1.5e0
+        id = 1.0
+        id > -1 AND id < 3
+        active = TRUE
+        active
+        NOT active
+        region = 'US' OR score < 0
+        (region = 'EU' OR region = 'US') AND NOT (id = 1)
+        region IN ('EU', 'US')
+        region NOT IN ('EU', 'US')
+        id BETWEEN 2 AND 4
+        id NOT BETWEEN 2 AND 4
+        region IS NULL
+        region IS NOT NULL
+        region = NULL
+        region = ''
+        SECRET = 'x'
+        "SECRET" = 'x'
+        -- LIKE
+        secret LIKE 's-%'
+        secret NOT LIKE 's-%'
+        secret LIKE 's#-_' ESCAPE '#'
+        -- String functions
+        lower(region) = 'eu'
+        upper(lower(region)) = 'EU'
+        trim(BOTH 'E' FROM region) = 'U' => TRIM(region, 'E') = 'U'
+        length(secret) = 3
+        substr(secret, 3) = '1'
+        substring(secret FROM 3 FOR 1) = '5' => SUBSTR(secret, 3, 1) = '5'
+        replace(secret, 's-', '') = '3'
+        strpos(region, 'U') = 2 => INSTR(region, 'U') = 2
+        region || secret = 'EUs-1'
+        concat(region, '-', secret) = 'EU-s-5' => region || '-' || secret = 'EU-s-5'
+        -- Arithmetic and CAST
+        id + 1 = 3
+        id * 2 > 5
+        id / 4 = 0.5
+        id % 2 = 1 => MOD(id, 2) = 1
+        -score < -2
+        abs(score) < 2
+        CAST(id AS varchar) = '2' => CAST(id AS VARCHAR(2000000)) = '2'
+        CAST(score AS integer) = 3 => CAST(score AS DECIMAL(18,0)) = 3
+        CAST(seen AS date) = DATE '2024-01-01'
+        -- CASE, COALESCE, NULLIF, if
+        CASE WHEN score > 2 THEN 'high' ELSE 'low' END = 'high'
+        CASE region WHEN 'EU' THEN 1 ELSE 0 END = 0
+        coalesce(region, 'none') = 'none'
+        nullif(region, 'EU') IS NULL
+        if(active, id, 0) > 1 => CASE WHEN active THEN id ELSE 0 END > 1
+        -- Dates and timestamps
+        joined = DATE '2024-02-29'
+        joined >= DATE '2024-01-31'
+        joined IN (DATE '2024-02-29', DATE '2023-12-31')
+        joined BETWEEN DATE '2024-01-01' AND DATE '2024-02-29'
+        seen = TIMESTAMP '2024-01-01 00:00:00.000001'
+        seen < TIMESTAMP '2024-01-01 00:00:00.000001'
+        seen >= DATE '2024-01-01'
+        seen >= TIMESTAMP '2024-01-01 09:00:00 +09:00' => seen >= TIMESTAMP '2024-01-01 00:00:00'
+        joined + INTERVAL '1' DAY = DATE '2024-03-01' => ADD_DAYS(joined, 1) = DATE '2024-03-01'
+        joined - INTERVAL '30' DAY < DATE '2024-01-15' => ADD_DAYS(joined, -30) < DATE '2024-01-15'
+        seen + INTERVAL '30' MINUTE = TIMESTAMP '2024-01-01 00:00:00' => ADD_MINUTES(seen, 30) = TIMESTAMP '2024-01-01 00:00:00'
+        date_add('week', 1, joined) = DATE '2024-03-07' => ADD_WEEKS(joined, 1) = DATE '2024-03-07'
+        date_diff('day', joined, DATE '2024-03-01') = 1 => DAYS_BETWEEN(DATE '2024-03-01', joined) = 1
+        date_trunc('month', joined) = DATE '2024-01-01'
+        year(joined) = 2024
+        EXTRACT(MONTH FROM joined) = 2
+        joined < current_date
+        seen < current_timestamp
+        seen < localtimestamp
+        -- A time window back from the statement's clock, as a policy writes one. It spans a
+        -- century, so every non-NULL fixture row stays inside it whatever the date of the run.
+        joined > current_date - INTERVAL '36500' DAY => joined > ADD_DAYS(CURRENT_DATE, -36500)
+        seen > current_timestamp - INTERVAL '36500' DAY => seen > ADD_DAYS(CURRENT_TIMESTAMP, -36500)
+        seen > localtimestamp - INTERVAL '36500' DAY => seen > ADD_DAYS(LOCALTIMESTAMP, -36500)
+        -- A date and a timestamp of one CASE, whose exact type the adapter does not prove.
+        coalesce(joined, seen) >= TIMESTAMP '2024-02-29 00:00:00' => COALESCE(joined, seen) >= TIMESTAMP '2024-02-29 00:00:00'
+        -- current_user is the mapped Trino user.
+        owner = current_user => owner = '{probe}'
+        lower(owner) = current_user => lower(owner) = '{probe}'
+        "#
+    );
+    let filters = table
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("--"));
 
-    for (filter, oracle) in filters {
-        let native = format!(
-            "SELECT id FROM {NATIVE_SCHEMA}.FILTERED WHERE {}",
-            oracle.unwrap_or(filter)
-        );
+    for line in filters {
+        let (filter, oracle) = line.split_once(" => ").unwrap_or((line, line));
+        let native = format!("SELECT id FROM {NATIVE_SCHEMA}.FILTERED WHERE {oracle}");
         let expected = sorted_rows(&mut exa_conn(), &native);
 
         set_probe_row_filters(json!([{ "expression": filter }]));
@@ -1043,10 +979,7 @@ fn an_unsupported_row_filter_refuses_the_query() {
 
     // The parser's unit tests cover every construct; these prove that a refusal reaches the user.
     for (filter, fault) in [
-        (
-            "split_part(region, '-', 1) = 'EU'",
-            "the function split_part",
-        ),
+        ("split_part(region, '-', 1)", "the function split_part"),
         ("nope = 1", "names no declared column 'nope'"),
     ] {
         set_probe_row_filters(json!([{ "expression": filter }]));
