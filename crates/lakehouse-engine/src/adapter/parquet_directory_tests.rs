@@ -1,7 +1,7 @@
 use super::*;
 use crate::adapter::pushdown::test_support::assert_mentions;
 use crate::adapter::tests::parquet_fixture::{
-    directory_options, in_memory_store, nullable, object_meta, parquet_bytes, parquet_footer_bytes,
+    directory_options, in_memory_store, nullable, parquet_bytes, parquet_footer_bytes,
     parquet_schema_footer_bytes, values,
 };
 use crate::adapter::tests::recording_store::RecordingStore;
@@ -865,7 +865,13 @@ async fn file_pattern_selects_listing_depth_and_file_name_rule() {
 /// Scenario: The file pattern selects the listing depth and the file-name rule
 #[test]
 fn a_zero_length_object_is_no_data_file_under_any_pattern() {
-    let meta = |key: &str, size| object_meta(&under_root(key), size, chrono::DateTime::UNIX_EPOCH);
+    let meta = |key: &str, size| object_store::ObjectMeta {
+        location: StorePath::parse(under_root(key)).unwrap(),
+        last_modified: chrono::DateTime::UNIX_EPOCH,
+        size,
+        e_tag: None,
+        version: None,
+    };
     for pattern in [
         FilePattern::ParquetAtAnyDepth,
         FilePattern::AnyDirectChild,

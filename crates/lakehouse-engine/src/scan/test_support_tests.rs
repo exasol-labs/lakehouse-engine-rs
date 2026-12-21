@@ -6,8 +6,8 @@ use crate::scan::field_id_projection::build_logical_arrow_schema;
 use crate::scan::raw_scan::{build_scan_sql, register_files};
 use crate::scan::session_config_for_spec;
 use crate::scan::spec::{
-    CommonScanSpec, FileEntry, JoinSpec, JoinType, LogicalField, ScanSpec, ScanStorage,
-    StorageBackend, StorageProps,
+    CommonScanSpec, FileEntry, FileListLeg, JoinSpec, JoinType, LogicalField, ScanSpec,
+    ScanStorage, StorageBackend, StorageProps,
 };
 use crate::scan::{FieldIdExprAdapterFactory, FieldIdResolution, ResolvedScanStorage};
 use arrow::array::ArrayRef;
@@ -22,6 +22,13 @@ use parquet::arrow::ArrowWriter;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The file-list leg of the file table `docs.scans`.
+pub(crate) fn file_list_leg() -> FileListLeg {
+    FileListLeg {
+        table: "docs.scans".into(),
+    }
+}
 
 /// A flat source field with no default, nested type, or physical-name mapping.
 pub(crate) fn logical_field(

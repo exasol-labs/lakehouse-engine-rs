@@ -63,21 +63,6 @@ pub(crate) fn parquet_schema_footer_bytes(schema: SchemaType) -> Vec<u8> {
     bytes
 }
 
-/// The listing entry of the raw object key `key`.
-pub(crate) fn object_meta(
-    key: &str,
-    size: u64,
-    last_modified: chrono::DateTime<chrono::Utc>,
-) -> object_store::ObjectMeta {
-    object_store::ObjectMeta {
-        location: StorePath::parse(key).expect("the fixture key is a valid store path"),
-        last_modified,
-        size,
-        e_tag: None,
-        version: None,
-    }
-}
-
 pub(crate) async fn in_memory_store(objects: &[(&str, &[u8])]) -> Arc<InMemory> {
     let store = InMemory::new();
     for (key, bytes) in objects {

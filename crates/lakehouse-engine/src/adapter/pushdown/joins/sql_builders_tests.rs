@@ -2915,9 +2915,7 @@ fn no_broadcast_pair_includes_a_file_table_in_either_direction() {
     for file_table in [0, 1] {
         let fixture = parsed(&request);
         let mut sides = customer_orders_sides(&fixture, 10, 100);
-        sides[file_table].scan.file_list = Some(crate::scan::spec::FileListLeg {
-            table: "docs.scans".into(),
-        });
+        sides[file_table].scan.file_list = Some(crate::scan::test_support::file_list_leg());
         let sql = render_resolved_join(
             &parsed_pushdown(&request),
             &fixture.join(),

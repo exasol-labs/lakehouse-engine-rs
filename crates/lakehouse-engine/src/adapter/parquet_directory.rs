@@ -244,7 +244,7 @@ pub async fn list_location_files(
 
 /// `None` for an object that is no data file under `pattern`. A zero-length object may be a
 /// directory marker, whose trailing `/` the parsed location drops, so none is a data file.
-pub(crate) fn listed_file(
+fn listed_file(
     meta: object_store::ObjectMeta,
     prefix: &StorePath,
     pattern: FilePattern,

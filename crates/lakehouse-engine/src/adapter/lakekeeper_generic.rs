@@ -244,7 +244,7 @@ fn unlisted_format(format: Option<&str>) -> String {
 }
 
 /// A file table's fixed columns; its files are listed only when a query reads it.
-pub(crate) fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
+fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
     let columns = file_table_fields()
         .into_iter()
         .map(|(field, partition)| CatalogColumn {
