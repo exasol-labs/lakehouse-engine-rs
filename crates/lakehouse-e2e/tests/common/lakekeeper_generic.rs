@@ -8,18 +8,13 @@ use super::lakekeeper::{
     catalog_uri_host, http_client, keycloak_client_credentials_token, warehouse_prefix,
 };
 use super::raw_parquet::{encode_parquet, put_fixture_object};
+use super::sigv4::sigv4_headers;
 use super::stack::{local_stack_connection_password, seaweedfs_url};
 use arrow::record_batch::RecordBatch;
 use aws_credential_types::Credentials;
-use aws_sigv4::http_request::{
-    PayloadChecksumKind, SignableBody, SignableRequest, SigningParams, SigningSettings, sign,
-};
-use aws_sigv4::sign::v4;
-use aws_smithy_runtime_api::client::identity::Identity;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// Creates `namespace` and each of its parents; an existing one counts as created.
 pub fn ensure_namespace(warehouse: &str, namespace: &[&str]) {
@@ -202,49 +197,19 @@ pub fn put_directory_marker(base_location: &str, directory: &str) {
         directory.ends_with('/'),
         "a directory marker key ends in '/'"
     );
-    let uri = format!("{base_location}/{directory}");
-    let (bucket, key) = split_s3_bucket_and_key(&uri);
+    let (bucket, key) = split_s3_bucket_and_key(base_location);
+    let url = format!("{}/{bucket}/{key}/{directory}", seaweedfs_url());
     let creds = local_stack_connection_password();
-    let identity: Identity =
-        Credentials::new(&creds.access_key, &creds.secret_key, None, None, "e2e").into();
-    let mut settings = SigningSettings::default();
-    settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
-    let params: SigningParams<'_> = v4::SigningParams::builder()
-        .identity(&identity)
-        .region(&creds.region)
-        .name("s3")
-        .time(SystemTime::now())
-        .settings(settings)
-        .build()
-        .expect("every SigV4 signing parameter is set")
-        .into();
-    let url = format!("{}/{bucket}/{key}", seaweedfs_url());
-    let parsed = reqwest::Url::parse(&url).unwrap_or_else(|e| panic!("parse {url}: {e}"));
-    let host = format!(
-        "{}:{}",
-        parsed.host_str().unwrap_or_default(),
-        parsed.port_or_known_default().unwrap_or(80)
-    );
-    let signable = SignableRequest::new(
-        "PUT",
-        &url,
-        std::iter::once(("host", host.as_str())),
-        SignableBody::Bytes(&[]),
-    )
-    .expect("a PUT with ASCII headers is signable");
-    let (instructions, _) = sign(signable, &params)
-        .expect("SigV4 signing of the marker PUT")
-        .into_parts();
+    let credentials = Credentials::new(&creds.access_key, &creds.secret_key, None, None, "e2e");
     let mut request = http_client().put(&url).body(Vec::new());
-    for (name, value) in instructions.headers() {
+    for (name, value) in sigv4_headers(credentials, &creds.region, "s3", "PUT", &url, &[]) {
         request = request.header(name, value);
     }
     let resp = request.send().unwrap_or_else(|e| panic!("PUT {url}: {e}"));
     let status = resp.status();
     assert!(
         status.is_success(),
-        "PUT of the directory marker {uri} returned {status}: {}",
-        resp.text().unwrap_or_default()
+        "PUT of the directory marker {url} returned {status}"
     );
 }
 

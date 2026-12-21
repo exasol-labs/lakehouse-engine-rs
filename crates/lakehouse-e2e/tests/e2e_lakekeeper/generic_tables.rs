@@ -4,8 +4,8 @@
 
 use super::common::e2e_harness::{
     VsProps, create_virtual_schema_with_password, enumerated_table_names, error_text, exa_conn,
-    schema_notes, skipped_entries, table_comment, try_create_virtual_schema_with_password,
-    value_to_string,
+    schema_notes, skipped_entries, sorted_rows, table_comment,
+    try_create_virtual_schema_with_password,
 };
 use super::common::exasol_ws::ExaConn;
 use super::common::lakekeeper::{
@@ -55,21 +55,6 @@ fn create_lakekeeper_vs(conn: &mut ExaConn, vs: &str, namespace: &str) {
         LAKEKEEPER_CATALOG_URI_INTERNAL,
         &vended(),
     );
-}
-
-fn sorted_rows(conn: &mut ExaConn, sql: &str) -> Vec<Vec<String>> {
-    let columns = conn.query_columns(sql);
-    let height = columns.first().map_or(0, Vec::len);
-    let mut rows: Vec<Vec<String>> = (0..height)
-        .map(|row| {
-            columns
-                .iter()
-                .map(|col| value_to_string(&col[row]))
-                .collect()
-        })
-        .collect();
-    rows.sort();
-    rows
 }
 
 #[track_caller]

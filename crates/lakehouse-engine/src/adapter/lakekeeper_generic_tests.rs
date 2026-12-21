@@ -176,46 +176,6 @@ async fn a_load_refused_with_403_is_no_stale_table() {
 }
 
 #[test]
-fn a_file_table_declares_its_fixed_columns() {
-    let ident = CatalogTableIdent {
-        namespace: vec!["ns".into()],
-        name: "scans".into(),
-    };
-
-    let table = file_table(ident.clone(), "s3://bucket/scans");
-
-    assert_eq!((table.ident, table.format), (ident, TableFormat::Files));
-    assert_eq!(table.storage_location.as_deref(), Some("s3://bucket/scans"));
-    let declared: Vec<(String, String, bool, Option<usize>)> = table
-        .columns
-        .iter()
-        .map(|column| {
-            let note =
-                ColumnDeclaration::read("SCANS", &column.name, column.declaration.as_deref())
-                    .expect("each column carries its declaration");
-            (
-                column.name.clone(),
-                note.source_type.arrow_type,
-                note.source_type.nullable,
-                note.partition,
-            )
-        })
-        .collect();
-    let column =
-        |name: &str, tag: &str, partition| (name.to_string(), tag.to_string(), false, partition);
-    assert_eq!(
-        declared,
-        vec![
-            column("FILE_PATH", "utf8", None),
-            column("FILE_SIZE", "decimal128(18,0)", None),
-            column("LAST_MODIFIED", "timestamp_us", Some(0)),
-            column("CONTENT_TYPE", "utf8", Some(1)),
-            column("FILE_URL", "utf8", None),
-        ]
-    );
-}
-
-#[test]
 fn an_unlisted_format_is_named_in_its_skip_reason() {
     for (format, expected) in [
         (None, "generic table reports no format"),
@@ -232,33 +192,28 @@ fn an_unlisted_format_is_named_in_its_skip_reason() {
 
 #[test]
 fn an_adls_file_url_needs_a_sas_that_permits_only_read_and_list() {
-    // The expected refusal, or `None` for an admitted SAS.
-    for (sas, refused) in [
-        ("sv=2023-11-03&sr=d&sp=rl&sig=SECRETSIG", None),
-        ("?sv=2023-11-03&sr=d&sp=r&sig=SECRETSIG", None),
+    // Each `sp` value with the refusal it gets, or `None` when it is admitted.
+    for (sp, refused) in [
+        (Some("rl"), None),
+        (Some("r"), None),
         (
-            "sv=2023-11-03&sr=d&sp=rawdl&sig=SECRETSIG",
+            Some("rawdl"),
             Some("permits more than read and list (permissions 'rawdl')"),
         ),
-        ("sv=2023-11-03&sr=d&sig=SECRETSIG", Some("cannot be read")),
-        (
-            "sv=2023-11-03&sr=d&sp=&sig=SECRETSIG",
-            Some("cannot be read"),
-        ),
-        (
-            "sv=2023-11-03&sr=d&sp=r%3Fl&sig=SECRETSIG",
-            Some("cannot be read"),
-        ),
-        (
-            "sv=2023-11-03&sr=d&sp=rz&sig=SECRETSIG",
-            Some("cannot be read"),
-        ),
+        (None, Some("cannot be read")),
+        (Some(""), Some("cannot be read")),
+        (Some("r%3Fl"), Some("cannot be read")),
+        (Some("rz"), Some("cannot be read")),
     ] {
-        let verdict = admits_file_urls(&AdlsCred::Sas(sas.into()));
+        let sas = match sp {
+            Some(sp) => format!("?sv=2023-11-03&sr=d&sp={sp}&sig=SECRETSIG"),
+            None => "sv=2023-11-03&sr=d&sig=SECRETSIG".to_string(),
+        };
+        let verdict = admits_file_urls(&AdlsCred::Sas(sas.clone()));
         match refused {
             None => assert_eq!(verdict, Ok(()), "{sas}"),
             Some(expected) => {
-                let reason = verdict.expect_err(sas);
+                let reason = verdict.expect_err(&sas);
                 assert!(
                     reason.contains(expected) && reason.contains("read-only"),
                     "{sas}: {reason}"

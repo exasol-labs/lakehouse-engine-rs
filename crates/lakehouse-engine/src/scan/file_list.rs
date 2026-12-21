@@ -4,10 +4,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::{ArrayRef, RecordBatch, StringArray};
+use arrow::compute::{CastOptions, cast_with_options};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
-use datafusion::scalar::ScalarValue;
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{AdlsCred, caching_client_options, redact_error_text, s3_builder};
 use object_store::aws::AmazonS3;
@@ -16,7 +16,6 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::scan::ObjectLocation;
 use crate::scan::field_id_projection::build_logical_arrow_schema;
-use crate::scan::partition_values::partition_scalar;
 use crate::scan::spec::{FileListLeg, LogicalField, ScanSpec, StorageBackend};
 use crate::scan::storage_ref::ResolvedScanStorage;
 
@@ -155,13 +154,14 @@ pub(super) async fn register_file_rows(
     let signer = FileUrlSigner::new(storage.primary(), &table_root, leg)?;
     let batch = file_rows(spec, leg, &table_root, &signer).await?;
     let table = MemTable::try_new(batch.schema(), vec![vec![batch]])
-        .map_err(|error| field_error(leg, "the rows", &error.to_string()))?;
+        .map_err(|error| rows_error(leg, error))?;
     ctx.register_table(table_name, Arc::new(table))
         .map_err(|error| UdfError::User(format!("failed to register table: {error}")))?;
     Ok(())
 }
 
-/// One row per assigned file entry, in the spec's logical schema.
+/// One row per assigned file entry, in the spec's logical schema. Each value is cast from its
+/// text as a partition value is, so a value its column's type cannot hold fails.
 async fn file_rows(
     spec: &ScanSpec,
     leg: &FileListLeg,
@@ -169,57 +169,39 @@ async fn file_rows(
     signer: &FileUrlSigner,
 ) -> Result<RecordBatch, UdfError> {
     let schema = build_logical_arrow_schema(&spec.common.logical_schema);
-    let mut columns: Vec<Vec<ScalarValue>> = vec![Vec::new(); schema.fields().len()];
+    let mut columns: Vec<Vec<Option<String>>> = vec![Vec::new(); schema.fields().len()];
     for entry in &spec.files {
         let file = ObjectLocation::parse_entry(&entry.path, &spec.common.table_root)?;
-        let raw_path = file
-            .key()
-            .prefix_match(table_root.key())
-            .map(|parts| {
-                parts
-                    .map(|part| part.as_ref().to_string())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .unwrap_or_else(|| file.to_string());
         for (field, values) in schema.fields().iter().zip(&mut columns) {
-            let name = field.name().as_str();
-            let value = match name {
-                FILE_PATH => ScalarValue::Utf8(Some(raw_path.clone())),
-                FILE_SIZE => {
-                    ScalarValue::try_from_string(entry.size.to_string(), field.data_type())
-                        .map_err(|error| field_error(leg, name, &error.to_string()))?
-                }
-                FILE_URL => ScalarValue::Utf8(Some(signer.url(&file).await?)),
-                _ => match entry.partition_values.get(name).and_then(Option::as_deref) {
-                    Some(value) => partition_scalar(value, field.data_type())
-                        .map_err(|error| field_error(leg, name, &error.to_string()))?,
-                    None => ScalarValue::try_from(field.data_type())
-                        .map_err(|error| field_error(leg, name, &error.to_string()))?,
-                },
-            };
-            values.push(value);
+            values.push(match field.name().as_str() {
+                FILE_PATH => Some(
+                    file.raw_relative_to(table_root)
+                        .unwrap_or_else(|| file.to_string()),
+                ),
+                FILE_SIZE => Some(entry.size.to_string()),
+                FILE_URL => Some(signer.url(&file).await?),
+                name => entry.partition_values.get(name).cloned().flatten(),
+            });
         }
     }
-    let arrays = columns
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    columns
         .into_iter()
         .zip(schema.fields())
         .map(|(values, field)| {
-            if values.is_empty() {
-                Ok(arrow::array::new_empty_array(field.data_type()))
-            } else {
-                ScalarValue::iter_to_array(values)
-            }
+            cast_with_options(&StringArray::from(values), field.data_type(), &options)
         })
         .collect::<Result<Vec<ArrayRef>, _>>()
-        .map_err(|error| field_error(leg, "the rows", &error.to_string()))?;
-    RecordBatch::try_new(schema, arrays)
-        .map_err(|error| field_error(leg, "the rows", &error.to_string()))
+        .and_then(|arrays| RecordBatch::try_new(schema, arrays))
+        .map_err(|error| rows_error(leg, error))
 }
 
-fn field_error(leg: &FileListLeg, column: &str, cause: &str) -> UdfError {
+fn rows_error(leg: &FileListLeg, cause: impl std::fmt::Display) -> UdfError {
     UdfError::User(format!(
-        "file table '{}': {column} cannot be built: {cause}",
+        "file table '{}': the rows cannot be built: {cause}",
         leg.table
     ))
 }

@@ -87,6 +87,12 @@ pub mod script_output;
     feature = "glue-e2e"
 ))]
 pub mod seed;
+#[cfg(any(
+    feature = "cloud-e2e",
+    feature = "lakekeeper-e2e",
+    feature = "azure-e2e"
+))]
+pub mod sigv4;
 pub mod stack;
 #[cfg(any(feature = "exasol-e2e", feature = "lakekeeper-e2e"))]
 pub mod table_state;

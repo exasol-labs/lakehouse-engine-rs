@@ -1066,6 +1066,16 @@ pub fn value_to_string(v: &serde_json::Value) -> String {
         .unwrap_or_else(|| v.to_string())
 }
 
+/// Every row of `sql` as text, sorted, so a comparison ignores the row order.
+pub fn sorted_rows(conn: &mut ExaConn, sql: &str) -> Vec<Vec<String>> {
+    let columns = conn.query_columns(sql);
+    let mut rows: Vec<Vec<String>> = (0..columns.first().map_or(0, Vec::len))
+        .map(|row| columns.iter().map(|c| value_to_string(&c[row])).collect())
+        .collect();
+    rows.sort();
+    rows
+}
+
 pub fn nullable_text(v: &serde_json::Value) -> Option<String> {
     (!v.is_null()).then(|| value_to_string(v))
 }

@@ -244,7 +244,7 @@ fn unlisted_format(format: Option<&str>) -> String {
 }
 
 /// A file table's fixed columns; its files are listed only when a query reads it.
-fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
+pub(crate) fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
     let columns = file_table_fields()
         .into_iter()
         .map(|(field, partition)| CatalogColumn {
@@ -285,22 +285,16 @@ pub(crate) fn admits_file_urls(cred: &AdlsCred) -> Result<(), String> {
     let permissions = sas
         .trim_start_matches('?')
         .split('&')
-        .find_map(|pair| pair.strip_prefix("sp="));
-    match permissions {
+        .find_map(|pair| pair.strip_prefix("sp="))
         // The Azure SAS permission letters; any other character makes `sp` unreadable.
-        Some(letters)
-            if !letters.is_empty() && letters.chars().all(|c| "racwdxyltfmeopi".contains(c)) =>
-        {
-            if letters.chars().all(|c| matches!(c, 'r' | 'l')) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "the vended SAS permits more than read and list (permissions '{letters}'); \
-                     {NEEDS_READ_ONLY}"
-                ))
-            }
-        }
-        _ => Err(format!(
+        .filter(|sp| !sp.is_empty() && sp.chars().all(|c| "racwdxyltfmeopi".contains(c)));
+    match permissions {
+        Some(letters) if letters.chars().all(|c| matches!(c, 'r' | 'l')) => Ok(()),
+        Some(letters) => Err(format!(
+            "the vended SAS permits more than read and list (permissions '{letters}'); \
+             {NEEDS_READ_ONLY}"
+        )),
+        None => Err(format!(
             "the permissions of the vended SAS cannot be read, so it may permit more than read \
              and list; {NEEDS_READ_ONLY}"
         )),

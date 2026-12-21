@@ -24,7 +24,7 @@ use common::e2e_harness::{
     create_virtual_schema_with_password, declared_type, enumerated_table_names, error_text,
     exa_conn, exa_conn_redacting, expected_join_rows, explain_virtual_sql, fetch_join_rows,
     has_broadcast_join_block, has_two_scan_wrapper, install_slc, join_query, parse_int,
-    projection_rows, runtime, schema_notes, upload_so, value_to_string,
+    projection_rows, runtime, schema_notes, sorted_rows, upload_so,
 };
 use common::exasol_ws::ExaConn;
 use common::lakekeeper::{
@@ -1416,15 +1416,6 @@ fn permission_check_refuses_explain_virtual_without_a_grant() {
     let message = error_text(&connect_as(DENIED_USER).try_execute(&sql), &sql);
 
     assert!(message.contains(&qualified(E2E_TABLE)), "{message}");
-}
-
-fn sorted_rows(conn: &mut ExaConn, sql: &str) -> Vec<Vec<String>> {
-    let columns = conn.query_columns(sql);
-    let mut rows: Vec<Vec<String>> = (0..columns.first().map_or(0, Vec::len))
-        .map(|row| columns.iter().map(|c| value_to_string(&c[row])).collect())
-        .collect();
-    rows.sort();
-    rows
 }
 
 /// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked

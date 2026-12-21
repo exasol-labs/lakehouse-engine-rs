@@ -1,12 +1,12 @@
 use super::*;
-use crate::adapter::column_notes::ColumnDeclaration;
+use crate::adapter::lakekeeper_generic::file_table;
 use crate::adapter::parquet_directory::listed_file;
 use crate::adapter::pushdown::test_support::{
     and, ast, compare, like, not, num_lit, or, predicate_equal, read_with_notes, sample_storage,
     str_lit, table_col, timestamp_lit,
 };
 use crate::adapter::tests::parquet_fixture::object_meta;
-use crate::scan::file_list::{FILE_URL, file_table_fields};
+use crate::scan::file_list::FILE_URL;
 use serde_json::Value as Json;
 
 const TABLE_ROOT: &str = "s3://bucket/docs/scans";
@@ -55,26 +55,26 @@ fn table(storage: StorageBackend) -> FileTable {
 }
 
 fn declared() -> DeclaredSchema {
-    let notes: Vec<(String, String)> = file_table_fields()
-        .into_iter()
-        .map(|(field, partition)| {
-            let name = field.name.clone();
-            let note = ColumnDeclaration {
-                source_type: field,
-                partition,
-                refused: None,
-            };
-            (name, note.encode())
-        })
-        .collect();
+    let ident = lakehouse_catalog::CatalogTableIdent {
+        namespace: vec!["docs".into()],
+        name: "scans".into(),
+    };
+    let table = file_table(ident, TABLE_ROOT);
+    let notes = table.columns.iter();
     read_with_notes(
         TABLE,
-        notes
-            .iter()
-            .map(|(name, note)| (name.as_str(), Some(note.as_str()))),
+        notes.map(|c| (c.name.as_str(), c.declaration.as_deref())),
     )
     .expect("the fixed notes read")
     .declared_schema()
+}
+
+/// Each name with its value, as the attribute maps hold them.
+fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, Option<String>> {
+    pairs
+        .iter()
+        .map(|(name, value)| (name.to_string(), Some(value.to_string())))
+        .collect()
 }
 
 #[test]
@@ -91,29 +91,21 @@ fn a_listed_file_carries_its_raw_path_size_instant_and_media_type() {
 
     assert_eq!(file.entry.path, format!("sub/{ODD_NAME_WIRE}"));
     assert_eq!(file.entry.size, 4);
-    let attributes = |values: &BTreeMap<String, Option<String>>| {
-        values
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone().unwrap()))
-            .collect::<Vec<_>>()
-    };
     let instant = "2026-12-01T10:00:00.123456";
-    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let media = (CONTENT_TYPE, "application/pdf");
     assert_eq!(
-        attributes(&file.entry.partition_values),
-        vec![
-            pair(CONTENT_TYPE, "application/pdf"),
-            pair(LAST_MODIFIED, instant),
-        ]
+        file.entry.partition_values,
+        values(&[media, (LAST_MODIFIED, instant)])
     );
+    let raw_path = format!("sub/{ODD_NAME}");
     assert_eq!(
-        attributes(&file.values),
-        vec![
-            pair(CONTENT_TYPE, "application/pdf"),
-            pair(FILE_PATH, &format!("sub/{ODD_NAME}")),
-            pair(FILE_SIZE, "4"),
-            pair(LAST_MODIFIED, instant),
-        ],
+        file.values,
+        values(&[
+            media,
+            (FILE_PATH, &raw_path),
+            (FILE_SIZE, "4"),
+            (LAST_MODIFIED, instant),
+        ]),
         "a filter compares the raw path, never its wire escape"
     );
 
