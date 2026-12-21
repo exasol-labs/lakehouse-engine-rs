@@ -14,11 +14,11 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
-use crate::exasol_type::{Decimal, ExasolType};
-use crate::scalar_functions::scalar_function;
+use crate::exasol_type::{Decimal, ExasolType, MAX_FRACTIONAL_DIGITS, MAX_VARCHAR_SIZE};
+use crate::scalar_functions::{extract_field, scalar_function};
 use crate::scan_typing::{ColumnTypeLookup, Inferred, ScanTyping};
 use crate::timestamp::{TimestampLiteral, timestamp_text};
-use crate::{CaseExpr, Column, CompareOp, ExasolVersion, Expr, ExtractField, Literal, ScalarCall};
+use crate::{CaseExpr, Column, CompareOp, ExasolVersion, Expr, Literal, ScalarCall};
 
 /// A declared column a row filter may name: its source name, the node the parsed tree holds for
 /// it, and its Exasol type, `None` for a column no row filter may read.
@@ -109,6 +109,12 @@ fn splice(op: &BinaryOperator, side: Expr) -> Vec<Expr> {
 
 impl FilterParser<'_> {
     fn predicate(&self, ast: &Ast) -> Result<Expr, String> {
+        if let Ast::BinaryOp { left, op, right } = ast
+            && let Some(op) = compare_op(op)
+        {
+            let [left, right] = self.same_family([left.as_ref(), right.as_ref()])?;
+            return Ok(Expr::compare(op, left, right));
+        }
         match ast {
             Ast::Nested(inner) => self.predicate(inner),
             Ast::BinaryOp { left, op, right } if is_junction(op) => {
@@ -118,11 +124,6 @@ impl FilterParser<'_> {
                     BinaryOperator::And => Expr::And(items),
                     _ => Expr::Or(items),
                 })
-            }
-            Ast::BinaryOp { left, op, right } if compare_op(op).is_some() => {
-                let op = compare_op(op).unwrap_or_else(|| unreachable!("matched a comparison"));
-                let [left, right] = self.same_family([left.as_ref(), right.as_ref()])?;
-                Ok(Expr::compare(op, left, right))
             }
             Ast::UnaryOp {
                 op: UnaryOperator::Not,
@@ -197,12 +198,9 @@ impl FilterParser<'_> {
     fn value(&self, ast: &Ast) -> Result<Expr, String> {
         match ast {
             Ast::Nested(inner) => self.value(inner),
+            // sqlparser parses the niladic keywords, such as `current_user`, as function calls.
             Ast::Identifier(ident) => match ident.quote_style {
-                None => match self.niladic(&ident.value) {
-                    Some(operand) => Ok(operand),
-                    None => self.column(&ident.value),
-                },
-                Some('"') => self.column(&ident.value),
+                None | Some('"') => self.column(&ident.value),
                 Some(quote) => Err(uses(&format!("an identifier quoted with {quote}"))),
             },
             Ast::Value(value) => literal(&value.value),
@@ -280,7 +278,9 @@ impl FilterParser<'_> {
                 trim_characters.as_deref(),
             ),
             Ast::Extract { field, expr, .. } => {
-                let field = extract_field(field)?;
+                let field = extract_field(&field.to_string()).ok_or_else(|| {
+                    uses("EXTRACT of a field other than YEAR, MONTH, DAY, HOUR, MINUTE, or SECOND")
+                })?;
                 let argument = Box::new(self.typed(expr, DATETIME, "EXTRACT")?);
                 Ok(Expr::Extract { field, argument })
             }
@@ -305,32 +305,29 @@ impl FilterParser<'_> {
             ];
             Ok(call(function, operands))
         };
-        match op {
-            BinaryOperator::Plus | BinaryOperator::Minus if matches!(right, Ast::Interval(_)) => {
-                let Ast::Interval(interval) = right else {
-                    unreachable!("matched an interval")
-                };
+        match (op, right) {
+            (BinaryOperator::Plus | BinaryOperator::Minus, Ast::Interval(interval)) => {
                 let subtract = matches!(op, BinaryOperator::Minus);
                 let (function, amount) = interval_addition(interval, subtract)?;
                 let date = self.typed(left, DATETIME, &op.to_string())?;
                 Ok(call(function, vec![date, amount]))
             }
-            BinaryOperator::Plus => arithmetic("ADD"),
-            BinaryOperator::Minus => arithmetic("SUB"),
-            BinaryOperator::Multiply => arithmetic("MULT"),
-            BinaryOperator::Divide => arithmetic("FLOAT_DIV"),
-            BinaryOperator::Modulo => arithmetic("MOD"),
-            BinaryOperator::StringConcat => Ok(call(
+            (BinaryOperator::Plus, _) => arithmetic("ADD"),
+            (BinaryOperator::Minus, _) => arithmetic("SUB"),
+            (BinaryOperator::Multiply, _) => arithmetic("MULT"),
+            (BinaryOperator::Divide, _) => arithmetic("FLOAT_DIV"),
+            (BinaryOperator::Modulo, _) => arithmetic("MOD"),
+            (BinaryOperator::StringConcat, _) => Ok(call(
                 "CONCAT",
                 vec![
                     self.typed(left, TEXT, "||")?,
                     self.typed(right, TEXT, "||")?,
                 ],
             )),
-            op if compare_op(op).is_some() || is_junction(op) => {
+            (op, _) if compare_op(op).is_some() || is_junction(op) => {
                 Err(uses("a predicate where a value is expected"))
             }
-            other => Err(uses(&format!("the operator {other}"))),
+            (other, _) => Err(uses(&format!("the operator {other}"))),
         }
     }
 
@@ -409,15 +406,21 @@ impl FilterParser<'_> {
             _ => return Err(uses("a qualified function name")),
         };
         let arguments = function_arguments(&function.args)?;
-        if arguments.is_empty()
-            && let Some(operand) = self.niladic(&name)
-        {
-            return Ok(operand);
-        }
-        if name == "now" && arguments.is_empty() {
-            return Ok(call("CURRENT_TIMESTAMP", Vec::new()));
-        }
         let name = name.as_str();
+        if arguments.is_empty() {
+            let clock = |function| Ok(call(function, Vec::new()));
+            match name {
+                "current_user" => {
+                    return Ok(Expr::Literal(Literal::String(
+                        self.current_user.to_string(),
+                    )));
+                }
+                "current_date" => return clock("CURRENT_DATE"),
+                "current_timestamp" | "now" => return clock("CURRENT_TIMESTAMP"),
+                "localtimestamp" => return clock("LOCALTIMESTAMP"),
+                _ => {}
+            }
+        }
         let count = |range: std::ops::RangeInclusive<usize>| {
             if range.contains(&arguments.len()) {
                 Ok(())
@@ -527,20 +530,6 @@ impl FilterParser<'_> {
                 Ok(call("DATE_TRUNC", vec![unit, date]))
             }
             other => Err(uses(&format!("the function {other}"))),
-        }
-    }
-
-    /// The value of a call that takes no arguments, `None` for any other name.
-    fn niladic(&self, name: &str) -> Option<Expr> {
-        let clock = |function| Some(call(function, Vec::new()));
-        match name.to_lowercase().as_str() {
-            "current_user" => Some(Expr::Literal(Literal::String(
-                self.current_user.to_string(),
-            ))),
-            "current_date" => clock("CURRENT_DATE"),
-            "current_timestamp" => clock("CURRENT_TIMESTAMP"),
-            "localtimestamp" => clock("LOCALTIMESTAMP"),
-            _ => None,
         }
     }
 
@@ -684,22 +673,6 @@ fn interval_addition(interval: &Interval, subtract: bool) -> Result<(&'static st
     ))
 }
 
-fn extract_field(field: &DateTimeField) -> Result<ExtractField, String> {
-    Ok(match field {
-        DateTimeField::Year => ExtractField::Year,
-        DateTimeField::Month => ExtractField::Month,
-        DateTimeField::Day => ExtractField::Day,
-        DateTimeField::Hour => ExtractField::Hour,
-        DateTimeField::Minute => ExtractField::Minute,
-        DateTimeField::Second => ExtractField::Second,
-        _ => {
-            return Err(uses(
-                "EXTRACT of a field other than YEAR, MONTH, DAY, HOUR, MINUTE, or SECOND",
-            ));
-        }
-    })
-}
-
 /// The Exasol type of a Trino `CAST` target.
 fn cast_target(data_type: &DataType) -> Result<ExasolType, String> {
     let integer = |precision| Ok(ExasolType::decimal(precision, 0));
@@ -726,24 +699,24 @@ fn cast_target(data_type: &DataType) -> Result<ExasolType, String> {
         }
         DataType::Boolean | DataType::Bool => Ok(ExasolType::Boolean),
         DataType::Date => Ok(ExasolType::Date),
-        DataType::Timestamp(precision, TimezoneInfo::None) => match precision.unwrap_or(3) {
-            precision @ 0..=9 => Ok(ExasolType::timestamp(precision as u8)),
-            _ => Err(uses(&format!("a cast to {data_type}"))),
-        },
+        DataType::Timestamp(None, TimezoneInfo::None) => Ok(ExasolType::BARE_TIMESTAMP),
+        DataType::Timestamp(Some(precision), TimezoneInfo::None) => u8::try_from(*precision)
+            .ok()
+            .filter(|precision| *precision <= MAX_FRACTIONAL_DIGITS)
+            .map(ExasolType::timestamp)
+            .ok_or_else(|| uses(&format!("a cast to {data_type}"))),
         DataType::Varchar(None) | DataType::CharacterVarying(None) => {
             Ok(ExasolType::WIDEST_VARCHAR)
         }
         DataType::Varchar(Some(CharacterLength::IntegerLength { length, unit: None }))
         | DataType::CharacterVarying(Some(CharacterLength::IntegerLength { length, unit: None }))
-            if (1..=u64::from(MAX_VARCHAR)).contains(length) =>
+            if (1..=u64::from(MAX_VARCHAR_SIZE)).contains(length) =>
         {
             Ok(ExasolType::varchar(*length as u32))
         }
         other => Err(uses(&format!("a cast to {other}"))),
     }
 }
-
-const MAX_VARCHAR: u32 = 2_000_000;
 
 /// A `DATE '…'` or `TIMESTAMP '…'` literal, in the text Exasol parses. A timestamp with a time
 /// zone becomes its UTC wall clock, as Exasol holds a `timestamp with time zone` column.

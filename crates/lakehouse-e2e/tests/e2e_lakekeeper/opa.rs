@@ -956,22 +956,26 @@ fn supported_row_filter_expressions_filter_as_a_where_clause() {
         ("year(joined) = 2024", None),
         ("EXTRACT(MONTH FROM joined) = 2", None),
         ("joined < current_date", None),
+        ("seen < current_timestamp", None),
+        ("seen < localtimestamp", None),
+        ("seen < now()", Some("seen < CURRENT_TIMESTAMP")),
+        // A time window back from the statement's clock, as a policy writes one. It spans a century,
+        // so every non-NULL fixture row stays inside it whatever the date of the run.
         (
-            "joined > current_date - INTERVAL '3650' DAY",
-            Some("joined > ADD_DAYS(CURRENT_DATE, -3650)"),
-        ),
-        // A time window back from the statement's clock, as a policy writes one.
-        (
-            "seen > current_timestamp - INTERVAL '1000' DAY",
-            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -1000)"),
-        ),
-        (
-            "seen > localtimestamp - INTERVAL '1000' DAY",
-            Some("seen > ADD_DAYS(LOCALTIMESTAMP, -1000)"),
+            "joined > current_date - INTERVAL '36500' DAY",
+            Some("joined > ADD_DAYS(CURRENT_DATE, -36500)"),
         ),
         (
-            "seen > now() - INTERVAL '1000' DAY",
-            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -1000)"),
+            "seen > current_timestamp - INTERVAL '36500' DAY",
+            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -36500)"),
+        ),
+        (
+            "seen > localtimestamp - INTERVAL '36500' DAY",
+            Some("seen > ADD_DAYS(LOCALTIMESTAMP, -36500)"),
+        ),
+        (
+            "seen > now() - INTERVAL '36500' DAY",
+            Some("seen > ADD_DAYS(CURRENT_TIMESTAMP, -36500)"),
         ),
         // A date and a timestamp of one CASE, whose exact type the adapter does not prove.
         (

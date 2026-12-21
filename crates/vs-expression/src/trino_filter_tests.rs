@@ -176,6 +176,11 @@ fn each_trino_form_renders_as_its_exasol_form() {
         ),
         ("substr(region, 2) = 'U'", r#"(SUBSTR("REGION", 2) = 'U')"#),
         (
+            r#""substr"(region, 2) = 'U'"#,
+            r#"(SUBSTR("REGION", 2) = 'U')"#,
+        ),
+        (r#""trim"(region) = 'EU'"#, r#"(TRIM("REGION") = 'EU')"#),
+        (
             "substring(region FROM 2 FOR 1) = 'U'",
             r#"(SUBSTR("REGION", 2, 1) = 'U')"#,
         ),
@@ -370,6 +375,18 @@ fn each_trino_form_renders_as_its_exasol_form() {
     }
 }
 
+/// The clock of the call on the right of the comparison `filter` parses to.
+fn right_clock(filter: &str, declared: &[FilterColumn]) -> Option<Clock> {
+    let Ok(Expr::Compare { right, .. }) = parse_trino_row_filter(filter, declared, USER) else {
+        panic!("{filter} parses to a comparison");
+    };
+    let Expr::Scalar(call) = *right else {
+        panic!("{filter}: the right operand is a call");
+    };
+    assert!(call.arguments().is_empty(), "{filter}");
+    call.clock()
+}
+
 #[test]
 fn a_clock_function_parses_to_the_call_the_adapter_folds() {
     for (filter, clock) in [
@@ -378,14 +395,7 @@ fn a_clock_function_parses_to_the_call_the_adapter_folds() {
         ("seen < localtimestamp", Clock::LocalTimestamp),
         ("seen < now()", Clock::CurrentTimestamp),
     ] {
-        let Ok(Expr::Compare { right, .. }) = parse(filter) else {
-            panic!("{filter} parses to a comparison");
-        };
-        let Expr::Scalar(call) = *right else {
-            panic!("{filter}: the right operand is a call");
-        };
-        assert_eq!(call.clock(), Some(clock), "{filter}");
-        assert!(call.arguments().is_empty(), "{filter}");
+        assert_eq!(right_clock(filter, &columns()), Some(clock), "{filter}");
     }
 }
 
@@ -473,6 +483,15 @@ fn each_unsupported_construct_is_refused_by_name() {
             "a time zone other than UTC or a fixed offset",
         ),
         ("concat(region) = 'x'", "calls concat with 1 arguments"),
+        // sqlparser falls back to a plain call when its own SUBSTR form does not parse.
+        (
+            "substr(region, 1, 2, 3) = 'EU'",
+            "calls substr with 4 arguments",
+        ),
+        (
+            "EXTRACT(WEEK FROM day) = 1",
+            "EXTRACT of a field other than",
+        ),
         ("region ILIKE 'e%'", "ILIKE"),
         ("id IN (SELECT 1)", "a subquery"),
         ("EXISTS (SELECT 1)", "a subquery"),
@@ -615,14 +634,8 @@ fn a_bare_now_names_a_column_and_now_with_parentheses_the_clock() {
         crate::exasol_sql(&expr).expect(filter),
         r#"("NOW" > TIMESTAMP '2024-01-01 00:00:00')"#
     );
-
-    let Ok(Expr::Compare { left, .. }) =
-        parse_trino_row_filter("now() > seen", &declared_now, USER)
-    else {
-        panic!("now() > seen parses to a comparison");
-    };
-    let Expr::Scalar(call) = *left else {
-        panic!("now() is a call");
-    };
-    assert_eq!(call.clock(), Some(Clock::CurrentTimestamp));
+    assert_eq!(
+        right_clock("seen < now()", &declared_now),
+        Some(Clock::CurrentTimestamp)
+    );
 }
