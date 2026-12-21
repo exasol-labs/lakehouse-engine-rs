@@ -108,6 +108,11 @@ export LH_UNITY_PORT
 export LH_OPA_PORT
 export LH_SUBNET_PREFIX
 
+# The stack slot's settings as shell exports, for a script that runs Compose or a test binary
+# outside make: `eval "$$(make -s print-stack-env)"`.
+print-stack-env:
+	@env | grep -E '^(LH_[A-Z_]+|COMPOSE_PROJECT_NAME)=' | sed 's/^/export /'
+
 # No test-e2e* target starts its stack, so CI can compile the suite between
 # `<stack>-start` and `<stack>-wait` while Exasol boots.
 E2E_STACKS := e2e lakekeeper azure unity glue
@@ -119,28 +124,31 @@ $(E2E_STACK_TARGETS):
 
 # `E2E_CARGO_FLAGS=--no-run` compiles a suite without running it, so CI builds it while Exasol boots.
 E2E_CARGO_FLAGS ?=
+# Arguments for the test binary, such as name filters or `--exact`, to run only the affected tests:
+# `make test-e2e-lakekeeper E2E_TEST_ARGS='opa::supported_row_filter opa::an_unsupported'`.
+E2E_TEST_ARGS ?=
 
 # E2E suites FAIL (not skip) when their stack is unavailable, and run serially
 # because all tests share one VS. `--workspace` keeps dependency features identical to the
 # plain workspace build, so a suite compiles only lakehouse-e2e; `-p lakehouse-e2e` rebuilds deps.
 # Requires: make e2e-up
 test-e2e: cross-udf-build
-	cargo test --workspace --features lakehouse-e2e/exasol-e2e --test e2e_local $(E2E_CARGO_FLAGS) -- --test-threads=1
+	cargo test --workspace --features lakehouse-e2e/exasol-e2e --test e2e_local $(E2E_CARGO_FLAGS) -- --test-threads=1 $(E2E_TEST_ARGS)
 
 # Requires: make lakekeeper-up
 test-e2e-lakekeeper: cross-udf-build
-	cargo test --workspace --features lakehouse-e2e/lakekeeper-e2e --test e2e_lakekeeper_test $(E2E_CARGO_FLAGS) -- --test-threads=1
+	cargo test --workspace --features lakehouse-e2e/lakekeeper-e2e --test e2e_lakekeeper_test $(E2E_CARGO_FLAGS) -- --test-threads=1 $(E2E_TEST_ARGS)
 
 # Requires: make azure-up, plus real Azure Blob Storage credentials from ./test.env or the environment.
 # Sourcing and cargo MUST stay on one recipe line: each line runs in its own shell.
 test-e2e-azure: cross-udf-build
-	if [ -f ./test.env ]; then set -a; . ./test.env; set +a; fi; cargo test --workspace --features lakehouse-e2e/azure-e2e --test e2e_azure_test $(E2E_CARGO_FLAGS) -- --test-threads=1
+	if [ -f ./test.env ]; then set -a; . ./test.env; set +a; fi; cargo test --workspace --features lakehouse-e2e/azure-e2e --test e2e_azure_test $(E2E_CARGO_FLAGS) -- --test-threads=1 $(E2E_TEST_ARGS)
 
 # Requires: make glue-up, plus a real AWS Glue Data Catalog and S3 fixture bucket
 # (GLUE_* in ./test.env or the environment).
 # Sourcing and cargo MUST stay on one recipe line: each line runs in its own shell.
 test-e2e-glue: cross-udf-build
-	if [ -f ./test.env ]; then set -a; . ./test.env; set +a; fi; cargo test --workspace --features lakehouse-e2e/glue-e2e --test e2e_glue_test $(E2E_CARGO_FLAGS) -- --test-threads=1
+	if [ -f ./test.env ]; then set -a; . ./test.env; set +a; fi; cargo test --workspace --features lakehouse-e2e/glue-e2e --test e2e_glue_test $(E2E_CARGO_FLAGS) -- --test-threads=1 $(E2E_TEST_ARGS)
 
 # Manual equivalent of the E2E harness's in-process `setup_e2e` SLC install.
 # Set BUCKETFS_WRITE_PASS to skip extracting it from EXAConf via docker exec.
@@ -280,7 +288,7 @@ bench: cross-udf-build
 
 # Requires: make unity-up
 test-e2e-unity: cross-udf-build
-	cargo test --workspace --features lakehouse-e2e/unity-e2e --test e2e_unity_test $(E2E_CARGO_FLAGS) -- --test-threads=1
+	cargo test --workspace --features lakehouse-e2e/unity-e2e --test e2e_unity_test $(E2E_CARGO_FLAGS) -- --test-threads=1 $(E2E_TEST_ARGS)
 
-.PHONY: cross-udf-build test test-e2e test-e2e-lakekeeper test-e2e-azure test-e2e-glue install-slc print-slc-version bucketfs-upload-so fmt fmt-check lint coverage bench test-install lint-install test-e2e-unity lint-lakekeeper-scripts \
+.PHONY: cross-udf-build print-stack-env test test-e2etest-e2e-lakekeeper test-e2e-azure test-e2e-glue install-slc print-slc-version bucketfs-upload-so fmt fmt-check lint coverage bench test-install lint-install test-e2e-unity lint-lakekeeper-scripts \
 	$(E2E_STACK_TARGETS)

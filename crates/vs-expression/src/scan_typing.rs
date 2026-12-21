@@ -92,7 +92,7 @@ impl Inferred {
         }
     }
 
-    fn is_text(self) -> bool {
+    pub(crate) fn is_text(self) -> bool {
         match self {
             Self::Exact(ty) => ty.is_character(),
             other => other == Self::Partial(Partial::Text),
@@ -107,7 +107,7 @@ impl Inferred {
         }
     }
 
-    fn is_numeric(self) -> bool {
+    pub(crate) fn is_numeric(self) -> bool {
         match self {
             Self::Exact(ty) => matches!(ty, ExasolType::Decimal(_) | ExasolType::DoublePrecision),
             other => other.is_integer() || other == Self::Partial(Partial::Number),
@@ -116,6 +116,14 @@ impl Inferred {
 
     fn is_timestamp(self) -> bool {
         self == Self::Partial(Partial::Timestamp) || self.timestamp_precision().is_some()
+    }
+
+    pub(crate) fn is_datetime(self) -> bool {
+        self == DATE || self.is_timestamp()
+    }
+
+    pub(crate) fn is_boolean(self) -> bool {
+        self == BOOLEAN
     }
 
     fn integer_precision(self) -> Option<u8> {
@@ -397,7 +405,7 @@ impl ResultRule {
                     DateResult::Date => DATE,
                     DateResult::Timestamp => derived_timestamp(0, version),
                 },
-                Some(&first) if first.timestamp_precision().is_some() => first,
+                Some(&first) if first.is_timestamp() => first,
                 _ => Inferred::Unknown,
             },
             ResultRule::Truncated => match args.get(1) {

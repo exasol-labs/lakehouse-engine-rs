@@ -16,9 +16,9 @@ fn a_column_is_found_by_its_upper_cased_exasol_name_only() {
 }
 
 #[test]
-fn a_row_filter_compares_numeric_text_and_boolean_columns_by_source_name_only() {
+fn a_row_filter_compares_numeric_text_boolean_and_datetime_columns_by_source_name_only() {
     use crate::adapter::pushdown::test_support::nullable_field;
-    use vs_expression::{Column, OperandKind};
+    use vs_expression::Column;
 
     let text = ExasolType::Varchar {
         size: 100,
@@ -30,6 +30,11 @@ fn a_row_filter_compares_numeric_text_and_boolean_columns_by_source_name_only() 
         .column("REGION", text)
         .column("ACTIVE", ExasolType::Boolean)
         .column("DAY", ExasolType::Date)
+        .column("SEEN", ExasolType::timestamp(6))
+        .column(
+            "NOTED",
+            ExasolType::TimestampWithLocalTimeZone { precision: 3 },
+        )
         .declared("PAYLOAD", text, nullable_field("payload", "binary"))
         .refused("GEOM", text, "geospatial")
         .build();
@@ -37,18 +42,20 @@ fn a_row_filter_compares_numeric_text_and_boolean_columns_by_source_name_only() 
     let kinds: Vec<_> = table
         .filter_columns()
         .into_iter()
-        .map(|filter| (filter.name, filter.column, filter.kind))
+        .map(|filter| (filter.name, filter.column, filter.ty))
         .collect();
 
     let column = |name: &str, kind| (name.to_lowercase(), Column::new(name), kind);
     assert_eq!(
         kinds,
         [
-            column("ID", Some(OperandKind::Numeric)),
-            column("SCORE", Some(OperandKind::Numeric)),
-            column("REGION", Some(OperandKind::String)),
-            column("ACTIVE", Some(OperandKind::Boolean)),
-            column("DAY", None),
+            column("ID", Some(ExasolType::decimal(18, 0))),
+            column("SCORE", Some(ExasolType::DoublePrecision)),
+            column("REGION", Some(text)),
+            column("ACTIVE", Some(ExasolType::Boolean)),
+            column("DAY", Some(ExasolType::Date)),
+            column("SEEN", Some(ExasolType::timestamp(6))),
+            column("NOTED", None),
             column("PAYLOAD", None),
             column("GEOM", None),
         ]

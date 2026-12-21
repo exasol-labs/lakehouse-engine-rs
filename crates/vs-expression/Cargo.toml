@@ -16,3 +16,4 @@ exasol-udf-sdk = { workspace = true }
 serde_json     = { workspace = true }
 regex          = { workspace = true }
 sqlparser      = { workspace = true }
+chrono         = { workspace = true }

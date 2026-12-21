@@ -39,7 +39,7 @@ pub use scan_sql::{
 pub use scan_typing::{ColumnTypeLookup, ScanTyping, is_session_free_integer_text};
 use scan_typing::{Inferred, null_like_as_null};
 use timestamp::TimestampLiteral;
-pub use trino_filter::{FilterColumn, OperandKind, parse_trino_row_filter};
+pub use trino_filter::{FilterColumn, parse_trino_row_filter};
 pub use version::ExasolVersion;
 
 pub(crate) fn sql_escape(s: &str) -> String {
