@@ -23,13 +23,13 @@ runs:
       shell: bash
       run: make ${{ inputs.stack }}-start
 
-    - name: Install Rust 1.98.1
-      uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1 branch (toolchain 1.98.1 baked into action.yml)
+    - name: Install Rust 1.100.1
+      uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1 branch (toolchain 1.100.1 baked into action.yml)
 
     # Keeps the rust-cache key stable across runner image drift (#133).
     - name: Drop the runner's preinstalled Rust (stabilize cache key)
       shell: bash
-      run: rustup toolchain list | awk '{print $1}' | grep -v '1\.98\.1' | xargs -r -n1 rustup toolchain uninstall
+      run: rustup toolchain list | awk '{print $1}' | grep -v '1\.100\.1' | xargs -r -n1 rustup toolchain uninstall
 
     # On a non-exact match rust-cache wipes target/release/, so the .so
     # download must stay after this step.

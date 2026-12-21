@@ -2524,9 +2524,9 @@ dependencies = [
 
 [[package]]
 name = "exasol-udf-macros"
-version = "0.34.0"
+version = "0.36.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f79a826b66c55875b1d48a45c3859e1d6ac9e580929a1cf00620cf0b17f398d"
+checksum = "9fd473269c10eacf8ae17e6cf1d5d62fd2bef18a9cc4a240ab862c83f757867b"
 dependencies = [
  "exasol-udf-sdk",
  "proc-macro2",
@@ -2536,9 +2536,9 @@ dependencies = [
 
 [[package]]
 name = "exasol-udf-sdk"
-version = "0.34.0"
+version = "0.36.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac5917831f283dee7e5d943e443224990093b04f14baf7965ba6100d567bf373"
+checksum = "7bcb80f17418e5a09016c24eca2219b1e924e6c58864f0ccd848df398af797c2"
 dependencies = [
  "arrow",
  "chrono",
@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "lakehouse-engine"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "aes-gcm",
  "arrow",
