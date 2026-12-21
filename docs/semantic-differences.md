@@ -129,22 +129,6 @@ The scan computes a cast of text to a `VARCHAR(n)` shorter than its source, or t
 
 ## Timestamp limits of the scan
 
-### Nanosecond timestamps outside 1677 to 2262
-
-The scan computes a value with more than 6 fractional digits, such as a `TIMESTAMP(9)` column,
-in nanoseconds, which span only 1677-09-21 00:12:43.145224192 to 2262-04-11 23:47:16.854775807.
-Comparisons, `IN`, `BETWEEN`, join keys, and `HOURS_BETWEEN`, `MINUTES_BETWEEN`, and
-`SECONDS_BETWEEN` match native Exasol across its whole range. Two forms still fail when their
-result leaves the nanosecond span, where native Exasol returns rows:
-
-- `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, and `ADD_MINUTES` over such a value, and `ts_ns + n` and
-  `ts_ns - n`;
-- `TO_TIMESTAMP` with an `FF7` to `FF9` format.
-
-Each fails with `data exception - datetime field overflow` or `underflow`.
-
-**Workaround:** `CAST(ts_ns AS TIMESTAMP(6))` for a nanosecond column.
-
 ### Timestamp columns compared on Exasol 8
 
 Exasol 8 declares every timestamp column `TIMESTAMP(3)`, and native Exasol compares the declared

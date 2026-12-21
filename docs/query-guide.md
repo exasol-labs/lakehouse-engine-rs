@@ -113,12 +113,8 @@ filter runs in Exasol and skips no files. Write `DATE '2024-01-02'`, `TIMESTAMP 
 On an integer column, a quoted whole number such as `part_nr = '47'` skips files as `part_nr = 47`
 does. On a column with decimal places, write the number without quotes.
 
-On a `TIMESTAMP(9)` column, a comparison with a `DATE`, a coarser `TIMESTAMP`, or a literal runs
-in the engine. A `CASE` result, `COALESCE`, `GREATEST`, or `LEAST` that mixes it with a coarser
-value runs in Exasol, so a filter or group key over one sends every row to Exasol. Cast the
-column first, as in `GREATEST(CAST(ts_ns AS TIMESTAMP(6)), ts)`. A `DATE` or `TIMESTAMP` literal
-between 1677-09-21 and 2262-04-11 is no coarser value here: `COALESCE(ts_ns, TIMESTAMP
-'2020-01-01 00:00:00')` runs in the engine.
+On a `TIMESTAMP(9)` column, some filters and group keys send every row to Exasol. See
+[`TIMESTAMP(9)` columns](#timestamp9-columns).
 
 ### Calculated values and the current date work
 
@@ -305,7 +301,8 @@ An aggregate that appears only in `ORDER BY`, as in
 `GROUP BY YEAR(d)` runs in the engine when `YEAR(d)` is also in the select list. Two
 date keys run in the engine selected or not: a `DATE` plus or minus a number, such as
 `GROUP BY d + 1`, and a `TIMESTAMP` plus or minus a value of an integer type, such as
-`GROUP BY ts + 1`. `GROUP BY ts + n` over a `DOUBLE` or
+`GROUP BY ts + 1`. Over a `TIMESTAMP(9)` column, `GROUP BY ts_ns + 1` sends every row to Exasol,
+see [`TIMESTAMP(9)` columns](#timestamp9-columns). `GROUP BY ts + n` over a `DOUBLE` or
 `DECIMAL(9,1)` `n` sends every row to Exasol, even when each `n` is whole. Other calculated
 keys, such as `GROUP BY qty * 2`, need a `CAST` to a fixed type. See
 [Aggregation](capabilities.md#aggregation).
@@ -359,6 +356,28 @@ without `ORDER BY` makes every node stop reading early.
 Select only the columns you need. The engine reads only the selected columns from the files. With
 `SELECT *` on a wide table, it reads and sends every column, and Exasol stores all of them in
 memory.
+
+## `TIMESTAMP(9)` columns
+
+The engine stores `TIMESTAMP(9)` values in nanoseconds, which only cover 1677-09-21 to
+2262-04-11. When a value could fall outside that range, Exasol computes it instead. The results
+are still correct, but a filter or group key computed in Exasol sends every row to Exasol. As a
+select item it costs little, because the engine returns the same rows anyway.
+
+| Runs in the engine | Sends every row to Exasol | Fix |
+|---|---|---|
+| `ts_ns < ts`, `ts_ns = d`, `IN`, `BETWEEN`, join keys | | |
+| `ts_ns > TIMESTAMP '2100-01-01 00:00:00'`, `ts_ns < TIMESTAMP '9999-12-31 00:00:00'` | `ts_ns > TIMESTAMP '2262-04-11 23:47:16.854775808'` | |
+| `COALESCE(ts_ns, TIMESTAMP '2020-01-01 00:00:00')` | `GREATEST(ts, ts_ns)`, `COALESCE(ts_ns, d)` | `GREATEST(CAST(ts_ns AS TIMESTAMP(6)), ts)` |
+| `WHERE ADD_DAYS(ts_ns, 1) > ts` | `GROUP BY ADD_DAYS(ts_ns, 1)`, `GROUP BY ts_ns + 1`, `WHERE YEAR(ADD_HOURS(ts_ns, 1)) = 2024` | `ADD_DAYS(CAST(ts_ns AS TIMESTAMP(6)), 1)` |
+| `DATE_TRUNC('month', ts_ns)`, nested `DATE_TRUNC` | | |
+
+A literal sends the filter to Exasol only when it has more than 6 fractional digits and lies
+outside the range. `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, `ADD_MINUTES`, `ts_ns + n`, `ts_ns - n`,
+and `TO_TIMESTAMP` with `FF9` run in the engine only when compared directly, as in
+`WHERE ADD_DAYS(ts_ns, 1) > ts`. Anywhere else, Exasol computes them, even inside another
+function such as `YEAR(ADD_HOURS(ts_ns, 1))`. The `CAST` fixes drop the digits below a
+microsecond. See [`TIMESTAMP(9)` values](capabilities.md#timestamp9-values).
 
 ## What always runs in Exasol
 
