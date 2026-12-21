@@ -327,10 +327,10 @@ An assumed-role CONNECTION's session credentials travel sealed in the same envel
 A [file table](file-tables.md)'s `FILE_URL` is a scoped exception to the sealed envelope. The scan signs it at query time and returns it only as a query result value, never in the scan plan, the pushdown SQL, an error, or the scan's debug output. Whoever holds a `FILE_URL` can read the file until it expires, also outside Exasol, so treat query results that hold it like the files themselves.
 
 - On S3-compatible storage it is a SigV4 presigned `GET` URL for one object. It carries the access key ID, and a session's token, in plaintext, never the secret key. It is signed for one hour, and the storage refuses it earlier once a vended or assumed-role session expires.
-- On ADLS Gen2 with the CONNECTION's `account_key` it is a read-only SAS URL for one blob, signed for one hour. A CONNECTION `sas_token` is never put into a URL.
-- On ADLS Gen2 under vending it carries the SAS Lakekeeper vends for the table, which reads and lists every file of the table. The adapter admits such a file table only when that SAS permits nothing beyond read and list, so read it with a Lakekeeper principal that holds only read grants.
+- On ADLS Gen2 with the CONNECTION's `account_key` it is a read-only SAS URL for one blob, signed for one hour.
+- On ADLS Gen2 with a SAS, vended or the CONNECTION's `sas_token`, it carries that SAS, which reads and lists every file it covers. The adapter admits such a file table only when the SAS permits nothing beyond read and list, so read it with a Lakekeeper principal that holds only read grants, or a `sas_token` scoped to the table.
 
-The Lakekeeper and OPA permission checks decide a file table before the scan signs any URL, so a user they refuse receives no `FILE_URL`. An OPA row filter limits which S3 URLs the scan signs. An ADLS URL signed with `account_key` is limited the same way. The vended ADLS SAS cannot be limited to the files a row filter keeps, so the adapter refuses a query on an ADLS file table read under vending that an OPA row filter applies to.
+The Lakekeeper and OPA permission checks decide a file table before the scan signs any URL, so a user they refuse receives no `FILE_URL`. An OPA row filter limits which S3 URLs the scan signs. An ADLS URL signed with `account_key` is limited the same way. An ADLS SAS cannot be limited to the files a row filter keeps, so the adapter refuses a query on an ADLS file table read with a SAS that an OPA row filter applies to.
 
 ## AWS Glue credentials and Lake Formation
 

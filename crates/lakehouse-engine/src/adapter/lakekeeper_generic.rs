@@ -34,11 +34,6 @@ use crate::scan::{ObjectLocation, build_admission_limited_store};
 #[path = "lakekeeper_generic_tests.rs"]
 mod tests;
 
-/// A CONNECTION SAS may reach beyond the table, and an ADLS `FILE_URL` would carry it whole.
-const CONNECTION_SAS: &str = "a file table on ADLS needs an account key or vended \
-                              credentials in the CONNECTION: a FILE_URL would carry the CONNECTION's SAS, \
-                              which may reach beyond the table";
-
 /// The Iceberg REST client of the same CONNECTION serves the Iceberg tables and the session.
 pub struct LakekeeperCatalogClient {
     iceberg: IcebergRestCatalogClient,
@@ -124,18 +119,16 @@ impl LakekeeperCatalogClient {
                 Err(UdfError::User(reason)) => return Ok(Err(GenericTableFault::Refused(reason))),
                 Err(error) => return Err(error),
             };
-            if let (GenericFormat::Files, Some(sas)) = (format, adls_sas(&backend))
-                && let Err(reason) = admits_vended_sas(sas)
-            {
-                return Ok(Err(GenericTableFault::Refused(reason)));
-            }
             with_bucket_region(backend, root).await.map_err(named)?
         } else {
-            if format == GenericFormat::Files && adls_sas(&self.storage).is_some() {
-                return Ok(Err(GenericTableFault::Refused(CONNECTION_SAS.into())));
-            }
             self.storage.clone()
         };
+        if let (GenericFormat::Files, StorageBackend::Adls { cred, .. }) = (format, &backend)
+            && let AdlsCred::Sas(sas) = cred
+            && let Err(reason) = admits_file_urls(sas)
+        {
+            return Ok(Err(GenericTableFault::Refused(reason)));
+        }
         let store = build_admission_limited_store(
             &backend,
             ObjectLocation::from_raw(root).map_err(named)?.store_root(),
@@ -284,20 +277,11 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
     }
 }
 
-fn adls_sas(backend: &StorageBackend) -> Option<&str> {
-    match backend {
-        StorageBackend::Adls {
-            cred: AdlsCred::Sas(sas),
-            ..
-        } => Some(sas),
-        _ => None,
-    }
-}
-
-/// An ADLS `FILE_URL` carries the vended SAS, so it may grant nothing beyond what a `SELECT` on
-/// the table does: read and list. The reason names the permission letters, never the SAS.
-fn admits_vended_sas(sas: &str) -> Result<(), String> {
-    const NEEDS_READ_ONLY: &str = "a file table on ADLS needs a read-only Lakekeeper principal";
+/// An ADLS `FILE_URL` carries a SAS whole, so it may grant nothing beyond what a `SELECT` on the
+/// table does: read and list. The reason names the permission letters, never the SAS.
+fn admits_file_urls(sas: &str) -> Result<(), String> {
+    const NEEDS_READ_ONLY: &str = "a file table on ADLS needs a read-only SAS, such as one \
+                                   Lakekeeper vends to a read-only principal, or an account key";
     let permissions = sas
         .trim_start_matches('?')
         .split('&')
@@ -307,11 +291,11 @@ fn admits_vended_sas(sas: &str) -> Result<(), String> {
     match permissions {
         Some(letters) if letters.chars().all(|c| matches!(c, 'r' | 'l')) => Ok(()),
         Some(letters) => Err(format!(
-            "the vended SAS permits more than read and list (permissions '{letters}'); \
+            "the SAS permits more than read and list (permissions '{letters}'); \
              {NEEDS_READ_ONLY}"
         )),
         None => Err(format!(
-            "the permissions of the vended SAS cannot be read, so it may permit more than read \
+            "the permissions of the SAS cannot be read, so it may permit more than read \
              and list; {NEEDS_READ_ONLY}"
         )),
     }

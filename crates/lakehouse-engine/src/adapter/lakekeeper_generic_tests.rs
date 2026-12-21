@@ -194,7 +194,7 @@ fn an_adls_file_url_needs_a_sas_that_permits_only_read_and_list() {
             Some(sp) => format!("?sv=2023-11-03&sr=d&sp={sp}&sig=SECRETSIG"),
             None => "sv=2023-11-03&sr=d&sig=SECRETSIG".to_string(),
         };
-        let verdict = admits_vended_sas(&sas);
+        let verdict = admits_file_urls(&sas);
         match refused {
             None => assert_eq!(verdict, Ok(()), "{sas}"),
             Some(expected) => {

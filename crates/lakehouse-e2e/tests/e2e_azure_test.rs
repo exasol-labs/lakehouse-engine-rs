@@ -890,9 +890,9 @@ const NESTED_FILE: &str = "scans/2026/a.pdf";
 const NESTED_FILE_BODY: &str = "the bytes of a nested scan";
 
 /// Scenario: An ADLS file table read with an account key gets a URL for each blob
-/// Scenario: An ADLS file table read with the CONNECTION's SAS is refused
+/// Scenario: An ADLS file table whose SAS permits writes is refused
 #[test]
-fn adls_file_url_signed_with_an_account_key_reads_one_blob_and_a_connection_sas_is_refused() {
+fn adls_file_url_signed_with_an_account_key_reads_one_blob_and_a_writable_sas_is_refused() {
     let fixture = AzureFixture::provision();
     let warehouse = &fixture.static_arm.warehouse;
     let namespace = "az_files_static";
@@ -974,8 +974,7 @@ fn adls_file_url_signed_with_an_account_key_reads_one_blob_and_a_connection_sas_
     ));
     assert_eq!(b.status(), 403, "the SAS reads its one blob only");
 
-    let reason =
-        "a file table on ADLS needs an account key or vended credentials in the CONNECTION";
+    let reason = "permits more than read and list";
     create_vs(&mut conn, "AZ_FILES_SAS", &sas_password);
     let skipped = skipped_entries(&mut conn, "AZ_FILES_SAS");
     assert_eq!(skipped.len(), 1, "{skipped:?}");
@@ -1077,7 +1076,7 @@ fn adls_file_url_carries_a_read_only_sas_and_a_writable_one_is_refused() {
     let skipped = skipped_entries(&mut conn, "AZ_FILES_OPERATOR");
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert_eq!(skipped[0].0, format!("{FILES_NAMESPACE}.docs"));
-    for part in [reason, "read-only Lakekeeper principal"] {
+    for part in [reason, "read-only SAS"] {
         assert!(
             skipped[0].1.contains(part),
             "must state {part}: {}",

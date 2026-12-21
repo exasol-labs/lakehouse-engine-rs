@@ -32,7 +32,7 @@ curl -X POST "$LAKEKEEPER/lakekeeper/v1/$WAREHOUSE_ID/namespaces/docs/generic-ta
   -d '{"name": "scans", "format": "pdf", "doc": "Scanned invoices"}'
 ```
 
-The virtual schema needs the [Lakekeeper generic tables](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) setup: `CATALOG_KIND = 'LAKEKEEPER'`, a storage credential in the CONNECTION (vended, static keys, or an assumed role; on ADLS `account_key` or vending), and a `select` grant for the CONNECTION's identity. A `REFRESH` picks up a newly registered table. Files added later need no refresh: every query lists the base location again.
+The virtual schema needs the [Lakekeeper generic tables](catalogs.md#lakekeeper-generic-tables-catalog_kind--lakekeeper) setup: `CATALOG_KIND = 'LAKEKEEPER'`, a storage credential in the CONNECTION (vended, static keys, or an assumed role), and a `select` grant for the CONNECTION's identity. A `REFRESH` picks up a newly registered table. Files added later need no refresh: every query lists the base location again.
 
 ## Query a file table
 
@@ -131,13 +131,13 @@ SELECT FILE_PATH, udfs.FILE_SHA256(FILE_URL) FROM my_lakehouse.scans;
 
 - **S3-compatible storage.** `FILE_URL` is a SigV4 presigned `GET` URL for the one object, signed for one hour with the table's storage credential. Signed with a vended or assumed-role session, the storage refuses it earlier, with HTTP 403, once that session expires. Run the query again for fresh URLs.
 - **ADLS Gen2 with `account_key`.** `FILE_URL` is a read-only SAS URL for the one blob, signed for one hour.
-- **ADLS Gen2 with vending.** `FILE_URL` is the object's blob URL followed by the SAS Lakekeeper vends for the table, and it expires with that SAS.
+- **ADLS Gen2 with a SAS.** `FILE_URL` is the object's blob URL followed by the SAS Lakekeeper vends for the table, or the CONNECTION's `sas_token`, and it expires with that SAS.
 
 ## Security
 
 `FILE_URL` is a bearer credential: whoever holds it can read the file until it expires, also outside Exasol. Treat query results that hold it like the files themselves. See [File-table URLs](security.md#file-table-urls).
 
 - An S3 URL carries the access key ID, and a session's token, in plaintext, but never the secret key.
-- An ADLS URL signed with `account_key` reads its one blob only. A CONNECTION `sas_token` may reach beyond the table, so a file table read with it is skipped with `a file table on ADLS needs an account key or vended credentials in the CONNECTION: ...`.
-- Under vending, an ADLS URL carries the vended SAS, which reads and lists every file of the table. The adapter admits such a file table only when that SAS permits nothing beyond read (`r`) and list (`l`), so the URL grants no more than a `SELECT` on the table. Read ADLS file tables with a Lakekeeper principal that holds only read grants. Under a principal with write grants, the table is skipped with the reason `the vended SAS permits more than read and list (...); a file table on ADLS needs a read-only Lakekeeper principal`, and a query on a table listed earlier fails with the same reason.
-- The [Lakekeeper](security.md#lakekeeper-permission-check) and [OPA](security.md#opa-permission-check) permission checks decide a file table as any generic table, before the scan signs a URL. An OPA row filter on a file column drops files as a user's filter does, so the scan signs no URL for a file the policy hides. The vended ADLS SAS reads every file of the table, so a query on an ADLS file table read under vending that an OPA row filter applies to fails with `pushdown: table '<name>' has an OPA row filter, which the adapter cannot apply: ...`.
+- An ADLS URL signed with `account_key` reads its one blob only.
+- An ADLS URL read with a SAS carries it whole, so it reads and lists every file the SAS covers. The adapter admits such a file table only when the SAS permits nothing beyond read (`r`) and list (`l`). Under vending, read it with a Lakekeeper principal that holds only read grants, and scope a CONNECTION `sas_token` to the table. With a SAS that permits more, the table is skipped with the reason `the SAS permits more than read and list (...); a file table on ADLS needs a read-only SAS, ...`, and a query on a table listed earlier fails with the same reason.
+- The [Lakekeeper](security.md#lakekeeper-permission-check) and [OPA](security.md#opa-permission-check) permission checks decide a file table as any generic table, before the scan signs a URL. An OPA row filter on a file column drops files as a user's filter does, so the scan signs no URL for a file the policy hides. An ADLS SAS reads every file, so a query on an ADLS file table read with a SAS that an OPA row filter applies to fails with `pushdown: table '<name>' has an OPA row filter, which the adapter cannot apply: ...`.

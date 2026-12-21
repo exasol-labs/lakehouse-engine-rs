@@ -78,9 +78,8 @@ impl FileUrlSigner {
         Ok(match storage {
             StorageBackend::S3(props) => {
                 let bucket = root.host_str().unwrap_or_default();
-                let options = caching_client_options();
                 Self::PerObject(Box::new(
-                    s3_builder(props, bucket, options)
+                    s3_builder(props, bucket, caching_client_options())
                         .build()
                         .map_err(unconfigurable)?,
                 ))
@@ -89,14 +88,11 @@ impl FileUrlSigner {
                 cred: AdlsCred::Sas(sas),
                 ..
             } => Self::AdlsSas { sas: sas.clone() },
-            StorageBackend::Adls { cred, .. } => {
-                let options = caching_client_options();
-                Self::PerObject(Box::new(
-                    adls_builder(root.as_str(), cred, options)
-                        .build()
-                        .map_err(unconfigurable)?,
-                ))
-            }
+            StorageBackend::Adls { cred, .. } => Self::PerObject(Box::new(
+                adls_builder(root.as_str(), cred, caching_client_options())
+                    .build()
+                    .map_err(unconfigurable)?,
+            )),
         })
     }
 

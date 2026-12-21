@@ -83,17 +83,16 @@ impl FileAttributes {
 
 impl LoadedTable for FileTable {
     fn row_filter_refusal(&self) -> Option<&'static str> {
-        // An account key signs one URL per file, which a row filter limits as it limits S3.
-        let sas = matches!(
-            self.storage,
-            StorageBackend::Adls {
-                cred: AdlsCred::Sas(_),
-                ..
-            }
-        );
-        sas.then_some(
-            "an ADLS FILE_URL carries a SAS for the table's whole base location, so a row filter \
-             cannot limit which files it reads",
+        // A key signs one URL per file, which a row filter limits; a SAS reads every file.
+        let StorageBackend::Adls {
+            cred: AdlsCred::Sas(_),
+            ..
+        } = self.storage
+        else {
+            return None;
+        };
+        Some(
+            "an ADLS FILE_URL carries a SAS that reads every file, so a row filter cannot limit it",
         )
     }
 

@@ -48,7 +48,7 @@ fn only_an_adls_file_table_read_with_a_sas_refuses_a_row_filter() {
     assert!(
         table(adls_storage(sas))
             .row_filter_refusal()
-            .is_some_and(|reason| reason.contains("whole base location")),
+            .is_some_and(|reason| reason.contains("reads every file")),
         "a FILE_URL carrying a directory-scoped SAS reads every file, so no row filter narrows it"
     );
 }
