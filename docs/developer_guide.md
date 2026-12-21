@@ -31,6 +31,20 @@ make test-e2e
 make e2e-down
 ```
 
+To run only some tests of a suite, pass the test binary's arguments in `E2E_TEST_ARGS`: name
+filters, which run every test whose name contains one of them, and flags such as `--exact` or
+`--skip`. A suite then provisions only the fixtures those tests use:
+
+```sh
+make test-e2e-lakekeeper E2E_TEST_ARGS='opa::supported_row_filter opa::an_unsupported'
+make test-e2e-lakekeeper E2E_TEST_ARGS='--exact opa::an_unsupported_row_filter_refuses_the_query'
+```
+
+Always run a suite through its `make` target, never as a bare `cargo test`. Only `make` exports
+the ports of the checkout's [stack slot](#two-stacks-side-by-side), and a test that finds them
+unset fails, naming the variable. A script that runs Compose or a test binary itself reads them
+with `eval "$(make -s print-stack-env)"`.
+
 ## Stack settings
 
 The Makefile exports these host-side settings to Compose and to the test binaries. A variable you

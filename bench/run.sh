@@ -412,6 +412,8 @@ if [[ "$TARGET" = "docker" ]]; then
   wait_exasol
   run_phase "loading TPC-H (SF=${TPCH_SCALE}, big tables in ${TPCH_FILES:-4} files) into namespace '${NAMESPACE}'" \
     env TPCH_SCALE="$TPCH_SCALE" NAMESPACE="$NAMESPACE" TPCH_FILES="${TPCH_FILES:-4}" \
+    LH_EXASOL_PORT="$EXA_PORT" LH_BUCKETFS_PORT="$BFS_PORT" \
+    LH_SEAWEEDFS_PORT="${LH_SEAWEEDFS_PORT:-19000}" LH_REST_PORT="${LH_REST_PORT:-18181}" \
     cargo test --workspace --features lakehouse-e2e/exasol-e2e --test tpch_loader -- --nocapture
   if [[ "$WITH_DELETES" = "1" ]]; then
     run_phase "authoring delete-bearing namespace '${DELETE_NS}' from baseline '${BASELINE_NS}' (docker, idempotent)" \

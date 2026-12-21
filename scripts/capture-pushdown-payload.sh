@@ -13,6 +13,8 @@ if [ $# -ne 1 ]; then
 fi
 
 make cross-udf-build
+# Compose and the test harness need this checkout's stack slot, which only make knows.
+eval "$(make -s print-stack-env)"
 
 docker compose up -d --wait exasol seaweedfs iceberg-rest
 

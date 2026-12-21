@@ -127,10 +127,7 @@ const PRUNING_UNITY_NAMESPACE: &str = "unity.e2e_pruning";
 const PRUNING_DELTA_CONN: &str = "PRUNING_DELTA_CREDS";
 
 fn unity_port() -> u16 {
-    std::env::var("LH_UNITY_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(18080)
+    stack::port_from_env("LH_UNITY_PORT")
 }
 
 /// A 2xx on `catalogs` proves the server is serving, not merely that the port is open.
