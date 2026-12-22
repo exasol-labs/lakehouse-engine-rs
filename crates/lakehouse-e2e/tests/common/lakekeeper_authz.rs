@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::e2e_harness::runtime;
 use super::lakekeeper::{
     self, WAREHOUSE_AUTHZ, WarehouseProfile, http_client, keycloak_client_credentials_token,
-    keycloak_client_credentials_token_for, management_base,
+    keycloak_client_credentials_token_for, management_base, namespace_segment,
 };
 use super::opa_fixture::{
     OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_FILTERED, OPA_NAMESPACE,
@@ -206,6 +206,14 @@ pub struct Grant {
     pub relation: &'static str,
 }
 
+/// A namespace or `<namespace>.<table>` that a test creates in the authz warehouse at run time, by
+/// its dotted name. No fixture grant reaches it, so [`ALL_SCOPES`] does not list it.
+#[derive(Clone, Copy)]
+pub enum RunObject<'a> {
+    Namespace(&'a str),
+    Table(&'a str),
+}
+
 /// Every scope a fixture grant can reach a fixture table through, so reconciling them all
 /// leaves no stale inherited grant behind.
 const ALL_SCOPES: [Scope; 16] = [
@@ -319,6 +327,50 @@ impl AuthzFixture {
         })
     }
 
+    /// The check whether `principal` may do `action` on the `kind` that `object` names, under the
+    /// id the export gives it.
+    pub fn export_check(
+        &self,
+        principal: &Principal,
+        action: &str,
+        kind: &str,
+        mut object: Value,
+    ) -> Value {
+        object["warehouse-id"] = json!(self.warehouse_id);
+        object["action"] = json!({ "action": action });
+        json!({
+            "id": action,
+            "identity": {"user": self.principal_id(principal)},
+            "operation": {kind: object},
+        })
+    }
+
+    fn run_object_url(&self, object: RunObject<'_>) -> String {
+        let base = management_base();
+        let wh = &self.warehouse_id;
+        match object {
+            RunObject::Namespace(namespace) => format!(
+                "{base}/permissions/namespace/{}/assignments",
+                namespace_uuid(wh, namespace)
+            ),
+            RunObject::Table(table) => {
+                let (namespace, name) = table
+                    .rsplit_once('.')
+                    .unwrap_or_else(|| panic!("{table} is not a <namespace>.<table> name"));
+                format!(
+                    "{base}/permissions/warehouse/{wh}/table/{}/assignments",
+                    table_uuid(wh, namespace, name)
+                )
+            }
+        }
+    }
+
+    /// Replaces the grants of `user_id` on `object` with exactly `relations`.
+    pub fn set_run_grants(&self, object: RunObject<'_>, user_id: &str, relations: &[&str]) {
+        let token = keycloak_client_credentials_token();
+        self.reconcile(&token, &self.run_object_url(object), user_id, relations);
+    }
+
     fn assignments_url(&self, scope: Scope) -> String {
         let base = management_base();
         let wh = &self.warehouse_id;
@@ -337,9 +389,8 @@ impl AuthzFixture {
         }
     }
 
-    fn relations_of(&self, token: &str, scope: Scope, user_id: &str) -> Vec<String> {
-        let url = self.assignments_url(scope);
-        let exchange = get(&url, token);
+    fn relations_of(&self, token: &str, url: &str, user_id: &str) -> Vec<String> {
+        let exchange = get(url, token);
         expect_status(
             &exchange,
             &format!("Lakekeeper GET {url} for user '{user_id}'"),
@@ -354,7 +405,7 @@ impl AuthzFixture {
             .collect()
     }
 
-    fn update_assignments(&self, token: &str, scope: Scope, user_id: &str, diff: &AssignmentDiff) {
+    fn update_assignments(&self, token: &str, url: &str, user_id: &str, diff: &AssignmentDiff) {
         if diff.writes.is_empty() && diff.deletes.is_empty() {
             return;
         }
@@ -363,8 +414,7 @@ impl AuthzFixture {
             "writes": diff.writes.iter().map(assignment).collect::<Vec<_>>(),
             "deletes": diff.deletes.iter().map(assignment).collect::<Vec<_>>(),
         });
-        let url = self.assignments_url(scope);
-        let exchange = post(&url, token, &body);
+        let exchange = post(url, token, &body);
         expect_status(
             &exchange,
             &format!("Lakekeeper POST {url} for user '{user_id}'"),
@@ -375,13 +425,14 @@ impl AuthzFixture {
     /// Reads first and writes only the absent grant, so a repeated run changes nothing.
     pub fn ensure_grant(&self, user_id: &str, grant: Grant) {
         let token = keycloak_client_credentials_token();
-        let held = self.relations_of(&token, grant.scope, user_id);
+        let url = self.assignments_url(grant.scope);
+        let held = self.relations_of(&token, &url, user_id);
         if !held.iter().any(|r| r == grant.relation) {
             let diff = AssignmentDiff {
                 writes: vec![grant.relation],
                 deletes: vec![],
             };
-            self.update_assignments(&token, grant.scope, user_id, &diff);
+            self.update_assignments(&token, &url, user_id, &diff);
         }
     }
 
@@ -399,19 +450,24 @@ impl AuthzFixture {
                 .filter(|g| g.scope == scope)
                 .map(|g| g.relation)
                 .collect();
-            let held = self.relations_of(&token, scope, user_id);
-            let deletes: Vec<&str> = held
-                .iter()
-                .map(String::as_str)
-                .filter(|r| !wanted.contains(r))
-                .collect();
-            let writes: Vec<&str> = wanted
-                .iter()
-                .copied()
-                .filter(|r| !held.iter().any(|h| h == r))
-                .collect();
-            self.update_assignments(&token, scope, user_id, &AssignmentDiff { writes, deletes });
+            self.reconcile(&token, &self.assignments_url(scope), user_id, &wanted);
         }
+    }
+
+    /// Leaves `user_id` exactly the relations `wanted` at the assignments `url`.
+    fn reconcile(&self, token: &str, url: &str, user_id: &str, wanted: &[&str]) {
+        let held = self.relations_of(token, url, user_id);
+        let deletes: Vec<&str> = held
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !wanted.contains(r))
+            .collect();
+        let writes: Vec<&str> = wanted
+            .iter()
+            .copied()
+            .filter(|r| !held.iter().any(|h| h == r))
+            .collect();
+        self.update_assignments(token, url, user_id, &AssignmentDiff { writes, deletes });
     }
 }
 
@@ -510,7 +566,11 @@ fn ensure_authz_namespace(warehouse_id: &str) -> String {
 }
 
 fn namespace_uuid(warehouse_id: &str, namespace: &str) -> String {
-    let url = format!("{}/namespaces/{namespace}", catalog_url(warehouse_id));
+    let url = format!(
+        "{}/namespaces/{}",
+        catalog_url(warehouse_id),
+        namespace_segment(namespace)
+    );
     let fetched = get(&url, &keycloak_client_credentials_token());
     expect_status(
         &fetched,
@@ -521,6 +581,18 @@ fn namespace_uuid(warehouse_id: &str, namespace: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("Lakekeeper namespace '{namespace}' answered no namespace_id"))
         .to_string()
+}
+
+/// Whether the authz warehouse holds the dotted `namespace`.
+pub fn authz_namespace_exists(fixture: &AuthzFixture, namespace: &str) -> bool {
+    let url = format!(
+        "{}/namespaces/{}",
+        catalog_url(&fixture.warehouse_id),
+        namespace_segment(namespace)
+    );
+    let fetched = get(&url, &keycloak_client_credentials_token());
+    expect_status(&fetched, &format!("Lakekeeper GET {url}"), &[200, 404]);
+    fetched.status == 200
 }
 
 /// Metadata-only: no data file is written, since only the table id matters to a check.
@@ -551,8 +623,9 @@ fn ensure_table(warehouse_id: &str, table: &str) -> String {
 
 fn table_uuid(warehouse_id: &str, namespace: &str, table: &str) -> String {
     let url = format!(
-        "{}/namespaces/{namespace}/tables/{table}",
-        catalog_url(warehouse_id)
+        "{}/namespaces/{}/tables/{table}",
+        catalog_url(warehouse_id),
+        namespace_segment(namespace)
     );
     let fetched = get(&url, &keycloak_client_credentials_token());
     expect_status(

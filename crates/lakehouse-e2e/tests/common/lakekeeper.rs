@@ -17,7 +17,7 @@ const WAREHOUSE_BUCKET: &str = "warehouse";
 /// SeaweedFS ignores the region, but the Lakekeeper storage profile requires one.
 const S3_REGION: &str = "us-east-1";
 const STATIC_ACCESS_KEY: &str = "lhadmin";
-const STATIC_SECRET_KEY: &str = "lhadminsecret123";
+pub const STATIC_SECRET_KEY: &str = "lhadminsecret123";
 /// Scoped SeaweedFS user, used with `sts-enabled:true`.
 const VENDED_ACCESS_KEY: &str = "lakekeeper";
 const VENDED_SECRET_KEY: &str = "lakekeeper-secret-key";
@@ -487,6 +487,11 @@ pub fn load_table_with_vended_credentials(
         .unwrap_or_else(|e| panic!("Lakekeeper loadTable {url} is not a LoadTableResult: {e}"))
 }
 
+/// The dotted `namespace` as a REST path segment, whose levels the unit separator joins.
+pub fn namespace_segment(namespace: &str) -> String {
+    namespace.replace('.', "%1F")
+}
+
 /// The metadata of `table`, a `<namespace>.<table>` name, with every snapshot and the
 /// `metadata-log`, or `None` when the warehouse holds no such table.
 pub fn table_metadata(warehouse_name: &str, table: &str) -> Option<serde_json::Value> {
@@ -495,8 +500,7 @@ pub fn table_metadata(warehouse_name: &str, table: &str) -> Option<serde_json::V
     let (namespace, name) = table
         .rsplit_once('.')
         .unwrap_or_else(|| panic!("{table} is not a <namespace>.<table> name"));
-    // The Iceberg REST path joins namespace levels with the unit separator.
-    let namespace = namespace.replace('.', "%1F");
+    let namespace = namespace_segment(namespace);
     let url = format!(
         "{}/v1/{prefix}/namespaces/{namespace}/tables/{name}",
         catalog_uri_host()

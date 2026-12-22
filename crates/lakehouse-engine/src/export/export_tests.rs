@@ -257,6 +257,115 @@ fn the_writer_reads_the_spec_the_hook_renders_with_a_fresh_export_id() {
     }
 }
 
+/// The two CONNECTIONs of a signature test, both with the permission check on and `secret`.
+fn checked(ctx: TestContext, secret: &str) -> TestContext {
+    let password = serde_json::json!({
+        "warehouse": "wh",
+        "token": secret,
+        "permission_check": "LAKEKEEPER",
+        "user_mapping": "oidc~{{ user }}",
+    });
+    let connection =
+        || connection_object("https://catalog.example/catalog", "", &password.to_string());
+    ctx.with_connection(CONNECTION, connection())
+        .with_connection("OTHER", connection())
+}
+
+/// Scenario: A writer spec's signature covers the user, the CONNECTION, and every field
+#[test]
+fn a_signature_holds_only_for_its_user_password_and_unchanged_spec() {
+    let secret = SENTINELS[2];
+    let sql = hook(
+        &mut checked(hook_context(), secret),
+        &export_spec_with_columns(&[r#""T"."ID""#]),
+    )
+    .expect("a valid export yields SQL");
+    assert_no_connection_value(&sql, "the generated SQL");
+    let signed = rendered_writer_spec(&sql);
+    let refusal = |spec: &serde_json::Value, user: &str, secret: &str| {
+        let ctx = checked(group(&spec.to_string(), 1, "DECIMAL(9,0)"), secret);
+        writer_plan(&mut ctx.with_current_user(user))
+            .err()
+            .map(|error| error.to_string())
+    };
+    let changed = |field: &str, value: serde_json::Value| {
+        let mut spec = signed.clone();
+        assert_ne!(spec[field], value, "{field} must change");
+        spec[field] = value;
+        spec
+    };
+    let mut unsigned = signed.clone();
+    unsigned.as_object_mut().unwrap().remove("signature");
+
+    assert_eq!(refusal(&signed, "EXPORTER", secret), None);
+    let day = serde_json::json!([{"transform": "identity", "column": "ID", "name": "ID"}]);
+    for (case, spec, user, secret) in [
+        ("another user", signed.clone(), "OTHER_USER", secret),
+        ("another password", signed.clone(), "EXPORTER", "rotated"),
+        (
+            "connection",
+            changed("connection", "OTHER".into()),
+            "EXPORTER",
+            secret,
+        ),
+        ("table", changed("table", "ns.u".into()), "EXPORTER", secret),
+        (
+            "export_id",
+            changed("export_id", "00ff".into()),
+            "EXPORTER",
+            secret,
+        ),
+        (
+            "columns",
+            changed("columns", serde_json::json!(["X"])),
+            "EXPORTER",
+            secret,
+        ),
+        ("mode", changed("mode", "append".into()), "EXPORTER", secret),
+        (
+            "allow_http",
+            changed("allow_http", true.into()),
+            "EXPORTER",
+            secret,
+        ),
+        (
+            "partition_by",
+            changed("partition_by", day),
+            "EXPORTER",
+            secret,
+        ),
+        (
+            "empty signature",
+            changed("signature", "".into()),
+            "EXPORTER",
+            secret,
+        ),
+        (
+            "no hex",
+            changed("signature", "zz".into()),
+            "EXPORTER",
+            secret,
+        ),
+        ("no signature", unsigned, "EXPORTER", secret),
+    ] {
+        let refused = refusal(&spec, user, secret)
+            .unwrap_or_else(|| panic!("{case}: the writer must refuse the spec"));
+        assert!(
+            refused
+                .contains("accepts only a writer spec that an EXPORT statement of the same user"),
+            "{case}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_writer_ignores_a_signature_while_the_check_is_off() {
+    let mut spec: serde_json::Value = serde_json::from_str(&writer_spec(false)).unwrap();
+    spec["signature"] = "zz".into();
+
+    writer_plan(&mut group(&spec.to_string(), 1, "DECIMAL(9,0)")).expect("the check is off");
+}
+
 fn export_spec_partitioned_by(partition_by: &str) -> String {
     let mut spec: serde_json::Value =
         serde_json::from_str(&export_spec_with_columns(&[r#""T"."ID""#, r#""T"."D""#])).unwrap();

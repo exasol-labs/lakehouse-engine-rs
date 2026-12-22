@@ -192,15 +192,31 @@ impl TableWriteSession {
         self.session.table_exists(table).await
     }
 
+    /// The session itself, for a question that is no write.
+    pub fn catalog(&self) -> &CatalogSession {
+        &self.session
+    }
+
+    /// The first level of `namespace`, top-down, that the catalog does not hold, or `None` when it
+    /// holds every one.
+    pub async fn first_missing_level(
+        &self,
+        namespace: &NamespaceIdent,
+    ) -> Result<Option<NamespaceIdent>, UdfError> {
+        for level in levels(namespace)? {
+            if !self.session.namespace_exists(&level).await? {
+                return Ok(Some(level));
+            }
+        }
+        Ok(None)
+    }
+
     /// Creates each level of `namespace` that the catalog does not hold, top-down. A level is
     /// looked up first and created only on a 404, so a user who may create tables but not
     /// namespaces can export into an existing one. A level created meanwhile answers HTTP 409,
     /// which counts as created, so a repeat after an unknown outcome is safe.
     pub async fn ensure_namespace(&self, namespace: &NamespaceIdent) -> Result<(), UdfError> {
-        let levels = namespace.as_ref();
-        for depth in 1..=levels.len() {
-            let level = NamespaceIdent::from_vec(levels[..depth].to_vec())
-                .map_err(|error| UdfError::User(error.to_string()))?;
+        for level in levels(namespace)? {
             if !self.session.namespace_exists(&level).await? {
                 self.create_namespace_level(&level).await?;
             }
@@ -597,6 +613,17 @@ impl TableWriteSession {
             staged: false,
         })
     }
+}
+
+/// `namespace` and each namespace above it, top-down.
+fn levels(namespace: &NamespaceIdent) -> Result<Vec<NamespaceIdent>, UdfError> {
+    let parts: &[String] = namespace.as_ref();
+    (1..=parts.len())
+        .map(|depth| {
+            NamespaceIdent::from_vec(parts[..depth].to_vec())
+                .map_err(|error| UdfError::User(error.to_string()))
+        })
+        .collect()
 }
 
 /// What a writer's data files depend on: the field IDs of the current schema, and the partition

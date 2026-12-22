@@ -2,6 +2,7 @@
 //! calls the same script as the writer. No log event, script output, or CONNECTION value.
 
 mod batch;
+mod check;
 mod fanout;
 mod iceberg_rest;
 mod iceberg_sink;
@@ -9,9 +10,11 @@ mod options;
 mod partition_by;
 mod target;
 
+use crate::connection::CHECK_FIELD;
 use crate::exasol::{group_count, quote_ident, sql_string_literal};
 use arrow::datatypes::Schema;
 use batch::{BatchBuilder, SourceColumns, arrow_schema};
+use check::ExportCheck;
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::spec::ExportSpec;
@@ -29,7 +32,8 @@ use tokio::runtime::Runtime;
 pub const EXPORT_SCRIPT_NAME: &str = "LAKEHOUSE_EXPORT";
 
 /// Answers `generate_sql_for_export_spec` with the writer SELECT, which holds no CONNECTION value.
-/// Before any row is read, it checks the statement and CONNECTION, and whether the table exists.
+/// Before any row is read, it checks the statement and CONNECTION, whether the table exists, and,
+/// while the CONNECTION's permission check is on, whether the user may write into it.
 pub fn generate_export_sql(ctx: &mut dyn UdfContext, json: &str) -> Result<String, UdfError> {
     let plan = plan_export(ctx, json)?;
     let target = target::of(plan.connection.clone(), &plan.table)?;
@@ -93,7 +97,7 @@ impl ExportPlan {
             (false, WriterLayout::SingleCommit) => WriterMode::CreateWithData,
             (false, WriterLayout::PerNode(_)) => WriterMode::Create,
         };
-        Ok(WriterSpec {
+        let spec = WriterSpec {
             connection: self.connection_name.clone(),
             table: self.table.clone(),
             export_id: self.export_id.clone(),
@@ -101,6 +105,11 @@ impl ExportPlan {
             mode,
             allow_http: self.allow_http,
             partition_by: self.partition_by.clone(),
+            signature: None,
+        };
+        Ok(match &self.connection.check {
+            Some(check) => spec.signed(check),
+            None => spec,
         })
     }
 }
@@ -145,6 +154,9 @@ struct WriterPlan {
 fn plan_writer(ctx: &dyn UdfContext) -> Result<WriterPlan, UdfError> {
     let spec = WriterSpec::read(ctx)?;
     let connection = read_connection(ctx, &spec.connection, spec.allow_http)?;
+    if let Some(check) = &connection.check {
+        spec.require_signature(check)?;
+    }
     let source = SourceColumns {
         names: spec.columns.clone(),
         columns: source_columns(ctx, spec.columns.len())?,
@@ -179,7 +191,7 @@ enum WriterMode {
 }
 
 /// The first argument of every writer call. A direct `SELECT` call can forge it, so the
-/// writer parses it strictly and never echoes it.
+/// writer parses it strictly, never echoes it, and under the permission check requires its signature.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriterSpec {
@@ -193,10 +205,23 @@ struct WriterSpec {
     allow_http: bool,
     /// The partition fields of a table the writers create, empty for an unpartitioned one.
     partition_by: Vec<PartitionField>,
+    /// The permission check's signature over the user and every other field, absent while the
+    /// check is off.
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 impl WriterSpec {
     fn render(&self) -> String {
+        let mut spec = self.unsigned();
+        if let Some(signature) = &self.signature {
+            spec["signature"] = signature.as_str().into();
+        }
+        spec.to_string()
+    }
+
+    /// Every field but the signature, whose text is what the signature covers.
+    fn unsigned(&self) -> serde_json::Value {
         serde_json::json!({
             "connection": self.connection,
             "table": self.table,
@@ -206,7 +231,24 @@ impl WriterSpec {
             "allow_http": self.allow_http,
             "partition_by": self.partition_by,
         })
-        .to_string()
+    }
+
+    fn signed(self, check: &ExportCheck) -> Self {
+        let signature = Some(check.sign(&self.unsigned().to_string()));
+        Self { signature, ..self }
+    }
+
+    /// Refuses a spec that no `EXPORT` statement of `check`'s user generated.
+    fn require_signature(&self, check: &ExportCheck) -> Result<(), UdfError> {
+        let spec = self.unsigned().to_string();
+        match &self.signature {
+            Some(signature) if check.verifies(&spec, signature) => Ok(()),
+            _ => Err(refusal(format_args!(
+                "CONNECTION '{}' sets {CHECK_FIELD}, so the writer accepts only a writer spec that \
+                 an EXPORT statement of the same user generated through the CONNECTION as it is now",
+                self.connection
+            ))),
+        }
     }
 
     fn read(ctx: &dyn UdfContext) -> Result<Self, UdfError> {

@@ -9,10 +9,12 @@ use super::target::{ExportConnection, ExportSink, ExportTarget, WriterIdentity};
 use arrow::datatypes::Schema;
 use async_trait::async_trait;
 use exasol_udf_sdk::error::UdfError;
-use iceberg::TableIdent;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::spec::UnboundPartitionSpec;
-use lakehouse_catalog::{CatalogSession, ConnectionCreds, ResolvedIdentity, resolve_aws_identity};
+use iceberg::{NamespaceIdent, TableIdent};
+use lakehouse_catalog::{
+    CatalogSession, ConnectionCreds, ExportRight, ResolvedIdentity, resolve_aws_identity,
+};
 use lakehouse_catalog_write::{
     CommitTag, Refusal, TableWriteSession, WriteStorage, refuse_unappendable,
 };
@@ -53,6 +55,7 @@ impl IcebergRestTarget {
             address,
             creds,
             allow_http,
+            ..
         } = &self.connection;
         // A writer can outlive the assumed role's session, so its storage renews through `role`.
         let ResolvedIdentity { creds, role } =
@@ -67,6 +70,43 @@ impl IcebergRestTarget {
             })?;
         Ok(TableWriteSession::new(session, storage, *allow_http))
     }
+
+    /// Refuses a user without `right`, and asks nothing while the permission check is off.
+    async fn require(
+        &self,
+        session: &TableWriteSession,
+        right: ExportRight<'_>,
+    ) -> Result<(), UdfError> {
+        match &self.connection.check {
+            Some(check) => {
+                check
+                    .require(session.catalog(), right, &self.connection.creds)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a user without the right that creating the missing table needs: on its namespace,
+    /// or, while a level of that is missing, on the level above. Looks nothing up while the check
+    /// is off.
+    async fn require_creation(&self, session: &TableWriteSession) -> Result<(), UdfError> {
+        if self.connection.check.is_none() {
+            return Ok(());
+        }
+        let namespace = &self.ident.namespace;
+        match session.first_missing_level(namespace).await? {
+            None => {
+                self.require(session, ExportRight::CreateTable(namespace))
+                    .await
+            }
+            Some(level) => {
+                let above: Option<NamespaceIdent> = level.parent();
+                self.require(session, ExportRight::CreateNamespace(above.as_ref()))
+                    .await
+            }
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -74,8 +114,11 @@ impl ExportTarget for IcebergRestTarget {
     async fn prepare(&self) -> Result<bool, UdfError> {
         let session = self.session().await?;
         if session.table_exists(&self.ident).await? {
+            self.require(&session, ExportRight::Commit(&self.ident))
+                .await?;
             return Ok(true);
         }
+        self.require_creation(&session).await?;
         session.ensure_namespace(&self.ident.namespace).await?;
         Ok(false)
     }
@@ -90,6 +133,8 @@ impl ExportTarget for IcebergRestTarget {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
         let session = self.session().await?;
+        self.require(&session, ExportRight::CreateTable(&self.ident.namespace))
+            .await?;
         let created = session
             .create_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -108,6 +153,8 @@ impl ExportTarget for IcebergRestTarget {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
         let session = self.session().await?;
+        self.require(&session, ExportRight::CreateTable(&self.ident.namespace))
+            .await?;
         let staged = session
             .stage_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -122,6 +169,8 @@ impl ExportTarget for IcebergRestTarget {
         budget: usize,
     ) -> Result<Box<dyn ExportSink>, UdfError> {
         let session = self.session().await?;
+        self.require(&session, ExportRight::Commit(&self.ident))
+            .await?;
         let table = session.load_table(&self.ident).await?;
         refuse_unappendable(table.table().metadata())
             .map_err(|refused| unappendable(&self.ident, refused))?;

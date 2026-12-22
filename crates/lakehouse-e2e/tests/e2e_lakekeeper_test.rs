@@ -9,6 +9,8 @@
 //! the adapter's own `ClientCredentialsGrant` (scan/file resolution).
 
 mod common;
+#[path = "e2e_lakekeeper/export_permission.rs"]
+mod export_permission;
 #[path = "e2e_lakekeeper/export_write.rs"]
 mod export_write;
 #[path = "e2e_lakekeeper/file_tables.rs"]
@@ -32,10 +34,10 @@ use common::lakekeeper::{
     WarehouseProfile, lakekeeper_connection_password,
 };
 use common::lakekeeper_authz::{
-    AuthzFixture, CHECK_ID, CHECKER, Grant, MAPPED_DENIED, OPERATOR, Principal, READER_A, READER_B,
-    Scope, TABLE_ALPHA, TABLE_BETA, TABLE_MISSING, batch_check, batch_check_request,
-    ensure_authz_fixture, ensure_role, ensure_role_member, jwt_claims, lakekeeper_server_info,
-    post_batch_check, provision_authz_fixture, whoami_id,
+    AUTHZ_NAMESPACE, AuthzFixture, CHECK_ID, CHECKER, Grant, MAPPED_DENIED, OPERATOR, Principal,
+    READER_A, READER_B, Scope, TABLE_ALPHA, TABLE_BETA, TABLE_MISSING, batch_check,
+    batch_check_request, ensure_authz_fixture, ensure_role, ensure_role_member, jwt_claims,
+    lakekeeper_server_info, post_batch_check, provision_authz_fixture, whoami_id,
 };
 use common::seed::{
     DECIMAL_10_2_VALUES_TEXT, DECIMAL_18_0_VALUES_TEXT, DECIMAL_36_6_VALUES_TEXT,
@@ -893,37 +895,76 @@ fn authz_management_api_is_mounted_beside_catalog_path_on_local_topology() {
 struct FixtureCase {
     name: &'static str,
     caller: &'static Principal,
-    identity: &'static Principal,
-    table: &'static str,
+    check: fn(&AuthzFixture) -> Value,
 }
 
 const ALLOWED_CASE: FixtureCase = FixtureCase {
     name: "allowed",
     caller: &OPERATOR,
-    identity: &READER_A,
-    table: TABLE_ALPHA,
+    check: |fixture| fixture.read_check(&READER_A, TABLE_ALPHA),
 };
 const DENIED_CASE: FixtureCase = FixtureCase {
     name: "denied",
     caller: &OPERATOR,
-    identity: &READER_A,
-    table: TABLE_BETA,
+    check: |fixture| fixture.read_check(&READER_A, TABLE_BETA),
 };
 const MISSING_CASE: FixtureCase = FixtureCase {
     name: "missing",
     caller: &OPERATOR,
-    identity: &READER_A,
-    table: TABLE_MISSING,
+    check: |fixture| fixture.read_check(&READER_A, TABLE_MISSING),
 };
 const CANNOT_INSPECT_CASE: FixtureCase = FixtureCase {
     name: "cannot-inspect",
     caller: &READER_B,
-    identity: &READER_A,
-    table: TABLE_ALPHA,
+    check: |fixture| fixture.read_check(&READER_A, TABLE_ALPHA),
+};
+const COMMIT_CASE: FixtureCase = FixtureCase {
+    name: "commit",
+    caller: &OPERATOR,
+    check: |fixture| {
+        let table = serde_json::json!({"namespace": [AUTHZ_NAMESPACE], "table": TABLE_ALPHA});
+        fixture.export_check(&READER_A, "commit", "table", table)
+    },
+};
+const CREATE_TABLE_CASE: FixtureCase = FixtureCase {
+    name: "create-table",
+    caller: &OPERATOR,
+    check: |fixture| {
+        let namespace = serde_json::json!({"namespace": [AUTHZ_NAMESPACE]});
+        fixture.export_check(&READER_A, "create_table", "namespace", namespace)
+    },
+};
+const CREATE_NAMESPACE_CASE: FixtureCase = FixtureCase {
+    name: "create-namespace",
+    caller: &OPERATOR,
+    check: |fixture| {
+        fixture.export_check(
+            &READER_A,
+            "create_namespace",
+            "warehouse",
+            serde_json::json!({}),
+        )
+    },
+};
+const CREATE_CHILD_NAMESPACE_CASE: FixtureCase = FixtureCase {
+    name: "create-child-namespace",
+    caller: &OPERATOR,
+    check: |fixture| {
+        let namespace = serde_json::json!({"namespace": [AUTHZ_NAMESPACE]});
+        fixture.export_check(&READER_A, "create_namespace", "namespace", namespace)
+    },
 };
 
-const FIXTURE_CASES: [FixtureCase; 4] =
-    [ALLOWED_CASE, DENIED_CASE, MISSING_CASE, CANNOT_INSPECT_CASE];
+const FIXTURE_CASES: [FixtureCase; 8] = [
+    ALLOWED_CASE,
+    DENIED_CASE,
+    MISSING_CASE,
+    CANNOT_INSPECT_CASE,
+    COMMIT_CASE,
+    CREATE_TABLE_CASE,
+    CREATE_NAMESPACE_CASE,
+    CREATE_CHILD_NAMESPACE_CASE,
+];
 
 const CAPTURE_VARIABLE: &str = "LH_LAKEKEEPER_FIXTURE_CAPTURE";
 
@@ -935,7 +976,7 @@ fn fixture_path(case: &str) -> String {
 }
 
 fn normalized_exchange(fixture: &AuthzFixture, case: &FixtureCase) -> Value {
-    let request = batch_check_request(&[fixture.read_check(case.identity, case.table)]);
+    let request = batch_check_request(&[(case.check)(fixture)]);
     let answer = post_batch_check(&case.caller.token(), &request);
     fixture.normalize(&serde_json::json!({
         "case": case.name,

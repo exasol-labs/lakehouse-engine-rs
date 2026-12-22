@@ -42,6 +42,7 @@ The statement fails before it reads any source row when any of these holds:
 - Two source columns have the same name, which Exasol refuses with `duplicate column name`, or a column has the name of an Iceberg metadata column, such as `_file` or `_pos`.
 - The CONNECTION is one the export cannot write through (see [The CONNECTION](#the-connection)), or it names a plain HTTP address without `ALLOW_HTTP = 'true'`.
 - The catalog is unreachable or refuses the CONNECTION's credentials. The error names the catalog.
+- The CONNECTION sets `"permission_check": "LAKEKEEPER"` and Lakekeeper denies the exporting user the right on the target (see [Permission check](#permission-check)). This also holds for a source with no rows.
 
 ### Options
 
@@ -157,8 +158,8 @@ A writer into a partitioned table buffers the rows of each partition in memory, 
 
 ## How an export runs
 
-1. Before it reads any source row, the export makes catalog calls only. It authenticates and checks whether the table exists, which decides whether the writers create the table or append to it. For a new table it creates every missing level of the namespace. It writes nothing to storage yet, so a storage error, such as a wrong key or a missing write permission, shows only when the writers write. The namespace stays even when the export then fails or writes no rows.
-2. The writers read the source rows. Each opens the table at its first row. For a new table the first writer creates it, and the others take the table that a writer of the same statement created. For an existing table each writer loads it and checks it and the source columns, so a column mismatch fails the export before any write. A source with no rows reaches no writer, so it creates no table and checks nothing.
+1. Before it reads any source row, the export makes catalog calls only. It authenticates and checks whether the table exists, which decides whether the writers create the table or append to it. Through a CONNECTION with `"permission_check": "LAKEKEEPER"`, it then asks Lakekeeper whether the exporting user may write into the target, and a refusal creates nothing (see [Permission check](#permission-check)). For a new table it creates every missing level of the namespace. It writes nothing to storage yet, so a storage error, such as a wrong key or a missing write permission, shows only when the writers write. The namespace stays even when the export then fails or writes no rows.
+2. The writers read the source rows. Each opens the table at its first row. Under the permission check, each asks Lakekeeper again first. For a new table the first writer creates it, and the others take the table that a writer of the same statement created. For an existing table each writer loads it and checks it and the source columns, so a column mismatch fails the export before any write. A source with no rows reaches no writer, so it creates no table and checks nothing.
 3. Each writer writes its data files and commits them once. A commit that conflicts with another writer's, or whose answer is lost, is sent again only after the writer checks that the table holds no snapshot of its own, so its rows land once. A commit fails, with an error that names the table and what changed, when another engine changed the table's current schema or default partition spec after the writer checked it.
 
 Two statements that export into the same table, which does not exist when either statement checks it, leave one winner. One succeeds, the other fails with an error that names the table, and the table holds only the winner's rows. A statement that checks after the other created the table appends to it.
@@ -205,12 +206,27 @@ The export uses the same CONNECTION as a virtual schema over the catalog (see [C
 - The catalog is an Iceberg REST catalog that needs no AWS SigV4 signing. A CONNECTION with `"use_sigv4": true`, as for AWS Glue's Iceberg REST endpoint, is refused.
 - The storage is S3-compatible or ADLS Gen2, with the storage fields a virtual schema reads with: S3 keys, an IAM role, an Azure `account_name` with `account_key` or `sas_token`, or vended credentials. A CONNECTION that `CREATE VIRTUAL SCHEMA` refuses before it contacts the catalog, such as one with Azure storage fields and `aws_assume_role_arn`, is refused with the same error.
 - The table location must be one the storage can address: `s3://` or `s3a://` for S3 keys or a role, `abfss://` for Azure fields, and any of these or `abfs://` for vended credentials. A writer refuses any other location, with an error that names the table and the scheme, before it writes a data file.
-- The CONNECTION sets no `permission_check`. The export applies neither the [Lakekeeper](security.md#lakekeeper-permission-check) nor the [OPA](security.md#opa-permission-check) permission check, so it refuses such a CONNECTION before it reads any row, with or without `SINGLE_COMMIT`. A `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` without `permission_check` is ignored.
+- `permission_check` is absent or `LAKEKEEPER`, which turns on the [permission check](#permission-check). The export refuses a CONNECTION with `OPA_TRINO` before it reads any row, because it applies only the `LAKEKEEPER` check. A `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` without `permission_check` is ignored, but each must be a JSON string.
 - The catalog identity may create namespaces and tables and commit to them. Static storage keys need write access to the warehouse location. A read-only CONNECTION cannot export.
 
 With `"use_vended_credentials": true`, the writers use the storage credentials that the catalog vends for the table: S3 keys, or an ADLS SAS for the table location's host. A writer renews them through the catalog's `loadCredentials` endpoint five minutes before they expire, at the expiry the catalog states in `s3.session-token-expires-at-ms` or `adls.sas-token-expires-at-ms.<host>`, and signs every later storage request with the renewed credentials. Credentials without a stated expiry are used as vended and never renewed. Lakekeeper vends credentials for one hour, states their expiry, and offers `loadCredentials`. On a catalog without that endpoint, a writer that outlives its credentials fails, with an error that names the table and their expiry. An OAuth2 token is renewed before it expires.
 
 With `aws_assume_role_arn`, a writer must finish within the role session, one hour by default, because the export does not renew assumed-role credentials.
+
+### Permission check
+
+Through a CONNECTION with `"permission_check": "LAKEKEEPER"`, the export maps the exporting Exasol user to a Lakekeeper principal, as a virtual schema does, and asks Lakekeeper for the one right the target needs:
+
+| Target | Lakekeeper action | A grant that gives it |
+|--------|-------------------|-----------------------|
+| A table that exists | `commit` on the table | `write` or `modify` on the table |
+| A new table in a namespace that exists | `create_table` on the namespace | `create` on the namespace |
+| A new table in a namespace with a missing level | `create_namespace` on the deepest level that exists | `create` on that level |
+| A new table in a namespace whose top level is missing | `create_namespace` on the warehouse | `create` on the warehouse |
+
+The CONNECTION's identity becomes the owner of a table the export creates. The exporting user gets no right on it, so a second export into the same table is refused until an administrator grants the user `write` or `modify`.
+
+A refusal names the Exasol user, the principal, the target, and the action. [Lakekeeper permission check](security.md#exports-under-the-check) describes the setup and the limits.
 
 ## Export role
 
@@ -231,7 +247,7 @@ GRANT ACCESS ON CONNECTION LAKEHOUSE_CATALOG_CREDS FOR SCRIPT LHVS.LAKEHOUSE_EXP
 GRANT LAKEHOUSE_EXPORT_ROLE_LHVS TO <user>;
 ```
 
-After a re-install, run the `GRANT EXECUTE` and `GRANT ACCESS` lines again, because `CREATE OR REPLACE SCRIPT` drops them. Grant the role only to users who may write through the CONNECTION's credentials. [Security](security.md#export-grants) explains why.
+After a re-install, run the `GRANT EXECUTE` and `GRANT ACCESS` lines again, because `CREATE OR REPLACE SCRIPT` drops them. Without a [permission check](#permission-check), grant the role only to users who may write through the CONNECTION's credentials. [Security](security.md#export-grants) explains why.
 
 A user who holds every privilege except the script-scoped `ACCESS` grant gets an error that names the CONNECTION, `LAKEHOUSE_EXPORT`, and the user. No error and no generated SQL contains a value of the CONNECTION.
 
