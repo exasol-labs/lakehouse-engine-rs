@@ -217,7 +217,7 @@ fn writer_refuses_a_spec_whose_table_breaks_the_table_name_rule() {
 }
 
 #[test]
-fn the_writer_reads_the_spec_the_hook_renders_with_a_fresh_export_id() {
+fn the_writer_reads_the_spec_the_hook_renders_with_a_fresh_export_key() {
     let render = || {
         let sql = hook(
             &mut granted(hook_context()),
@@ -228,19 +228,19 @@ fn the_writer_reads_the_spec_the_hook_renders_with_a_fresh_export_id() {
     };
     let (first, second) = (render(), render());
 
-    let export_id = first["export_id"].as_str().expect("an export ID");
-    assert_eq!(export_id.len(), 32, "{export_id}");
+    let export_key = first["export_key"].as_str().expect("an export key");
+    assert_eq!(export_key.len(), 32, "{export_key}");
     assert!(
-        export_id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "{export_id}"
+        export_key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{export_key}"
     );
-    assert_ne!(first["export_id"], second["export_id"]);
+    assert_ne!(first["export_key"], second["export_key"]);
     assert_eq!(
         first,
         serde_json::json!({
             "connection": CONNECTION,
             "table": "ns.t",
-            "export_id": export_id,
+            "export_key": export_key,
             "columns": ["ID", "a\"b"],
             "mode": "create",
             "allow_http": false,
@@ -476,7 +476,7 @@ fn writer_spec(single_commit: bool) -> String {
     serde_json::json!({
         "connection": CONNECTION,
         "table": "ns.t",
-        "export_id": "00ff",
+        "export_key": "00ff",
         "columns": ["ID"],
         "mode": mode,
         "allow_http": false,
@@ -532,7 +532,7 @@ fn a_matching_spec_plans_the_writer_with_nullable_fields_in_input_order() {
     let plan = writer_plan(&mut group(&writer_spec(true), 1, "DECIMAL(18,0)"))
         .expect("the spec matches the input");
 
-    assert_eq!(plan.spec.export_id, "00ff");
+    assert_eq!(plan.spec.export_key, "00ff");
     assert_eq!(plan.spec.mode, WriterMode::CreateWithData);
     let Some(schema) = plan.schema else {
         panic!("a spec that does not append creates its table");
@@ -584,13 +584,29 @@ fn an_appending_writer_derives_no_table_schema_from_its_source() {
 }
 
 #[test]
-fn export_and_writer_ids_are_fresh_hex_of_their_length() {
-    let (export_id, writer_id) = (new_export_id(), new_writer_id());
+fn export_keys_and_writer_ids_are_fresh_hex_of_their_length() {
+    let (export_key, writer_id) = (new_export_key(), new_writer_id());
 
-    assert_eq!((export_id.len(), writer_id.len()), (32, 16));
-    assert!(export_id.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!((export_key.len(), writer_id.len()), (32, 16));
+    assert!(export_key.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(writer_id.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_ne!(new_export_id(), export_id);
+    assert_ne!(new_export_key(), export_key);
+}
+
+#[test]
+fn only_the_writers_of_one_statement_share_an_export_id() {
+    let id = |session, statement, key: &str| {
+        let ctx = TestContext::set(vec![])
+            .with_session_id(session)
+            .with_statement_id(statement);
+        export_id(&ctx, key)
+    };
+
+    assert_eq!(id(7, 1, "00ff"), id(7, 1, "00ff"));
+    assert_eq!(id(7, 1, "00ff").len(), 32);
+    for other in [id(8, 1, "00ff"), id(7, 2, "00ff"), id(7, 1, "00fe")] {
+        assert_ne!(id(7, 1, "00ff"), other);
+    }
 }
 
 #[test]

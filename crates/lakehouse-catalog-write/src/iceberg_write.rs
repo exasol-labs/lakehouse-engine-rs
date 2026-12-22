@@ -182,6 +182,11 @@ impl TableWriteSession {
         }
     }
 
+    /// The catalog session of the writes, for a permission check before them.
+    pub fn catalog(&self) -> &CatalogSession {
+        &self.session
+    }
+
     /// The catalog address, for an error that names the catalog.
     pub fn catalog_uri(&self) -> &str {
         self.session.catalog_uri()
@@ -190,6 +195,11 @@ impl TableWriteSession {
     /// Whether the catalog holds `table`.
     pub async fn table_exists(&self, table: &TableIdent) -> Result<bool, UdfError> {
         self.session.table_exists(table).await
+    }
+
+    /// Whether the catalog holds `namespace`.
+    pub async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool, UdfError> {
+        self.session.namespace_exists(namespace).await
     }
 
     /// Creates each level of `namespace` that the catalog does not hold, top-down. A level is

@@ -194,3 +194,43 @@ fn a_connection_with_user_mapping_and_no_permission_check_is_read() {
     )
     .expect("user_mapping alone is ignored");
 }
+
+#[test]
+fn a_permission_policy_is_refused_with_the_error_of_the_virtual_schema() {
+    let lakekeeper = |mapping: serde_json::Value| {
+        with(
+            static_keys(),
+            serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": mapping }),
+        )
+    };
+    let cases = [
+        (
+            "https://lk.example.com/catalog",
+            lakekeeper(42.into()),
+            "field 'user_mapping' must be a JSON string",
+        ),
+        (
+            "https://lk.example.com/catalog",
+            lakekeeper("{{ user".into()),
+            "the 'user_mapping' template does not compile",
+        ),
+        (
+            "https://lk.example.com/api",
+            lakekeeper("{{ user }}".into()),
+            "needs a catalog URI ending in '/catalog'",
+        ),
+        (
+            "https://lk.example.com/catalog",
+            lakekeeper("{{ '' }}".into()),
+            "Exasol user 'EXPORTER': 'user_mapping' cannot map it",
+        ),
+    ];
+
+    for (address, password, fragment) in cases {
+        let message = refusal_of(address, password, false);
+        for part in ["CONNECTION 'LAKEHOUSE_CATALOG_CREDS'", fragment] {
+            assert!(message.contains(part), "needs {part}: {message}");
+        }
+        assert!(!message.contains(SECRET), "{message}");
+    }
+}

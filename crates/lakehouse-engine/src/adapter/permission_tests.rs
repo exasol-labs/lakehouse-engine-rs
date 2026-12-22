@@ -200,6 +200,22 @@ fn an_absent_current_user_is_refused() {
     }
 }
 
+#[test]
+fn an_export_gets_a_write_gate_only_from_a_lakekeeper_policy() {
+    let write_gate = |fields| parsed(fields).write_check_for(|| Some("ALICE".into()));
+
+    assert!(matches!(write_gate(PolicyFields::default()), Ok(None)));
+    let gate = write_gate(lakekeeper("lk~{{ user }}")).unwrap().unwrap();
+    assert_eq!(gate.principal, "lk~ALICE");
+    for template in ["{{ user }}", "{{ '' }}"] {
+        let message = user_error(write_gate(opa(template)));
+        assert!(
+            message.contains("'OPA_TRINO' does not cover exports"),
+            "{message}"
+        );
+    }
+}
+
 /// The virtual tables `a.t`, `b.u`, and `c.v`.
 fn tables() -> [VirtualTable; 3] {
     ["a.t", "b.u", "c.v"].map(|source| {

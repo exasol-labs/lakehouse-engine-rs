@@ -12,7 +12,9 @@ use exasol_udf_sdk::error::UdfError;
 use iceberg::TableIdent;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::spec::UnboundPartitionSpec;
-use lakehouse_catalog::{CatalogSession, ConnectionCreds, ResolvedIdentity, resolve_aws_identity};
+use lakehouse_catalog::{
+    CatalogSession, ConnectionCreds, LakekeeperWrite, ResolvedIdentity, resolve_aws_identity,
+};
 use lakehouse_catalog_write::{
     CommitTag, Refusal, TableWriteSession, WriteStorage, refuse_unappendable,
 };
@@ -53,6 +55,7 @@ impl IcebergRestTarget {
             address,
             creds,
             allow_http,
+            ..
         } = &self.connection;
         // A writer can outlive the assumed role's session, so its storage renews through `role`.
         let ResolvedIdentity { creds, role } =
@@ -67,6 +70,21 @@ impl IcebergRestTarget {
             })?;
         Ok(TableWriteSession::new(session, storage, *allow_http))
     }
+
+    /// Refuses `write` to an exporting user whom the permission check denies it. The hook and each
+    /// writer call it, because a direct call of the writer skips the hook.
+    async fn authorize(
+        &self,
+        session: &TableWriteSession,
+        write: LakekeeperWrite<'_>,
+    ) -> Result<(), UdfError> {
+        let Some(gate) = &self.connection.write_gate else {
+            return Ok(());
+        };
+        gate.authorize(session.catalog(), write, &self.connection.creds)
+            .await
+            .map_err(refusal)
+    }
 }
 
 #[async_trait(?Send)]
@@ -74,9 +92,19 @@ impl ExportTarget for IcebergRestTarget {
     async fn prepare(&self) -> Result<bool, UdfError> {
         let session = self.session().await?;
         if session.table_exists(&self.ident).await? {
+            self.authorize(&session, LakekeeperWrite::Append(&self.ident))
+                .await?;
             return Ok(true);
         }
-        session.ensure_namespace(&self.ident.namespace).await?;
+        let namespace = &self.ident.namespace;
+        if session.namespace_exists(namespace).await? {
+            self.authorize(&session, LakekeeperWrite::CreateTable(namespace))
+                .await?;
+        } else {
+            self.authorize(&session, LakekeeperWrite::CreateNamespace)
+                .await?;
+            session.ensure_namespace(namespace).await?;
+        }
         Ok(false)
     }
 
@@ -90,6 +118,11 @@ impl ExportTarget for IcebergRestTarget {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
         let session = self.session().await?;
+        self.authorize(
+            &session,
+            LakekeeperWrite::CreateTable(&self.ident.namespace),
+        )
+        .await?;
         let created = session
             .create_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -108,6 +141,11 @@ impl ExportTarget for IcebergRestTarget {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
         let session = self.session().await?;
+        self.authorize(
+            &session,
+            LakekeeperWrite::CreateTable(&self.ident.namespace),
+        )
+        .await?;
         let staged = session
             .stage_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -122,6 +160,8 @@ impl ExportTarget for IcebergRestTarget {
         budget: usize,
     ) -> Result<Box<dyn ExportSink>, UdfError> {
         let session = self.session().await?;
+        self.authorize(&session, LakekeeperWrite::Append(&self.ident))
+            .await?;
         let table = session.load_table(&self.ident).await?;
         refuse_unappendable(table.table().metadata())
             .map_err(|refused| unappendable(&self.ident, refused))?;

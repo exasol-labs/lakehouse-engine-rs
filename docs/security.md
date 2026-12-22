@@ -90,7 +90,7 @@ GRANT LAKEHOUSE_EXPORT_ROLE_<schema> TO <user>;
 
 The export names the CONNECTION in a `WITH CATALOG_CONNECTION` option, never in an `AT` clause, so the role needs no `CONNECTION` privilege. The script-scoped `ACCESS` grant alone decides who exports through which CONNECTION. Grant the role only to users who may use the CONNECTION's credentials.
 
-The export acts as the CONNECTION's catalog identity and writes with its storage credentials, not as the exporting user. Neither the [Lakekeeper](#lakekeeper-permission-check) nor the [OPA](#opa-permission-check) permission check applies to exports, so an exporting user can create a table anywhere that identity may create one, and append rows to any table that identity may write, including tables that other engines created.
+The export acts as the CONNECTION's catalog identity and writes with its storage credentials, not as the exporting user. A CONNECTION with `"permission_check": "LAKEKEEPER"` limits each user to the writes that Lakekeeper [allows them](#exports), and one with `"permission_check": "OPA_TRINO"` is refused. Through any other CONNECTION, an exporting user can create a table anywhere that identity may create one, and append rows to any table that identity may write, including tables that other engines created.
 
 ### Re-installing
 
@@ -126,9 +126,9 @@ The virtual schema's owner holds both, and so does every member of a role that o
 
 ### Who can bypass the export script
 
-A holder of the [export role](#export-grants) can call `LAKEHOUSE_EXPORT` directly in a `SELECT`, with a forged writer spec and any rows. That call runs the writer and skips every check the export call makes: the options, the writer count, and `SINGLE_COMMIT`. The writer therefore treats its writer spec as untrusted input. Such a call can carry its own `allow_http`, so it can send requests over plain HTTP without the statement's `ALLOW_HTTP`.
+A holder of the [export role](#export-grants) can call `LAKEHOUSE_EXPORT` directly in a `SELECT`, with a forged writer spec and any rows. That call runs the writer and skips the checks the export call makes on its statement: the options, the writer count, and `SINGLE_COMMIT`. It does not skip the [Lakekeeper permission check](#exports), which every writer makes itself. The writer therefore treats its writer spec as untrusted input. Such a call can carry its own `allow_http`, so it can send requests over plain HTTP without the statement's `ALLOW_HTTP`.
 
-Grant the export role only to users who may write any rows into any table through the CONNECTION.
+Without that check, grant the export role only to users who may write any rows into any table through the CONNECTION.
 
 ## Lakekeeper permission check
 
@@ -140,7 +140,7 @@ A user who can [bypass the adapter](#who-can-bypass-the-adapter) bypasses this c
 
 The check needs the Iceberg REST or the `LAKEKEEPER` catalog kind, a catalog URI that ends in `/catalog` (a gateway that rewrites paths is not supported), and a Lakekeeper server with an authorization backend such as OpenFGA. Every other catalog kind fails with `permission_check = 'LAKEKEEPER' requires the Iceberg REST or the LAKEKEEPER catalog kind`. Under the `LAKEKEEPER` kind, the check covers generic tables too.
 
-Grant the CONNECTION's identity `manage_grants` on the warehouse or on the namespace. Lakekeeper answers a check for another identity only when the caller holds `can_read_assignments` on each checked table. Without that grant, every query fails with 403 `CannotInspectPermissions`. The same grant lets the identity manage grants, so the CONNECTION's client secret is a grant-administration credential.
+Grant the CONNECTION's identity `manage_grants` on the warehouse or on the namespace. Lakekeeper answers a check for another identity only when the caller holds `can_read_assignments` on each checked table. Without that grant, every query fails with 403 `CannotInspectPermissions`. An export that may create a namespace needs `manage_grants` on the warehouse, because it checks the warehouse itself. The same grant lets the identity manage grants, so the CONNECTION's client secret is a grant-administration credential.
 
 Add both fields to the CONNECTION payload of the [Lakekeeper recipe](catalogs.md#lakekeeper-oidc-via-keycloak--seaweedfs):
 
@@ -176,12 +176,25 @@ the Lakekeeper permission check refuses the query: Exasol user 'LK_PERM_JOINONE'
 
 If Lakekeeper is unreachable or does not answer within 30 seconds, retries included, every query on the virtual schema is refused.
 
+### Exports
+
+An [export](export.md) through a CONNECTION with `"permission_check": "LAKEKEEPER"` maps the exporting Exasol user through the same `user_mapping` and asks Lakekeeper for the action its write needs:
+
+| The export | Lakekeeper action | Granted by, for example |
+|------------|-------------------|-------------------------|
+| appends to an existing table | `commit` on the table | `modify` on the table |
+| creates a table in an existing namespace | `create_table` on the namespace | `create` on the namespace |
+| creates a namespace, nested ones included | `create_namespace` on the warehouse | `create` on the warehouse |
+
+The export asks before it reads any row or creates anything, and each writer asks again before it opens the table. A refused export writes nothing, and its error names the user, the principal, the target, and the denied action. The export writes as the CONNECTION's catalog identity, so a user who creates a table with `create` on the namespace gets no grant on that table, and needs `modify` on it to append to it later.
+
+The check covers only exports through this CONNECTION. A user who also holds the export role's `ACCESS` on a CONNECTION to the same warehouse without `permission_check` exports through that one unchecked.
+
 ### What the check does not enforce
 
 - **Table listing.** Every user who may query the virtual schema sees all table names, column names, and column types, including those of tables the user cannot read. Querying such a table is refused.
 - **Storage access.** Data is read with the CONNECTION's storage credentials, including credentials that Lakekeeper vends, and these are not scoped to the querying user. The check is enforced by the adapter, not by the catalog or the storage layer.
 - **Users who can bypass the adapter.** The virtual schema's owner, every member of an owning role, and every other user listed in [Who can bypass the adapter](#who-can-bypass-the-adapter) can run a scan plan without the check. A reader with only the reader grants cannot obtain a scan plan for a table it may not read, or run one captured by another user.
-- **Exports.** An export writes as the CONNECTION's catalog identity and checks no user. See [Export grants](#export-grants).
 - **Changing the policy.** Only a user who may alter the CONNECTION can remove `permission_check` or change `user_mapping`. Either change turns the check off, or changes the principal, for every user of the virtual schema. A user with `ALTER` on the virtual schema but no privilege on the CONNECTION gets `insufficient privileges for altering connection`, and its `SET` and `REFRESH` leave the check on.
 - **Another CONNECTION.** A user with `ALTER` on the virtual schema can point `CATALOG_CONNECTION` at another CONNECTION that the adapter can read. The check holds only if the virtual schema's owner holds `ACCESS` on no CONNECTION without `permission_check`.
 

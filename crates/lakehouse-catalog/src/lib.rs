@@ -49,9 +49,9 @@ pub use expiring::{
 pub use glue::{GlueCatalogSession, parse_glue_table_ident};
 pub use iceberg_io::read_iceberg_metadata_file;
 pub use lakekeeper::{
-    GenericTableFault, LakekeeperListing, LoadedGenericTable, TableIdentifier, TableReadDecision,
-    lakekeeper_api_url, lakekeeper_batch_check, lakekeeper_management_url, list_lakekeeper_tables,
-    load_generic_table,
+    GenericTableFault, LakekeeperListing, LakekeeperWrite, LoadedGenericTable, TableIdentifier,
+    TableReadDecision, lakekeeper_allows_write, lakekeeper_api_url, lakekeeper_batch_check,
+    lakekeeper_management_url, list_lakekeeper_tables, load_generic_table,
 };
 pub use namespace::parse_table_ident;
 pub use object_storage::{StoreFor, object_file_io, root_of};

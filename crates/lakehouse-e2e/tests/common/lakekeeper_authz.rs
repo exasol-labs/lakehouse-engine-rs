@@ -523,6 +523,19 @@ fn namespace_uuid(warehouse_id: &str, namespace: &str) -> String {
         .to_string()
 }
 
+/// Whether the fixture warehouse holds `namespace`, a `.`-separated path.
+pub fn namespace_exists(fixture: &AuthzFixture, namespace: &str) -> bool {
+    // The Iceberg REST path joins namespace levels with the unit separator.
+    let url = format!(
+        "{}/namespaces/{}",
+        catalog_url(&fixture.warehouse_id),
+        namespace.replace('.', "%1F")
+    );
+    let fetched = get(&url, &keycloak_client_credentials_token());
+    expect_status(&fetched, "Lakekeeper GET namespace", &[200, 404]);
+    fetched.status == 200
+}
+
 /// Metadata-only: no data file is written, since only the table id matters to a check.
 fn ensure_table(warehouse_id: &str, table: &str) -> String {
     let token = keycloak_client_credentials_token();

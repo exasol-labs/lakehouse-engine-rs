@@ -22,6 +22,7 @@ use partition_by::{PARTITION_BY, PartitionField};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use target::{ExportConnection, ExportSink, WriterIdentity, read_connection};
 use tokio::runtime::Runtime;
 
@@ -49,7 +50,7 @@ pub fn run_writer(ctx: &mut dyn UdfContext) -> Result<i64, UdfError> {
     let runtime = export_runtime()?;
     let target = target::of(plan.connection, &plan.spec.table)?;
     let writer = WriterIdentity {
-        export_id: plan.spec.export_id.clone(),
+        export_id: export_id(ctx, &plan.spec.export_key),
         writer_id: new_writer_id(),
     };
     let budget = fanout::buffer_budget(ctx.memory_limit());
@@ -70,7 +71,7 @@ struct ExportPlan {
     connection: ExportConnection,
     connection_name: String,
     table: String,
-    export_id: String,
+    export_key: String,
     columns: Vec<String>,
     allow_http: bool,
     partition_by: Vec<PartitionField>,
@@ -96,7 +97,7 @@ impl ExportPlan {
         Ok(WriterSpec {
             connection: self.connection_name.clone(),
             table: self.table.clone(),
-            export_id: self.export_id.clone(),
+            export_key: self.export_key.clone(),
             columns: self.columns.clone(),
             mode,
             allow_http: self.allow_http,
@@ -124,7 +125,7 @@ fn plan_export(ctx: &mut dyn UdfContext, json: &str) -> Result<ExportPlan, UdfEr
         connection,
         connection_name: options.connection_name,
         table: options.table_name,
-        export_id: new_export_id(),
+        export_key: new_export_key(),
         columns,
         allow_http: options.allow_http,
         partition_by,
@@ -185,8 +186,8 @@ enum WriterMode {
 struct WriterSpec {
     connection: String,
     table: String,
-    /// Identifies the export statement in the snapshots its writers commit.
-    export_id: String,
+    /// The random part of the export's ID, see [`export_id`].
+    export_key: String,
     /// The source column names, in input order after the writer spec.
     columns: Vec<String>,
     mode: WriterMode,
@@ -200,7 +201,7 @@ impl WriterSpec {
         serde_json::json!({
             "connection": self.connection,
             "table": self.table,
-            "export_id": self.export_id,
+            "export_key": self.export_key,
             "columns": self.columns,
             "mode": self.mode,
             "allow_http": self.allow_http,
@@ -221,8 +222,15 @@ impl WriterSpec {
 }
 
 /// 16 random bytes in hex, drawn once per statement.
-fn new_export_id() -> String {
+fn new_export_key() -> String {
     random_hex::<16>()
+}
+
+/// The ID that the table and snapshots of an export carry. A writer joins a table that carries its
+/// ID without an append check, so the ID binds the running statement, which no writer spec forges.
+fn export_id(ctx: &dyn UdfContext, export_key: &str) -> String {
+    let statement = format!("{}:{}:{export_key}", ctx.session_id(), ctx.statement_id());
+    hex::encode(&Sha256::digest(statement)[..16])
 }
 
 /// 8 random bytes in hex, drawn once per writer invocation.

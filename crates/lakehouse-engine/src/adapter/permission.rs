@@ -1,15 +1,18 @@
 //! The opt-in permission check, against Lakekeeper (#415) or against a Trino deployment's OPA
 //! policy (#750): its CONNECTION fields, the `user_mapping` template, and the gate that authorizes
-//! a request's tables. No other module names the template engine.
+//! a request's tables or an export's writes. No other module names the template engine.
 
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::virtual_table::VirtualTable;
-use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_ROW_FILTERS_FIELD, OPA_URI_FIELD};
+use crate::connection::{
+    CHECK_FIELD, MAPPING_FIELD, OPA_CATALOG_FIELD, OPA_ROW_FILTERS_FIELD, OPA_URI_FIELD,
+    policy_field,
+};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision, check_opa_uri,
-    lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions, opa_row_filters,
-    trino_name,
+    CatalogSession, ConnectionCreds, LakekeeperWrite, OpaReadCheck, OpaTable, TableReadDecision,
+    check_opa_uri, lakekeeper_allows_write, lakekeeper_batch_check, lakekeeper_management_url,
+    opa_read_decisions, opa_row_filters, trino_name,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
 use vs_expression::{Expr, parse_trino_row_filter};
@@ -78,6 +81,18 @@ impl PolicySource {
 }
 
 impl PermissionSettings {
+    /// The policy of CONNECTION `name`, whose password is `json`.
+    pub(crate) fn of_connection(name: &str, json: &serde_json::Value) -> Result<Self, UdfError> {
+        Self::parse(PolicyFields {
+            permission_check: policy_field(name, json, CHECK_FIELD)?,
+            user_mapping: policy_field(name, json, MAPPING_FIELD)?,
+            opa_policy_uri: policy_field(name, json, OPA_URI_FIELD)?,
+            opa_row_filters_uri: policy_field(name, json, OPA_ROW_FILTERS_FIELD)?,
+            opa_trino_catalog: policy_field(name, json, OPA_CATALOG_FIELD)?,
+        })
+        .map_err(|error| UdfError::User(format!("CONNECTION '{name}': {error}")))
+    }
+
     /// Compiles `user_mapping` without rendering it, so createVirtualSchema, refresh, and
     /// setProperties reject a template syntax error without knowing any user.
     pub(crate) fn parse(fields: PolicyFields<'_>) -> Result<Self, UdfError> {
@@ -170,9 +185,33 @@ impl PermissionSettings {
             policy: policy.clone(),
         }))
     }
+
+    /// The check of an export's writes, `None` while the check is off. An OPA policy is refused,
+    /// because the check asks OPA only about reads.
+    pub(crate) fn write_check_for(
+        &self,
+        current_user: impl FnOnce() -> Option<String>,
+    ) -> Result<Option<WriteGate>, UdfError> {
+        if let Self::Enabled {
+            policy: PolicySource::Opa { .. },
+            ..
+        } = self
+        {
+            return Err(UdfError::User(format!(
+                "{CHECK_FIELD} = '{OPA_TRINO}' does not cover exports; an export applies only the \
+                 permission check of {CHECK_FIELD} = '{LAKEKEEPER}'"
+            )));
+        }
+        Ok(match self.check_for(current_user)? {
+            PermissionCheck::Off => None,
+            PermissionCheck::Enforced(PermissionGate {
+                user, principal, ..
+            }) => Some(WriteGate { user, principal }),
+        })
+    }
 }
 
-/// What one request enforces. Only a pushdown under the check is `Enforced`: createVirtualSchema,
+/// What one request enforces. Only a pushdown or an export under the check is `Enforced`: createVirtualSchema,
 /// refresh, and setProperties list as the CONNECTION's identity and check nothing.
 pub(crate) enum PermissionCheck {
     Off,
@@ -231,7 +270,7 @@ impl UserMapping {
 
 fn no_current_user(policy: &PolicySource) -> UdfError {
     UdfError::User(format!(
-        "the {} permission check refuses the query: the request names no current Exasol user, so \
+        "the {} permission check refuses the statement: the request names no current Exasol user, so \
          '{MAPPING_FIELD}' cannot map it to a {}",
         policy.name(),
         policy.identity()
@@ -240,7 +279,7 @@ fn no_current_user(policy: &PolicySource) -> UdfError {
 
 fn unmappable(policy: &PolicySource, user: &str, reason: &str) -> UdfError {
     UdfError::User(format!(
-        "the {} permission check refuses the query of Exasol user '{user}': '{MAPPING_FIELD}' \
+        "the {} permission check refuses the statement of Exasol user '{user}': '{MAPPING_FIELD}' \
          cannot map it to a {}, because {reason}",
         policy.name(),
         policy.identity()
@@ -275,6 +314,55 @@ pub(crate) struct TableRead<'a> {
 impl TableRead<'_> {
     fn columns(&self) -> Vec<String> {
         self.columns.iter().map(ToString::to_string).collect()
+    }
+}
+
+/// An export's Exasol user and the Lakekeeper principal that `user_mapping` maps it to.
+#[derive(Debug, Clone)]
+pub(crate) struct WriteGate {
+    user: String,
+    principal: String,
+}
+
+impl WriteGate {
+    /// Refuses `write` unless Lakekeeper allows it to the principal.
+    pub(crate) async fn authorize(
+        &self,
+        session: &CatalogSession,
+        write: LakekeeperWrite<'_>,
+        creds: &ConnectionCreds,
+    ) -> Result<(), UdfError> {
+        if lakekeeper_allows_write(session, &self.principal, write, creds).await? {
+            return Ok(());
+        }
+        Err(self.denial(write, &creds.warehouse))
+    }
+
+    fn denial(&self, write: LakekeeperWrite<'_>, warehouse: &str) -> UdfError {
+        let Self { user, principal } = self;
+        let action = write.action();
+        let (refused, object, relation) = match write {
+            LakekeeperWrite::Append(table) => {
+                (format!("append to table {table}"), "table", "modify")
+            }
+            LakekeeperWrite::CreateTable(namespace) => (
+                format!("create a table in namespace {}", namespace.join(".")),
+                "namespace",
+                "create",
+            ),
+            LakekeeperWrite::CreateNamespace => (
+                format!("create a namespace in warehouse {warehouse}"),
+                "warehouse",
+                "create",
+            ),
+        };
+        UdfError::User(format!(
+            "the Lakekeeper permission check refuses the export: Exasol user '{user}', mapped by \
+             '{MAPPING_FIELD}' to the Lakekeeper principal '{principal}', may not {refused}. \
+             Lakekeeper denies {action} on the {object}, or the {object} does not exist. A \
+             Lakekeeper grant such as {relation} on the {object} that names the principal \
+             '{principal}' lets this user do it"
+        ))
     }
 }
 

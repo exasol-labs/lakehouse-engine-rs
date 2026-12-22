@@ -45,6 +45,46 @@ fn a_generic_table_is_checked_as_a_generic_table_operation_beside_an_iceberg_tab
 }
 
 #[test]
+fn each_write_is_checked_as_its_own_action_on_the_object_it_changes() {
+    let table = TableIdent::from_strs(["a", "b", "t"]).unwrap();
+    let cases = [
+        (
+            LakekeeperWrite::Append(&table),
+            json!({"table": {
+                "warehouse-id": WAREHOUSE_ID,
+                "namespace": ["a", "b"],
+                "table": "t",
+                "action": {"action": "commit"}
+            }}),
+        ),
+        (
+            LakekeeperWrite::CreateTable(&table.namespace),
+            json!({"namespace": {
+                "warehouse-id": WAREHOUSE_ID,
+                "namespace": ["a", "b"],
+                "action": {"action": "create_table"}
+            }}),
+        ),
+        (
+            LakekeeperWrite::CreateNamespace,
+            json!({"warehouse": {
+                "warehouse-id": WAREHOUSE_ID,
+                "action": {"action": "create_namespace"}
+            }}),
+        ),
+    ];
+
+    for (write, operation) in cases {
+        let request =
+            serde_json::to_value(build_write_check(PRINCIPAL, write, WAREHOUSE_ID)).unwrap();
+
+        assert_eq!(request["checks"][0]["identity"], json!({"user": PRINCIPAL}));
+        assert_eq!(request["checks"][0]["operation"], operation);
+        assert_eq!(request["checks"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn the_request_equals_the_one_recorded_from_lakekeeper() {
     let fixture = recorded(include_str!(
         "../tests/fixtures/lakekeeper/batch-check/allowed.json"
@@ -107,6 +147,18 @@ fn repeated_tables_are_checked_once_in_first_seen_order() {
     assert_eq!(distinct_in_first_seen_order(&[a, b, a]), [a, b]);
 }
 
+/// The decisions that `body` holds for a read check of `tables`.
+fn decided(tables: &[&str], body: &str) -> Option<Vec<bool>> {
+    let tables: Vec<_> = tables
+        .iter()
+        .copied()
+        .map(TableIdentifier::iceberg)
+        .collect();
+    let request =
+        build_batch_check(PRINCIPAL, &tables.iter().collect::<Vec<_>>(), WAREHOUSE_ID).unwrap();
+    read_decisions(&request.checks, body)
+}
+
 /// Scenario: A denied table refuses the whole query
 #[test]
 fn recorded_answers_read_as_allowed_or_denied() {
@@ -122,10 +174,7 @@ fn recorded_answers_read_as_allowed_or_denied() {
     ] {
         let body = recorded(text)["response"]["body"].to_string();
 
-        let decisions =
-            read_decisions(&[&TableIdentifier::iceberg("authz.authz_alpha")], &body).unwrap();
-
-        assert_eq!(decisions[0].allowed, allowed);
+        assert_eq!(decided(&["authz.authz_alpha"], &body), Some(vec![allowed]));
     }
 }
 
@@ -136,15 +185,7 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
         {"id": "read-data", "allowed": true},
         {"id": "read-data-1", "allowed": false}
     ]});
-    let decisions = read_decisions(
-        &tables.map(TableIdentifier::iceberg).each_ref(),
-        &good.to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        decisions.iter().map(|d| d.allowed).collect::<Vec<_>>(),
-        [true, false]
-    );
+    assert_eq!(decided(&tables, &good.to_string()), Some(vec![true, false]));
 
     let missing = json!({"results": [{"id": "read-data", "allowed": true}]});
     let duplicate = json!({"results": [
@@ -156,14 +197,7 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
         {"id": "read-data-1", "allowed": true}
     ]});
     for body in [missing, duplicate, not_boolean, json!({"error": {}})] {
-        assert!(
-            read_decisions(
-                &tables.map(TableIdentifier::iceberg).each_ref(),
-                &body.to_string()
-            )
-            .is_none(),
-            "{body}"
-        );
+        assert!(decided(&tables, &body.to_string()).is_none(), "{body}");
     }
 }
 
