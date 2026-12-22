@@ -25,21 +25,13 @@ pub struct CatalogTableIdent {
     pub name: String,
 }
 
-/// `Other` carries the catalog's value verbatim so an unclassified kind is never
-/// reported as a base table.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CatalogTableType {
-    Table,
-    View,
-    Other(String),
-}
-
 /// Deliberately not pre-mapped to an Exasol type: the engine owns the single
 /// exhaustive mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnSourceType {
     Iceberg(iceberg::spec::NestedFieldRef),
-    Unity {
+    /// The `StructField` JSON of a Spark schema, as Unity Catalog and a Delta log state it.
+    Spark {
         type_json: Option<String>,
     },
     /// A scan-spec type tag, not an Arrow `DataType`: this crate must not depend on `arrow`.
@@ -86,7 +78,6 @@ impl CatalogColumn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogTable {
     pub ident: CatalogTableIdent,
-    pub table_type: CatalogTableType,
     /// Absent for an entry that has none, such as a view.
     pub storage_location: Option<String>,
     pub format: TableFormat,
@@ -163,6 +154,29 @@ pub struct CatalogListing {
     pub skipped: Vec<SkippedTable>,
 }
 
+/// Why a listing failed, with the table whose load failed, if one did.
+#[derive(Debug)]
+pub struct ListingError {
+    pub table: Option<CatalogTableIdent>,
+    pub error: UdfError,
+}
+
+impl ListingError {
+    /// For `map_err` on the load of `table`.
+    pub fn loading(table: &CatalogTableIdent) -> impl Fn(UdfError) -> Self + Copy + '_ {
+        move |error| Self {
+            table: Some(table.clone()),
+            error,
+        }
+    }
+}
+
+impl From<UdfError> for ListingError {
+    fn from(error: UdfError) -> Self {
+        Self { table: None, error }
+    }
+}
+
 /// How a listing classified one table. Each catalog kind decides it in one function that both
 /// of its listing paths call, so they agree on admission and skip reason.
 #[derive(Debug, Clone, PartialEq)]
@@ -199,7 +213,7 @@ pub trait CatalogClient: Send + Sync {
         &'a self,
         namespace: &[String],
         exposes: &'a (dyn Fn(&CatalogTableIdent) -> bool + Sync),
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + 'a>> {
         let namespace = namespace.to_vec();
         Box::pin(async move {
             let idents: Vec<CatalogTableIdent> = self
@@ -224,7 +238,7 @@ pub trait CatalogClient: Send + Sync {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>>;
 
     /// The catalog prefix a resolved session found, for a later client to reuse. `None` for a
     /// kind without one.
@@ -350,7 +364,7 @@ impl CatalogClient for IcebergRestCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             if idents.is_empty() {
@@ -361,7 +375,11 @@ impl CatalogClient for IcebergRestCatalogClient {
             }
             let session = self.session().await?;
             let admissions: Vec<TableAdmission> = stream::iter(idents)
-                .map(|ident| async move { self.admit_on_session(session, &ident).await })
+                .map(|ident| async move {
+                    self.admit_on_session(session, &ident)
+                        .await
+                        .map_err(ListingError::loading(&ident))
+                })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()
                 .await?;
@@ -396,7 +414,6 @@ pub(crate) fn iceberg_catalog_table(
 
     CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(metadata.location().to_string()),
         format: TableFormat::Iceberg,
         vended_credential_key: None,

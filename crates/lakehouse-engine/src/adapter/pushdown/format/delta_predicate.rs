@@ -112,7 +112,7 @@ fn resolve_column<'s>(
     }
 }
 
-fn arrow_type(primitive: &PrimitiveType) -> Option<ArrowType> {
+pub(super) fn arrow_type(primitive: &PrimitiveType) -> Option<ArrowType> {
     Some(match primitive {
         PrimitiveType::Boolean => ArrowType::Boolean,
         PrimitiveType::Byte => ArrowType::Int8,

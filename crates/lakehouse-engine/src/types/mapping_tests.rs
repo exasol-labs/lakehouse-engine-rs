@@ -804,7 +804,7 @@ fn a_binary_column_declares_two_hex_characters_per_byte() {
 }
 
 fn unity(spark_type: &str) -> ColumnSourceType {
-    ColumnSourceType::Unity {
+    ColumnSourceType::Spark {
         type_json: Some(
             json!({"name": "c", "type": spark_type, "nullable": true, "metadata": {}}).to_string(),
         ),
@@ -845,8 +845,8 @@ fn unity_columns_declare_their_type_json() {
 #[test]
 fn unity_types_exasol_cannot_hold_or_unreadable_type_json_declare_varchar() {
     let unreadable = [
-        ColumnSourceType::Unity { type_json: None },
-        ColumnSourceType::Unity {
+        ColumnSourceType::Spark { type_json: None },
+        ColumnSourceType::Spark {
             type_json: Some("{}".to_string()),
         },
     ];
@@ -868,7 +868,7 @@ fn unity_types_exasol_cannot_hold_or_unreadable_type_json_declare_varchar() {
             "{source:?}"
         );
     }
-    let array = ColumnSourceType::Unity {
+    let array = ColumnSourceType::Spark {
         type_json: Some(
             json!({"name": "c", "type": {"type": "array", "elementType": "integer", "containsNull": true}, "nullable": true, "metadata": {}})
                 .to_string(),

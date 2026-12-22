@@ -13,10 +13,9 @@ use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    CatalogTableType, ColumnSourceType, ConnectionCreds, GenericTableFault,
-    IcebergRestCatalogClient, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend,
-    TableAdmission, TableFormat, list_lakekeeper_tables, load_generic_table, redact_secret_values,
-    with_bucket_region,
+    ColumnSourceType, ConnectionCreds, GenericTableFault, IcebergRestCatalogClient, ListingError,
+    SkipReason, SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission, TableFormat,
+    list_lakekeeper_tables, load_generic_table, redact_secret_values, with_bucket_region,
 };
 use object_store::ObjectStore;
 use tokio::sync::RwLock;
@@ -24,7 +23,7 @@ use tokio::sync::RwLock;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::direct_storage::admit_directory;
 use crate::adapter::parquet_directory::DirectoryOptions;
-use crate::adapter::pushdown::{DeltaDeclaration, declare_from_storage};
+use crate::adapter::pushdown::declare_from_storage;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::file_attributes::file_table_fields;
@@ -89,8 +88,8 @@ impl LakekeeperCatalogClient {
 
     /// Loads the generic table and opens its storage as an Iceberg table's: with the vended
     /// credential when the CONNECTION vends, else with the CONNECTION's own storage. The inner
-    /// error is a fault of this table alone, which a listing skips and a query reports; a
-    /// failing catalog or storage is the outer error.
+    /// error is a fault of this table alone, which a query reports with its remedy; a failing
+    /// catalog or storage is the outer error.
     pub(crate) async fn open_generic(
         &self,
         ident: &CatalogTableIdent,
@@ -154,7 +153,7 @@ impl LakekeeperCatalogClient {
         let table = match Box::pin(self.open_generic(&ident)).await? {
             Ok(table) => table,
             Err(GenericTableFault::Stale(reason) | GenericTableFault::Refused(reason)) => {
-                return Ok(skipped(ident, reason));
+                return Err(UdfError::User(reason));
             }
         };
         let _footers = if table.format == GenericFormat::Parquet {
@@ -183,10 +182,8 @@ impl LakekeeperCatalogClient {
                 match declare_from_storage(&table.root, &table.backend, store, ident.clone())
                     .await?
                 {
-                    DeltaDeclaration::Declared(declared) => TableAdmission::Admitted(*declared),
-                    DeltaDeclaration::Refused(reason) => {
-                        skipped(ident, format!("Delta log cannot be read: {reason}"))
-                    }
+                    Ok(declared) => TableAdmission::Admitted(declared),
+                    Err(reason) => skipped(ident, format!("unsupported Delta table: {reason}")),
                 }
             }
             GenericFormat::Parquet => {
@@ -259,7 +256,6 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
         .collect();
     CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(root.to_string()),
         format: TableFormat::Files,
         vended_credential_key: None,
@@ -299,7 +295,7 @@ impl CatalogClient for LakekeeperCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let (mut generic, mut iceberg) = (Vec::new(), Vec::new());
         {
             let listed_generic = self.listed_generic();
@@ -313,9 +309,13 @@ impl CatalogClient for LakekeeperCatalogClient {
         Box::pin(async move {
             // One branch after the other, so the two never add their read budgets together.
             let mut listing = self.iceberg.load_listed_tables(&iceberg).await?;
-            let reads = RwLock::new(());
+            let reads = &RwLock::new(());
             let admissions = stream::iter(generic)
-                .map(|(ident, format)| self.admit_generic(ident, format, &reads))
+                .map(|(ident, format)| async move {
+                    self.admit_generic(ident.clone(), format, reads)
+                        .await
+                        .map_err(ListingError::loading(&ident))
+                })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect::<Vec<TableAdmission>>()
                 .await?;

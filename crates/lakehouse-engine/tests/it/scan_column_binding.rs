@@ -2,37 +2,24 @@
 //! `physical_name` -> `name_mapping` -> identity.
 
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{file_size, write_parquet};
+use crate::scan_fixture::{
+    block_on, inline_storage, logical_field, run_scan_with_store, small_batches,
+};
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use exasol_udf_sdk::error::UdfError;
-use exasol_udf_sdk::test_support::TestContext;
 use exasol_udf_sdk::value::ExaType;
-use lakehouse_engine::scan::diagnostics::PhaseTimers;
 use lakehouse_engine::scan::spec::{
     CommonScanSpec, FileEntry, LogicalField, NameMappingEntry, NestedField, NestedMembers,
-    ProjectionItem, ScanSpec, ScanStorage, ScanTuning, StorageBackend, StorageProps,
-};
-use lakehouse_engine::scan::{
-    ResolvedScanStorage, run_raw_scan_with_session, session_config_for_spec,
+    ProjectionItem, ScanSpec,
 };
 use object_store::local::LocalFileSystem;
 use parquet::arrow::ArrowWriter;
 
 use crate::scan_fixture;
-
-fn dummy_storage() -> StorageBackend {
-    StorageBackend::S3(StorageProps {
-        endpoint: "http://localhost:9000".into(),
-        region: "us-east-1".into(),
-        access_key: "k".into(),
-        secret_key: "s".into(),
-        allow_http: true,
-        ..Default::default()
-    })
-}
 
 /// No column carries `PARQUET:field_id`. The first column holds `0..rows`, the rest `10 * id`.
 fn write_local_parquet(
@@ -46,12 +33,6 @@ fn write_local_parquet(
         .map(|(name, nullable)| Field::new(*name, DataType::Int64, *nullable))
         .collect();
     let schema = Arc::new(Schema::new(fields));
-    let path = dir.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
-    }
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let ids: Vec<i64> = (0..rows).collect();
     let arrays: Vec<Arc<dyn Array>> = columns
         .iter()
@@ -66,11 +47,7 @@ fn write_local_parquet(
         })
         .collect();
     let batch = RecordBatch::try_new(schema, arrays).expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
+    write_parquet(dir, relative, &batch, None)
 }
 
 fn raw_scan_spec(
@@ -84,41 +61,11 @@ fn raw_scan_spec(
         projection: projection.into_iter().map(ProjectionItem::from).collect(),
         logical_schema,
         name_mapping,
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(vec![FileEntry::new(file_url, file_size)])
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-async fn run_scan(
-    spec: &ScanSpec,
-    register_url: &str,
-    emits: &[ExaType],
-) -> Result<Vec<RecordBatch>, UdfError> {
-    let session = datafusion::execution::context::SessionContext::new_with_config(
-        session_config_for_spec(spec),
-    );
-    session.runtime_env().register_object_store(
-        &url::Url::parse(register_url).expect("register url"),
-        Arc::new(LocalFileSystem::new()),
-    );
-    let mut ctx = scan_fixture::BatchCapturingCtx::declaring(TestContext::scalar(vec![]), emits);
-    let mut timers = PhaseTimers::start();
-    let storage = ResolvedScanStorage::from_backends(dummy_storage(), None);
-    run_raw_scan_with_session(&mut ctx, &session, spec, &storage, &mut timers).await?;
-    Ok(ctx.into_batches())
 }
 
 fn int64_column<'a>(batch: &'a RecordBatch, name: &str) -> &'a Int64Array {
@@ -140,20 +87,10 @@ fn declared_physical_name_binds_the_renamed_physical_column() {
         &[("id", false), ("col-abc", true)],
         rows,
     );
-    let file_size = std::fs::metadata(file_url.strip_prefix("file://").unwrap())
-        .expect("stat parquet")
-        .len();
+    let file_size = file_size(&file_url);
 
     let logical_schema = vec![
-        LogicalField {
-            field_id: None,
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(None, "id", "int64", false),
         LogicalField {
             field_id: None,
             name: "amount".to_string(),
@@ -163,15 +100,7 @@ fn declared_physical_name_binds_the_renamed_physical_column() {
             nested: None,
             physical_name: Some("col-abc".to_string()),
         },
-        LogicalField {
-            field_id: Some(7),
-            name: "other".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(7), "other", "int64", true),
     ];
     let name_mapping = vec![NameMappingEntry {
         names: vec!["col-abc".to_string()],
@@ -186,8 +115,13 @@ fn declared_physical_name_binds_the_renamed_physical_column() {
         name_mapping,
     );
 
-    let batches = block_on(run_scan(&spec, &file_url, &vec![ExaType::Int64; 3]))
-        .expect("raw scan must succeed");
+    let batches = block_on(run_scan_with_store(
+        &spec,
+        &file_url,
+        Arc::new(LocalFileSystem::new()),
+        &vec![ExaType::Int64; 3],
+    ))
+    .expect("raw scan must succeed");
     let mut row_count = 0;
     for batch in &batches {
         let id_values = int64_column(batch, "ID");
@@ -220,31 +154,13 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
     let dir = tmp.path();
     let rows = 15;
     let file_url = write_local_parquet(dir, "identity.parquet", &[("id", false)], rows);
-    let file_size = std::fs::metadata(file_url.strip_prefix("file://").unwrap())
-        .expect("stat parquet")
-        .len();
+    let file_size = file_size(&file_url);
 
-    let id_field = || LogicalField {
-        field_id: None,
-        name: "id".to_string(),
-        arrow_type: "int64".to_string(),
-        nullable: false,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    };
+    let id_field = || logical_field(None, "id", "int64", false);
 
     let logical_schema = vec![
         id_field(),
-        LogicalField {
-            field_id: None,
-            name: "extra_nullable".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(None, "extra_nullable", "int64", true),
         LogicalField {
             field_id: None,
             name: "extra_default".to_string(),
@@ -262,8 +178,13 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
         logical_schema,
         vec![],
     );
-    let batches = block_on(run_scan(&spec, &file_url, &vec![ExaType::Int64; 3]))
-        .expect("raw scan must succeed");
+    let batches = block_on(run_scan_with_store(
+        &spec,
+        &file_url,
+        Arc::new(LocalFileSystem::new()),
+        &vec![ExaType::Int64; 3],
+    ))
+    .expect("raw scan must succeed");
     let mut row_count = 0;
     for batch in &batches {
         let ids = int64_column(batch, "ID");
@@ -289,18 +210,8 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
     }
     assert_eq!(row_count, rows as usize, "row count");
 
-    let required_missing_schema = vec![
-        id_field(),
-        LogicalField {
-            field_id: None,
-            name: "mandatory".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-    ];
+    let required_missing_schema =
+        vec![id_field(), logical_field(None, "mandatory", "int64", false)];
     let error_spec = raw_scan_spec(
         file_url.clone(),
         file_size,
@@ -308,8 +219,13 @@ fn identity_bound_fields_bind_by_name_and_keep_the_default_fill_semantics() {
         required_missing_schema,
         vec![],
     );
-    let err = block_on(run_scan(&error_spec, &file_url, &[]))
-        .expect_err("an absent required identity-bound field with no default must error");
+    let err = block_on(run_scan_with_store(
+        &error_spec,
+        &file_url,
+        Arc::new(LocalFileSystem::new()),
+        &[],
+    ))
+    .expect_err("an absent required identity-bound field with no default must error");
     let text = err.to_string();
     assert!(
         text.contains("mandatory"),
@@ -418,9 +334,10 @@ fn mixed_column_parquet_file_emits_json_for_populated_list_and_struct() {
         vec![],
     );
 
-    let batches = block_on(run_scan(
+    let batches = block_on(run_scan_with_store(
         &spec,
         &file_url,
+        Arc::new(LocalFileSystem::new()),
         &[
             ExaType::Int64,
             ExaType::Int64,

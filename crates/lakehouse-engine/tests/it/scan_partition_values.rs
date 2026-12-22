@@ -4,6 +4,11 @@
 
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{dir_url, file_size, file_url, write_parquet};
+use crate::scan_fixture::{
+    block_on, inline_storage, logical_field, run_local_scan, run_scan_with_store, small_batches,
+    total_rows,
+};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,21 +21,12 @@ use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::ExecutionPlan;
-use exasol_udf_sdk::error::UdfError;
-use exasol_udf_sdk::test_support::TestContext;
 use exasol_udf_sdk::value::ExaType;
-use lakehouse_engine::scan::diagnostics::PhaseTimers;
-use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, LogicalField, ScanSpec, ScanStorage, ScanTuning, StorageBackend,
-    StorageProps,
-};
+use lakehouse_engine::scan::spec::{CommonScanSpec, FileEntry, LogicalField, ScanSpec};
 use lakehouse_engine::scan::{
-    build_raw_scan_physical_plan, register_files, run_raw_scan_with_session,
-    session_config_for_spec,
+    build_raw_scan_physical_plan, register_files, session_config_for_spec,
 };
-use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
-use parquet::arrow::ArrowWriter;
 use url::Url;
 
 const LETTER_A_FILE_1: &str = "part-00000-a08d296a-d2c5-4a99-bea9-afcea42ba2e9.c000.snappy.parquet";
@@ -45,33 +41,13 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/unity/fixtures/basic_partitioned")
 }
 
-fn file_url(path: &Path) -> String {
-    Url::from_file_path(path)
-        .expect("absolute path")
-        .to_string()
-}
-
-fn dir_url(path: &Path) -> String {
-    let mut url = file_url(path);
-    if !url.ends_with('/') {
-        url.push('/');
-    }
-    url
-}
-
-fn file_size(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
-        .len()
-}
-
 fn copy_partition_file(dir: &Path, partition_dir: &str, file_name: &str) -> (String, u64) {
     let sub = dir.join(partition_dir);
     std::fs::create_dir_all(&sub).expect("create partition subdir");
     let dest = sub.join(file_name);
     std::fs::copy(fixture_dir().join(partition_dir).join(file_name), &dest)
         .unwrap_or_else(|e| panic!("copy fixture file: {e}"));
-    let size = file_size(&dest);
+    let size = file_size(&file_url(&dest));
     (format!("{partition_dir}/{file_name}"), size)
 }
 
@@ -99,45 +75,10 @@ fn all_six_entries(dir: &Path) -> Vec<FileEntry> {
 
 fn basic_partitioned_logical_schema() -> Vec<LogicalField> {
     vec![
-        LogicalField {
-            field_id: None,
-            name: "letter".into(),
-            arrow_type: "utf8".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: None,
-            name: "number".into(),
-            arrow_type: "int64".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: None,
-            name: "a_float".into(),
-            arrow_type: "float64".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(None, "letter", "utf8", true),
+        logical_field(None, "number", "int64", true),
+        logical_field(None, "a_float", "float64", true),
     ]
-}
-
-fn dummy_storage() -> StorageBackend {
-    StorageBackend::S3(StorageProps {
-        endpoint: "http://localhost:9000".into(),
-        region: "us-east-1".into(),
-        access_key: "k".into(),
-        secret_key: "SECRETKEY".into(),
-        allow_http: true,
-        ..Default::default()
-    })
 }
 
 fn basic_partitioned_spec(
@@ -152,63 +93,15 @@ fn basic_partitioned_spec(
         partition_columns: vec!["letter".to_string()],
         filter,
         limit,
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(files)
 }
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-async fn try_run_scan_with_store(
-    spec: &ScanSpec,
-    register_url: &str,
-    store: Arc<dyn ObjectStore>,
-    emits: &[ExaType],
-) -> Result<Vec<RecordBatch>, UdfError> {
-    let session = SessionContext::new_with_config(session_config_for_spec(spec));
-    session
-        .runtime_env()
-        .register_object_store(&Url::parse(register_url).expect("register url"), store);
-    let mut ctx = scan_fixture::BatchCapturingCtx::declaring(TestContext::scalar(vec![]), emits);
-    let mut timers = PhaseTimers::start();
-    run_raw_scan_with_session(
-        &mut ctx,
-        &session,
-        spec,
-        &scan_fixture::resolved_storage(spec),
-        &mut timers,
-    )
-    .await?;
-    Ok(ctx.into_batches())
-}
-
-fn run_scan(spec: &ScanSpec, register_url: &str, emits: &[ExaType]) -> Vec<RecordBatch> {
-    block_on(try_run_scan_with_store(
-        spec,
-        register_url,
-        Arc::new(LocalFileSystem::new()),
-        emits,
-    ))
-    .expect("raw scan must succeed")
-}
-
 fn letter_number_float_emits() -> Vec<ExaType> {
     vec![scan_fixture::varchar(), ExaType::Int64, ExaType::Double]
-}
-
-fn total_rows(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(|b| b.num_rows()).sum()
 }
 
 fn letter_number_rows(batches: &[RecordBatch]) -> Vec<(Option<String>, i64)> {
@@ -245,7 +138,7 @@ fn absent_partition_column_is_materialized_per_file() {
     let table_root = dir_url(dir);
     let spec = basic_partitioned_spec(entries, &table_root, None, None);
 
-    let rows = run_scan(&spec, &table_root, &letter_number_float_emits());
+    let rows = run_local_scan(&spec, &table_root, &letter_number_float_emits());
 
     assert_eq!(total_rows(&rows), 6, "one row per file across six files");
     let got = letter_number_rows(&rows);
@@ -281,7 +174,7 @@ fn absent_and_empty_partition_values_materialize_null() {
 
     let table_root = dir_url(dir);
     let spec = basic_partitioned_spec(vec![hive_entry, empty_entry], &table_root, None, None);
-    let rows = run_scan(&spec, &table_root, &letter_number_float_emits());
+    let rows = run_local_scan(&spec, &table_root, &letter_number_float_emits());
 
     assert_eq!(total_rows(&rows), 2);
     let got = letter_number_rows(&rows);
@@ -304,15 +197,7 @@ fn absent_and_empty_partition_values_materialize_null() {
 
 fn logical_schema_with_flag() -> Vec<LogicalField> {
     let mut fields = basic_partitioned_logical_schema();
-    fields.push(LogicalField {
-        field_id: None,
-        name: "flag".into(),
-        arrow_type: "int32".into(),
-        nullable: true,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    });
+    fields.push(logical_field(None, "flag", "int32", true));
     fields
 }
 
@@ -321,11 +206,8 @@ fn spec_with_flag(files: Vec<FileEntry>, table_root: &str) -> ScanSpec {
         table_root: table_root.to_string(),
         logical_schema: logical_schema_with_flag(),
         partition_columns: vec!["letter".to_string(), "flag".to_string()],
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(files)
@@ -347,7 +229,7 @@ fn partition_values_convert_to_their_declared_type_or_fail_cleanly() {
         ]),
     );
     let ok_spec = spec_with_flag(vec![ok_entry], &table_root);
-    let rows = run_scan(
+    let rows = run_local_scan(
         &ok_spec,
         &table_root,
         &[
@@ -378,7 +260,7 @@ fn partition_values_convert_to_their_declared_type_or_fail_cleanly() {
         ]),
     );
     let bad_spec = spec_with_flag(vec![bad_entry], &table_root);
-    let err = block_on(try_run_scan_with_store(
+    let err = block_on(run_scan_with_store(
         &bad_spec,
         &table_root,
         Arc::new(LocalFileSystem::new()),
@@ -406,9 +288,6 @@ fn write_parquet_with_physical_letter(
         Field::new("letter", DataType::Utf8, true),
         Field::new("number", DataType::Int64, true),
     ]));
-    let path = dir.join(relative);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -417,31 +296,14 @@ fn write_parquet_with_physical_letter(
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    (relative.to_string(), file_size(&path))
+    let url = write_parquet(dir, relative, &batch, None);
+    (relative.to_string(), file_size(&url))
 }
 
 fn one_off_logical_schema() -> Vec<LogicalField> {
     vec![
-        LogicalField {
-            field_id: None,
-            name: "letter".into(),
-            arrow_type: "utf8".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: None,
-            name: "number".into(),
-            arrow_type: "int64".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(None, "letter", "utf8", true),
+        logical_field(None, "number", "int64", true),
     ]
 }
 
@@ -462,16 +324,13 @@ fn logged_partition_value_wins_over_a_physical_partition_column() {
         table_root: table_root.clone(),
         logical_schema: one_off_logical_schema(),
         partition_columns: vec!["letter".to_string()],
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(vec![entry]);
 
-    let rows = run_scan(
+    let rows = run_local_scan(
         &spec,
         &table_root,
         &[scan_fixture::varchar(), ExaType::Int64],
@@ -505,7 +364,7 @@ fn materialized_partition_column_serves_projection_filter_and_group_by() {
 
     let mut proj_spec = basic_partitioned_spec(entries.clone(), &table_root, None, None);
     proj_spec.common.projection = vec!["LETTER".into(), "NUMBER".into()];
-    let proj_rows = run_scan(
+    let proj_rows = run_local_scan(
         &proj_spec,
         &table_root,
         &[scan_fixture::varchar(), ExaType::Int64],
@@ -521,7 +380,7 @@ fn materialized_partition_column_serves_projection_filter_and_group_by() {
         Some("\"LETTER\" = 'a'".to_string()),
         None,
     );
-    let filter_rows = run_scan(&filter_spec, &table_root, &letter_number_float_emits());
+    let filter_rows = run_local_scan(&filter_spec, &table_root, &letter_number_float_emits());
     let mut numbers: Vec<i64> = letter_number_rows(&filter_rows)
         .into_iter()
         .map(|(_, n)| n)
@@ -598,24 +457,8 @@ fn leaf_file_scan_config(
 
 fn unpartitioned_logical_schema() -> Vec<LogicalField> {
     vec![
-        LogicalField {
-            field_id: None,
-            name: "number".into(),
-            arrow_type: "int64".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: None,
-            name: "a_float".into(),
-            arrow_type: "float64".into(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(None, "number", "int64", true),
+        logical_field(None, "a_float", "float64", true),
     ]
 }
 
@@ -629,11 +472,8 @@ fn scan_without_partition_columns_is_byte_identical() {
     let spec = CommonScanSpec {
         table_root: table_root.clone(),
         logical_schema: unpartitioned_logical_schema(),
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(vec![FileEntry::new(rel, size)]);
@@ -690,6 +530,6 @@ fn scan_without_partition_columns_is_byte_identical() {
          the partition split introduced no plan-shape change for an unpartitioned table"
     );
 
-    let rows = run_scan(&spec, &table_root, &[ExaType::Int64, ExaType::Double]);
+    let rows = run_local_scan(&spec, &table_root, &[ExaType::Int64, ExaType::Double]);
     assert_eq!(total_rows(&rows), 1);
 }

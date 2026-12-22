@@ -10,7 +10,7 @@ use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{
     Catalog, Error, ErrorKind, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent,
-    TableRequirement, TableUpdate,
+    TableRequirement, TableUpdate, UpdateTableResult,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -102,13 +102,17 @@ impl Catalog for CommitCapture {
         Ok(self.table.clone())
     }
 
-    async fn update_table(&self, mut commit: TableCommit) -> iceberg::Result<Table> {
+    async fn update_table(&self, mut commit: TableCommit) -> iceberg::Result<UpdateTableResult> {
         let captured = CapturedCommit {
             requirements: commit.take_requirements(),
             updates: commit.take_updates(),
         };
         *self.recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(captured);
-        Ok(self.table.clone())
+        // A staged table has no metadata file yet, and the capture discards this answer.
+        Ok(UpdateTableResult::builder()
+            .metadata_location(self.table.metadata_location().unwrap_or_default())
+            .metadata(self.table.metadata_ref())
+            .build())
     }
 
     async fn list_namespaces(
@@ -167,6 +171,10 @@ impl Catalog for CommitCapture {
     }
 
     async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> iceberg::Result<()> {
+        Err(unsupported())
+    }
+
+    async fn unregister_table(&self, _: &TableIdent) -> iceberg::Result<Table> {
         Err(unsupported())
     }
 

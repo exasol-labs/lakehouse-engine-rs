@@ -22,11 +22,6 @@ fn unsupported_pairs() -> Vec<(&'static str, DataType, DataType)> {
             DataType::Decimal128(20, 2),
         ),
         (
-            "date -> timestamp at a unit row 13 does not name",
-            DataType::Date32,
-            DataType::Timestamp(TimeUnit::Nanosecond, None),
-        ),
-        (
             "mixed timestamp units",
             DataType::Timestamp(TimeUnit::Microsecond, None),
             DataType::Timestamp(TimeUnit::Nanosecond, None),

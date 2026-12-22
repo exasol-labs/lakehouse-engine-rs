@@ -1,23 +1,28 @@
 # Lakekeeper `batch-check` fixtures
 
 Recorded exchanges with `POST /management/v1/action/batch-check`, captured from the
-`lakekeeper-e2e` stack. They are input for #415 (the adapter's permission client) and describe what
-Lakekeeper answers, not what the adapter does.
+`lakekeeper-e2e` stack. They are input for the permission checks of the adapter (#415) and of the
+export (#754), and describe what Lakekeeper answers, not what the engine does.
 
 Lakekeeper, OpenFGA, and Keycloak run at the versions `docker-compose.lakekeeper.yml` pins. A version
 change needs a recapture.
 
 ## Files
 
-| File | Caller | Identity checked | Table | Answer |
-|------|--------|------------------|-------|--------|
-| `allowed.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_alpha` | 200, `allowed: true` |
-| `denied.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_beta` | 200, `allowed: false` |
-| `missing.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_missing` | 200, `allowed: false` |
-| `cannot-inspect.json` | `lakehouse-reader-b` | `lakehouse-reader-a` | `authz_alpha` | 403 `CannotInspectPermissions`, no `results` |
+| File | Caller | Identity checked | Checked | Answer |
+|------|--------|------------------|---------|--------|
+| `allowed.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `read_data` on table `authz_alpha` | 200, `allowed: true` |
+| `denied.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `read_data` on table `authz_beta` | 200, `allowed: false` |
+| `missing.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `read_data` on table `authz_missing` | 200, `allowed: false` |
+| `cannot-inspect.json` | `lakehouse-reader-b` | `lakehouse-reader-a` | `read_data` on table `authz_alpha` | 403 `CannotInspectPermissions`, no `results` |
+| `commit.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `commit` on table `authz_alpha` | 200, `allowed: false` |
+| `create-table.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `create_table` on namespace `authz` | 200, `allowed: false` |
+| `create-child-namespace.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `create_namespace` on namespace `authz` | 200, `allowed: false` |
+| `create-namespace.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `create_namespace` on the warehouse | 200, `allowed: false` |
 
-Every request carries `error-on-not-found: false` and one `read_data` table check with the id
-`read-data`. A denied and a missing table answer identically.
+Every request carries `error-on-not-found: false` and one check. A `read_data` check has the id
+`read-data`, and the check of an export has its action as the id. A denied and a missing table answer
+identically.
 
 Each file is one JSON object: `case`, `caller` (the Keycloak client id), `request` (the body sent),
 and `response` (`status` and `body`; a body that is not JSON is a JSON string).

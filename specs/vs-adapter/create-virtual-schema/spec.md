@@ -73,12 +73,13 @@ An Exasol user registers every Iceberg table in a configured namespace as a virt
 * *THEN* the adapter SHALL complete `createVirtualSchema` successfully with an empty `schemaMetadata.tables` list, rather than aborting
 * *AND* the adapter SHALL write one `udf_log!(ctx, warn, ...)` warning line per skipped identifier, and none of those messages MUST contain storage access keys, secret keys, session tokens, or any SigV4 signing key
 
-### Scenario: Any other per-table load failure aborts createVirtualSchema
+### Scenario: A table that cannot be read fails the request under every catalog kind
 
-* *GIVEN* a `createVirtualSchema` request whose configured namespace lists a table whose per-table `loadTable` request fails with any failure except HTTP 404 or 400, after the retries of `catalog/catalog-http-resilience`
-* *WHEN* the adapter resolves that table's schema during enumeration
-* *THEN* the adapter SHALL abort `createVirtualSchema` with an error describing that the table could not be loaded, preserving the "fails clearly when the catalog is unreachable" contract, and MUST NOT silently skip the table, such a failure signals a catalog-wide fault (auth, throttling, outage), and skipping it would hide a misconfiguration behind a partial schema
-* *AND* the error SHALL name the table by its dotted catalog identifier and carry the cause, per the scenario "A failed loadTable names the table it loads" of `catalog/pushdown-catalog-session`
+* *GIVEN* a virtual schema of any catalog kind over a source that lists a supported table whose load fails, for example because the catalog or the storage refuses the read, a file is missing or corrupt, or two files store a column at types no widening rule folds
+* *WHEN* the adapter loads that table for a `createVirtualSchema`, `refresh`, or `setProperties` request
+* *THEN* the request SHALL fail at the first such table with an error that names the table by its Exasol name, carries the cause, and says to exclude the table with the `TABLE_EXCLUDE` property if only this table is affected
+* *AND* `SKIPPED_TABLES` SHALL hold only tables the adapter does not support and locations without a data file
+* *AND* for a table of an Iceberg REST catalog the cause SHALL name the table by its dotted catalog identifier, per the scenario "A failed loadTable names the table it loads" of `catalog/pushdown-catalog-session`
 * *AND* the error message MUST NOT contain storage access keys, secret keys, session tokens, or any SigV4 signing key
 
 ### Scenario: Create virtual schema fails clearly when the catalog is unreachable

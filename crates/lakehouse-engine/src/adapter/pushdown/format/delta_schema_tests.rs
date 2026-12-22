@@ -2,6 +2,7 @@ use delta_kernel::schema::{ArrayType, MapType, MetadataValue, StructField, Struc
 use delta_kernel::table_features::ColumnMappingMode;
 
 use super::*;
+use crate::adapter::column_notes::RefusedColumn;
 use crate::adapter::pushdown::test_support::{
     assert_mentions, declared_columns, unity_delta_table,
 };
@@ -86,7 +87,25 @@ fn classify(
     schema: &StructType,
     mode: ColumnMappingMode,
 ) -> (Vec<LogicalField>, Vec<RefusedColumn>) {
-    classify_spark_schema(schema, mode, "Delta")
+    classify_labelled(schema, mode, "Delta")
+}
+
+fn classify_labelled(
+    schema: &StructType,
+    mode: ColumnMappingMode,
+    label: &str,
+) -> (Vec<LogicalField>, Vec<RefusedColumn>) {
+    let (mut logical_fields, mut refused_columns) = (Vec::new(), Vec::new());
+    for field in schema.fields() {
+        match classify_spark_column(field, mode, label) {
+            Ok(mapped) => logical_fields.push(mapped),
+            Err(reason) => refused_columns.push(RefusedColumn {
+                column_name: field.name().clone(),
+                reason,
+            }),
+        }
+    }
+    (logical_fields, refused_columns)
 }
 
 /// The reason of the one column `schema` refuses under `mode`.
@@ -554,8 +573,7 @@ fn a_refusal_names_its_column_under_the_classifying_sources_label() {
     .unwrap();
 
     let (delta_fields, delta_refusals) = classify(&schema, ColumnMappingMode::None);
-    let (glue_fields, glue_refusals) =
-        classify_spark_schema(&schema, ColumnMappingMode::None, "Glue");
+    let (glue_fields, glue_refusals) = classify_labelled(&schema, ColumnMappingMode::None, "Glue");
 
     assert_eq!(glue_fields, delta_fields, "the label changes no mapping");
     let reasons = |refusals: &[RefusedColumn]| -> Vec<String> {
@@ -580,30 +598,22 @@ fn a_refusal_names_its_column_under_the_classifying_sources_label() {
 }
 
 #[test]
-fn a_refused_containers_nested_binding_key_is_never_looked_up() {
-    let refused_member_beside_an_unannotated_one = annotated(
-        StructField::nullable(
-            "keep",
-            struct_of([
-                StructField::nullable("unannotated", DataType::INTEGER),
-                StructField::nullable("b", DataType::unshredded_variant()),
-            ]),
-        ),
-        1,
-        "col-keep",
-    );
-    let schema = StructType::try_new([refused_member_beside_an_unannotated_one]).unwrap();
+fn a_container_with_several_refused_members_names_the_first_in_schema_order() {
+    let unannotated = || StructField::nullable("unannotated", DataType::INTEGER);
+    let variant = || StructField::nullable("b", DataType::unshredded_variant());
+    for (members, first) in [
+        ([unannotated(), variant()], "'keep.unannotated'"),
+        ([variant(), unannotated()], "'keep.b'"),
+    ] {
+        let keep = annotated(
+            StructField::nullable("keep", struct_of(members)),
+            1,
+            "col-keep",
+        );
+        let schema = StructType::try_new([keep]).unwrap();
 
-    let (logical_fields, refused_columns) = classify(&schema, ColumnMappingMode::Id);
-
-    assert!(logical_fields.is_empty());
-    assert_eq!(refused_columns.len(), 1);
-    assert_eq!(refused_columns[0].column_name, "keep");
-    assert!(
-        refused_columns[0].reason.contains("'keep.b'"),
-        "message was: {}",
-        refused_columns[0].reason
-    );
+        assert_mentions(&refusal_of(&schema, ColumnMappingMode::Id), &[first]);
+    }
 }
 
 #[test]

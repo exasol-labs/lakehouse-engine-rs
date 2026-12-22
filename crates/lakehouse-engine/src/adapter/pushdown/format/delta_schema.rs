@@ -1,65 +1,55 @@
 use crate::types::exasol_type::Decimal as ExasolDecimal;
+use arrow::datatypes::DataType as ArrowType;
 use delta_kernel::schema::{
-    ColumnMetadataKey, DataType, DecimalType, MetadataValue, PrimitiveType, StructField, StructType,
+    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField,
 };
 use delta_kernel::table_features::ColumnMappingMode;
 
 use crate::scan::spec::{LogicalField, NestedField, NestedMembers};
 
-use super::RefusedColumn;
+use super::delta_predicate::arrow_type;
 use crate::adapter::column_notes::{column_refusal, variant_cause};
+use crate::types::widening::widens_to;
 
 #[cfg(test)]
 #[path = "delta_schema_tests.rs"]
 mod tests;
 
-/// Maps a Spark schema to the scan spec's logical fields (each with the one binding key
-/// `column_mapping_mode` selects) and the refused columns; `label` names the source in each
-/// refusal (`"<label> column '<name>' ..."`) and changes no mapping.
+/// Maps one Spark column to its scan-spec logical field, with the one binding key
+/// `column_mapping_mode` selects, or states why the column is refused; `label` names the source in
+/// the refusal (`"<label> column '<name>' ..."`) and changes no mapping.
 ///
 /// Types Exasol cannot represent natively (out-of-domain decimal, `void`, intervals, and
-/// containers whose members all map) are tagged `utf8`; others are refused. Nothing fails the
-/// call: an unmappable type, an unsupported or malformed `delta.typeChanges` entry, and a missing
-/// or malformed column-mapping annotation each refuse only their column. Refusing a table with
-/// no mappable column is the caller's decision.
+/// containers whose members all map) are tagged `utf8`; others are refused, as are an unsupported
+/// or malformed `delta.typeChanges` entry and a missing or malformed column-mapping annotation.
 ///
-/// Per field, checks run type, then recorded type changes, then binding key, so a column
+/// Per field, checks run type, then recorded type changes, then binding key, so a field
 /// refused for its type or change is never refused for an annotation this engine won't read.
+/// A container reports the first refused member in schema order.
 /// Per `PROTOCOL.md` § Reader Requirements for Type Widening, readers must *"validate that
 /// they support all type changes … and fail when finding any unsupported type change"*.
 ///
 /// Under `id`/`name` mapping the binding key comes from the annotations alone: ordinal
 /// position and logical name are values the writer never used.
-pub(super) fn classify_spark_schema(
-    schema: &StructType,
+pub(super) fn classify_spark_column(
+    field: &StructField,
     column_mapping_mode: ColumnMappingMode,
     label: &str,
-) -> (Vec<LogicalField>, Vec<RefusedColumn>) {
-    let mut logical_fields = Vec::with_capacity(schema.num_fields());
-    let mut refused_columns = Vec::new();
-
-    for field in schema.fields() {
-        match walk_field(field, &FieldPath::column(field.name()), column_mapping_mode) {
-            Ok(Walked::Refused(refusal)) | Err(refusal) => refused_columns.push(RefusedColumn {
-                column_name: field.name().clone(),
-                reason: refusal.stated_for(field, label),
-            }),
-            Ok(Walked::Mapped(MappedField {
-                arrow_type,
-                descriptor,
-            })) => logical_fields.push(LogicalField {
-                field_id: descriptor.field_id,
-                name: descriptor.name,
-                arrow_type,
-                nullable: field.is_nullable(),
-                initial_default: None,
-                nested: descriptor.nested,
-                physical_name: descriptor.physical_name,
-            }),
-        }
-    }
-
-    (logical_fields, refused_columns)
+) -> Result<LogicalField, String> {
+    let MappedField {
+        arrow_type,
+        descriptor,
+    } = walk_field(field, &FieldPath::column(field.name()), column_mapping_mode)
+        .map_err(|refusal| refusal.stated_for(field, label))?;
+    Ok(LogicalField {
+        field_id: descriptor.field_id,
+        name: descriptor.name,
+        arrow_type,
+        nullable: field.is_nullable(),
+        initial_default: None,
+        nested: descriptor.nested,
+        physical_name: descriptor.physical_name,
+    })
 }
 
 fn unsupported_type_change(
@@ -159,12 +149,6 @@ fn unusable_column_mapping(path: &FieldPath, mode: ColumnMappingMode, problem: S
     }
 }
 
-/// `Err` carries a malformed annotation's refusal, which a sibling member's type refusal outranks.
-enum Walked<T> {
-    Mapped(T),
-    Refused(Refusal),
-}
-
 /// `member_path` is `None` when the cause is the column's own type or type change.
 struct Refusal {
     member_path: Option<String>,
@@ -228,21 +212,18 @@ fn walk_field(
     field: &StructField,
     path: &FieldPath,
     mode: ColumnMappingMode,
-) -> Result<Walked<MappedField>, Refusal> {
-    let mapped = match walk_type(field.data_type(), path, mode)? {
-        Walked::Refused(refusal) => return Ok(Walked::Refused(refusal)),
-        Walked::Mapped(mapped) => mapped,
-    };
+) -> Result<MappedField, Refusal> {
+    let mapped = walk_type(field.data_type(), path, mode)?;
 
     if let Some(change) = unsupported_type_change(field, path)? {
-        return Ok(Walked::Refused(Refusal {
+        return Err(Refusal {
             member_path: change.applied_to(path).member_path(),
             cause: type_change_cause(&change.from_type, &change.to_type),
-        }));
+        });
     }
 
     let (field_id, physical_name) = binding_key(field, path, mode)?;
-    Ok(Walked::Mapped(MappedField {
+    Ok(MappedField {
         arrow_type: mapped.arrow_type,
         descriptor: NestedField {
             field_id,
@@ -250,64 +231,45 @@ fn walk_field(
             physical_name,
             nested: mapped.members,
         },
-    }))
+    })
 }
 
 /// A container maps exactly when every member maps, and is tagged `utf8` because the JSON
 /// renderer recurses natively; casting the Arrow form to text is not an option (`struct` and
-/// `map` can't be cast, `array` yields display text). A member's refusal outranks a
-/// sibling's malformed annotation.
+/// `map` can't be cast, `array` yields display text).
 fn walk_type(
     data_type: &DataType,
     path: &FieldPath,
     mode: ColumnMappingMode,
-) -> Result<Walked<MappedType>, Refusal> {
+) -> Result<MappedType, Refusal> {
+    let member = |member_type: &DataType, segment: &str| {
+        let mapped = walk_type(member_type, &path.child(segment), mode)?;
+        Ok(mapped.members.map(Box::new))
+    };
     match data_type {
         DataType::Primitive(primitive) => Ok(walk_primitive(primitive)),
-        DataType::Variant(_) => Ok(refused_type(path, variant_cause())),
-        DataType::Array(array) => {
-            match walk_type(array.element_type(), &path.child(ELEMENT_SEGMENT), mode)? {
-                Walked::Refused(refusal) => Ok(Walked::Refused(refusal)),
-                Walked::Mapped(element) => Ok(rendered_container(NestedMembers::List {
-                    element: element.members.map(Box::new),
-                })),
-            }
-        }
-        DataType::Map(map) => {
-            let key = walk_type(map.key_type(), &path.child(KEY_SEGMENT), mode);
-            let value = walk_type(map.value_type(), &path.child(VALUE_SEGMENT), mode);
-            match (key, value) {
-                (Ok(Walked::Refused(refusal)), _) | (_, Ok(Walked::Refused(refusal))) => {
-                    Ok(Walked::Refused(refusal))
-                }
-                (Err(malformed), _) | (_, Err(malformed)) => Err(malformed),
-                (Ok(Walked::Mapped(key)), Ok(Walked::Mapped(value))) => {
-                    Ok(rendered_container(NestedMembers::Map {
-                        key: key.members.map(Box::new),
-                        value: value.members.map(Box::new),
-                    }))
-                }
-            }
-        }
+        DataType::Variant(_) => Err(Refusal {
+            member_path: path.member_path(),
+            cause: variant_cause(),
+        }),
+        DataType::Array(array) => Ok(rendered_container(NestedMembers::List {
+            element: member(array.element_type(), ELEMENT_SEGMENT)?,
+        })),
+        DataType::Map(map) => Ok(rendered_container(NestedMembers::Map {
+            key: member(map.key_type(), KEY_SEGMENT)?,
+            value: member(map.value_type(), VALUE_SEGMENT)?,
+        })),
         DataType::Struct(struct_type) => {
-            let mut fields = Vec::with_capacity(struct_type.num_fields());
-            let mut malformed = None;
-            for field in struct_type.fields() {
-                match walk_field(field, &path.child(field.name()), mode) {
-                    Ok(Walked::Refused(refusal)) => return Ok(Walked::Refused(refusal)),
-                    Ok(Walked::Mapped(mapped)) => fields.push(mapped.descriptor),
-                    Err(error) => malformed = malformed.or(Some(error)),
-                }
-            }
-            match malformed {
-                Some(error) => Err(error),
-                None => Ok(rendered_container(NestedMembers::Struct { fields })),
-            }
+            let fields = struct_type
+                .fields()
+                .map(|field| Ok(walk_field(field, &path.child(field.name()), mode)?.descriptor))
+                .collect::<Result<_, Refusal>>()?;
+            Ok(rendered_container(NestedMembers::Struct { fields }))
         }
     }
 }
 
-fn walk_primitive(primitive: &PrimitiveType) -> Walked<MappedType> {
+fn walk_primitive(primitive: &PrimitiveType) -> MappedType {
     use PrimitiveType::*;
     match primitive {
         Boolean => tagged("bool"),
@@ -332,25 +294,18 @@ fn walk_primitive(primitive: &PrimitiveType) -> Walked<MappedType> {
     }
 }
 
-fn tagged(arrow_type: &str) -> Walked<MappedType> {
-    Walked::Mapped(MappedType {
+fn tagged(arrow_type: &str) -> MappedType {
+    MappedType {
         arrow_type: arrow_type.to_string(),
         members: None,
-    })
+    }
 }
 
-fn rendered_container(members: NestedMembers) -> Walked<MappedType> {
-    Walked::Mapped(MappedType {
+fn rendered_container(members: NestedMembers) -> MappedType {
+    MappedType {
         arrow_type: "utf8".to_string(),
         members: Some(members),
-    })
-}
-
-fn refused_type(path: &FieldPath, cause: String) -> Walked<MappedType> {
-    Walked::Refused(Refusal {
-        member_path: path.member_path(),
-        cause,
-    })
+    }
 }
 
 /// Per the Delta protocol's § Type Change Metadata.
@@ -463,51 +418,17 @@ fn malformed_type_change(path: &FieldPath, problem: String) -> Refusal {
     }
 }
 
-/// All of `Byte`, `Short`, `Int` are stored as `INT32`, so the protocol's supported decimal
-/// target is `Decimal(10 + k1, k2)` for each, not one derived from the source's own range.
-const INT32_SOURCE_DECIMAL_PRECISION: u8 = 10;
-
-/// `Long` → `Decimal(20 + k1, k2)`, `INT64` being the physical form.
-const INT64_SOURCE_DECIMAL_PRECISION: u8 = 20;
-
-/// The protocol's § Type Widening supported list and nothing else. `long` → `double` is
-/// refused: the list omits `Long` (lossy above 2^53) even though arrow-cast would do it.
-/// A non-primitive type name answers `false`, not malformed: every protocol change is
-/// primitive to primitive.
+/// The protocol's § Type Widening supported list. `long` → `double` is refused: the list omits
+/// it (lossy above 2^53). A non-primitive type name answers `false`, not malformed: every
+/// protocol change is primitive to primitive.
 fn is_supported_type_change(change: &RecordedTypeChange) -> bool {
-    match (
-        parse_delta_type(&change.from_type),
-        parse_delta_type(&change.to_type),
-    ) {
-        (Some(from), Some(to)) => widens(&from, &to),
+    let arrow = |raw: &str| arrow_type(&parse_delta_type(raw)?);
+    match (arrow(&change.from_type), arrow(&change.to_type)) {
+        // Absent from the shared rule, because this engine declares both types `int32`.
+        (Some(ArrowType::Int8), Some(ArrowType::Int16)) => true,
+        (Some(from), Some(to)) => widens_to(&from, &to),
         _ => false,
     }
-}
-
-fn widens(from: &PrimitiveType, to: &PrimitiveType) -> bool {
-    use PrimitiveType::*;
-    match (from, to) {
-        (Byte, Short | Integer | Long) | (Short, Integer | Long) | (Integer, Long) => true,
-        (Float, Double) => true,
-        (Byte | Short | Integer, Double) => true,
-        (Date, TimestampNtz) => true,
-        (Decimal(source), Decimal(target)) => {
-            widens_decimal((source.precision(), source.scale()), target)
-        }
-        (Byte | Short | Integer, Decimal(target)) => {
-            widens_decimal((INT32_SOURCE_DECIMAL_PRECISION, 0), target)
-        }
-        (Long, Decimal(target)) => widens_decimal((INT64_SOURCE_DECIMAL_PRECISION, 0), target),
-        _ => false,
-    }
-}
-
-/// `Decimal(p, s)` → `Decimal(p + k1, s + k2)` with `k1 >= k2 >= 0`: integral digits may not
-/// shrink, so `decimal(10,1)` → `decimal(11,3)` is refused.
-fn widens_decimal((from_precision, from_scale): (u8, u8), to: &DecimalType) -> bool {
-    let precision_growth = i32::from(to.precision()) - i32::from(from_precision);
-    let scale_growth = i32::from(to.scale()) - i32::from(from_scale);
-    scale_growth >= 0 && precision_growth >= scale_growth
 }
 
 /// Uses the same deserializer as `schemaString` so the two never disagree on a spelling.

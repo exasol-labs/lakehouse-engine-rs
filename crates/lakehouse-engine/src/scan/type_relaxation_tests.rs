@@ -7,6 +7,7 @@ use crate::types::mapping::arrow_type_from_tag;
 use arrow::array::{
     Array, ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
+    TimestampNanosecondArray,
 };
 use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, TimeUnit};
@@ -61,6 +62,11 @@ pub(crate) fn supported_relaxation_pairs() -> Vec<(&'static str, DataType, DataT
             "13: date -> timestamp without time zone",
             DataType::Date32,
             DataType::Timestamp(TimeUnit::Microsecond, None),
+        ),
+        (
+            "14: date -> timestamp_ns",
+            DataType::Date32,
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
         ),
     ]
 }
@@ -233,6 +239,16 @@ fn supported_relaxation_reads() -> Vec<RelaxationRead> {
                 -86_400_000_000i64,
                 0,
                 1_705_276_800_000_000,
+            ])),
+        },
+        RelaxationRead {
+            row: "14: date -> timestamp_ns",
+            physical: Arc::new(Date32Array::from(vec![-1, 0, 19_737])),
+            logical_tag: "timestamp_ns",
+            expected: Arc::new(TimestampNanosecondArray::from(vec![
+                -86_400_000_000_000i64,
+                0,
+                1_705_276_800_000_000_000,
             ])),
         },
     ]

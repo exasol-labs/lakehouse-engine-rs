@@ -58,5 +58,6 @@ pub(in crate::export) fn static_key_connection(
             ..Default::default()
         },
         allow_http,
+        check: None,
     }
 }

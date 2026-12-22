@@ -244,7 +244,8 @@ async fn failed_oauth_grant_is_credential_safe_error() {
         let err = session
             .list_tables(&["cat".to_string(), "sch".to_string()], &|_| true)
             .await
-            .expect_err("a failed grant must surface an error");
+            .expect_err("a failed grant must surface an error")
+            .error;
 
         let UdfError::User(msg) = err else {
             panic!("expected a UdfError::User variant");

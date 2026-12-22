@@ -31,23 +31,24 @@ A virtual schema over a Lakekeeper catalog exposes the catalog's Delta and Parqu
 * *AND* the adapter MUST NOT read a generic table's `schema` or `statistics` field
 * *AND* each generic table's identifier note SHALL be `{"name": <dotted catalog identifier>, "format": <format>}`, where `<format>` is `delta` or `parquet` in lowercase, and each Iceberg table's note SHALL stay `{"name": <dotted catalog identifier>}`
 
-### Scenario: A generic table the adapter cannot read is skipped with its reason
+### Scenario: A generic table the adapter does not support is skipped with its reason
 
-* *GIVEN* a `LAKEKEEPER` virtual schema over a Lakekeeper namespace that holds an Iceberg table, a Delta generic table, a generic table that reports no format, a generic table of format `iceberg`, and a Parquet generic table whose `base-location` holds no data file
+* *GIVEN* a `LAKEKEEPER` virtual schema over a Lakekeeper namespace that holds an Iceberg table, a Delta generic table, a generic table that reports no format, a generic table of format `iceberg`, a Parquet generic table whose `base-location` holds no data file, and a Delta generic table whose protocol needs a reader feature or a reader version above those the adapter supports, or is catalog-managed (`catalogManaged` or `catalogOwned-preview`), which needs a catalog commit lookup Lakekeeper does not offer
 * *WHEN* `createVirtualSchema` completes
 * *THEN* the table without a format SHALL be absent from the response and recorded in `SKIPPED_TABLES` with the reason `generic table reports no format`, and the `iceberg` table with the reason `generic table format 'iceberg' is not readable as a generic table; register it as an Iceberg table`, and the adapter MUST NOT load either
 * *AND* the empty Parquet generic table SHALL be absent from the response and recorded with the reason `holds no data file`, as an empty direct-storage directory is
+* *AND* the unsupported Delta table SHALL be absent from the response and recorded with the reason `unsupported Delta table: <cause>`
+* *AND* a Delta table whose snapshot loads and whose reader features the allow-list gate of `delta/delta-reader-feature-gating` refuses SHALL be listed, and its queries SHALL fail at pushdown, as for a Unity Catalog Delta table
 * *AND* the adapter SHALL write one warning line per skipped generic table, per `vs-properties/create-virtual-schema-adapter-notes`
+* *AND* no skip reason SHALL contain a vended or static credential value
 
-### Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+### Scenario: A generic table that cannot be read fails the request
 
 * *GIVEN* a `LAKEKEEPER` virtual schema and vending, over a namespace whose listing names a Delta, a Parquet, or a file generic table
 * *WHEN* `createVirtualSchema`, `refresh`, or `setProperties` loads that table and reads its files
-* *THEN* the table SHALL be skipped and recorded in `SKIPPED_TABLES` with its reason when the generic-table load answers HTTP 404 (reason `catalog reported it is not a loadable generic table`) or HTTP 403 (the redacted refusal), when under vending the load vends no credential whose `prefix` covers `base-location`, or when `base-location` is absent, empty, or of a URI scheme the vended-storage policy selects no backend for, because each is a fault of that table alone and one such table MUST NOT block the virtual schema
-* *AND* a Delta table whose current snapshot `delta_kernel` refuses to load, such as one whose protocol lists an unrecognized or kernel-rejected reader feature, a reader version outside 1 to 3, or `catalogManaged` or `catalogOwned-preview`, which need a catalog commit lookup Lakekeeper does not offer, SHALL be skipped with the reason `Delta log cannot be read: <kernel error>`
-* *AND* the request SHALL fail with an error naming the table and its `base-location` when the load answers any other non-2xx status or no answer, when a Delta table's log cannot be read from storage, or when a Parquet footer cannot be read, because these failures signal a catalog or storage fault that skipping would hide behind a partial schema
-* *AND* a Delta table whose snapshot loads and whose reader features the allow-list gate of `delta/delta-reader-feature-gating` refuses SHALL be listed, and its queries SHALL fail at pushdown, as for a Unity Catalog Delta table
-* *AND* no error or skip reason SHALL contain a vended or static credential value
+* *THEN* the request SHALL fail per the scenario "A table that cannot be read fails the request under every catalog kind" of `vs-adapter/create-virtual-schema` when the generic-table load answers a non-2xx status, HTTP 403 and 404 included, or no answer, when under vending the load vends no credential whose `prefix` covers `base-location`, or when `base-location` is absent, empty, or of a URI scheme the vended-storage policy selects no backend for
+* *AND* it SHALL fail likewise when a Delta table's log is absent, corrupt, or cannot be read from storage, or when a Parquet footer cannot be read, and the cause SHALL name the table's `base-location`
+* *AND* no error SHALL contain a vended or static credential value
 
 ### Scenario: A catalog without the generic-table API fails the request
 
@@ -89,8 +90,8 @@ A virtual schema over a Lakekeeper catalog exposes the catalog's Delta and Parqu
 * *GIVEN* a virtual table of a `LAKEKEEPER` virtual schema whose identifier note carries a `format` member other than `iceberg`, compared without regard to case
 * *WHEN* a query reads it
 * *THEN* the pushdown SHALL load the table through `GET .../generic-tables/{table}` and plan it by the format that load reports, so a Delta table recreated as a Parquet table, or the reverse, SHALL be read in its new format
-* *AND* after its generic table was dropped, after it was recreated in a format the adapter cannot read, or after it was recreated so that a note of `files` meets a `delta` or `parquet` load or a note of `delta` or `parquet` meets a file table, the query SHALL fail with an error that names the table, states the reason a refresh records in `SKIPPED_TABLES` for it or that its declared columns no longer match its format, and names `ALTER VIRTUAL SCHEMA ... REFRESH`
-* *AND* when the load answers HTTP 403 or, under vending, vends no usable credential, the query SHALL fail with the reason and MUST NOT name `REFRESH`, because a refresh would drop the table from the virtual schema
+* *AND* after its generic table was dropped, after it was recreated in a format the adapter cannot read, or after it was recreated so that a note of `files` meets a `delta` or `parquet` load or a note of `delta` or `parquet` meets a file table, the query SHALL fail with an error that names the table, states that the catalog reports no loadable generic table, the reason a refresh records in `SKIPPED_TABLES` for its format, or that its declared columns no longer match its format, and names `ALTER VIRTUAL SCHEMA ... REFRESH`
+* *AND* when the load answers HTTP 403 or, under vending, vends no usable credential, the query SHALL fail with the reason and MUST NOT name `REFRESH`, because a refresh fails for the same reason
 * *AND* the adapter MUST NOT plan the table as an Iceberg table
 
 ### Scenario: A scoped refresh loads only the requested generic tables

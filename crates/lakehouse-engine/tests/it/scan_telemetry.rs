@@ -1,22 +1,17 @@
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{local_file, write_id_name_parquet};
+use crate::scan_fixture::{inline_storage, small_batches};
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
-use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use datafusion::execution::context::SessionContext;
 use exasol_udf_sdk::test_support::TestContext;
 use exasol_udf_sdk::value::Value;
 use lakehouse_engine::scan::diagnostics::{PhaseTimers, telemetry_file_path};
 use lakehouse_engine::scan::run_raw_scan_with_session;
 use lakehouse_engine::scan::session_config_for_spec;
-use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, ScanSpec, ScanStorage, ScanTuning, StorageBackend, StorageProps,
-};
-use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
+use lakehouse_engine::scan::spec::{CommonScanSpec, ScanSpec};
 
 /// The telemetry file is keyed by PID, so it is shared by every test in this binary.
 static TELEMETRY_LOCK: Mutex<()> = Mutex::new(());
@@ -25,55 +20,14 @@ fn lock() -> MutexGuard<'static, ()> {
     TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_local_parquet(dir: &std::path::Path, rows: i64, row_group: usize) -> String {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let path = dir.join("telemetry_data.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(row_group))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    let ids: Vec<i64> = (0..rows).collect();
-    let names: Vec<String> = (0..rows).map(|i| format!("row-{i}")).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
 fn scan_spec(file_url: String) -> ScanSpec {
-    let size = std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(&file_url))
-        .map(|m| m.len())
-        .unwrap_or(0);
     CommonScanSpec {
         projection: vec!["ID".into(), "NAME".into()],
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 async fn run_scan(spec: &ScanSpec, level: tracing::Level) -> scan_fixture::BatchCapturingCtx {
@@ -132,7 +86,7 @@ fn telemetry_silent_at_default_level() {
     let _g = lock();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let spec = scan_spec(write_local_parquet(dir, 200, 64));
+    let spec = scan_spec(write_id_name_parquet(dir, "data.parquet", 0..200, 64));
 
     clear_telemetry_file();
     let ctx = block_on(run_scan(&spec, tracing::Level::INFO));
@@ -150,7 +104,7 @@ fn telemetry_reports_three_phases_when_enabled() {
     let _g = lock();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let spec = scan_spec(write_local_parquet(dir, 200, 64));
+    let spec = scan_spec(write_id_name_parquet(dir, "data.parquet", 0..200, 64));
 
     clear_telemetry_file();
     let ctx = block_on(run_scan(&spec, tracing::Level::DEBUG));
@@ -188,7 +142,7 @@ fn telemetry_attributes_import_separately_from_emit() {
     let _g = lock();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let spec = scan_spec(write_local_parquet(dir, 1000, 32));
+    let spec = scan_spec(write_id_name_parquet(dir, "data.parquet", 0..1000, 32));
 
     clear_telemetry_file();
     let ctx = block_on(run_scan(&spec, tracing::Level::DEBUG));
@@ -215,7 +169,7 @@ fn telemetry_failure_never_fails_scan() {
     let _g = lock();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let spec = scan_spec(write_local_parquet(dir, 200, 64));
+    let spec = scan_spec(write_id_name_parquet(dir, "data.parquet", 0..200, 64));
 
     // A directory at the telemetry path makes the append open() fail.
     clear_telemetry_file();

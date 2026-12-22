@@ -5,7 +5,7 @@ When the CONNECTION sets `use_vended_credentials` to true, the adapter resolves 
 ## Background
 
 * The adapter loads a table with one self-issued `loadTable` GET, as often as `file-planning/pushdown-statement-state` states. The raw `LoadTableResult` feeds both Iceberg file planning and vended-credential extraction, because `RestCatalog::load_table` drops the response `config` and `storage_credentials`.
-* One credential-source selection serves both backends: the longest `storage_credentials` entry whose non-empty `prefix` prefixes the table location, else the flat `config` map. The Iceberg REST spec says clients choose the longest prefix. A matched entry is authoritative for the whole credential set, so a key it omits does not fall back to `config`. The prefix comparison lowercases the URI scheme on both sides and compares everything after `://` byte-exactly.
+* One credential-source selection serves both backends: the longest `storage_credentials` entry whose `prefix` prefixes the table location, else the flat `config` map. The Iceberg REST spec says clients choose the longest prefix. A matched entry is authoritative for the whole credential set, so a key it omits does not fall back to `config`. The prefix comparison lowercases the URI scheme on both sides and compares everything after `://` byte-exactly.
 * The backend comes from the table location's URI scheme alone: `s3://` and `s3a://` select S3, `abfss://` and `abfs://` select ADLS, and any other or missing scheme is an error naming the scheme. The Iceberg table spec makes `location` an absolute path, so a location without a scheme is a malformed catalog response.
 * Under vending, credentials (the S3 key pair and session token, or the ADLS SAS) come from the selected credential source alone and are never backfilled from the CONNECTION. Addressing (`endpoint`, `region`) comes from the CONNECTION when it states a non-empty value, else from the selected source, resolved per field. When neither states one, the field is empty. An S3 store left with neither an `endpoint` nor a `region` is placed in the region S3 reports for its bucket.
 * `path_style` resolves in three ordered steps: the CONNECTION's stated value, else the source's `s3.path-style-access`, else whether an `endpoint` was resolved. The last step stays because `register_side_store` gates `endpoint` on `path_style`. Both catalog kinds share this precedence through `s3_backend`.
@@ -32,7 +32,14 @@ When the CONNECTION sets `use_vended_credentials` to true, the adapter resolves 
 * *AND* the third step SHALL remain the LAST resort rather than being deleted, because `register_side_store` treats `path_style` as the gate on whether `endpoint` reaches the S3 builder
 * *AND* `path_style` SHALL be resolved INDEPENDENTLY of `endpoint` and `region`
 * *AND* a CONNECTION stating `path_style: false` beside a RESOLVED non-empty `endpoint` SHALL be honoured and MUST NOT be refused
-* *AND* the vended region, endpoint, path-style, and keys SHALL be read from the SAME single credential source, the longest-matching `storage_credentials` entry's config, falling back to the flat `config` map only when no entry's non-empty `prefix` prefixes the location, so this delta changes what OVERRIDES a vended value and never which response map a vended value is read from
+* *AND* the vended region, endpoint, path-style, and keys SHALL be read from the SAME single credential source, the longest-matching `storage_credentials` entry's config, falling back to the flat `config` map only when no entry's `prefix` prefixes the location, so a CONNECTION value can override a vended value but never changes which response map a vended value is read from
+
+### Scenario: A load answer with an empty credential prefix is refused
+
+* *GIVEN* a catalog whose `loadTable` answer holds a `storage-credentials` entry with an empty `prefix`
+* *WHEN* the adapter loads the table
+* *THEN* the load SHALL fail with an error that names the table and the empty prefix
+* *AND* the error MUST NOT contain any value of the entry's `config`
 
 ### Scenario: A vended S3 location that neither the catalog nor the CONNECTION places reads in its bucket's region
 

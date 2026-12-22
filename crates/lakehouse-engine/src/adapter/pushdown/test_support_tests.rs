@@ -23,7 +23,7 @@ use crate::types::exasol_type::{ExasolType, exasol_type_to_json};
 use futures::FutureExt;
 use futures::future::{self, BoxFuture};
 use lakehouse_catalog::{
-    CatalogColumn, CatalogTable, CatalogTableIdent, CatalogTableType, ColumnSourceType, TableFormat,
+    CatalogColumn, CatalogTable, CatalogTableIdent, ColumnSourceType, TableFormat,
 };
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -973,7 +973,6 @@ pub(crate) fn catalog_table(format: TableFormat, location: &str) -> CatalogTable
             namespace: vec!["db".to_string()],
             name: "t".to_string(),
         },
-        table_type: CatalogTableType::Table,
         storage_location: Some(location.to_string()),
         format,
         vended_credential_key: None,
@@ -1017,7 +1016,7 @@ pub(crate) fn iceberg_source(primitive: iceberg::spec::PrimitiveType) -> ColumnS
 }
 
 pub(crate) fn unity_column(name: &str, type_json: Option<String>) -> CatalogColumn {
-    CatalogColumn::new(name, ColumnSourceType::Unity { type_json })
+    CatalogColumn::new(name, ColumnSourceType::Spark { type_json })
 }
 
 pub(crate) fn glue_catalog_table(
@@ -1324,6 +1323,19 @@ pub(crate) async fn object_endpoint(
     objects: Vec<(String, String)>,
 ) -> StorageBackend {
     ObjectEndpoint::spawn(bucket, objects).await.storage
+}
+
+/// No Parquet reader parses this, so a plan-time footer read would fail the resolution.
+pub(crate) const UNREADABLE_BODY: &str = "not a parquet file";
+
+/// Serves `bucket`, each of whose `keys` holds [`UNREADABLE_BODY`].
+pub(crate) async fn served_unreadable<K: ToString>(
+    keys: impl IntoIterator<Item = K>,
+) -> ObjectEndpoint {
+    let objects = keys
+        .into_iter()
+        .map(|key| (key.to_string(), UNREADABLE_BODY.to_string()));
+    ObjectEndpoint::spawn("bucket", objects.collect()).await
 }
 
 /// Serves each `(key, body)` of `bucket` path-style, listing as S3's `ListObjectsV2` does; any
@@ -1648,7 +1660,7 @@ pub(crate) fn resolved_connection(
         connection_name: TEST_CONNECTION_NAME.to_string(),
         sealed_storage_key: Some(test_sealing_key()),
         metadata_read_concurrency: crate::adapter::tuning::DEFAULT_METADATA_READ_CONCURRENCY,
-        permission: crate::adapter::permission::PermissionSettings::Off,
+        permission: crate::permission::PermissionSettings::Off,
     }
 }
 

@@ -35,6 +35,8 @@ const FIRST_PAGE: &str = r#"{"next-page-token":"p2","identifiers":[
 const SECOND_PAGE: &str = r#"{"identifiers":[
     {"namespace":["ns"],"name":"absent","format":"delta"},
     {"namespace":["ns"],"name":"gone","format":"parquet"},
+    {"namespace":["ns"],"name":"failing","format":"delta"},
+    {"namespace":["ns"],"name":"unreadable","format":"delta"},
     {"namespace":["ns"],"name":"no_format","format":null}]}"#;
 
 fn client(uri: &str, use_vended_credentials: bool) -> LakekeeperCatalogClient {
@@ -63,22 +65,11 @@ fn client(uri: &str, use_vended_credentials: bool) -> LakekeeperCatalogClient {
     )
 }
 
-async fn listed(client: &LakekeeperCatalogClient) -> Result<CatalogListing, UdfError> {
-    let idents = client.list_table_idents(&["ns".into()]).await?;
-    client.load_listed_tables(&idents).await
-}
-
-fn reasons(listing: &CatalogListing) -> Vec<(String, String)> {
-    listing
-        .skipped
-        .iter()
-        .map(|entry| {
-            let SkipReason::GenericTable { detail } = &entry.reason else {
-                panic!("expected a generic-table skip: {entry:?}");
-            };
-            (entry.ident.name.clone(), detail.clone())
-        })
-        .collect()
+fn generic_ident(name: &str) -> CatalogTableIdent {
+    CatalogTableIdent {
+        namespace: vec!["ns".into()],
+        name: name.into(),
+    }
 }
 
 fn sales_load(base_location: &str, prefix: &str) -> String {
@@ -92,21 +83,21 @@ fn sales_load(base_location: &str, prefix: &str) -> String {
     )
 }
 
-/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
-async fn a_table_with_its_own_fault_is_skipped_across_listing_pages() {
+async fn a_generic_table_that_fails_to_load_fails_the_listing_without_the_credential() {
     let (uri, _) = lakekeeper(|path| match path.rsplit('/').next() {
         Some("uncovered") => (200, sales_load("s3://bucket/sales", "s3://other/")),
         Some("nowhere") => (200, sales_load(" ", "s3://bucket/")),
         Some("absent") => (200, r#"{"table":{"format":"delta"}}"#.into()),
+        Some("failing") => (500, "boom".into()),
+        Some("unreadable") => (200, sales_load("s3://bucket/sales", "s3://bucket/")),
         _ => (404, r#"{"error":{}}"#.into()),
     })
     .await;
+    let client = client(&uri, true);
+    client.list_table_idents(&["ns".into()]).await.unwrap();
 
-    let listing = listed(&client(&uri, true)).await.expect("each is skipped");
-
-    let reasons = reasons(&listing);
-    for (name, reason) in [
+    for (name, cause) in [
         ("uncovered", "s3://bucket/sales"),
         ("nowhere", "its base-location is empty"),
         ("absent", "its base-location is empty"),
@@ -114,49 +105,46 @@ async fn a_table_with_its_own_fault_is_skipped_across_listing_pages() {
             "gone",
             "catalog reported it is not a loadable generic table",
         ),
-        ("no_format", "generic table reports no format"),
+        ("failing", "500"),
+        ("unreadable", "s3://bucket/sales"),
     ] {
-        assert!(
-            reasons.iter().any(|(n, r)| n == name && r.contains(reason)),
-            "{name}: {reasons:?}"
-        );
+        let message = client
+            .load_listed_tables(&[generic_ident(name)])
+            .await
+            .expect_err(name)
+            .error
+            .to_string();
+        assert!(message.contains(cause), "{name}: {message}");
+        assert!(!message.contains(VENDED_SECRET), "{name}: {message}");
     }
-    assert!(
-        !format!("{reasons:?}").contains(VENDED_SECRET),
-        "{reasons:?}"
-    );
 }
 
-/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
 #[tokio::test]
-async fn a_failing_catalog_or_storage_fails_the_request_without_the_credential() {
-    for (status, body, cause) in [
-        (500, "boom".to_string(), "500"),
-        (
-            200,
-            sales_load("s3://bucket/sales", "s3://bucket/"),
-            "s3://bucket/sales",
-        ),
-    ] {
-        let (uri, _) = lakekeeper(move |_| (status, body.clone())).await;
-        let message = listed(&client(&uri, true)).await.unwrap_err().to_string();
-        assert!(
-            message.contains("ns.uncovered") && message.contains(cause),
-            "{message}"
-        );
-        assert!(!message.contains(VENDED_SECRET), "{message}");
-    }
+async fn a_generic_table_without_a_format_is_skipped_unloaded() {
+    let (uri, _) = lakekeeper(|_| (500, "a load was sent".into())).await;
+    let client = client(&uri, true);
+    client.list_table_idents(&["ns".into()]).await.unwrap();
+
+    let listing = client
+        .load_listed_tables(&[generic_ident("no_format")])
+        .await
+        .expect("it is skipped");
+
+    let skipped = format!("{:?}", listing.skipped);
+    assert!(
+        skipped.contains("generic table reports no format"),
+        "{skipped}"
+    );
 }
 
 /// Scenario: A generic note the virtual schema cannot plan is refused with a refresh hint
 #[tokio::test]
 async fn a_load_refused_with_403_is_no_stale_table() {
     let (uri, _) = lakekeeper(|_| (403, r#"{"error":{}}"#.into())).await;
-    let ident = CatalogTableIdent {
-        namespace: vec!["ns".into()],
-        name: "sales".into(),
-    };
-    let opened = client(&uri, true).open_generic(&ident).await.unwrap();
+    let opened = client(&uri, true)
+        .open_generic(&generic_ident("sales"))
+        .await
+        .unwrap();
     assert!(matches!(opened.err(), Some(GenericTableFault::Refused(_))));
 }
 

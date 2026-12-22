@@ -53,12 +53,12 @@ fn make_load_table_result(
     let sc = storage_credentials.map(|entries| {
         entries
             .into_iter()
-            .map(|(prefix, kvs)| iceberg_catalog_rest::StorageCredential {
-                prefix: prefix.to_string(),
-                config: kvs
+            .map(|(prefix, kvs)| {
+                let config = kvs
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
+                    .collect();
+                iceberg::io::StorageCredential::new(prefix, config).expect("a non-empty prefix")
             })
             .collect()
     });
@@ -71,6 +71,7 @@ fn make_load_table_result(
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         storage_credentials: sc,
+        labels: None,
     }
 }
 

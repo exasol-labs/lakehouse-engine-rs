@@ -1,0 +1,37 @@
+{
+  "caller": "lakehouse",
+  "case": "create-child-namespace",
+  "request": {
+    "checks": [
+      {
+        "id": "create_namespace",
+        "identity": {
+          "user": "<principal:lakehouse-reader-a>"
+        },
+        "operation": {
+          "namespace": {
+            "action": {
+              "action": "create_namespace"
+            },
+            "namespace": [
+              "authz"
+            ],
+            "warehouse-id": "<warehouse-id>"
+          }
+        }
+      }
+    ],
+    "error-on-not-found": false
+  },
+  "response": {
+    "body": {
+      "results": [
+        {
+          "allowed": false,
+          "id": "create_namespace"
+        }
+      ]
+    },
+    "status": 200
+  }
+}

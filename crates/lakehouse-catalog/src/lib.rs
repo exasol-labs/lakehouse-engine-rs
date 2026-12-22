@@ -34,9 +34,9 @@ pub use aws_credential::{AwsCredential, aws_lease};
 pub use catalog_http::RepeatSafety;
 pub use client::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogTable,
-    CatalogTableIdent, CatalogTableType, ColumnSourceType, HIVE_DEFAULT_PARTITION,
-    IcebergRestCatalogClient, PartitionFormat, SkipReason, SkippedTable, TableAdmission,
-    TableFormat, catalog_identifier_string,
+    CatalogTableIdent, ColumnSourceType, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient,
+    ListingError, PartitionFormat, SkipReason, SkippedTable, TableAdmission, TableFormat,
+    catalog_identifier_string,
 };
 pub use client_options::{
     SharedHttp, adls_store_builder, caching_client_options, upload_client_options,
@@ -49,9 +49,9 @@ pub use expiring::{
 pub use glue::{GlueCatalogSession, parse_glue_table_ident};
 pub use iceberg_io::read_iceberg_metadata_file;
 pub use lakekeeper::{
-    GenericTableFault, LakekeeperListing, LoadedGenericTable, TableIdentifier, TableReadDecision,
-    lakekeeper_api_url, lakekeeper_batch_check, lakekeeper_management_url, list_lakekeeper_tables,
-    load_generic_table,
+    ExportRight, GenericTableFault, LakekeeperListing, LoadedGenericTable, TableIdentifier,
+    TableReadDecision, lakekeeper_allows_export, lakekeeper_api_url, lakekeeper_batch_check,
+    lakekeeper_management_url, list_lakekeeper_tables, load_generic_table,
 };
 pub use namespace::parse_table_ident;
 pub use object_storage::{StoreFor, object_file_io, root_of};

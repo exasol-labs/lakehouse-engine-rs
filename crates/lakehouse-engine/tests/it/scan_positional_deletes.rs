@@ -1,8 +1,17 @@
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
-use crate::scan_fixture::concurrency_probe::ConcurrencyProbe;
+use crate::scan_fixture::hooked_store::{
+    Gets, ReadHook, count_gets_matching, hooked_store, probed_store, tracking_store,
+};
+use crate::scan_fixture::local_files::{
+    delete_ref, file_size, local_file, local_file_with_deletes, row_groups_of,
+    write_delete_parquet, write_delete_parquet_with, write_id_name_parquet, write_parquet,
+};
+use crate::scan_fixture::{
+    block_on, ids_of, inline_storage, run_local_scan, run_scan_with_store, small_batches,
+    total_rows,
+};
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,14 +22,12 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use datafusion::execution::context::SessionContext;
-use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::test_support::TestContext;
 use exasol_udf_sdk::value::ExaType;
-use futures::stream::BoxStream;
 use lakehouse_engine::scan::diagnostics::PhaseTimers;
 use lakehouse_engine::scan::spec::{
     ColumnRef, CommonScanSpec, DeleteMechanism, FileEntry, JoinSpec, LogicalField, ProjectionItem,
-    ScanSpec, ScanStorage, ScanTuning, StorageBackend, StorageProps,
+    ScanSpec,
 };
 use lakehouse_engine::scan::{
     build_raw_scan_physical_plan, register_files, run_raw_scan_with_session,
@@ -28,117 +35,17 @@ use lakehouse_engine::scan::{
 };
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectStorePath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use object_store::{GetOptions, GetResult, ObjectStore};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use url::Url;
-
-/// Iceberg reserved field-ids; duplicated because the engine's constants are `pub(crate)`.
-const FIELD_ID_POSITIONAL_DELETE_FILE_PATH: i32 = 2_147_483_546;
-const FIELD_ID_POSITIONAL_DELETE_POS: i32 = 2_147_483_545;
-
-fn dummy_storage() -> StorageBackend {
-    StorageBackend::S3(StorageProps {
-        endpoint: "http://localhost:9000".into(),
-        region: "us-east-1".into(),
-        access_key: "k".into(),
-        secret_key: "s".into(),
-        allow_http: true,
-        ..Default::default()
-    })
-}
-
-fn local_file_size(file_url: &str) -> u64 {
-    let path = Url::parse(file_url)
-        .expect("valid file URL")
-        .to_file_path()
-        .expect("file:// URL");
-    std::fs::metadata(path).expect("stat local parquet").len()
-}
-
-fn write_data_parquet(dir: &Path, relative: &str, ids: &[i64], row_group: usize) -> String {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let path = dir.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
-    }
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(row_group))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    let names: Vec<String> = ids.iter().map(|id| format!("row-{id}")).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids.to_vec())),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
-fn write_delete_parquet(dir: &Path, relative: &str, entries: &[(&str, i64)]) -> String {
-    let field_id_meta =
-        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("file_path", DataType::Utf8, false)
-            .with_metadata(field_id_meta(FIELD_ID_POSITIONAL_DELETE_FILE_PATH)),
-        Field::new("pos", DataType::Int64, false)
-            .with_metadata(field_id_meta(FIELD_ID_POSITIONAL_DELETE_POS)),
-    ]));
-    let path = dir.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
-    }
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
-    let paths: Vec<&str> = entries.iter().map(|(p, _)| *p).collect();
-    let positions: Vec<i64> = entries.iter().map(|(_, pos)| *pos).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(paths)),
-            Arc::new(Int64Array::from(positions)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
-fn delete_ref(abs_url: &str) -> DeleteMechanism {
-    DeleteMechanism::IcebergPositionalDelete {
-        path: abs_url.to_string(),
-        size: local_file_size(abs_url),
-    }
-}
 
 fn scan_spec(files: Vec<FileEntry>, filter: Option<String>, limit: Option<u64>) -> ScanSpec {
     CommonScanSpec {
         projection: vec!["ID".into(), "NAME".into()],
         filter,
         limit,
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(files)
@@ -172,97 +79,29 @@ fn scan_spec_with_logical_schema(
         projection: vec!["ID".into(), "NAME".into()],
         filter,
         limit,
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         logical_schema: logical_fields(&[("id", "int64"), ("name", "utf8")]),
         ..Default::default()
     }
     .with_files(files)
 }
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-async fn try_run_scan_with_store(
-    spec: &ScanSpec,
-    register_url: &str,
-    store: Arc<dyn ObjectStore>,
-    emits: &[ExaType],
-) -> Result<Vec<RecordBatch>, UdfError> {
-    let session = SessionContext::new_with_config(session_config_for_spec(spec));
-    session
-        .runtime_env()
-        .register_object_store(&Url::parse(register_url).expect("register url"), store);
-    let mut ctx = scan_fixture::BatchCapturingCtx::declaring(TestContext::scalar(vec![]), emits);
-    let mut timers = PhaseTimers::start();
-    run_raw_scan_with_session(
-        &mut ctx,
-        &session,
-        spec,
-        &scan_fixture::resolved_storage(spec),
-        &mut timers,
-    )
-    .await?;
-    Ok(ctx.into_batches())
-}
-
-fn run_scan(spec: &ScanSpec, register_url: &str) -> Vec<RecordBatch> {
-    block_on(try_run_scan_with_store(
-        spec,
-        register_url,
-        Arc::new(LocalFileSystem::new()),
-        &id_name_emits(),
-    ))
-    .expect("raw scan must succeed")
-}
-
 fn id_name_emits() -> Vec<ExaType> {
     vec![ExaType::Int64, scan_fixture::varchar()]
-}
-
-fn ids_of(batches: &[RecordBatch]) -> Vec<i64> {
-    let mut out = Vec::new();
-    for b in batches {
-        let ids = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("id col");
-        for i in 0..b.num_rows() {
-            out.push(ids.value(i));
-        }
-    }
-    out.sort_unstable();
-    out
-}
-
-fn total_rows(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(|b| b.num_rows()).sum()
 }
 
 #[test]
 fn scan_applies_file_granularity_positional_deletes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..20).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..20, 8);
     let delete_url =
         write_delete_parquet(dir, "deletes.parquet", &[(&data_url, 3), (&data_url, 7)]);
 
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![delete_ref(&delete_url)]);
     let spec = scan_spec(vec![entry], None, None);
-    let rows = run_scan(&spec, &data_url);
+    let rows = run_local_scan(&spec, &data_url, &id_name_emits());
 
     assert_eq!(total_rows(&rows), 18, "18 rows survive after 2 deletes");
     let ids = ids_of(&rows);
@@ -283,9 +122,9 @@ fn scan_applies_deletes_to_a_data_file_cut_into_byte_ranges() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let ids: Vec<i64> = (0..ROWS).collect();
-    let data_url = write_data_parquet(dir, "data.parquet", &ids, ROW_GROUP as usize);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..ROWS, ROW_GROUP as usize);
     assert!(
-        local_file_size(&data_url) > 8 * 1024 * 1024,
+        file_size(&data_url) > 8 * 1024 * 1024,
         "the fixture must exceed the small-file threshold, so the scan cuts it"
     );
     // Both edges of a row group, one row group deleted whole, and the file's first and last row.
@@ -298,23 +137,13 @@ fn scan_applies_deletes_to_a_data_file_cut_into_byte_ranges() {
         .collect();
     let delete_url = write_delete_parquet(dir, "deletes.parquet", &positions);
 
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![delete_ref(&delete_url)]);
     let mut spec = scan_spec(vec![entry], None, None);
     spec.common.tuning.df_target_partitions = 4;
     spec.common.tuning.df_batch_size = 8192;
 
-    let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::clone(&gets),
-        calls: Arc::new(AtomicUsize::new(0)),
-        concurrency: None,
-    });
-    let rows = block_on(try_run_scan_with_store(
+    let (store, gets) = tracking_store();
+    let rows = block_on(run_scan_with_store(
         &spec,
         &data_url,
         store,
@@ -337,40 +166,21 @@ fn scan_applies_deletes_to_a_data_file_cut_into_byte_ranges() {
 fn scan_stopped_by_a_limit_reads_no_delete_file_of_an_unopened_data_file() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let first = write_data_parquet(dir, "first.parquet", &(0..10).collect::<Vec<_>>(), 4);
+    let first = write_id_name_parquet(dir, "first.parquet", 0..10, 4);
     let first_delete = write_delete_parquet(dir, "first_delete.parquet", &[(&first, 0)]);
-    let second = write_data_parquet(dir, "second.parquet", &(10..20).collect::<Vec<_>>(), 4);
+    let second = write_id_name_parquet(dir, "second.parquet", 10..20, 4);
     let second_delete = write_delete_parquet(dir, "second_delete.parquet", &[(&second, 0)]);
 
     let entries = vec![
-        FileEntry::with_deletes(
-            first.clone(),
-            local_file_size(&first),
-            vec![delete_ref(&first_delete)],
-        ),
-        FileEntry::with_deletes(
-            second.clone(),
-            local_file_size(&second),
-            vec![delete_ref(&second_delete)],
-        ),
+        local_file_with_deletes(&first, vec![delete_ref(&first_delete)]),
+        local_file_with_deletes(&second, vec![delete_ref(&second_delete)]),
     ];
     let mut spec = scan_spec(entries, None, Some(1));
     spec.common.tuning.df_target_partitions = 1;
 
-    let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::clone(&gets),
-        calls: Arc::new(AtomicUsize::new(0)),
-        concurrency: None,
-    });
-    let rows = block_on(try_run_scan_with_store(
-        &spec,
-        &first,
-        store,
-        &id_name_emits(),
-    ))
-    .expect("raw scan must succeed");
+    let (store, gets) = tracking_store();
+    let rows = block_on(run_scan_with_store(&spec, &first, store, &id_name_emits()))
+        .expect("raw scan must succeed");
 
     assert_eq!(
         ids_of(&rows),
@@ -389,8 +199,8 @@ fn scan_stopped_by_a_limit_reads_no_delete_file_of_an_unopened_data_file() {
 fn scan_filters_partition_delete_by_file_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let f0 = write_data_parquet(dir, "p0/data.parquet", &(100..110).collect::<Vec<_>>(), 4);
-    let f1 = write_data_parquet(dir, "p1/data.parquet", &(200..210).collect::<Vec<_>>(), 4);
+    let f0 = write_id_name_parquet(dir, "p0/data.parquet", 100..110, 4);
+    let f1 = write_id_name_parquet(dir, "p1/data.parquet", 200..210, 4);
     let delete_url = write_delete_parquet(
         dir,
         "shared_delete.parquet",
@@ -399,15 +209,11 @@ fn scan_filters_partition_delete_by_file_path() {
     let shared_delete = delete_ref(&delete_url);
 
     let entries = vec![
-        FileEntry::with_deletes(
-            f0.clone(),
-            local_file_size(&f0),
-            vec![shared_delete.clone()],
-        ),
-        FileEntry::with_deletes(f1.clone(), local_file_size(&f1), vec![shared_delete]),
+        local_file_with_deletes(&f0, vec![shared_delete.clone()]),
+        local_file_with_deletes(&f1, vec![shared_delete]),
     ];
     let spec = scan_spec(entries, None, None);
-    let rows = run_scan(&spec, &f0);
+    let rows = run_local_scan(&spec, &f0, &id_name_emits());
 
     assert_eq!(total_rows(&rows), 17, "20 rows - 3 deleted = 17");
     let ids = ids_of(&rows);
@@ -425,17 +231,16 @@ fn scan_filters_partition_delete_by_file_path() {
 fn scan_unions_multiple_delete_files() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..20).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..20, 8);
     let delete_a = write_delete_parquet(dir, "del_a.parquet", &[(&data_url, 1), (&data_url, 4)]);
     let delete_b = write_delete_parquet(dir, "del_b.parquet", &[(&data_url, 4), (&data_url, 9)]);
 
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
+    let entry = local_file_with_deletes(
+        &data_url,
         vec![delete_ref(&delete_a), delete_ref(&delete_b)],
     );
     let spec = scan_spec(vec![entry], None, None);
-    let rows = run_scan(&spec, &data_url);
+    let rows = run_local_scan(&spec, &data_url, &id_name_emits());
 
     assert_eq!(
         total_rows(&rows),
@@ -461,7 +266,7 @@ fn scan_unions_multiple_delete_files() {
 fn scan_fully_deleted_file_yields_no_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..5).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..5, 8);
     let delete_url = write_delete_parquet(
         dir,
         "deletes.parquet",
@@ -474,13 +279,9 @@ fn scan_fully_deleted_file_yields_no_rows() {
         ],
     );
 
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![delete_ref(&delete_url)]);
     let spec = scan_spec(vec![entry], None, None);
-    let rows = run_scan(&spec, &data_url);
+    let rows = run_local_scan(&spec, &data_url, &id_name_emits());
 
     assert_eq!(
         total_rows(&rows),
@@ -493,20 +294,16 @@ fn scan_fully_deleted_file_yields_no_rows() {
 fn scan_deletes_compose_with_pushdown_and_pruning() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..100).collect::<Vec<_>>(), 16);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..100, 16);
     let delete_url = write_delete_parquet(
         dir,
         "deletes.parquet",
         &[(&data_url, 5), (&data_url, 50), (&data_url, 95)],
     );
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![delete_ref(&delete_url)]);
 
     let filter_spec = scan_spec(vec![entry.clone()], Some("\"ID\" >= 60".to_string()), None);
-    let filter_rows = run_scan(&filter_spec, &data_url);
+    let filter_rows = run_local_scan(&filter_spec, &data_url, &id_name_emits());
     let expected_filtered: Vec<i64> = (60..100).filter(|id| *id != 95).collect();
     assert_eq!(
         ids_of(&filter_rows),
@@ -515,7 +312,7 @@ fn scan_deletes_compose_with_pushdown_and_pruning() {
     );
 
     let limit_spec = scan_spec(vec![entry], None, Some(10));
-    let limit_rows = run_scan(&limit_spec, &data_url);
+    let limit_rows = run_local_scan(&limit_spec, &data_url, &id_name_emits());
     assert_eq!(
         ids_of(&limit_rows),
         vec![0, 1, 2, 3, 4, 6, 7, 8, 9, 10],
@@ -527,20 +324,16 @@ fn scan_deletes_compose_with_pushdown_and_pruning() {
 fn scan_rejects_unapplicable_delete_file() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..10).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..10, 8);
 
     let bogus_delete = DeleteMechanism::IcebergEqualityDelete {
         path: format!("{}/does-not-need-to-exist.parquet", dir.to_string_lossy()),
         size: 10,
     };
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![bogus_delete],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![bogus_delete]);
     let spec = scan_spec(vec![entry], None, None);
 
-    let err = block_on(try_run_scan_with_store(
+    let err = block_on(run_scan_with_store(
         &spec,
         &data_url,
         Arc::new(LocalFileSystem::new()),
@@ -558,16 +351,12 @@ fn scan_rejects_unapplicable_delete_file() {
 fn scan_rejects_negative_positional_delete() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..10).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..10, 8);
     let delete_url = write_delete_parquet(dir, "delete.parquet", &[(data_url.as_str(), -1)]);
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![delete_ref(&delete_url)]);
     let spec = scan_spec(vec![entry], None, None);
 
-    let err = block_on(try_run_scan_with_store(
+    let err = block_on(run_scan_with_store(
         &spec,
         &data_url,
         Arc::new(LocalFileSystem::new()),
@@ -586,12 +375,12 @@ fn scan_rejects_negative_positional_delete() {
 fn scan_rejects_mixed_object_store_roots() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..10).collect::<Vec<_>>(), 8);
-    let local = FileEntry::new(data_url.clone(), local_file_size(&data_url));
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..10, 8);
+    let local = local_file(&data_url);
     let foreign = FileEntry::new("s3://other-bucket/part-0.parquet", 10);
     let spec = scan_spec(vec![local, foreign], None, None);
 
-    let err = block_on(try_run_scan_with_store(
+    let err = block_on(run_scan_with_store(
         &spec,
         &data_url,
         Arc::new(LocalFileSystem::new()),
@@ -608,11 +397,11 @@ fn scan_rejects_mixed_object_store_roots() {
 fn scan_delete_free_file_unchanged() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..10).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..10, 8);
 
-    let entry = FileEntry::new(data_url.clone(), local_file_size(&data_url));
+    let entry = local_file(&data_url);
     let spec = scan_spec(vec![entry], None, None);
-    let rows = run_scan(&spec, &data_url);
+    let rows = run_local_scan(&spec, &data_url, &id_name_emits());
 
     assert_eq!(
         total_rows(&rows),
@@ -622,120 +411,23 @@ fn scan_delete_free_file_unchanged() {
     assert_eq!(ids_of(&rows), (0..10).collect::<Vec<_>>());
 }
 
-/// Records every non-HEAD `get` by location.
-#[derive(Debug)]
-struct TrackingStore {
-    inner: Arc<dyn ObjectStore>,
-    gets: Arc<std::sync::Mutex<Vec<ObjectStorePath>>>,
-    calls: Arc<AtomicUsize>,
-    concurrency: Option<ConcurrencyProbe>,
-}
-
-impl std::fmt::Display for TrackingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "TrackingStore({})", self.inner)
-    }
-}
-
-#[async_trait]
-impl ObjectStore for TrackingStore {
-    async fn put_opts(
-        &self,
-        location: &ObjectStorePath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjectStorePath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &ObjectStorePath,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if !options.head {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.gets.lock().unwrap().push(location.clone());
-        }
-        // For data-file needles the peak is only meaningful when the plan is built but never
-        // executed: execution re-reads data files without holding a permit.
-        if !options.head
-            && let Some(probe) = &self.concurrency
-            && probe.is_probed_read(location)
-        {
-            let _in_flight = probe.enter().await;
-            return self.inner.get_opts(location, options).await;
-        }
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &ObjectStorePath,
-        to: &ObjectStorePath,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-
 #[test]
 fn scan_reads_delete_files_with_vended_credentials() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..20).collect::<Vec<_>>(), 8);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..20, 8);
     let delete_url =
         write_delete_parquet(dir, "deletes.parquet", &[(&data_url, 2), (&data_url, 6)]);
 
-    let entry = FileEntry::with_deletes(
-        data_url.clone(),
-        local_file_size(&data_url),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&data_url, vec![delete_ref(&delete_url)]);
     let spec = scan_spec(vec![entry], None, None);
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let tracking_store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::clone(&gets),
-        calls: Arc::clone(&calls),
-        concurrency: None,
-    });
+    let (store, gets) = tracking_store();
 
-    let rows = block_on(try_run_scan_with_store(
+    let rows = block_on(run_scan_with_store(
         &spec,
         &data_url,
-        tracking_store,
+        store,
         &id_name_emits(),
     ))
     .expect("raw scan must succeed via the tracking (credentialed) store");
@@ -743,9 +435,9 @@ fn scan_reads_delete_files_with_vended_credentials() {
     assert_eq!(total_rows(&rows), 18, "2 deletes applied");
 
     assert!(
-        calls.load(Ordering::SeqCst) >= 2,
+        gets.lock().unwrap().len() >= 2,
         "both the data file and the delete file must be fetched via the registered store (got {} calls)",
-        calls.load(Ordering::SeqCst)
+        gets.lock().unwrap().len()
     );
     let recorded = gets.lock().unwrap();
     let delete_needle = file_needle(&delete_url);
@@ -757,32 +449,12 @@ fn scan_reads_delete_files_with_vended_credentials() {
     );
 }
 
-fn count_gets_matching(gets: &std::sync::Mutex<Vec<ObjectStorePath>>, needle: &str) -> usize {
-    gets.lock()
-        .unwrap()
-        .iter()
-        .filter(|p| p.as_ref().contains(needle))
-        .count()
-}
-
-fn run_scan_tracked(
-    spec: &ScanSpec,
-    register_url: &str,
-) -> (
-    Vec<RecordBatch>,
-    Arc<std::sync::Mutex<Vec<ObjectStorePath>>>,
-) {
-    let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let tracking_store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::clone(&gets),
-        calls: Arc::new(AtomicUsize::new(0)),
-        concurrency: None,
-    });
-    let rows = block_on(try_run_scan_with_store(
+fn run_scan_tracked(spec: &ScanSpec, register_url: &str) -> (Vec<RecordBatch>, Gets) {
+    let (store, gets) = tracking_store();
+    let rows = block_on(run_scan_with_store(
         spec,
         register_url,
-        tracking_store,
+        store,
         &id_name_emits(),
     ))
     .expect("raw scan must succeed");
@@ -795,8 +467,8 @@ fn scan_reads_shared_delete_file_once_per_shard() {
     // baseline instead of asserting a magic total.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let f0 = write_data_parquet(dir, "p0/data.parquet", &(100..110).collect::<Vec<_>>(), 4);
-    let f1 = write_data_parquet(dir, "p1/data.parquet", &(200..210).collect::<Vec<_>>(), 4);
+    let f0 = write_id_name_parquet(dir, "p0/data.parquet", 100..110, 4);
+    let f1 = write_id_name_parquet(dir, "p1/data.parquet", 200..210, 4);
     let delete_url = write_delete_parquet(
         dir,
         "shared_delete.parquet",
@@ -805,11 +477,7 @@ fn scan_reads_shared_delete_file_once_per_shard() {
     let shared_delete = delete_ref(&delete_url);
     let delete_filename = file_needle(&delete_url);
 
-    let solo_entries = vec![FileEntry::with_deletes(
-        f0.clone(),
-        local_file_size(&f0),
-        vec![shared_delete.clone()],
-    )];
+    let solo_entries = vec![local_file_with_deletes(&f0, vec![shared_delete.clone()])];
     let solo_spec = scan_spec(solo_entries, None, None);
     let (_solo_rows, solo_gets) = run_scan_tracked(&solo_spec, &f0);
     let solo_delete_reads = count_gets_matching(&solo_gets, &delete_filename);
@@ -819,12 +487,8 @@ fn scan_reads_shared_delete_file_once_per_shard() {
     );
 
     let shared_entries = vec![
-        FileEntry::with_deletes(
-            f0.clone(),
-            local_file_size(&f0),
-            vec![shared_delete.clone()],
-        ),
-        FileEntry::with_deletes(f1.clone(), local_file_size(&f1), vec![shared_delete]),
+        local_file_with_deletes(&f0, vec![shared_delete.clone()]),
+        local_file_with_deletes(&f1, vec![shared_delete]),
     ];
     let shared_spec = scan_spec(shared_entries, None, None);
     let (shared_rows, shared_gets) = run_scan_tracked(&shared_spec, &f0);
@@ -852,21 +516,6 @@ fn scan_reads_shared_delete_file_once_per_shard() {
 /// A deadlocked limiter fails here rather than hanging CI.
 const DELETE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `expected_peak` is the peak the test asserts; probed reads wait until that many are in flight.
-fn tracking_store_with_probe(
-    needles: Vec<String>,
-    expected_peak: usize,
-) -> (Arc<TrackingStore>, Arc<AtomicUsize>) {
-    let (probe, peak) = ConcurrencyProbe::new(needles, expected_peak);
-    let store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::new(std::sync::Mutex::new(Vec::new())),
-        calls: Arc::new(AtomicUsize::new(0)),
-        concurrency: Some(probe),
-    });
-    (store, peak)
-}
-
 #[test]
 fn scan_delete_reads_bounded_by_connection_budget() {
     const BUDGET: usize = 3;
@@ -874,7 +523,7 @@ fn scan_delete_reads_bounded_by_connection_budget() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..12).collect::<Vec<_>>(), 4);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..12, 4);
 
     let mut delete_refs = Vec::with_capacity(UNIQUE_DELETES);
     let mut needles = Vec::with_capacity(UNIQUE_DELETES);
@@ -885,15 +534,15 @@ fn scan_delete_reads_bounded_by_connection_budget() {
         needles.push(name);
     }
 
-    let entry = FileEntry::with_deletes(data_url.clone(), local_file_size(&data_url), delete_refs);
+    let entry = local_file_with_deletes(&data_url, delete_refs);
     let mut spec = scan_spec(vec![entry], None, None);
     spec.common.tuning.s3_max_connections = BUDGET;
 
-    let (store, peak) = tracking_store_with_probe(needles, BUDGET);
+    let (store, peak) = probed_store(needles, BUDGET);
     let rows = block_on(async {
         tokio::time::timeout(
             DELETE_READ_TIMEOUT,
-            try_run_scan_with_store(&spec, &data_url, store, &id_name_emits()),
+            run_scan_with_store(&spec, &data_url, store, &id_name_emits()),
         )
         .await
         .expect("bounded delete-read fan-out must finish within the timeout, not hang")
@@ -917,7 +566,7 @@ fn scan_delete_reads_serial_when_budget_is_one() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_data_parquet(dir, "data.parquet", &(0..10).collect::<Vec<_>>(), 4);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..10, 4);
 
     let mut delete_refs = Vec::with_capacity(UNIQUE_DELETES);
     let mut needles = Vec::with_capacity(UNIQUE_DELETES);
@@ -928,15 +577,15 @@ fn scan_delete_reads_serial_when_budget_is_one() {
         needles.push(name);
     }
 
-    let entry = FileEntry::with_deletes(data_url.clone(), local_file_size(&data_url), delete_refs);
+    let entry = local_file_with_deletes(&data_url, delete_refs);
     let mut spec = scan_spec(vec![entry], None, None);
     spec.common.tuning.s3_max_connections = 1;
 
-    let (store, peak) = tracking_store_with_probe(needles, 1);
+    let (store, peak) = probed_store(needles, 1);
     let rows = block_on(async {
         tokio::time::timeout(
             DELETE_READ_TIMEOUT,
-            try_run_scan_with_store(&spec, &data_url, store, &id_name_emits()),
+            run_scan_with_store(&spec, &data_url, store, &id_name_emits()),
         )
         .await
         .expect("serial delete reads must finish within the timeout, not hang")
@@ -965,12 +614,6 @@ fn write_keyed_parquet(
         Field::new(key_col, DataType::Int64, false),
         Field::new(data_col, DataType::Utf8, false),
     ]));
-    let path = dir.join(relative);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(row_group))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
     let data: Vec<String> = keys.iter().map(|k| format!("{data_col}-{k}")).collect();
     let batch = RecordBatch::try_new(
         schema,
@@ -980,11 +623,7 @@ fn write_keyed_parquet(
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
+    write_parquet(dir, relative, &batch, row_groups_of(row_group))
 }
 
 #[test]
@@ -1030,16 +669,8 @@ fn scan_delete_reads_of_a_join_stay_within_the_connection_budget() {
         needles.push(name);
     }
 
-    let fact_entry = FileEntry::with_deletes(
-        orders_url.clone(),
-        local_file_size(&orders_url),
-        fact_deletes,
-    );
-    let dim_entry = FileEntry::with_deletes(
-        customer_url.clone(),
-        local_file_size(&customer_url),
-        dim_deletes,
-    );
+    let fact_entry = local_file_with_deletes(&orders_url, fact_deletes);
+    let dim_entry = local_file_with_deletes(&customer_url, dim_deletes);
 
     let mut spec = scan_spec(vec![fact_entry], None, None);
     spec.common.projection = vec![
@@ -1050,10 +681,10 @@ fn scan_delete_reads_of_a_join_stay_within_the_connection_budget() {
     spec.common.join = Some(JoinSpec {
         files: vec![dim_entry],
         condition: "\"LHS_T0\".\"C_KEY\" = \"LHS_T1\".\"O_KEY\"".into(),
-        ..scan_fixture::join_spec(ScanStorage::Inline(dummy_storage()))
+        ..scan_fixture::join_spec(inline_storage())
     });
 
-    let (store, peak) = tracking_store_with_probe(needles, BUDGET);
+    let (store, peak) = probed_store(needles, BUDGET);
     let rows = block_on(async {
         let mut ctx = scan_fixture::BatchCapturingCtx::declaring(
             TestContext::scalar(vec![]),
@@ -1102,80 +733,36 @@ fn scan_delete_reads_of_a_join_stay_within_the_connection_budget() {
 
 /// Sums bytes of non-HEAD reads matching `needle`: skipped row groups transfer no column data.
 #[derive(Debug)]
-struct RangeBytesStore {
-    inner: Arc<dyn ObjectStore>,
+struct MatchedBytes {
     needle: String,
-    matched_bytes: Arc<AtomicUsize>,
-}
-
-impl std::fmt::Display for RangeBytesStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RangeBytesStore({})", self.inner)
-    }
+    bytes: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl ObjectStore for RangeBytesStore {
-    async fn put_opts(
-        &self,
-        location: &ObjectStorePath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjectStorePath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
+impl ReadHook for MatchedBytes {
     async fn get_opts(
         &self,
+        inner: &LocalFileSystem,
         location: &ObjectStorePath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let matches = !options.head && location.as_ref().contains(self.needle.as_str());
-        let result = self.inner.get_opts(location, options).await?;
+        let result = inner.get_opts(location, options).await?;
         if matches {
             let len = (result.range.end - result.range.start) as usize;
-            self.matched_bytes.fetch_add(len, Ordering::SeqCst);
+            self.bytes.fetch_add(len, Ordering::SeqCst);
         }
         Ok(result)
     }
+}
 
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &ObjectStorePath,
-        to: &ObjectStorePath,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
+fn range_bytes_store(needle: String) -> (Arc<dyn ObjectStore>, Arc<AtomicUsize>) {
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let store = hooked_store(MatchedBytes {
+        needle,
+        bytes: Arc::clone(&bytes),
+    });
+    (store, bytes)
 }
 
 fn file_needle(abs_url: &str) -> String {
@@ -1190,53 +777,18 @@ fn file_needle(abs_url: &str) -> String {
 }
 
 /// Pass `None` for `truncate_length` to match parquet-java, which does not truncate stats.
-fn write_delete_parquet_shaped(
-    dir: &Path,
-    relative: &str,
-    entries: &[(&str, i64)],
+fn delete_file_props(
     row_group_size: usize,
-    statistics_enabled: bool,
+    statistics: EnabledStatistics,
     truncate_length: Option<usize>,
-) -> String {
-    let field_id_meta =
-        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("file_path", DataType::Utf8, false)
-            .with_metadata(field_id_meta(FIELD_ID_POSITIONAL_DELETE_FILE_PATH)),
-        Field::new("pos", DataType::Int64, false)
-            .with_metadata(field_id_meta(FIELD_ID_POSITIONAL_DELETE_POS)),
-    ]));
-    let path = dir.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
-    }
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let stats_level = if statistics_enabled {
-        EnabledStatistics::Chunk
-    } else {
-        EnabledStatistics::None
-    };
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(row_group_size))
-        .set_statistics_enabled(stats_level)
-        .set_statistics_truncate_length(truncate_length)
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    let paths: Vec<&str> = entries.iter().map(|(p, _)| *p).collect();
-    let positions: Vec<i64> = entries.iter().map(|(_, pos)| *pos).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(paths)),
-            Arc::new(Int64Array::from(positions)),
-        ],
+) -> Option<WriterProperties> {
+    Some(
+        WriterProperties::builder()
+            .set_max_row_group_row_count(Some(row_group_size))
+            .set_statistics_enabled(statistics)
+            .set_statistics_truncate_length(truncate_length)
+            .build(),
     )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
 }
 
 /// Sorted by `(file_path, pos)` as Iceberg requires.
@@ -1258,36 +810,25 @@ fn scan_prunes_delete_row_groups_by_file_path() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let f1 = write_data_parquet(dir, "f1.parquet", &(0..5).collect::<Vec<_>>(), 8);
-    let f2 = write_data_parquet(dir, "f2.parquet", &(1000..1005).collect::<Vec<_>>(), 8);
-    let f3 = write_data_parquet(dir, "f3.parquet", &(2000..2005).collect::<Vec<_>>(), 8);
+    let f1 = write_id_name_parquet(dir, "f1.parquet", 0..5, 8);
+    let f2 = write_id_name_parquet(dir, "f2.parquet", 1000..1005, 8);
+    let f3 = write_id_name_parquet(dir, "f3.parquet", 2000..2005, 8);
 
     let entries = one_row_group_per_file_entries([&f1, &f2, &f3], ROWS_PER_FILE);
     let entry_refs: Vec<(&str, i64)> = entries.iter().map(|(p, pos)| (p.as_str(), *pos)).collect();
-    let delete_url = write_delete_parquet_shaped(
+    let delete_url = write_delete_parquet_with(
         dir,
         "shared_delete.parquet",
         &entry_refs,
-        ROWS_PER_FILE,
-        true,
-        None,
+        delete_file_props(ROWS_PER_FILE, EnabledStatistics::Chunk, None),
     );
     let shared_delete = delete_ref(&delete_url);
     let needle = file_needle(&delete_url);
 
-    let pruned_entries = vec![FileEntry::with_deletes(
-        f2.clone(),
-        local_file_size(&f2),
-        vec![shared_delete.clone()],
-    )];
+    let pruned_entries = vec![local_file_with_deletes(&f2, vec![shared_delete.clone()])];
     let pruned_spec = scan_spec(pruned_entries, None, None);
-    let pruned_bytes = Arc::new(AtomicUsize::new(0));
-    let pruned_store = Arc::new(RangeBytesStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        needle: needle.clone(),
-        matched_bytes: Arc::clone(&pruned_bytes),
-    });
-    let pruned_rows = block_on(try_run_scan_with_store(
+    let (pruned_store, pruned_bytes) = range_bytes_store(needle.clone());
+    let pruned_rows = block_on(run_scan_with_store(
         &pruned_spec,
         &f2,
         pruned_store,
@@ -1296,26 +837,13 @@ fn scan_prunes_delete_row_groups_by_file_path() {
     .expect("pruned scan must succeed");
 
     let full_entries = vec![
-        FileEntry::with_deletes(
-            f1.clone(),
-            local_file_size(&f1),
-            vec![shared_delete.clone()],
-        ),
-        FileEntry::with_deletes(
-            f2.clone(),
-            local_file_size(&f2),
-            vec![shared_delete.clone()],
-        ),
-        FileEntry::with_deletes(f3.clone(), local_file_size(&f3), vec![shared_delete]),
+        local_file_with_deletes(&f1, vec![shared_delete.clone()]),
+        local_file_with_deletes(&f2, vec![shared_delete.clone()]),
+        local_file_with_deletes(&f3, vec![shared_delete]),
     ];
     let full_spec = scan_spec(full_entries, None, None);
-    let full_bytes = Arc::new(AtomicUsize::new(0));
-    let full_store = Arc::new(RangeBytesStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        needle,
-        matched_bytes: Arc::clone(&full_bytes),
-    });
-    block_on(try_run_scan_with_store(
+    let (full_store, full_bytes) = range_bytes_store(needle);
+    block_on(run_scan_with_store(
         &full_spec,
         &f1,
         full_store,
@@ -1360,43 +888,37 @@ fn scan_prunes_delete_row_groups_with_truncated_statistics() {
         "shared prefix must exceed the 64-byte statistics-truncation length"
     );
 
-    let f_a = write_data_parquet(
+    let f_a = write_id_name_parquet(
         dir,
         &format!("{long_prefix}/part-00001-order-events.parquet"),
-        &(0..5).collect::<Vec<_>>(),
+        0..5,
         8,
     );
-    let f_b = write_data_parquet(
+    let f_b = write_id_name_parquet(
         dir,
         &format!("{long_prefix}/part-00002-order-events.parquet"),
-        &(1000..1005).collect::<Vec<_>>(),
+        1000..1005,
         8,
     );
-    let f_c = write_data_parquet(
+    let f_c = write_id_name_parquet(
         dir,
         &format!("{long_prefix}/part-00003-order-events.parquet"),
-        &(2000..2005).collect::<Vec<_>>(),
+        2000..2005,
         8,
     );
 
     let entries = one_row_group_per_file_entries([&f_a, &f_b, &f_c], ROWS_PER_FILE);
     let entry_refs: Vec<(&str, i64)> = entries.iter().map(|(p, pos)| (p.as_str(), *pos)).collect();
-    let delete_url = write_delete_parquet_shaped(
+    let delete_url = write_delete_parquet_with(
         dir,
         "truncated_delete.parquet",
         &entry_refs,
-        ROWS_PER_FILE,
-        true,
-        Some(64),
+        delete_file_props(ROWS_PER_FILE, EnabledStatistics::Chunk, Some(64)),
     );
 
-    let entry = FileEntry::with_deletes(
-        f_b.clone(),
-        local_file_size(&f_b),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&f_b, vec![delete_ref(&delete_url)]);
     let spec = scan_spec(vec![entry], None, None);
-    let rows = run_scan(&spec, &f_b);
+    let rows = run_local_scan(&spec, &f_b, &id_name_emits());
 
     assert_eq!(
         total_rows(&rows),
@@ -1413,36 +935,25 @@ fn scan_decodes_all_row_groups_when_file_path_statistics_absent() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let f1 = write_data_parquet(dir, "f1.parquet", &(0..5).collect::<Vec<_>>(), 8);
-    let f2 = write_data_parquet(dir, "f2.parquet", &(1000..1005).collect::<Vec<_>>(), 8);
-    let f3 = write_data_parquet(dir, "f3.parquet", &(2000..2005).collect::<Vec<_>>(), 8);
+    let f1 = write_id_name_parquet(dir, "f1.parquet", 0..5, 8);
+    let f2 = write_id_name_parquet(dir, "f2.parquet", 1000..1005, 8);
+    let f3 = write_id_name_parquet(dir, "f3.parquet", 2000..2005, 8);
 
     let entries = one_row_group_per_file_entries([&f1, &f2, &f3], ROWS_PER_FILE);
     let entry_refs: Vec<(&str, i64)> = entries.iter().map(|(p, pos)| (p.as_str(), *pos)).collect();
-    let delete_url = write_delete_parquet_shaped(
+    let delete_url = write_delete_parquet_with(
         dir,
         "no_stats_delete.parquet",
         &entry_refs,
-        ROWS_PER_FILE,
-        false,
-        None,
+        delete_file_props(ROWS_PER_FILE, EnabledStatistics::None, None),
     );
-    let delete_total_size = local_file_size(&delete_url);
+    let delete_total_size = file_size(&delete_url);
     let needle = file_needle(&delete_url);
 
-    let entry = FileEntry::with_deletes(
-        f2.clone(),
-        local_file_size(&f2),
-        vec![delete_ref(&delete_url)],
-    );
+    let entry = local_file_with_deletes(&f2, vec![delete_ref(&delete_url)]);
     let spec = scan_spec(vec![entry], None, None);
-    let bytes = Arc::new(AtomicUsize::new(0));
-    let store = Arc::new(RangeBytesStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        needle,
-        matched_bytes: Arc::clone(&bytes),
-    });
-    let rows = block_on(try_run_scan_with_store(&spec, &f2, store, &id_name_emits()))
+    let (store, bytes) = range_bytes_store(needle);
+    let rows = block_on(run_scan_with_store(&spec, &f2, store, &id_name_emits()))
         .expect("unpruned scan must succeed");
 
     let fetched = bytes.load(Ordering::SeqCst);
@@ -1466,26 +977,18 @@ fn scan_planning_reads_nothing_and_execution_reads_each_small_file_once() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
-    let free_a = write_data_parquet(dir, "free_a.parquet", &(0..10).collect::<Vec<_>>(), 4);
-    let carrying_b = write_data_parquet(dir, "carrying_b.parquet", &(0..10).collect::<Vec<_>>(), 4);
+    let free_a = write_id_name_parquet(dir, "free_a.parquet", 0..10, 4);
+    let carrying_b = write_id_name_parquet(dir, "carrying_b.parquet", 0..10, 4);
     let del_b = write_delete_parquet(dir, "del_b.parquet", &[(&carrying_b, 0)]);
-    let free_c = write_data_parquet(dir, "free_c.parquet", &(0..10).collect::<Vec<_>>(), 4);
-    let carrying_d = write_data_parquet(dir, "carrying_d.parquet", &(0..10).collect::<Vec<_>>(), 4);
+    let free_c = write_id_name_parquet(dir, "free_c.parquet", 0..10, 4);
+    let carrying_d = write_id_name_parquet(dir, "carrying_d.parquet", 0..10, 4);
     let del_d = write_delete_parquet(dir, "del_d.parquet", &[(&carrying_d, 0)]);
 
     let entries = vec![
-        FileEntry::new(free_a.clone(), local_file_size(&free_a)),
-        FileEntry::with_deletes(
-            carrying_b.clone(),
-            local_file_size(&carrying_b),
-            vec![delete_ref(&del_b)],
-        ),
-        FileEntry::new(free_c.clone(), local_file_size(&free_c)),
-        FileEntry::with_deletes(
-            carrying_d.clone(),
-            local_file_size(&carrying_d),
-            vec![delete_ref(&del_d)],
-        ),
+        local_file(&free_a),
+        local_file_with_deletes(&carrying_b, vec![delete_ref(&del_b)]),
+        local_file(&free_c),
+        local_file_with_deletes(&carrying_d, vec![delete_ref(&del_d)]),
     ];
     let mut spec = scan_spec_with_logical_schema(entries, None, None);
     // The fixture files carry no field ids, so the columns bind by name.
@@ -1493,13 +996,7 @@ fn scan_planning_reads_nothing_and_execution_reads_each_small_file_once() {
         field.field_id = None;
     }
 
-    let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::clone(&gets),
-        calls: Arc::new(AtomicUsize::new(0)),
-        concurrency: None,
-    });
+    let (store, gets) = tracking_store();
 
     let rows = block_on(async {
         let ctx = SessionContext::new_with_config(session_config_for_spec(&spec));

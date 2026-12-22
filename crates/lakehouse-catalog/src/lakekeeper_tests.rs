@@ -12,6 +12,15 @@ fn recorded(text: &str) -> Value {
     serde_json::from_str(&text).expect("a fixture is one JSON object")
 }
 
+/// The read check of `tables`.
+fn read_check(tables: &[&str]) -> BatchCheckRequest<'static> {
+    let tables: Vec<_> = tables
+        .iter()
+        .map(|name| TableIdentifier::iceberg(*name))
+        .collect();
+    build_batch_check(PRINCIPAL, &tables.iter().collect::<Vec<_>>(), WAREHOUSE_ID).unwrap()
+}
+
 /// Scenario: One batch-check per pushdown decides every table that no earlier pushdown of the statement checked
 #[test]
 fn a_generic_table_is_checked_as_a_generic_table_operation_beside_an_iceberg_table() {
@@ -58,6 +67,66 @@ fn the_request_equals_the_one_recorded_from_lakekeeper() {
     .unwrap();
 
     assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
+}
+
+#[test]
+fn each_export_request_equals_the_one_recorded_from_lakekeeper() {
+    let namespace = NamespaceIdent::new("authz".into());
+    let table = TableIdent::new(namespace.clone(), "authz_alpha".into());
+    let cases = [
+        (
+            ExportRight::Commit(&table),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/commit.json"),
+        ),
+        (
+            ExportRight::CreateTable(&namespace),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/create-table.json"),
+        ),
+        (
+            ExportRight::CreateNamespace(None),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/create-namespace.json"),
+        ),
+        (
+            ExportRight::CreateNamespace(Some(&namespace)),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/create-child-namespace.json"),
+        ),
+    ];
+
+    for (right, fixture) in cases {
+        let request = build_export_check(PRINCIPAL, right, WAREHOUSE_ID);
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            recorded(fixture)["request"],
+            "{right:?}"
+        );
+    }
+}
+
+#[test]
+fn an_export_answer_is_read_only_when_it_answers_the_one_check() {
+    let namespace = NamespaceIdent::new("a".into());
+    let request = build_export_check(
+        PRINCIPAL,
+        ExportRight::CreateTable(&namespace),
+        WAREHOUSE_ID,
+    );
+    let read = |results: Value| read_answers(&request, &json!({ "results": results }).to_string());
+
+    for allowed in [true, false] {
+        assert_eq!(
+            read(json!([{"id": "create_table", "allowed": allowed}])),
+            Some(vec![allowed])
+        );
+    }
+    for unreadable in [
+        json!([]),
+        json!([{"id": "commit", "allowed": true}]),
+        json!([{"id": "create_table", "allowed": "yes"}]),
+        json!([{"id": "create_table", "allowed": true}, {"id": "commit", "allowed": true}]),
+    ] {
+        assert_eq!(read(unreadable.clone()), None, "{unreadable}");
+    }
 }
 
 #[test]
@@ -122,10 +191,10 @@ fn recorded_answers_read_as_allowed_or_denied() {
     ] {
         let body = recorded(text)["response"]["body"].to_string();
 
-        let decisions =
-            read_decisions(&[&TableIdentifier::iceberg("authz.authz_alpha")], &body).unwrap();
-
-        assert_eq!(decisions[0].allowed, allowed);
+        assert_eq!(
+            read_answers(&read_check(&["authz.authz_alpha"]), &body),
+            Some(vec![allowed])
+        );
     }
 }
 
@@ -136,14 +205,9 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
         {"id": "read-data", "allowed": true},
         {"id": "read-data-1", "allowed": false}
     ]});
-    let decisions = read_decisions(
-        &tables.map(TableIdentifier::iceberg).each_ref(),
-        &good.to_string(),
-    )
-    .unwrap();
     assert_eq!(
-        decisions.iter().map(|d| d.allowed).collect::<Vec<_>>(),
-        [true, false]
+        read_answers(&read_check(&tables), &good.to_string()),
+        Some(vec![true, false])
     );
 
     let missing = json!({"results": [{"id": "read-data", "allowed": true}]});
@@ -157,11 +221,7 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
     ]});
     for body in [missing, duplicate, not_boolean, json!({"error": {}})] {
         assert!(
-            read_decisions(
-                &tables.map(TableIdentifier::iceberg).each_ref(),
-                &body.to_string()
-            )
-            .is_none(),
+            read_answers(&read_check(&tables), &body.to_string()).is_none(),
             "{body}"
         );
     }
@@ -174,7 +234,7 @@ fn a_cannot_inspect_refusal_names_the_missing_privilege() {
     ));
     let body = fixture["response"]["body"].to_string();
 
-    let UdfError::User(message) = refusal("http://lk/management", 403, &body) else {
+    let UdfError::User(message) = refusal("http://lk/management", 403, &body, "it") else {
         panic!("expected a user error");
     };
 
