@@ -7,7 +7,7 @@ use datafusion::logical_expr::ColumnarValue;
 use exasol_udf_sdk::error::UdfError;
 use futures::TryStreamExt;
 use iceberg::io::FileIO;
-use iceberg::spec::{PrimitiveType, Schema, TableMetadata, Transform};
+use iceberg::spec::TableMetadata;
 use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_catalog::{
     CatalogProps, CatalogSession, CatalogTable, SharedHttp, StaticStoreAddress, StorageBackend,
@@ -157,9 +157,9 @@ impl LoadedTable for IcebergTable {
             let scanned = metadata
                 .current_snapshot()
                 .map(|_| metadata.current_schema().clone());
-            let predicate = filter.zip(scanned).and_then(|(filter, scanned)| {
-                to_iceberg_predicate(filter, &prunable_fields(metadata, declared), &scanned)
-            });
+            let predicate = filter
+                .zip(scanned)
+                .and_then(|(filter, scanned)| to_iceberg_predicate(filter, declared, &scanned));
             let tasks = plan_file_tasks(
                 self.table.clone(),
                 table_name,
@@ -204,42 +204,6 @@ impl LoadedTable for IcebergTable {
         let counts = statistics_distinct_counts(snapshot, metadata.statistics_iter(), &field_ids);
         Box::pin(async move { Ok(counts) })
     }
-}
-
-/// The `declared` fields a filter may prune files by. `iceberg` promotes a `date` column bound but
-/// no `date` partition value, so a filter on a promoted column would drop the old files whose
-/// partition value differs from the promoted one.
-fn prunable_fields(metadata: &TableMetadata, declared: &[LogicalField]) -> Vec<LogicalField> {
-    let is_date = |schema: &Schema, id: i32| {
-        schema
-            .field_by_id(id)
-            .is_some_and(|field| field.field_type.as_primitive_type() == Some(&PrimitiveType::Date))
-    };
-    let promoted_from_date = |id: i32| {
-        !is_date(metadata.current_schema(), id)
-            && metadata.schemas_iter().any(|schema| is_date(schema, id))
-    };
-    let partitions_by_value = |id: i32| {
-        metadata
-            .partition_specs_iter()
-            .flat_map(|spec| spec.fields())
-            .any(|field| {
-                field.source_id == id
-                    && !matches!(
-                        field.transform,
-                        Transform::Year | Transform::Month | Transform::Day | Transform::Void
-                    )
-            })
-    };
-    declared
-        .iter()
-        .filter(|field| {
-            !field
-                .field_id
-                .is_some_and(|id| promoted_from_date(id) && partitions_by_value(id))
-        })
-        .cloned()
-        .collect()
 }
 
 /// The Puffin blob type whose `ndv` property estimates one field's distinct values.

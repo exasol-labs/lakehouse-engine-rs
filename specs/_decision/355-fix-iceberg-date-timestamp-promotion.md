@@ -13,7 +13,7 @@ The Iceberg spec requires a reader to infer a manifest bound's original type fro
 
 ### Decision
 
-The planner reads a table with a `date` to `timestamp` or `timestamp_ns` promotion like any other promoted table. Schema history decides one thing: a filter prunes no file by a promoted `date` column that an identity or bucket partition field uses, because the old files' partition values are not promoted. The scan casts each old file's dates to the promoted type, and one supported-pair set decides that cast for every table format.
+The planner reads a table with a `date` to `timestamp` or `timestamp_ns` promotion like any other promoted table and inspects no schema history. The scan casts each old file's dates to the promoted type, and one supported-pair set decides that cast for every table format.
 
 ### Consequences
 

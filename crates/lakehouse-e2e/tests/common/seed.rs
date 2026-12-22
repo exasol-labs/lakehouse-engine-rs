@@ -38,7 +38,6 @@ use iceberg::spec::{
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use iceberg::transform::create_transform_function;
 use iceberg::writer::IcebergWriter;
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -2353,8 +2352,6 @@ pub enum DatePromoLayout {
     /// The old files' `date` bounds sit in a manifest of the promoted schema, as a manifest
     /// rewrite leaves them.
     RewrittenManifest,
-    /// [`Self::OldManifest`], partitioned by this transform of `d_ts`.
-    Partitioned(Transform),
 }
 
 /// A v3 table whose `date` columns were promoted: `d_ts` and the member `s.d` to `timestamp`,
@@ -2389,7 +2386,6 @@ async fn write_date_promo_row(
     id: i64,
     d_ts: ArrayRef,
     d_ns: ArrayRef,
-    partition: Struct,
 ) -> Result<Vec<DataFile>> {
     let field = |name: &str, array: &ArrayRef| Field::new(name, array.data_type().clone(), true);
     let member_id = HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "5".to_string())]);
@@ -2408,7 +2404,7 @@ async fn write_date_promo_row(
     write_data_files_with_schema(
         table,
         &format!("date-promo-{id}"),
-        partition,
+        Struct::empty(),
         WriterProperties::default(),
         table.metadata().current_schema().clone(),
         [batch],
@@ -2422,36 +2418,11 @@ pub async fn seed_date_promotion(
     fixture: &DatePromoTable,
 ) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-date").await?;
-    let transform = match fixture.layout {
-        DatePromoLayout::Partitioned(transform) => Some(transform),
-        _ => None,
-    };
-    let partition = |value: Option<Datum>| -> Result<Struct> {
-        let Some(transform) = transform else {
-            return Ok(Struct::empty());
-        };
-        let transform = create_transform_function(&transform)?;
-        let value = value.map(|value| transform.transform_literal_result(&value));
-        Ok(Struct::from_iter([value.transpose()?.map(Literal::from)]))
-    };
     let table = recreate_table(
         &catalog,
         fixture.name,
         date_promo_schema(0, PrimitiveType::Date, PrimitiveType::Date)?,
-        match transform {
-            Some(transform) => UnboundPartitionSpec::builder()
-                .with_spec_id(1)
-                .add_partition_field(
-                    UnboundPartitionField::builder()
-                        .source_ids(vec![2])
-                        .field_id(1000)
-                        .name("d_ts_part".to_string())
-                        .transform(transform)
-                        .build()?,
-                )?
-                .build(),
-            None => unpartitioned(),
-        },
+        unpartitioned(),
         FormatVersion::V3,
     )
     .await?;
@@ -2460,8 +2431,7 @@ pub async fn seed_date_promotion(
     let mut files = Vec::new();
     for (days, id) in fixture.pre_days.iter().zip(&mut ids) {
         let dates: ArrayRef = Arc::new(Date32Array::from(vec![*days]));
-        let value = partition(days.map(Datum::date))?;
-        files.extend(write_date_promo_row(&table, id, dates.clone(), dates, value).await?);
+        files.extend(write_date_promo_row(&table, id, dates.clone(), dates).await?);
     }
     if !matches!(fixture.layout, DatePromoLayout::RewrittenManifest) {
         commit_data_files(&catalog, &table, std::mem::take(&mut files)).await?;
@@ -2483,8 +2453,7 @@ pub async fn seed_date_promotion(
     for (micros, id) in DATE_PROMO_POST_MICROS.into_iter().zip(ids) {
         let d_ts = Arc::new(TimestampMicrosecondArray::from(vec![micros]));
         let d_ns = Arc::new(TimestampNanosecondArray::from(vec![micros * 1_000]));
-        let value = partition(Some(Datum::timestamp_micros(micros)))?;
-        files.extend(write_date_promo_row(&table, id, d_ts, d_ns, value).await?);
+        files.extend(write_date_promo_row(&table, id, d_ts, d_ns).await?);
     }
     commit_data_files(&catalog, &table, files).await?;
     Ok(())

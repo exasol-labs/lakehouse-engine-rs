@@ -15,7 +15,6 @@ use crate::common::type_promotion_fixtures::{
     PRE_PROMOTION_ROWS, TypePromotionRow,
 };
 use crate::fixtures::{LAKEHOUSE_VS, lakehouse_vs, stack, vs_table};
-use iceberg::spec::Transform;
 
 use parquet::basic::ConvertedType;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -329,64 +328,5 @@ fn a_date_outside_the_timestamp_ns_range_fails_the_query_that_reads_it() {
         &mut conn,
         &format!("SELECT id FROM {rewritten}"),
         &["2932896", "out of range for timestamp_ns"],
-    );
-}
-
-/// Scenario: A date column promoted under an identity partition field is refused when its old files are read
-#[test]
-fn a_date_promoted_under_an_identity_partition_is_refused_when_its_old_files_are_read() {
-    const NAME: &str = "date_promo_identity";
-    let mut conn = date_promotion_vs(&[DatePromoTable {
-        name: NAME,
-        pre_days: PROMOTED_DAYS,
-        layout: DatePromoLayout::Partitioned(Transform::Identity),
-    }]);
-    let table = vs_table(DATE_PROMO_VS, NAME);
-
-    for filter in [
-        "",
-        "WHERE d_ts = TIMESTAMP '2024-01-15 00:00:00'",
-        "WHERE d_ts < TIMESTAMP '2024-01-15 00:00:00'",
-        "WHERE d_ts IN (TIMESTAMP '2024-01-15 00:00:00', TIMESTAMP '1969-12-31 00:00:00')",
-    ] {
-        assert_query_fails(
-            &mut conn,
-            &format!("SELECT id FROM {table} {filter}"),
-            &[NAME, "'d_ts'", "identity partition value"],
-        );
-    }
-    assert_text_columns(
-        &mut conn,
-        &format!("SELECT id FROM {table} WHERE id >= 4 ORDER BY id"),
-        &[[Some("4"), Some("5")]],
-    );
-}
-
-/// Scenario: A filter on a date column promoted under a bucket partition field keeps every matching row
-#[test]
-fn a_filter_on_a_date_promoted_under_a_bucket_partition_keeps_every_matching_row() {
-    const NAME: &str = "date_promo_bucket";
-    let mut conn = date_promotion_vs(&[DatePromoTable {
-        name: NAME,
-        pre_days: PROMOTED_DAYS,
-        layout: DatePromoLayout::Partitioned(Transform::Bucket(1024)),
-    }]);
-    let table = vs_table(DATE_PROMO_VS, NAME);
-
-    let equal = format!("SELECT id FROM {table} WHERE d_ts = TIMESTAMP '2024-01-15 00:00:00'");
-    assert_text_columns(&mut conn, &equal, &[[Some("2")]]);
-    assert_eq!(
-        planned_file_ids(&mut conn, &equal),
-        ["1", "2", "3", "4", "5"]
-    );
-    let by_id = format!("SELECT id FROM {table} WHERE id >= 4");
-    assert_eq!(planned_file_ids(&mut conn, &by_id), ["4", "5"]);
-    assert_text_columns(
-        &mut conn,
-        &format!(
-            "SELECT id FROM {table} WHERE d_ts IN (TIMESTAMP '1969-12-31 00:00:00', \
-             TIMESTAMP '2024-06-01 00:00:00') ORDER BY id"
-        ),
-        &[[Some("1"), Some("5")]],
     );
 }

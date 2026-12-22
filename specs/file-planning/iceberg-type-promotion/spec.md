@@ -19,7 +19,7 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * The decimal rule is precision-only: the scale `S` is unchanged and `P' > P`.
 * Bounds-width inference, § Schema Evolution: "Iceberg's Avro manifest format does not store the type of lower and upper bounds, and type promotion does not rewrite existing bounds. For example, when a `float` is promoted to `double`, existing data file bounds are encoded as 4 little-endian bytes rather than 8 little-endian bytes for `double`." The original type must be inferred from the width, and the spec's table includes `timestamp` with 4 bytes as `date` and `timestamp_ns` with 4 bytes as `date`.
 * The Iceberg library infers the original type from the bound's width for `long`, `double`, `timestamp`, and `timestamp_ns`, and decodes a decimal bound of any length at the unchanged scale. It decodes a manifest with the schema that manifest carries, so a 4-byte bound sits under a `timestamp` column only in a manifest written after the promotion.
-* Partition rule, § Schema Evolution: "Type promotion is not allowed for a field that is referenced by `source-id` or `source-ids` of a partition field if the partition transform would produce a different value after promoting the type." The spec names `date` to `timestamp` or `timestamp_ns` as a promotion where this may happen.
+* Partition rule, § Schema Evolution: "Type promotion is not allowed for a field that is referenced by `source-id` or `source-ids` of a partition field if the partition transform would produce a different value after promoting the type." The spec names `date` to `timestamp` or `timestamp_ns` as a promotion where this may happen. The rule binds the writer, and the adapter does not check it: a filter on such a column can miss rows of a table that breaks the rule with an identity or bucket partition field.
 * A promoted member of a nested column renders as `scan-types/nested-json-rendering` states.
 * The spec's read rule for `unknown`: § Primitive Types requires it to be "Must be optional with `null` defaults; not stored in data files", and § Parquet states "When reading an `unknown` column, any corresponding column must be ignored and replaced with `null` values". Such a column is absent from every data file, which the per-file NULL fill of `scan-read-path/scan-execution-field-id-projection-absent-fields` already answers.
 * An Iceberg table's logical schema comes from its current schema, so a promoted column has its current type. `scan-types/type-relaxation` owns the scan's cast.
@@ -65,21 +65,6 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 * *THEN* the query SHALL fail with an error naming the column and the value, and MUST NOT return an altered value or NULL
 * *AND* a `date` column of the same file promoted to `timestamp` SHALL read the date
 * *AND* when a manifest written after the promotion records that date as a bound, every query that reads the manifest SHALL fail with an error naming the value and the type, because the manifest cannot be decoded
-
-### Scenario: A date column promoted under an identity partition field is refused when its old files are read
-
-* *GIVEN* an Iceberg table partitioned by identity on a `date` column that was promoted to `timestamp`, a promotion the Iceberg spec does not allow
-* *WHEN* a query reads a data file written before the promotion
-* *THEN* the adapter SHALL refuse the query with an error naming the table and the column
-* *AND* a filter on the promoted column MUST NOT drop a matching row of an old file without that error
-* *AND* a query whose filter on another column prunes every old file SHALL return its rows
-
-### Scenario: A filter on a date column promoted under a bucket partition field keeps every matching row
-
-* *GIVEN* an Iceberg table partitioned by bucket on a `date` column that was promoted to `timestamp`, whose old files record the bucket of the date and not of the timestamp
-* *WHEN* a query filters on the promoted column
-* *THEN* the query SHALL return every matching row of the old and the later files
-* *AND* the filter SHALL prune no file, while a filter on another column still prunes
 
 ### Scenario: A top-level unknown column reads as an all-NULL VARCHAR column
 
