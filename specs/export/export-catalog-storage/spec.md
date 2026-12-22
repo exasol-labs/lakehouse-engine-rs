@@ -78,11 +78,3 @@ The export reaches the Iceberg REST catalog that the CONNECTION names and the ta
 * *OR* through a CONNECTION that sets `"use_vended_credentials": true` and the scheme is none of `s3`, `s3a`, `abfss`, and `abfs`
 * *THEN* the writer SHALL fail with an error that names the table and the scheme, before it writes any data file
 * *AND* under vended credentials an `abfs` location SHALL be refused unless `ALLOW_HTTP = 'true'`, with an error that names the plaintext scheme and the export option `ALLOW_HTTP`
-
-### Scenario: A CONNECTION that sets permission_check is refused before any data is read
-
-* *GIVEN* a source whose rows raise an error when they are read, and a CONNECTION whose payload sets a non-empty `permission_check`, with or without `user_mapping`
-* *WHEN* a user exports the source through that CONNECTION, with or without `SINGLE_COMMIT`
-* *THEN* the export SHALL fail before any source row is read, with an error that names the CONNECTION and `permission_check` and states that the export does not apply the permission check
-* *AND* the export SHALL NOT create the table
-* *AND* a CONNECTION that sets `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` and no `permission_check`, or an empty one, SHALL export as it does without any of these fields
