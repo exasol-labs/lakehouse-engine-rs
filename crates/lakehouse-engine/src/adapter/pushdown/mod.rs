@@ -45,7 +45,7 @@ mod shard_paths;
 
 mod format;
 pub use format::{ConnectionStorage, LoadedTable, RefusedColumn, ResolvedScan};
-pub(crate) use format::{DeltaDeclaration, declare_columns, declare_from_storage};
+pub(crate) use format::{declare_columns, declare_from_storage};
 
 mod scan_catalog;
 pub(crate) use scan_catalog::ScanCatalog;

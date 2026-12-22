@@ -163,7 +163,6 @@ fn parquet_table(partition_columns: &[&str]) -> CatalogTable {
     CatalogTable {
         comment: None,
         ident: ident("events"),
-        table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/events".to_string()),
         format: TableFormat::Parquet,
         vended_credential_key: None,
@@ -363,7 +362,6 @@ async fn an_iceberg_table_lists_its_metadata_columns_and_plans_without_reading_t
         CatalogTable {
             comment: None,
             ident: ident("orders"),
-            table_type: CatalogTableType::Table,
             storage_location: Some("s3://bucket/orders".to_string()),
             format: TableFormat::Iceberg,
             vended_credential_key: None,
@@ -438,7 +436,6 @@ async fn a_parquet_table_declares_storage_columns_then_partition_keys() {
     let expected = CatalogTable {
         comment: None,
         ident: ident("events"),
-        table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/warehouse/events".to_string()),
         format: TableFormat::Parquet,
         vended_credential_key: None,

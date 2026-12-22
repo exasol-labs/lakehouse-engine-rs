@@ -11,7 +11,7 @@ use lakehouse_catalog::{
 };
 
 use super::format::{
-    CatalogParquetTable, DeltaTable, FileTable, IcebergTable, ParquetDirectoryTable, UdfFuture,
+    DeltaTable, FileTable, GlueParquetTable, IcebergTable, ParquetDirectoryTable, UdfFuture,
     UnityTableStorage,
 };
 use super::{ConnectionStorage, LoadedTable};
@@ -141,9 +141,10 @@ async fn open_generic_table(
     }
     let opened: Result<Arc<dyn LoadedTable>, UdfError> = async {
         Ok(match table.format {
-            GenericFormat::Delta => Arc::new(
-                DeltaTable::open_in_storage(&table.root, table.backend, table.store).await?,
-            ) as Arc<dyn LoadedTable>,
+            GenericFormat::Delta => {
+                Arc::new(DeltaTable::open(&table.root, table.backend, table.store, None).await?)
+                    as Arc<dyn LoadedTable>
+            }
             GenericFormat::Parquet => {
                 let location = ObjectLocation::from_raw(&table.root)?;
                 Arc::new(
@@ -249,13 +250,14 @@ async fn open_unity_table(
     connection: ConnectionStorage<'_>,
 ) -> Result<Arc<dyn LoadedTable>, UdfError> {
     let storage = UnityTableStorage::new(session, table, connection);
-    Ok(match table.format {
-        TableFormat::Delta => Arc::new(DeltaTable::open(storage).await?),
-        TableFormat::Parquet => Arc::new(CatalogParquetTable::from_unity(storage).await?),
+    let loaded: Arc<dyn LoadedTable> = match table.format {
+        TableFormat::Delta => Arc::new(storage.open_delta().await?),
+        TableFormat::Parquet => Arc::new(storage.open_parquet().await?),
         TableFormat::Iceberg | TableFormat::Files => {
             return Err(unplanned_format("Unity Catalog", table));
         }
-    })
+    };
+    Ok(storage.with_distinct_counts(loaded))
 }
 
 async fn open_glue_table(
@@ -273,9 +275,7 @@ async fn open_glue_table(
             )
             .await?,
         ),
-        TableFormat::Parquet => {
-            Arc::new(CatalogParquetTable::from_glue(session, table, storage).await?)
-        }
+        TableFormat::Parquet => Arc::new(GlueParquetTable::open(session, table, storage).await?),
         // The Glue client tags no table Delta or Files; the arm keeps the match exhaustive.
         TableFormat::Delta | TableFormat::Files => return Err(unplanned_format("Glue", table)),
     })

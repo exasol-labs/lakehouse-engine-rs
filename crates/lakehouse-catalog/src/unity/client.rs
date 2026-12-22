@@ -11,8 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::auth::redact_catalog_auth_error;
 use crate::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    CatalogTableType, ColumnSourceType, ConnectionCreds, SkipReason, SkippedTable, TableAdmission,
-    TableFormat,
+    ColumnSourceType, ConnectionCreds, SkipReason, SkippedTable, TableAdmission, TableFormat,
 };
 
 use super::auth::{UnityAuth, resolve_unity_auth};
@@ -350,7 +349,6 @@ fn neutral_table(ident: CatalogTableIdent, info: TableInfo, format: TableFormat)
 
     CatalogTable {
         ident,
-        table_type: neutral_table_type(&info.table_type),
         storage_location: info
             .storage_location
             .filter(|location| !location.is_empty()),
@@ -369,7 +367,7 @@ fn neutral_column(column: ColumnInfo) -> CatalogColumn {
         comment: column.comment,
         ..CatalogColumn::new(
             column.name,
-            ColumnSourceType::Unity {
+            ColumnSourceType::Spark {
                 type_json: column.type_json,
             },
         )
@@ -378,14 +376,11 @@ fn neutral_column(column: ColumnInfo) -> CatalogColumn {
 
 /// Databricks reports a shallow clone under its own `table_type`; it is a Delta base table whose
 /// log addresses the source's data files by absolute URI (#332).
-fn neutral_table_type(raw: &str) -> CatalogTableType {
-    match raw {
-        "MANAGED" | "EXTERNAL" | "MANAGED_SHALLOW_CLONE" | "EXTERNAL_SHALLOW_CLONE" => {
-            CatalogTableType::Table
-        }
-        "VIEW" => CatalogTableType::View,
-        other => CatalogTableType::Other(other.to_string()),
-    }
+fn is_base_table(table_type: &str) -> bool {
+    matches!(
+        table_type,
+        "MANAGED" | "EXTERNAL" | "MANAGED_SHALLOW_CLONE" | "EXTERNAL_SHALLOW_CLONE"
+    )
 }
 
 /// Compared case-sensitively: Unity Catalog emits uppercase format names.
@@ -398,21 +393,21 @@ const PARQUET_DATA_SOURCE_FORMAT: &str = "PARQUET";
 
 const ABSENT_DATA_SOURCE_FORMAT: &str = "absent";
 
-/// Takes the raw wire `table_type` so the skip detail names it verbatim; the type
-/// is checked before the format because a view carries no format.
+/// The type is checked before the format because a view carries no format.
 fn admission(
-    raw_table_type: &str,
+    table_type: &str,
     data_source_format: Option<&str>,
 ) -> Result<TableFormat, SkipReason> {
-    let detail = match neutral_table_type(raw_table_type) {
-        CatalogTableType::Table => match format_of(data_source_format) {
+    let detail = if is_base_table(table_type) {
+        match format_of(data_source_format) {
             Some(format @ (TableFormat::Delta | TableFormat::Parquet)) => return Ok(format),
             _ => format!(
                 "data_source_format={}",
                 data_source_format.unwrap_or(ABSENT_DATA_SOURCE_FORMAT)
             ),
-        },
-        _ => format!("table_type={raw_table_type}"),
+        }
+    } else {
+        format!("table_type={table_type}")
     };
     Err(SkipReason::NotDeltaBaseTable { detail })
 }

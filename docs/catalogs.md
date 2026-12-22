@@ -435,7 +435,9 @@ Databricks keeps its entries so. An OSS Unity Catalog registrant must send them.
   any depth, are refused by name. A query that reads or emits such a column fails, `SELECT *`
   included, and the table's other columns stay queryable.
 - A catalog-managed table (Delta feature `catalogManaged`) reads at the latest version Unity
-  Catalog has committed.
+  Catalog has committed. Its Unity Catalog entry must name the feature in its properties, as
+  `delta.feature.catalogManaged` or `delta.feature.catalogOwned-preview`. Otherwise every query on
+  it fails.
 - A catalog column change takes effect at the next `REFRESH`. Until then, under `name` or `id`
   mode, a column renamed at the source keeps reading under its declared name, and a column dropped
   at the source reads the values older data files store.
