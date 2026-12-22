@@ -929,7 +929,7 @@ fn pair_scan_replaces_native_table_alias_in_projection_with_leg_alias() {
     assert_eq!(rendered.projection.len(), 1, "{:?}", rendered.projection);
     match &rendered.projection[0].item {
         ProjectionItem::Expr { expr } => {
-            assert_eq!(expr, r#"("LHS_T1"."O_CUSTKEY" * 2)"#);
+            assert_eq!(expr, r#"(CAST("LHS_T1"."O_CUSTKEY" AS DECIMAL(20,0)) * 2)"#);
         }
         other => panic!("expected an Expr projection item, got {other:?}"),
     }

@@ -3419,7 +3419,7 @@ const SPLIT_AGGREGATE_CASES: &[(&str, PathCheck<'static>)] = &[
     ),
     (
         "SELECT MAX(C_DOUBLE * 2) + 1, SUM(C_DOUBLE * 3) + 1 FROM {T}",
-        PathCheck::Wrapper,
+        PathCheck::Split,
     ),
     (
         "SELECT 'X', LENGTH(MAX(UPPER(C_VARCHAR))) FROM {T}",

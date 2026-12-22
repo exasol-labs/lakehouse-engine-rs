@@ -378,13 +378,22 @@ fn strftime_argument(target: FormatTarget, call: &ScalarCall) -> Result<String, 
     Ok(sql_escape(&pattern))
 }
 
-/// `call` over its rendered arguments, of the count the request parse held the call to.
-pub(crate) fn scalar(call: &ScalarCall, args: &[String]) -> Result<String, UdfError> {
-    Ok(match call.function.scan {
-        ScanForm::Call(function) | ScanForm::DateAddition(function) => {
+/// `call` in its scan `form`, over its rendered arguments.
+pub(crate) fn scalar(
+    call: &ScalarCall,
+    form: ScanForm,
+    args: &[String],
+) -> Result<String, UdfError> {
+    Ok(match form {
+        ScanForm::Call(function)
+        | ScanForm::Rounding(function)
+        | ScanForm::DateAddition(function) => {
             format!("{function}({})", args.join(", "))
         }
+        ScanForm::DayCount { .. } => format!("{ADD_DAYS_FN}({})", args.join(", ")),
         ScanForm::IntegerDiv => format!("{CHECKED_INT_DIV_FN}({})", args.join(", ")),
+        ScanForm::FloatDiv => format!("{CHECKED_FLOAT_DIV_FN}({})", args.join(", ")),
+        ScanForm::Sign => cast(&format!("signum({})", args[0]), ExasolType::decimal(1, 0))?,
         ScanForm::Infix(operator) => infix_sql(operator, args),
         ScanForm::Negation => negation_sql(args),
         ScanForm::InterleavedCase => interleaved_case_sql(args),

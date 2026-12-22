@@ -111,6 +111,10 @@ The adapter replaces each clock function with a `DATE` or `TIMESTAMP` literal, r
 
 `DIV` runs in the scan over integer operands. Decimal and DOUBLE operands run in Exasol SQL.
 
+`/` runs in the scan when one operand is a `DOUBLE`, or when both are integers of at most 15 digits, such as an `INT` column, a literal, `a - b` over `INT` columns, or `LENGTH(s)`. A divisor that is an integer literal with no prime factor other than 2 and 5, such as `/ 2`, `/ 10`, or `/ 25`, runs in Exasol SQL unless the other operand is a `DOUBLE`, because Exasol then divides exactly into a `DECIMAL`. Every other division runs in Exasol SQL, such as one over a `BIGINT`, a `DECIMAL` with decimal places, or a number whose type the adapter does not know, because Exasol divides exact operands before it rounds and a double holds them only approximately.
+
+Arithmetic operators and math functions run in the scan only over arguments whose number type the adapter knows. A call over other types, such as `ABS(flag)` over a `BOOLEAN` or `SQRT(d)` over a `DATE`, runs in Exasol SQL. The scan computes every integer or `DOUBLE` argument in the type Exasol gives it, so a column stored as an 8-bit integer or a 32-bit `float` computes as native Exasol does: `ABS(t)` over an 8-bit `t` holding -128 returns 128.
+
 A `CAST` to `INTERVAL`, `GEOMETRY`, `HASHTYPE`, or `TIMESTAMP WITH LOCAL TIME ZONE` runs in Exasol SQL. A cast that converts text by the session's NLS settings also does, see [Text and session settings](#text-and-session-settings).
 
 `TO_DATE` and `TO_TIMESTAMP` run in the scan with a string-literal format built from `YYYY`, `MM`, and `DD` once each, in any letter case. `TO_TIMESTAMP` also accepts `HH24` and `MI`, then optionally `SS`, then optionally one `.FF3`, `.FF6`, or `.FF9`. The separators are `-` `/` `.` `,` `;` `:` `_` and space. Other formats run in Exasol SQL. From Exasol 2025, `.FF9` parses more than 6 fractional digits, see [`TIMESTAMP(9)` values](#timestamp9-values).

@@ -88,6 +88,21 @@ fn scan_over_text(column: &str, expr: &Json) -> Result<String, UdfError> {
 }
 
 /// [`scan_over`] DECIMAL(18,2) columns.
+/// The scan SQL of `expr` over `DECIMAL(9,0)` columns, each of which the scan casts to that type
+/// as a function argument ([`int`]).
+fn scan_over_integers(columns: &[&str], expr: &Json) -> Result<String, UdfError> {
+    let columns: Vec<_> = columns
+        .iter()
+        .map(|column| (*column, ExasolType::decimal(9, 0)))
+        .collect();
+    scan_over(&columns, expr)
+}
+
+/// The scan SQL of an argument of [`scan_over_integers`].
+fn int(column: &str) -> String {
+    format!(r#"CAST("{column}" AS DECIMAL(9,0))"#)
+}
+
 fn scan_over_numbers(columns: &[&str], expr: &Json) -> Result<String, UdfError> {
     let columns: Vec<_> = columns
         .iter()
@@ -399,19 +414,28 @@ fn a_like_escape_the_datafusion_dialect_cannot_rewrite_declines() {
 #[test]
 fn renders_arithmetic_add() {
     let expr = scalar_fn("ADD", [col("a"), num_lit(1)]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"("A" + 1)"#);
+    assert_eq!(
+        scan_over_integers(&["a"], &expr).unwrap(),
+        format!("({} + 1)", int("A"))
+    );
 }
 
 #[test]
 fn renders_arithmetic_sub() {
     let expr = scalar_fn("SUB", [col("a"), num_lit(1)]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"("A" - 1)"#);
+    assert_eq!(
+        scan_over_integers(&["a"], &expr).unwrap(),
+        format!("({} - 1)", int("A"))
+    );
 }
 
 #[test]
 fn renders_arithmetic_mul() {
     let expr = scalar_fn("MULT", [col("a"), num_lit(2)]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"("A" * 2)"#);
+    assert_eq!(
+        scan_over_integers(&["a"], &expr).unwrap(),
+        format!("({} * 2)", int("A"))
+    );
 }
 
 #[test]
@@ -427,33 +451,22 @@ fn legacy_mul_name_is_not_recognized() {
 fn renders_two_column_arithmetic_product() {
     let expr = scalar_fn("MULT", [col("l_extendedprice"), col("l_discount")]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
+        scan_over_numbers(&["l_extendedprice", "l_discount"], &expr).unwrap(),
         r#"("L_EXTENDEDPRICE" * "L_DISCOUNT")"#
     );
 }
 
 #[test]
 fn arithmetic_operator_set_matches_advertised_capabilities() {
+    let (price, discount) = (int("L_EXTENDEDPRICE"), int("L_DISCOUNT"));
     let arithmetic = [
-        (
-            "FN_ADD",
-            "ADD",
-            r#"("L_EXTENDEDPRICE" + "L_DISCOUNT")"#.to_string(),
-        ),
-        (
-            "FN_SUB",
-            "SUB",
-            r#"("L_EXTENDEDPRICE" - "L_DISCOUNT")"#.to_string(),
-        ),
-        (
-            "FN_MULT",
-            "MULT",
-            r#"("L_EXTENDEDPRICE" * "L_DISCOUNT")"#.to_string(),
-        ),
+        ("FN_ADD", "ADD", format!("({price} + {discount})")),
+        ("FN_SUB", "SUB", format!("({price} - {discount})")),
+        ("FN_MULT", "MULT", format!("({price} * {discount})")),
         (
             "FN_FLOAT_DIV",
             "FLOAT_DIV",
-            format!(r#"{CHECKED_FLOAT_DIV_FN}("L_EXTENDEDPRICE", "L_DISCOUNT")"#),
+            format!("{CHECKED_FLOAT_DIV_FN}({price}, {discount})"),
         ),
     ];
     for (cap, node, expected) in arithmetic {
@@ -464,7 +477,7 @@ fn arithmetic_operator_set_matches_advertised_capabilities() {
         );
         let expr = scalar_fn(node, [col("l_extendedprice"), col("l_discount")]);
         assert_eq!(
-            render_expression(&expr).unwrap(),
+            scan_over_integers(&["l_extendedprice", "l_discount"], &expr).unwrap(),
             expected,
             "translator must render advertised capability {cap} (node {node})"
         );
@@ -473,10 +486,25 @@ fn arithmetic_operator_set_matches_advertised_capabilities() {
 
 #[test]
 fn float_div_calls_checked_division_for_column_left_operand_and_literal_right_operand() {
-    let expr = scalar_fn("FLOAT_DIV", [col("a"), num_lit(2)]);
+    let expr = scalar_fn("FLOAT_DIV", [col("a"), num_lit(3)]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}("A", 2)"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}({}, 3)", int("A"))
+    );
+}
+
+#[test]
+fn an_argument_cast_to_its_exasol_type_is_not_cast_again() {
+    let expr = scalar_fn(
+        "FLOAT_DIV",
+        [cast_json(json!({"type": "DOUBLE"}), col("a")), col("b")],
+    );
+    assert_eq!(
+        scan_over_integers(&["a", "b"], &expr).unwrap(),
+        format!(
+            r#"{CHECKED_FLOAT_DIV_FN}(CAST("A" AS DOUBLE), {})"#,
+            int("B")
+        )
     );
 }
 
@@ -484,8 +512,8 @@ fn float_div_calls_checked_division_for_column_left_operand_and_literal_right_op
 fn float_div_calls_checked_division_for_column_left_operand_and_column_right_operand() {
     let expr = scalar_fn("FLOAT_DIV", [col("a"), col("b")]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}("A", "B")"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}({}, {})", int("A"), int("B"))
     );
 }
 
@@ -493,17 +521,17 @@ fn float_div_calls_checked_division_for_column_left_operand_and_column_right_ope
 fn float_div_calls_checked_division_for_literal_left_operand_and_column_right_operand() {
     let expr = scalar_fn("FLOAT_DIV", [num_lit(10), col("b")]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(10, "B")"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}(10, {})", int("B"))
     );
 }
 
 #[test]
 fn float_div_calls_checked_division_for_literal_left_operand_and_literal_right_operand() {
-    let expr = scalar_fn("FLOAT_DIV", [num_lit(10), num_lit(4)]);
+    let expr = scalar_fn("FLOAT_DIV", [num_lit(10), num_lit(3)]);
     assert_eq!(
         render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(10, 4)"#)
+        format!(r#"{CHECKED_FLOAT_DIV_FN}(10, 3)"#)
     );
 }
 
@@ -514,8 +542,13 @@ fn float_div_calls_checked_division_for_nested_expression_left_and_column_right(
         [scalar_fn("ADD", [col("a"), col("b")]), col("c")],
     );
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(("A" + "B"), "C")"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!(
+            "{CHECKED_FLOAT_DIV_FN}(CAST(({} + {}) AS DECIMAL(10,0)), {})",
+            int("A"),
+            int("B"),
+            int("C")
+        )
     );
 }
 
@@ -523,13 +556,28 @@ fn float_div_calls_checked_division_for_nested_expression_left_and_column_right(
 fn float_div_calls_checked_division_for_nested_expression_left_and_literal_right() {
     let expr = scalar_fn(
         "FLOAT_DIV",
-        [scalar_fn("ADD", [col("a"), col("b")]), num_lit(2)],
+        [scalar_fn("ADD", [col("a"), col("b")]), num_lit(3)],
     );
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(("A" + "B"), 2)"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!(
+            "{CHECKED_FLOAT_DIV_FN}(CAST(({} + {}) AS DECIMAL(10,0)), 3)",
+            int("A"),
+            int("B")
+        )
     );
 }
+
+/// A DOUBLE `amount`, whose SUM is a DOUBLE, and a `DECIMAL(9,0)` `c`.
+fn amount_and_c() -> [(&'static str, ExasolType); 2] {
+    [
+        ("amount", ExasolType::DoublePrecision),
+        ("c", ExasolType::decimal(9, 0)),
+    ]
+}
+
+/// The SUM argument of [`amount_and_c`]'s `amount`, its NaN read as NULL.
+const SUMMED_AMOUNT: &str = r#"CASE WHEN isnan("AMOUNT") THEN NULL ELSE "AMOUNT" END"#;
 
 #[test]
 fn float_div_calls_checked_division_for_aggregate_left_operand_and_column_right_operand() {
@@ -538,8 +586,11 @@ fn float_div_calls_checked_division_for_aggregate_left_operand_and_column_right_
         [agg_item("SUM", Some("amount"), false), col("c")],
     );
     assert_eq!(
-        scan_over_numbers(&["amount", "c"], &expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(SUM("AMOUNT"), "C")"#)
+        scan_over(&amount_and_c(), &expr).unwrap(),
+        format!(
+            "{CHECKED_FLOAT_DIV_FN}(CAST(SUM({SUMMED_AMOUNT}) AS DOUBLE), {})",
+            int("C")
+        )
     );
 }
 
@@ -550,8 +601,8 @@ fn float_div_calls_checked_division_for_aggregate_left_operand_and_literal_right
         [agg_item("SUM", Some("amount"), false), num_lit(2)],
     );
     assert_eq!(
-        scan_over_numbers(&["amount", "c"], &expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(SUM("AMOUNT"), 2)"#)
+        scan_over(&amount_and_c(), &expr).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}(CAST(SUM({SUMMED_AMOUNT}) AS DOUBLE), 2)")
     );
 }
 
@@ -559,8 +610,8 @@ fn float_div_calls_checked_division_for_aggregate_left_operand_and_literal_right
 fn float_div_with_null_left_operand_passes_the_null_literal_to_checked_division() {
     let expr = scalar_fn("FLOAT_DIV", [null_lit(), col("b")]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}(NULL, "B")"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}(NULL, {})", int("B"))
     );
 }
 
@@ -568,8 +619,8 @@ fn float_div_with_null_left_operand_passes_the_null_literal_to_checked_division(
 fn float_div_with_null_right_operand_passes_null_to_checked_division() {
     let expr = scalar_fn("FLOAT_DIV", [col("a"), null_lit()]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}("A", NULL)"#)
+        scan_over_integers(&["a", "b", "c"], &expr).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}({}, NULL)", int("A"))
     );
 }
 
@@ -585,7 +636,10 @@ fn float_div_null_over_zero_passes_both_literals_to_checked_division() {
 #[test]
 fn renders_arithmetic_neg() {
     let expr = scalar_fn("NEG", [col("a")]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"(-"A")"#);
+    assert_eq!(
+        scan_over_integers(&["a"], &expr).unwrap(),
+        format!("(-{})", int("A"))
+    );
 }
 
 #[test]
@@ -903,12 +957,13 @@ fn tstz_literal_keeps_its_fractional_digits_in_exasol_dialect() {
 }
 
 /// The DataFusion `call` of the Exasol function `name`, checked when DataFusion can return a
-/// non-finite value for it.
+/// non-finite value for it, and cast to `DECIMAL(1,0)` for `SIGN`.
 fn scan_math(name: &str, call: String) -> String {
     let checked = ["LN", "ASIN", "ACOS", "COT", "LOG", "POWER"];
-    match checked.contains(&name) {
-        true => format!("{CHECKED_FINITE_FN}({call}, '{name}')"),
-        false => call,
+    match name {
+        "SIGN" => format!("CAST({call} AS DECIMAL(1,0))"),
+        _ if checked.contains(&name) => format!("{CHECKED_FINITE_FN}({call}, '{name}')"),
+        _ => call,
     }
 }
 
@@ -936,24 +991,28 @@ fn renders_math_scalar_functions() {
         ("TANH", "tanh"),
         ("COT", "cot"),
     ];
+    let (x, y) = (int("X"), int("Y"));
     for (exasol, df) in cases_1arg {
         let expr = scalar_fn(exasol, [col("x")]);
-        let sql = render_expression(&expr).unwrap();
+        let sql = scan_over_integers(&["x"], &expr).unwrap();
         assert_eq!(
             sql,
-            scan_math(exasol, format!(r#"{df}("X")"#)),
+            scan_math(exasol, format!("{df}({x})")),
             "failed for {exasol}"
         );
     }
 
     let expr = scalar_fn("POWER", [col("x"), num_lit(2)]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        scan_math("POWER", r#"power("X", 2)"#.into())
+        scan_over_integers(&["x"], &expr).unwrap(),
+        scan_math("POWER", format!("power({x}, 2)"))
     );
 
     let expr = scalar_fn("ATAN2", [col("y"), col("x")]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"atan2("Y", "X")"#);
+    assert_eq!(
+        scan_over_integers(&["x", "y"], &expr).unwrap(),
+        format!("atan2({y}, {x})")
+    );
 
     let expr = scalar_fn("ROUND", [col("v"), num_lit(2)]);
     assert_eq!(
@@ -974,14 +1033,20 @@ fn renders_math_scalar_functions() {
 #[test]
 fn renders_mod_as_operator() {
     let expr = scalar_fn("MOD", [col("a"), num_lit(3)]);
-    assert_eq!(render_expression(&expr).unwrap(), r#"("A" % 3)"#);
+    assert_eq!(
+        scan_over_integers(&["a"], &expr).unwrap(),
+        format!("({} % 3)", int("A"))
+    );
 }
 
 #[test]
 fn renders_mod_as_function_call_in_exasol_dialect() {
     let expr = scalar_fn("MOD", [col("a"), num_lit(3)]);
     assert_eq!(render_expression_exasol(&expr), r#"MOD("A", 3)"#);
-    assert_eq!(render_expression(&expr).unwrap(), r#"("A" % 3)"#);
+    assert_eq!(
+        scan_over_integers(&["a"], &expr).unwrap(),
+        format!("({} % 3)", int("A"))
+    );
 }
 
 /// The string functions that take more than one argument: the call, its Exasol-dialect SQL,
@@ -1210,9 +1275,11 @@ fn renders_greatest_least_with_literal_null_argument() {
 #[test]
 fn renders_greatest_least_nested_argument_once_referenced_twice() {
     let expr = scalar_fn("GREATEST", [scalar_fn("ABS", [col("y")]), col("z")]);
+    let abs = format!("CAST(abs({}) AS DECIMAL(9,0))", int("Y"));
+    let z = int("Z");
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        r#"CASE WHEN abs("Y") IS NULL OR "Z" IS NULL THEN NULL ELSE greatest(abs("Y"), "Z") END"#
+        scan_over_integers(&["y", "z"], &expr).unwrap(),
+        format!("CASE WHEN {abs} IS NULL OR {z} IS NULL THEN NULL ELSE greatest({abs}, {z}) END")
     );
 }
 
@@ -1244,8 +1311,8 @@ fn renders_nullif_of_mod() {
         [scalar_fn("MOD", [col("id"), num_lit("5")]), num_lit("0")],
     );
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        r#"nullif(("ID" % 5), 0)"#
+        scan_over_integers(&["id"], &expr).unwrap(),
+        format!("nullif(CAST(({} % 5) AS DECIMAL(1,0)), 0)", int("ID"))
     );
 }
 
@@ -1253,9 +1320,10 @@ fn renders_nullif_of_mod() {
 fn renders_simple_case_from_nullif_expansion() {
     let mod_node = scalar_fn("MOD", [col("ID"), num_lit("5")]);
     let expr = case_of(mod_node.clone(), [num_lit("0")], [null_lit(), mod_node]);
+    let id_mod_5 = format!("({} % 5)", int("ID"));
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        r#"(CASE ("ID" % 5) WHEN 0 THEN NULL ELSE ("ID" % 5) END)"#
+        scan_over_integers(&["id"], &expr).unwrap(),
+        format!("(CASE {id_mod_5} WHEN 0 THEN NULL ELSE {id_mod_5} END)")
     );
 }
 
@@ -1405,7 +1473,7 @@ fn week_with_wrong_arity_falls_back() {
 fn renders_days_between_as_date_difference() {
     let expr = scalar_fn("DAYS_BETWEEN", [col("a"), col("b")]);
     assert_eq!(
-        render_expression(&expr).unwrap(),
+        scan_over(&[("a", ExasolType::Date), ("b", ExasolType::Date)], &expr).unwrap(),
         r#"(CAST("A" AS DATE) - CAST("B" AS DATE))"#
     );
 }
@@ -1669,21 +1737,20 @@ fn renders_math_family_verbatim_in_exasol_dialect() {
             "the Exasol dialect must render {exasol_name} verbatim"
         );
         assert_eq!(
-            render_expression(&expr).unwrap(),
-            scan_math(exasol_name, format!(r#"{df_name}("X")"#)),
+            scan_over_integers(&["x"], &expr).unwrap(),
+            scan_math(exasol_name, format!("{df_name}({})", int("X"))),
             "the DataFusion dialect must stay unchanged for {exasol_name}"
         );
     }
 
-    let decimal = r#"CAST("V" AS DECIMAL(18,0))"#;
-    let two_arg = [
-        ("ROUND", "round", decimal),
-        ("TRUNC", "trunc", decimal),
-        ("LOG", "log", r#""V""#),
-        ("POWER", "power", r#""V""#),
-        ("ATAN2", "atan2", r#""V""#),
-    ];
-    for (exasol_name, df_name, value) in two_arg {
+    let value = r#"CAST("V" AS DECIMAL(18,0))"#;
+    for (exasol_name, df_name) in [
+        ("ROUND", "round"),
+        ("TRUNC", "trunc"),
+        ("LOG", "log"),
+        ("POWER", "power"),
+        ("ATAN2", "atan2"),
+    ] {
         let expr = scalar_fn(exasol_name, [col("v"), num_lit(2)]);
         assert_eq!(
             render_expression_exasol(&expr),
@@ -1718,7 +1785,7 @@ fn renders_sign_as_native_sign_in_exasol_dialect() {
     );
     assert_eq!(
         scan_over_numbers(&["l_discount"], &expr).unwrap(),
-        r#"signum((SUM("L_DISCOUNT") - CAST('0.5' AS DOUBLE)))"#
+        r#"CAST(signum(CAST((SUM("L_DISCOUNT") - CAST('0.5' AS DOUBLE)) AS DOUBLE)) AS DECIMAL(1,0))"#
     );
 }
 
@@ -1835,8 +1902,8 @@ fn renders_nullif_verbatim_in_exasol_dialect() {
         r#"NULLIF(MOD("ID", 5), 0)"#
     );
     assert_eq!(
-        render_expression(&expr).unwrap(),
-        r#"nullif(("ID" % 5), 0)"#
+        scan_over_integers(&["id"], &expr).unwrap(),
+        format!("nullif(CAST(({} % 5) AS DECIMAL(1,0)), 0)", int("ID"))
     );
 }
 
@@ -1947,7 +2014,7 @@ fn renders_days_between_verbatim_in_exasol_dialect() {
     let expr = scalar_fn("DAYS_BETWEEN", [col("a"), col("b")]);
     assert_eq!(render_expression_exasol(&expr), r#"DAYS_BETWEEN("A", "B")"#);
     assert_eq!(
-        render_expression(&expr).unwrap(),
+        scan_over(&[("a", ExasolType::Date), ("b", ExasolType::Date)], &expr).unwrap(),
         r#"(CAST("A" AS DATE) - CAST("B" AS DATE))"#
     );
 }
@@ -2083,8 +2150,12 @@ fn exasol_dialect_renders_declared_verbatim_surface() {
         ),
         shaped(
             "FLOAT_DIV",
-            scalar_fn("FLOAT_DIV", vec![col("a"), col("b")]),
-            r#"("A" / "B")"#,
+            // Float64 holds an integer of at most 15 digits exactly, and `n` has 18.
+            scalar_fn(
+                "FLOAT_DIV",
+                vec![cast_json(json!({"type": "DOUBLE"}), col("a")), col("b")],
+            ),
+            r#"(CAST("A" AS DOUBLE PRECISION) / "B")"#,
         ),
         shaped("NEG", scalar_fn("NEG", vec![col("a")]), r#"(-"A")"#),
         shaped(
@@ -2287,7 +2358,7 @@ fn arithmetic_operators_render_identically_in_both_dialects() {
         let expr = scalar_fn(name, [col("a"), num_lit(1)]);
         let expected = format!(r#"("A" {op} 1)"#);
         assert_eq!(
-            render_expression(&expr).unwrap(),
+            scan_over_numbers(&["a"], &expr).unwrap(),
             expected,
             "{name} DataFusion dialect"
         );
@@ -2301,7 +2372,7 @@ fn arithmetic_operators_render_identically_in_both_dialects() {
     let neg = scalar_fn("NEG", [col("a")]);
     let expected_neg = r#"(-"A")"#;
     assert_eq!(
-        render_expression(&neg).unwrap(),
+        scan_over_numbers(&["a"], &neg).unwrap(),
         expected_neg,
         "NEG DataFusion dialect"
     );
@@ -2314,15 +2385,15 @@ fn arithmetic_operators_render_identically_in_both_dialects() {
 
 #[test]
 fn float_div_renders_checked_division_call_only_in_the_datafusion_dialect() {
-    let float_div = scalar_fn("FLOAT_DIV", [col("a"), num_lit(1)]);
+    let float_div = scalar_fn("FLOAT_DIV", [col("a"), num_lit(3)]);
     assert_eq!(
-        render_expression(&float_div).unwrap(),
-        format!(r#"{CHECKED_FLOAT_DIV_FN}("A", 1)"#),
+        scan_over_integers(&["a"], &float_div).unwrap(),
+        format!("{CHECKED_FLOAT_DIV_FN}({}, 3)", int("A")),
         "FLOAT_DIV DataFusion dialect"
     );
     assert_eq!(
         render_expression_exasol(&float_div),
-        r#"("A" / 1)"#,
+        r#"("A" / 3)"#,
         "FLOAT_DIV Exasol dialect"
     );
 }

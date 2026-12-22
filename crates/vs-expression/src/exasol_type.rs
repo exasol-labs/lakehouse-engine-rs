@@ -27,6 +27,19 @@ const MAX_HASHTYPE_BYTES: u32 = 1024;
 /// The fractional digits of Exasol's bare `TIMESTAMP`, the only precision Exasol 8.x has.
 const BARE_TIMESTAMP_PRECISION: u8 = 3;
 
+/// Exasol's precision and scale of `a + b` or `a - b` over DECIMALs, uncapped:
+/// the wider integer part plus one carry digit, at the larger scale.
+pub fn sum_type((pa, sa): (u8, i8), (pb, sb): (u8, i8)) -> (u16, i8) {
+    let scale = sa.max(sb);
+    let integer_digits = (i16::from(pa) - i16::from(sa)).max(i16::from(pb) - i16::from(sb));
+    ((integer_digits + i16::from(scale) + 1) as u16, scale)
+}
+
+/// Exasol's precision and scale of `a * b` over DECIMALs, uncapped.
+pub fn product_type((pa, sa): (u8, i8), (pb, sb): (u8, i8)) -> (u16, i8) {
+    (u16::from(pa) + u16::from(pb), sa + sb)
+}
+
 /// A `DECIMAL(p,s)` inside Exasol's domain, `1 <= p <= 36` and `s <= p`. The fields are private,
 /// so [`Decimal::new`] is the only way to build one and no DECIMAL Exasol rejects can exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

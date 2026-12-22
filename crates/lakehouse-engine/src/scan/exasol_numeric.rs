@@ -30,6 +30,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::AnalyzerRule;
 use vs_expression::CHECKED_INT_DIV_FN;
+use vs_expression::exasol_type::{product_type, sum_type};
 
 const EXASOL_MAX_SCALE: i8 = 36;
 const EXASOL_MAX_PRECISION: u8 = 36;
@@ -386,13 +387,8 @@ impl ExactOp {
     fn result_type(self, (pa, sa): (u8, i8), (pb, sb): (u8, i8)) -> (u16, i8) {
         match self {
             Self::Widen | Self::Div => (pa.into(), sa),
-            Self::Mul => (u16::from(pa) + u16::from(pb), sa + sb),
-            Self::Add | Self::Sub => {
-                let s = sa.max(sb);
-                let integer_digits =
-                    (i16::from(pa) - i16::from(sa)).max(i16::from(pb) - i16::from(sb));
-                ((integer_digits + i16::from(s) + 1) as u16, s)
-            }
+            Self::Mul => product_type((pa, sa), (pb, sb)),
+            Self::Add | Self::Sub => sum_type((pa, sa), (pb, sb)),
         }
     }
 

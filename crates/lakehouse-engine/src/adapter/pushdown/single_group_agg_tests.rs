@@ -508,8 +508,8 @@ fn decimal_product_sum_partial_widens_to_decimal_36() {
     assert_eq!(
         plans[0].arg_expr.as_deref(),
         Some(concat!(
-            r#"vs_checked_finite((CASE WHEN isnan("L_EXTENDEDPRICE") THEN NULL ELSE "L_EXTENDEDPRICE" END"#,
-            r#" * CASE WHEN isnan("L_DISCOUNT") THEN NULL ELSE "L_DISCOUNT" END), 'MULT')"#
+            r#"vs_checked_finite((CAST(CASE WHEN isnan("L_EXTENDEDPRICE") THEN NULL ELSE "L_EXTENDEDPRICE" END AS DOUBLE)"#,
+            r#" * CAST(CASE WHEN isnan("L_DISCOUNT") THEN NULL ELSE "L_DISCOUNT" END AS DOUBLE)), 'MULT')"#
         )),
         "the rendered product must be carried in arg_expr"
     );

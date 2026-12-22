@@ -130,7 +130,7 @@ The names come from the Exasol
 | `EDIT_DISTANCE` |  |  |
 | `EXP` | ✓ |  |
 | `EXTRACT` | ✓ |  |
-| `FLOAT_DIV` | ✓ |  |
+| `FLOAT_DIV` | ✓ | Some forms run in Exasol SQL. |
 | `FLOOR` | ✓ |  |
 | `FROM_POSIX_TIME` |  |  |
 | `GREATEST` | ✓ |  |

@@ -97,16 +97,28 @@ digit count other than 0 can return a different value than native Exasol:
 | Expression | Virtual schema | Native Exasol |
 |---|---|---|
 | `ROUND(x, 2)`, where the `DOUBLE` `x` is 1.005 | `1.0` | `1.01` |
-| `ROUND(f, 2)`, where the 32-bit `f` is 0.12 | `0.11999999731779099` | `0.12` |
-| `TRUNC(f, 2)`, where the 32-bit `f` is 0.12 | `0.11999999731779099` | `0.11` |
 
-- `ROUND` can differ in the last kept digit when the value is halfway between two results.
-- A source column stored as a 32-bit `float` appears as `DOUBLE` in Exasol, but the scan rounds it in
-  32-bit arithmetic.
-
+`ROUND` can differ in the last kept digit when the value is halfway between two results.
 `DECIMAL` values are not affected.
 
-**Workaround:** for a 32-bit column, convert first: `ROUND(CAST(f AS DOUBLE), 2)`.
+## A DECIMAL of more than 15 digits combined with a DOUBLE
+
+The scan computes a `DECIMAL` beside a `DOUBLE`, as in `n + f` or `SQRT(ABS(n))`, in double
+precision, as native Exasol does. The two can still differ in the last digits of the result when
+the `DECIMAL` holds more than 15 significant digits, because they convert it to a double by
+different routes.
+
+| Expression, where the `DECIMAL(22,2)` `n` is 90071992547409.93 | Virtual schema | Native Exasol |
+|---|---|---|
+| `n + f`, where the `DOUBLE` `f` is -2.5 | can differ in the last digit | `90071992547407.43` |
+
+A `DECIMAL` of at most 15 significant digits is not affected. A division (`/`) with no `DOUBLE`
+operand is not affected either, because Exasol computes it ([Query guide](query-guide.md)).
+
+## ATAN2 of two zeros
+
+`ATAN2(0, 0)` returns 0. Native Exasol fails the query with `invalid parameter value`. Any other
+pair of arguments returns native Exasol's value.
 
 ## TO_DATE with a format
 
