@@ -25,21 +25,13 @@ pub struct CatalogTableIdent {
     pub name: String,
 }
 
-/// `Other` carries the catalog's value verbatim so an unclassified kind is never
-/// reported as a base table.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CatalogTableType {
-    Table,
-    View,
-    Other(String),
-}
-
 /// Deliberately not pre-mapped to an Exasol type: the engine owns the single
 /// exhaustive mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnSourceType {
     Iceberg(iceberg::spec::NestedFieldRef),
-    Unity {
+    /// The `StructField` JSON of a Spark schema, as Unity Catalog and a Delta log state it.
+    Spark {
         type_json: Option<String>,
     },
     /// A scan-spec type tag, not an Arrow `DataType`: this crate must not depend on `arrow`.
@@ -86,7 +78,6 @@ impl CatalogColumn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogTable {
     pub ident: CatalogTableIdent,
-    pub table_type: CatalogTableType,
     /// Absent for an entry that has none, such as a view.
     pub storage_location: Option<String>,
     pub format: TableFormat,
@@ -396,7 +387,6 @@ pub(crate) fn iceberg_catalog_table(
 
     CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(metadata.location().to_string()),
         format: TableFormat::Iceberg,
         vended_credential_key: None,

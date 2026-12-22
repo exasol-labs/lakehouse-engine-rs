@@ -511,7 +511,7 @@ fn check_a_hidden_broken_table_does_not_fail_the_listing(run: &GlueRun, conn: &m
 }
 
 /// Scenario: Every declared column carries its source shape in its adapterNotes
-/// Scenario: A Glue Parquet table is planned by the shared catalog-declared Parquet reader
+/// Scenario: A Glue Parquet table is declared and planned by the rules of a Unity Parquet table
 /// Scenario: A Glue Iceberg table is planned from its metadata location by the one Iceberg planner
 fn check_glue_columns_persist_source_notes(run: &GlueRun, conn: &mut ExaConn) {
     let notes = column_adapter_notes(conn, VS, &ICEBERG_ORDERS.to_uppercase());

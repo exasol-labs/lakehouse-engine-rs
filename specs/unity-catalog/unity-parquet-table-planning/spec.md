@@ -1,6 +1,6 @@
 # Feature: Unity Catalog Parquet Table Planning
 
-Resolves a Unity Catalog table whose `data_source_format` is `PARQUET` into the engine's `ResolvedScan` shape at plan time. Unity Catalog declares the columns, the partition columns, the storage location, and the credential-vending key, and the data files are the Parquet objects under the storage location. The same catalog-declared Parquet reader plans a Glue Parquet table (`glue/glue-table-planning`).
+Resolves a Unity Catalog table whose `data_source_format` is `PARQUET` into the engine's `ResolvedScan` shape at plan time. Unity Catalog declares the columns, the partition columns, the storage location, and the credential-vending key, and the data files are the Parquet objects under the storage location. A Glue Parquet table follows the same declaration and planning rules (`glue/glue-table-planning`).
 
 ## Background
 
