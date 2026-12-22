@@ -3,8 +3,7 @@
 //! change a column's type. Must stay in lockstep with
 //! `scripts/spark-fixtures/create_iceberg_type_promotion_fixture.sql`.
 //!
-//! No `date` -> `timestamp` fixture: Iceberg Java never implements that promotion, so
-//! no conforming writer can author it; its refusal is unit-tested instead.
+//! Iceberg Java does not implement the `date` promotions; `seed_date_promotion` authors those.
 
 pub const NAMESPACE: &str = "e2e_lakehouse";
 

@@ -732,13 +732,10 @@ fn vended_source_for<'a>(
         .and_then(|credentials| {
             credentials
                 .iter()
-                .filter(|entry| {
-                    !entry.prefix.is_empty()
-                        && location.starts_with(lowercase_scheme(&entry.prefix).as_str())
-                })
-                .max_by_key(|entry| entry.prefix.len())
+                .filter(|entry| location.starts_with(lowercase_scheme(entry.prefix()).as_str()))
+                .max_by_key(|entry| entry.prefix().len())
         })
-        .map_or(&result.config, |entry| &entry.config)
+        .map_or(&result.config, |entry| entry.config())
 }
 
 fn lowercase_scheme(uri: &str) -> String {

@@ -16,7 +16,7 @@ Resolves a pushdown over a `GLUE` virtual table into the engine's `ResolvedScan`
 * *GIVEN* a Glue Iceberg table whose `metadata_location` names its current `metadata.json`
 * *WHEN* the pushdown resolves the table
 * *THEN* the adapter SHALL load the table with `GetTable` and read that metadata file once, through the CONNECTION's static storage
-* *AND* the adapter SHALL plan the table with the SAME Iceberg planner that plans an Iceberg REST table, so delete handling, the date-promotion refusal, the name mapping, and file pruning apply to it as to an Iceberg REST table
+* *AND* the adapter SHALL plan the table with the SAME Iceberg planner that plans an Iceberg REST table, so delete handling, the name mapping, and file pruning apply to it as to an Iceberg REST table
 * *AND* the metadata file `createVirtualSchema` read SHALL be the schema authority, per `glue/glue-catalog-client`, and the pushdown SHALL take the table's logical schema from the column notes built from it (`vs-adapter/column-source-notes`)
 
 ### Scenario: A Glue Parquet table is declared and planned by the rules of a Unity Parquet table

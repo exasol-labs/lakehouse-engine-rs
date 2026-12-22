@@ -243,6 +243,7 @@ fn widened_narrow_file() -> RecordBatch {
         Field::new("ID", DataType::Int64, false),
         Field::new("QTY", DataType::Int32, true),
         Field::new("PRICE", DataType::Float32, true),
+        Field::new("STAMP", DataType::Date32, true),
     ]));
     RecordBatch::try_new(
         schema,
@@ -250,6 +251,7 @@ fn widened_narrow_file() -> RecordBatch {
             Arc::new(Int64Array::from(vec![1i64, 2])),
             Arc::new(Int32Array::from(vec![10, 20])),
             Arc::new(Float32Array::from(vec![1.5f32, 2.5])),
+            Arc::new(Date32Array::from(vec![-1, 19_737])),
         ],
     )
     .expect("widened narrow-file batch construction is infallible")
@@ -262,6 +264,11 @@ fn widened_wide_file() -> RecordBatch {
         Field::new("ID", DataType::Int64, false),
         Field::new("QTY", DataType::Int64, true),
         Field::new("PRICE", DataType::Float64, true),
+        Field::new(
+            "STAMP",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        ),
     ]));
     RecordBatch::try_new(
         schema,
@@ -269,6 +276,10 @@ fn widened_wide_file() -> RecordBatch {
             Arc::new(Int64Array::from(vec![3i64, 4])),
             Arc::new(Int64Array::from(vec![5_000_000_000i64, 40])),
             Arc::new(Float64Array::from(vec![3.5f64, 4.5])),
+            Arc::new(TimestampNanosecondArray::from(vec![
+                1_000_000_000i64,
+                60_000_000_000,
+            ])),
         ],
     )
     .expect("widened wide-file batch construction is infallible")
@@ -1664,6 +1675,43 @@ fn widened_columns_declare_the_wider_type_and_every_row_reads_back() {
         assert_eq!(parse_int(&cols[1][row]), expected_qty[row]);
         assert!((parse_numeric(&cols[2][row]) - expected_price[row]).abs() < 1e-6);
     }
+    assert_text_columns(
+        &mut conn,
+        &format!(
+            "SELECT TO_CHAR(STAMP, 'YYYY-MM-DD HH24:MI:SS') FROM {} ORDER BY ID",
+            vs_table(VS_DIRECT, "WIDENED")
+        ),
+        &[[
+            Some("1969-12-31 00:00:00"),
+            Some("2024-01-15 00:00:00"),
+            Some("1970-01-01 00:00:01"),
+            Some("1970-01-01 00:01:00"),
+        ]],
+    );
+}
+
+#[test]
+fn a_date_outside_the_range_of_a_timestamp_ns_file_fails_the_query_that_reads_it() {
+    setup();
+    const BASE: &str = "s3://warehouse/direct_date_range/";
+    const VS: &str = "VS_DIRECT_DATE_RANGE";
+    // 9999-12-31.
+    let far_future: ArrayRef = Arc::new(Date32Array::from(vec![2_932_896]));
+    let nanos: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![1_000_000_000]));
+    for (file, stamp) in [("file1", far_future), ("file2", nanos)] {
+        write_parquet_fixture(
+            &format!("{BASE}t/{file}.parquet"),
+            RecordBatch::try_from_iter([("STAMP", stamp)]).expect("one-column batch"),
+        );
+    }
+    let mut conn = exa_conn();
+    create_direct_vs(&mut conn, VS, "CONN_DIRECT_DATE_RANGE", BASE);
+
+    assert_query_fails(
+        &mut conn,
+        &format!("SELECT STAMP FROM {}", vs_table(VS, "T")),
+        &["'STAMP'", "2932896", "Timestamp(ns)"],
+    );
 }
 
 /// Scenario: Footers fold into one schema under the proven-castable widening pairs
