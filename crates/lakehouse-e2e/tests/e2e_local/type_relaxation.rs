@@ -1,10 +1,13 @@
-//! Iceberg type promotion E2E. No `date` -> `timestamp` case: Iceberg Java never implements that
-//! promotion, so no fixture can carry it (unit-tested instead, ADR 074). The fixture is authored by
+//! Iceberg type promotion E2E. The Spark fixture is authored by
 //! `scripts/spark-fixtures/create_iceberg_type_promotion_fixture.sql`; ground truth in
-//! `tests/common/type_promotion_fixtures.rs` must stay in lockstep with it.
+//! `tests/common/type_promotion_fixtures.rs` must stay in lockstep with it. Iceberg Java does not
+//! implement the `date` promotions, so `seed_date_promotion` authors those tables.
 
 use crate::common::e2e_harness::*;
+use crate::common::exasol_ws::ExaConn;
 use crate::common::raw_parquet::get_fixture_object;
+use crate::common::seed::{DatePromoLayout, DatePromoTable, E2E_NAMESPACE, seed_date_promotion};
+use crate::common::stack::iceberg_catalog_url;
 use crate::common::type_promotion_fixtures::{
     DECIMAL_DECIMAL_COLUMN, DECIMAL_DECIMAL_PRE_PROMOTION_PHYSICAL_TYPE, FLOAT_DOUBLE_COLUMN,
     FLOAT_DOUBLE_PRE_PROMOTION_PHYSICAL_TYPE, ICEBERG_TYPE_PROMOTION_TABLE, ID_COLUMN,
@@ -12,6 +15,7 @@ use crate::common::type_promotion_fixtures::{
     PRE_PROMOTION_ROWS, TypePromotionRow,
 };
 use crate::fixtures::{LAKEHOUSE_VS, lakehouse_vs, stack, vs_table};
+use iceberg::spec::Transform;
 
 use parquet::basic::ConvertedType;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -204,4 +208,260 @@ fn iceberg_type_promotion_returns_both_layouts_at_the_promoted_types() {
             expected.id, expected.decimal_decimal
         );
     }
+}
+
+const DATE_PROMO_VS: &str = "DATE_PROMO_VS";
+
+/// Seeds `tables` and creates a virtual schema over them.
+fn date_promotion_vs(tables: &[DatePromoTable]) -> ExaConn {
+    stack();
+    for table in tables {
+        runtime()
+            .block_on(seed_date_promotion(
+                &iceberg_catalog_url(),
+                "s3://warehouse/",
+                table,
+            ))
+            .unwrap_or_else(|e| panic!("seed {}: {e:#}", table.name));
+    }
+    let mut conn = exa_conn();
+    create_virtual_schema(
+        &mut conn,
+        &VsProps::new(DATE_PROMO_VS, E2E_NAMESPACE).with_parallelism_factor(1),
+    );
+    conn
+}
+
+/// The ids whose files the scan of `sql` reads.
+fn planned_file_ids(conn: &mut ExaConn, sql: &str) -> Vec<String> {
+    let plan = explain_virtual_sql(conn, sql);
+    (1..=5)
+        .map(|id| id.to_string())
+        .filter(|id| plan.contains(&format!("date-promo-{id}-")))
+        .collect()
+}
+
+/// 1969-12-31, 2024-01-15, and NULL, as ids 1 to 3. Ids 4 and 5 are written after the promotion.
+const PROMOTED_DAYS: &[Option<i32>] = &[Some(-1), Some(19_737), None];
+
+/// Scenario: A date column promoted to timestamp or timestamp_ns reads its rows and prunes its files
+/// Scenario: A promoted date member renders each file's stored value
+#[test]
+fn a_date_promoted_to_timestamp_or_timestamp_ns_reads_its_rows_and_prunes_its_files() {
+    let tables = [
+        DatePromoTable {
+            name: "date_promo_old_manifest",
+            pre_days: PROMOTED_DAYS,
+            layout: DatePromoLayout::OldManifest,
+        },
+        DatePromoTable {
+            name: "date_promo_rewritten_manifest",
+            pre_days: PROMOTED_DAYS,
+            layout: DatePromoLayout::RewrittenManifest,
+        },
+    ];
+    let mut conn = date_promotion_vs(&tables);
+    // (filter over a promoted column, the ids it keeps, the ids whose files the scan still reads)
+    let filters: &[(&str, &[&str], &[&str])] = &[
+        ("{c} = TIMESTAMP '2024-01-15 00:00:00'", &["2"], &["2"]),
+        (
+            "{c} > TIMESTAMP '2024-01-15 00:00:00'",
+            &["4", "5"],
+            &["4", "5"],
+        ),
+        (
+            "{c} >= TIMESTAMP '2024-01-15 00:00:00'",
+            &["2", "4", "5"],
+            &["2", "4", "5"],
+        ),
+        ("{c} < TIMESTAMP '2024-01-15 00:00:00'", &["1"], &["1"]),
+        (
+            "{c} IN (TIMESTAMP '1969-12-31 00:00:00', TIMESTAMP '2024-01-15 00:00:00')",
+            &["1", "2"],
+            &["1", "2"],
+        ),
+        ("{c} IS NULL", &["3"], &["3"]),
+        (
+            "CAST({c} AS DATE) = DATE '2024-01-15'",
+            &["2", "4"],
+            &["1", "2", "3", "4", "5"],
+        ),
+    ];
+
+    for DatePromoTable { name, .. } in &tables {
+        let table = vs_table(DATE_PROMO_VS, name);
+        let instants = [
+            Some("1969-12-31 00:00:00.000000"),
+            Some("2024-01-15 00:00:00.000000"),
+            None,
+            Some("2024-01-15 12:34:56.123456"),
+            Some("2024-06-01 00:00:00.000000"),
+        ];
+        let text = |value: &str| format!("TO_CHAR({value}, 'YYYY-MM-DD HH24:MI:SS.FF6')");
+        assert_text_columns(
+            &mut conn,
+            &format!(
+                "SELECT {}, {} FROM {table} ORDER BY id",
+                text("d_ts"),
+                text("d_ns")
+            ),
+            &[instants, instants],
+        );
+        assert_text_columns(
+            &mut conn,
+            &format!("SELECT s FROM {table} ORDER BY id"),
+            &[[
+                Some(r#"{"d":"1969-12-31"}"#),
+                Some(r#"{"d":"2024-01-15"}"#),
+                Some(r#"{"d":null}"#),
+                Some(r#"{"d":"2024-01-15T12:34:56.123456"}"#),
+                Some(r#"{"d":"2024-06-01T00:00:00"}"#),
+            ]],
+        );
+        for column in ["d_ts", "d_ns"] {
+            assert_text_columns(
+                &mut conn,
+                &format!(
+                    "SELECT {}, {} FROM {table}",
+                    text(&format!("MIN({column})")),
+                    text(&format!("MAX({column})"))
+                ),
+                &[[instants[0]], [instants[4]]],
+            );
+        }
+
+        let cases: Vec<_> = ["d_ts", "d_ns"]
+            .iter()
+            .flat_map(|column| filters.iter().map(move |filter| (column, filter)))
+            .collect();
+        let failures = case_failures(&cases, exa_conn, |conn, (column, (filter, ids, read))| {
+            let filter = filter.replace("{c}", column);
+            let sql = format!("SELECT id FROM {table} WHERE {filter} ORDER BY id");
+            let kept: Vec<String> = conn
+                .query_columns(&sql)
+                .first()
+                .map(|ids| ids.iter().map(value_to_string).collect())
+                .unwrap_or_default();
+            let planned = planned_file_ids(conn, &sql);
+            (kept != *ids || planned != *read)
+                .then(|| format!("{sql}: kept {kept:?}, read the files of {planned:?}"))
+        });
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}
+
+/// Scenario: A date outside the timestamp_ns range fails the query that reads it
+#[test]
+fn a_date_outside_the_timestamp_ns_range_fails_the_query_that_reads_it() {
+    // 9999-12-31.
+    const FAR_FUTURE: &[Option<i32>] = &[Some(2_932_896)];
+    let mut conn = date_promotion_vs(&[
+        DatePromoTable {
+            name: "date_promo_range",
+            pre_days: FAR_FUTURE,
+            layout: DatePromoLayout::OldManifest,
+        },
+        DatePromoTable {
+            name: "date_promo_range_rewritten",
+            pre_days: FAR_FUTURE,
+            layout: DatePromoLayout::RewrittenManifest,
+        },
+        DatePromoTable {
+            name: "date_promo_range_edges",
+            // The first and the last midnight `timestamp_ns` holds.
+            pre_days: &[Some(-106_751), Some(106_751)],
+            layout: DatePromoLayout::OldManifest,
+        },
+    ]);
+
+    let edges = vs_table(DATE_PROMO_VS, "date_promo_range_edges");
+    assert_text_columns(
+        &mut conn,
+        &format!(
+            "SELECT TO_CHAR(d_ns, 'YYYY-MM-DD HH24:MI:SS') FROM {edges} WHERE id <= 2 ORDER BY id"
+        ),
+        &[[Some("1677-09-22 00:00:00"), Some("2262-04-11 00:00:00")]],
+    );
+    let table = vs_table(DATE_PROMO_VS, "date_promo_range");
+    assert_text_columns(
+        &mut conn,
+        &format!("SELECT TO_CHAR(d_ts, 'YYYY-MM-DD') FROM {table} ORDER BY id"),
+        &[[Some("9999-12-31"), Some("2024-01-15"), Some("2024-06-01")]],
+    );
+    assert_query_fails(
+        &mut conn,
+        &format!("SELECT d_ns FROM {table}"),
+        &["'d_ns'", "2932896", "Timestamp(ns)"],
+    );
+    assert_query_fails(
+        &mut conn,
+        &format!("SELECT id FROM {table} WHERE d_ns > TIMESTAMP '2024-03-01 00:00:00'"),
+        &["d_ns", "2932896", "out of range for timestamp_ns"],
+    );
+
+    let rewritten = vs_table(DATE_PROMO_VS, "date_promo_range_rewritten");
+    assert_query_fails(
+        &mut conn,
+        &format!("SELECT id FROM {rewritten}"),
+        &["2932896", "out of range for timestamp_ns"],
+    );
+}
+
+/// Scenario: A date column promoted under an identity partition field is refused when its old files are read
+#[test]
+fn a_date_promoted_under_an_identity_partition_is_refused_when_its_old_files_are_read() {
+    const NAME: &str = "date_promo_identity";
+    let mut conn = date_promotion_vs(&[DatePromoTable {
+        name: NAME,
+        pre_days: PROMOTED_DAYS,
+        layout: DatePromoLayout::Partitioned(Transform::Identity),
+    }]);
+    let table = vs_table(DATE_PROMO_VS, NAME);
+
+    for filter in [
+        "",
+        "WHERE d_ts = TIMESTAMP '2024-01-15 00:00:00'",
+        "WHERE d_ts < TIMESTAMP '2024-01-15 00:00:00'",
+        "WHERE d_ts IN (TIMESTAMP '2024-01-15 00:00:00', TIMESTAMP '1969-12-31 00:00:00')",
+    ] {
+        assert_query_fails(
+            &mut conn,
+            &format!("SELECT id FROM {table} {filter}"),
+            &[NAME, "'d_ts'", "identity partition value"],
+        );
+    }
+    assert_text_columns(
+        &mut conn,
+        &format!("SELECT id FROM {table} WHERE id >= 4 ORDER BY id"),
+        &[[Some("4"), Some("5")]],
+    );
+}
+
+/// Scenario: A filter on a date column promoted under a bucket partition field keeps every matching row
+#[test]
+fn a_filter_on_a_date_promoted_under_a_bucket_partition_keeps_every_matching_row() {
+    const NAME: &str = "date_promo_bucket";
+    let mut conn = date_promotion_vs(&[DatePromoTable {
+        name: NAME,
+        pre_days: PROMOTED_DAYS,
+        layout: DatePromoLayout::Partitioned(Transform::Bucket(1024)),
+    }]);
+    let table = vs_table(DATE_PROMO_VS, NAME);
+
+    let equal = format!("SELECT id FROM {table} WHERE d_ts = TIMESTAMP '2024-01-15 00:00:00'");
+    assert_text_columns(&mut conn, &equal, &[[Some("2")]]);
+    assert_eq!(
+        planned_file_ids(&mut conn, &equal),
+        ["1", "2", "3", "4", "5"]
+    );
+    let by_id = format!("SELECT id FROM {table} WHERE id >= 4");
+    assert_eq!(planned_file_ids(&mut conn, &by_id), ["4", "5"]);
+    assert_text_columns(
+        &mut conn,
+        &format!(
+            "SELECT id FROM {table} WHERE d_ts IN (TIMESTAMP '1969-12-31 00:00:00', \
+             TIMESTAMP '2024-06-01 00:00:00') ORDER BY id"
+        ),
+        &[[Some("1"), Some("5")]],
+    );
 }

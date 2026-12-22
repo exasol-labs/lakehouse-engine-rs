@@ -149,6 +149,16 @@ a column, whose result can then differ by 1 millisecond.
 **Workaround:** exclude the function's capability, for example
 `EXCLUDED_CAPABILITIES = 'FN_SECONDS_BETWEEN'`, so Exasol computes it itself.
 
+### Dates read as TIMESTAMP(9)
+
+A `timestamp_ns` column can hold the midnights from 1677-09-22 to 2262-04-11. A query fails when it reads
+or filters such a column and an older data file stores it as a `date` outside that range, such as
+`9999-12-31`. This covers an Iceberg column promoted from `date` to `timestamp_ns`, and a direct-storage
+directory that mixes `date` and nanosecond timestamp files. When the Iceberg table's manifests were rewritten after the
+promotion, every query that reads such a manifest fails, even one that does not select the column.
+
+**Workaround:** rewrite the affected files with a date inside the range or `NULL`.
+
 ### Dates before 1582-10-15
 
 Before 1582-10-15, native Exasol uses the Julian calendar and the scan the proleptic Gregorian

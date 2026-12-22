@@ -10,7 +10,7 @@ use crate::vended::resolve_vended_storage_in;
 use crate::{CatalogSession, CatalogTableIdent, ConnectionCreds, StorageBackend};
 use exasol_udf_sdk::error::UdfError;
 use iceberg::NamespaceIdent;
-use iceberg_catalog_rest::StorageCredential;
+use iceberg::io::StorageCredential;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;

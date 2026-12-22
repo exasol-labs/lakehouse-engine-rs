@@ -29,7 +29,7 @@ use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::io::{
     ADLS_ACCOUNT_KEY, ADLS_ACCOUNT_NAME, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS,
-    S3_REGION, S3_SECRET_ACCESS_KEY, StorageFactory,
+    S3_REGION, S3_SECRET_ACCESS_KEY, Storage, StorageConfig, StorageFactory,
 };
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType,
@@ -38,6 +38,7 @@ use iceberg::spec::{
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::transform::create_transform_function;
 use iceberg::writer::IcebergWriter;
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -226,6 +227,23 @@ pub async fn build_seed_catalog(
     build_seed_catalog_with_auth(catalog_url, warehouse, label, SeedCatalogAuth::default()).await
 }
 
+/// Lays the seeder's own properties over each table's: `RestCatalog` prefers the server's, which
+/// name the stack-internal endpoint the host cannot reach.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SeederStorageFactory {
+    inner: Arc<dyn StorageFactory>,
+    props: HashMap<String, String>,
+}
+
+#[typetag::serde]
+impl StorageFactory for SeederStorageFactory {
+    fn build(&self, config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
+        let props = config.props().clone();
+        self.inner
+            .build(&StorageConfig::from_props(props).with_props(self.props.clone()))
+    }
+}
+
 pub async fn build_seed_catalog_with_auth(
     catalog_url: &str,
     warehouse: &str,
@@ -264,7 +282,10 @@ pub async fn build_seed_catalog_with_auth(
 
     RestCatalogBuilder::default()
         .with_client(client)
-        .with_storage_factory(storage_factory)
+        .with_storage_factory(Arc::new(SeederStorageFactory {
+            inner: storage_factory,
+            props: props.clone(),
+        }))
         .load(label, props)
         .await
         .context("connect to Iceberg REST catalog for seeding")
@@ -367,7 +388,7 @@ where
     )
     .await?
     {
-        Fixture::Fill(table) => table,
+        Fixture::Fill(table) => *table,
         Fixture::Seeded(data_file_paths) => {
             return Ok(SeedHandle {
                 data_file_paths,
@@ -395,7 +416,7 @@ where
 }
 
 enum Fixture {
-    Fill(Table),
+    Fill(Box<Table>),
     Seeded(Vec<String>),
 }
 
@@ -454,7 +475,7 @@ async fn empty_table_to_fill(
     };
     let paths = collect_current_snapshot_paths(&table).await?;
     Ok(if paths.is_empty() {
-        Fixture::Fill(table)
+        Fixture::Fill(Box::new(table))
     } else {
         Fixture::Seeded(paths)
     })
@@ -2201,12 +2222,15 @@ fn unknown_promo_struct() -> NestedField {
     )
 }
 
-/// A v3 table whose `u_int`, `u_str`, and `s.u` have type `unknown`, with one file of ids 1 to 3
-/// that, as the spec requires, stores none of them.
-pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -> Result<()> {
-    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
+/// Drops `name` when it exists and creates it as an empty format-version 3 table.
+async fn recreate_v3_table(
+    catalog: &impl Catalog,
+    name: &str,
+    schema: IcebergSchema,
+    partition_spec: UnboundPartitionSpec,
+) -> Result<Table> {
     let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    let ident = TableIdent::new(ns.clone(), UNKNOWN_PROMO_TABLE.to_string());
+    let ident = TableIdent::new(ns.clone(), name.to_string());
     if !catalog
         .namespace_exists(&ns)
         .await
@@ -2217,22 +2241,17 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
     if catalog
         .table_exists(&ident)
         .await
-        .context("check unknown_promo exists")?
+        .with_context(|| format!("check {name} exists"))?
     {
         catalog
             .drop_table(&ident)
             .await
-            .context("drop unknown_promo")?;
+            .with_context(|| format!("drop {name}"))?;
     }
-
     let creation = TableCreation::builder()
-        .name(UNKNOWN_PROMO_TABLE.to_string())
-        .schema(unknown_promo_schema(
-            0,
-            PrimitiveType::Unknown,
-            PrimitiveType::Unknown,
-        )?)
-        .partition_spec(unpartitioned())
+        .name(name.to_string())
+        .schema(schema)
+        .partition_spec(partition_spec)
         .properties(HashMap::from([(
             "format-version".to_string(),
             "3".to_string(),
@@ -2242,8 +2261,22 @@ pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -
     let table = catalog
         .create_table(&ns, creation)
         .await
-        .context("create unknown_promo table")?;
+        .with_context(|| format!("create {name}"))?;
     assert_eq!(table.metadata().format_version(), FormatVersion::V3);
+    Ok(table)
+}
+
+/// A v3 table whose `u_int`, `u_str`, and `s.u` have type `unknown`, with one file of ids 1 to 3
+/// that, as the spec requires, stores none of them.
+pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -> Result<()> {
+    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
+    let table = recreate_v3_table(
+        &catalog,
+        UNKNOWN_PROMO_TABLE,
+        unknown_promo_schema(0, PrimitiveType::Unknown, PrimitiveType::Unknown)?,
+        unpartitioned(),
+    )
+    .await?;
 
     let file_schema = Arc::new(
         IcebergSchema::builder()
@@ -2391,6 +2424,154 @@ pub async fn seed_unknown_promotion_after(catalog_url: &str, warehouse: &str) ->
     )
     .await?;
     commit_data_files(&catalog, &table, data_files).await?;
+    Ok(())
+}
+
+/// 2024-01-15 12:34:56.123456 and 2024-06-01 00:00:00.
+const DATE_PROMO_POST_MICROS: [i64; 2] = [
+    19_737 * MICROS_PER_DAY + 45_296_123_456,
+    19_875 * MICROS_PER_DAY,
+];
+
+pub enum DatePromoLayout {
+    /// The old files stay in the manifest written before the promotion.
+    OldManifest,
+    /// The old files' `date` bounds sit in a manifest of the promoted schema, as a manifest
+    /// rewrite leaves them.
+    RewrittenManifest,
+    /// [`Self::OldManifest`], partitioned by this transform of `d_ts`.
+    Partitioned(Transform),
+}
+
+/// A v3 table whose `date` columns were promoted: `d_ts` and the member `s.d` to `timestamp`,
+/// `d_ns` to `timestamp_ns`. Ids 1.. hold one of `pre_days` each, and two later ids hold
+/// [`DATE_PROMO_POST_MICROS`]. Each row has its own file, `date-promo-<id>-*`.
+pub struct DatePromoTable {
+    pub name: &'static str,
+    pub pre_days: &'static [Option<i32>],
+    pub layout: DatePromoLayout,
+}
+
+fn date_promo_schema(
+    schema_id: i32,
+    ts_type: PrimitiveType,
+    ns_type: PrimitiveType,
+) -> Result<IcebergSchema> {
+    let member = NestedField::optional(5, "d", Type::Primitive(ts_type.clone())).into();
+    IcebergSchema::builder()
+        .with_schema_id(schema_id)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "d_ts", Type::Primitive(ts_type)).into(),
+            NestedField::optional(3, "d_ns", Type::Primitive(ns_type)).into(),
+            NestedField::optional(4, "s", Type::Struct(StructType::new(vec![member]))).into(),
+        ])
+        .build()
+        .context("build the date promotion schema")
+}
+
+async fn write_date_promo_row(
+    table: &Table,
+    id: i64,
+    d_ts: ArrayRef,
+    d_ns: ArrayRef,
+    partition: Struct,
+) -> Result<Vec<DataFile>> {
+    let field = |name: &str, array: &ArrayRef| Field::new(name, array.data_type().clone(), true);
+    let member_id = HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "5".to_string())]);
+    let member = Arc::new(field("d", &d_ts).with_metadata(member_id));
+    let s: ArrayRef = Arc::new(StructArray::from(vec![(member, Arc::clone(&d_ts))]));
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            field("d_ts", &d_ts),
+            field("d_ns", &d_ns),
+            field("s", &s),
+        ])),
+        vec![Arc::new(Int64Array::from(vec![id])), d_ts, d_ns, s],
+    )
+    .context("build a date promotion batch")?;
+    write_data_files_with_schema(
+        table,
+        &format!("date-promo-{id}"),
+        partition,
+        WriterProperties::default(),
+        table.metadata().current_schema().clone(),
+        [batch],
+    )
+    .await
+}
+
+pub async fn seed_date_promotion(
+    catalog_url: &str,
+    warehouse: &str,
+    fixture: &DatePromoTable,
+) -> Result<()> {
+    let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-date").await?;
+    let transform = match fixture.layout {
+        DatePromoLayout::Partitioned(transform) => Some(transform),
+        _ => None,
+    };
+    let partition = |value: Option<Datum>| -> Result<Struct> {
+        let Some(transform) = transform else {
+            return Ok(Struct::empty());
+        };
+        let transform = create_transform_function(&transform)?;
+        let value = value.map(|value| transform.transform_literal_result(&value));
+        Ok(Struct::from_iter([value.transpose()?.map(Literal::from)]))
+    };
+    let table = recreate_v3_table(
+        &catalog,
+        fixture.name,
+        date_promo_schema(0, PrimitiveType::Date, PrimitiveType::Date)?,
+        match transform {
+            Some(transform) => UnboundPartitionSpec::builder()
+                .with_spec_id(1)
+                .add_partition_field(
+                    UnboundPartitionField::builder()
+                        .source_ids(vec![2])
+                        .field_id(1000)
+                        .name("d_ts_part".to_string())
+                        .transform(transform)
+                        .build()?,
+                )?
+                .build(),
+            None => unpartitioned(),
+        },
+    )
+    .await?;
+
+    let mut ids = 1..;
+    let mut files = Vec::new();
+    for (days, id) in fixture.pre_days.iter().zip(&mut ids) {
+        let dates: ArrayRef = Arc::new(Date32Array::from(vec![*days]));
+        let value = partition(days.map(Datum::date))?;
+        files.extend(write_date_promo_row(&table, id, dates.clone(), dates, value).await?);
+    }
+    if !matches!(fixture.layout, DatePromoLayout::RewrittenManifest) {
+        commit_data_files(&catalog, &table, std::mem::take(&mut files)).await?;
+    }
+
+    rest_replace_current_schema(
+        catalog_url,
+        E2E_NAMESPACE,
+        fixture.name,
+        table.metadata().current_schema_id(),
+        date_promo_schema(1, PrimitiveType::Timestamp, PrimitiveType::TimestampNs)?,
+    )
+    .await
+    .with_context(|| format!("REST promotion commit for {}", fixture.name))?;
+    let table = catalog
+        .load_table(table.identifier())
+        .await
+        .with_context(|| format!("reload {}", fixture.name))?;
+    for (micros, id) in DATE_PROMO_POST_MICROS.into_iter().zip(ids) {
+        let d_ts = Arc::new(TimestampMicrosecondArray::from(vec![micros]));
+        let d_ns = Arc::new(TimestampNanosecondArray::from(vec![micros * 1_000]));
+        let value = partition(Some(Datum::timestamp_micros(micros)))?;
+        files.extend(write_date_promo_row(&table, id, d_ts, d_ns, value).await?);
+    }
+    commit_data_files(&catalog, &table, files).await?;
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use datafusion::logical_expr::ColumnarValue;
 use exasol_udf_sdk::error::UdfError;
 use futures::TryStreamExt;
 use iceberg::io::FileIO;
-use iceberg::spec::TableMetadata;
+use iceberg::spec::{PrimitiveType, Schema, TableMetadata, Transform};
 use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_catalog::{
     CatalogProps, CatalogSession, CatalogTable, SharedHttp, StaticStoreAddress, StorageBackend,
@@ -157,9 +157,9 @@ impl LoadedTable for IcebergTable {
             let scanned = metadata
                 .current_snapshot()
                 .map(|_| metadata.current_schema().clone());
-            let predicate = filter
-                .zip(scanned)
-                .and_then(|(filter, scanned)| to_iceberg_predicate(filter, declared, &scanned));
+            let predicate = filter.zip(scanned).and_then(|(filter, scanned)| {
+                to_iceberg_predicate(filter, &prunable_fields(metadata, declared), &scanned)
+            });
             let tasks = plan_file_tasks(
                 self.table.clone(),
                 table_name,
@@ -204,6 +204,42 @@ impl LoadedTable for IcebergTable {
         let counts = statistics_distinct_counts(snapshot, metadata.statistics_iter(), &field_ids);
         Box::pin(async move { Ok(counts) })
     }
+}
+
+/// The `declared` fields a filter may prune files by. `iceberg` promotes a `date` column bound but
+/// no `date` partition value, so a filter on a promoted column would drop the old files whose
+/// partition value differs from the promoted one.
+fn prunable_fields(metadata: &TableMetadata, declared: &[LogicalField]) -> Vec<LogicalField> {
+    let is_date = |schema: &Schema, id: i32| {
+        schema
+            .field_by_id(id)
+            .is_some_and(|field| field.field_type.as_primitive_type() == Some(&PrimitiveType::Date))
+    };
+    let promoted_from_date = |id: i32| {
+        !is_date(metadata.current_schema(), id)
+            && metadata.schemas_iter().any(|schema| is_date(schema, id))
+    };
+    let partitions_by_value = |id: i32| {
+        metadata
+            .partition_specs_iter()
+            .flat_map(|spec| spec.fields())
+            .any(|field| {
+                field.source_id == id
+                    && !matches!(
+                        field.transform,
+                        Transform::Year | Transform::Month | Transform::Day | Transform::Void
+                    )
+            })
+    };
+    declared
+        .iter()
+        .filter(|field| {
+            !field
+                .field_id
+                .is_some_and(|id| promoted_from_date(id) && partitions_by_value(id))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The Puffin blob type whose `ndv` property estimates one field's distinct values.
@@ -266,7 +302,7 @@ async fn rest_metadata(
     let table_name = &catalog_props.table;
     let result = load_table_any_auth(session, catalog_props).await?;
     // The REST URI names no object store and `warehouse` is only a routing identifier.
-    let table_root = checked_table_root(&result.metadata, table_name, || {
+    let table_root = checked_table_root(&result.metadata, || {
         UdfError::User(format!(
             "the loadTable response for table '{table_name}' carries an EMPTY table \
              `location`; the catalog `warehouse` is a routing identifier, not a \
@@ -315,7 +351,7 @@ async fn file_metadata(
             ))
         })?;
     let metadata = read_iceberg_metadata_file(file_io, storage, location, &table_name).await?;
-    let table_root = checked_table_root(&metadata, &table_name, || {
+    let table_root = checked_table_root(&metadata, || {
         UdfError::User(format!(
             "the Iceberg metadata file '{location}' of table '{table_name}' carries an EMPTY \
              table `location`; the catalog's storage location is not a valid substitute, \
@@ -339,12 +375,8 @@ async fn file_metadata(
 /// is the table's own location: what vended `prefix`es match against.
 fn checked_table_root(
     metadata: &TableMetadata,
-    table_name: &str,
     empty_location: impl FnOnce() -> UdfError,
 ) -> Result<String, UdfError> {
-    // Decided from schema history alone, before any manifest is read, so filtered and
-    // unfiltered requests are refused identically.
-    refuse_date_promotion(metadata, table_name)?;
     let location = metadata.location();
     if location.is_empty() {
         return Err(empty_location());
@@ -474,63 +506,6 @@ fn unsupported_delete_error(mechanism: UnsupportedDeleteMechanism, table_name: &
         mechanism.describe(),
     );
     UdfError::User(redact_credentials(&msg))
-}
-
-/// Refuses a recorded `date` → `timestamp`/`timestamp_ns` promotion (#355).
-///
-/// `iceberg` reads such bounds as 8 bytes, skipping the spec's bounds-width
-/// inference, so a pre-promotion file's 4-byte bound fails manifest decoding with an
-/// unhelpful error, and a second decode path `unwrap()`s. Deciding from schema history
-/// alone avoids that decode and spends no object-store byte; it must run before `plan_files`
-/// reads any manifest.
-///
-/// Any schema declaring the field id as `date` counts, at any nesting depth (manifest bounds
-/// are keyed by field id). Deliberately conservative: a table whose files were all rewritten
-/// after the promotion is refused too, since proving that requires reading every manifest.
-fn refuse_date_promotion(
-    metadata: &iceberg::spec::TableMetadata,
-    table_name: &str,
-) -> Result<(), UdfError> {
-    use iceberg::spec::PrimitiveType;
-
-    let current = metadata.current_schema();
-    let mut fields: Vec<_> = current.field_id_to_fields().values().collect();
-    fields.sort_by_key(|field| field.id);
-
-    for field in fields {
-        let Some(current_type @ (PrimitiveType::Timestamp | PrimitiveType::TimestampNs)) =
-            field.field_type.as_primitive_type()
-        else {
-            continue;
-        };
-        let promoted_from_date = metadata.schemas_iter().any(|schema| {
-            matches!(
-                schema
-                    .field_by_id(field.id)
-                    .and_then(|earlier| earlier.field_type.as_primitive_type()),
-                Some(PrimitiveType::Date)
-            )
-        });
-        if !promoted_from_date {
-            continue;
-        }
-        let column = current
-            .name_by_field_id(field.id)
-            .unwrap_or(field.name.as_str());
-        let msg = format!(
-            "lakehouse pushdown declined for table '{table_name}': column '{column}' is \
-             declared Iceberg type '{current_type}' in the current schema and 'date' in an \
-             earlier one, and this engine cannot read that promotion — `iceberg` \
-             omits the spec's bounds-width inference for '{current_type}', so a \
-             pre-promotion data file's 4-byte manifest bound fails to decode; tracked as \
-             issue #355. The refusal is deliberately conservative: it fires on the recorded \
-             promotion alone, even for a table whose data files have all been rewritten \
-             since"
-        );
-        return Err(UdfError::User(redact_credentials(&msg)));
-    }
-
-    Ok(())
 }
 
 /// Plan time refuses equality deletes; that arm lets the read-time backstop refuse one that

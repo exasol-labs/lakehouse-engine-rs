@@ -528,6 +528,33 @@ async fn a_failed_load_table_names_the_table() {
     );
 }
 
+/// Scenario: A load answer with an empty credential prefix is refused
+#[tokio::test]
+async fn an_empty_credential_prefix_fails_the_load_naming_the_table_and_no_credential() {
+    let body = LOAD_TABLE_BODY.replace(
+        r#""config": {}"#,
+        r#""config": {}, "storage-credentials": [
+            {"prefix": "", "config": {"s3.secret-access-key": "WIDE_SK"}}]"#,
+    );
+    let (uri, _) = spawn_server("application/json", move |_| (200, body.clone())).await;
+    let session = session_over(CatalogHttp::new(), &uri);
+    let catalog = CatalogProps {
+        warehouse: "wh".into(),
+        table: "db.events".into(),
+    };
+
+    let message = load_table_any_auth(&session, &catalog)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        message.contains("db.events") && message.contains("prefix must be non-empty"),
+        "{message}"
+    );
+    assert!(!message.contains("WIDE_SK"), "{message}");
+}
+
 /// Scenario: Every catalog request kind is bounded and retried
 #[tokio::test]
 async fn a_resent_sigv4_load_table_carries_its_first_signature() {
@@ -771,6 +798,11 @@ fn a_credentials_answer_that_covers_nothing_or_is_malformed_fails_quoting_none_o
         ),
         (
             r#"{"storage-credentials": "WIDE_AK"}"#,
+            "s3://bucket/db/t",
+            "invalid JSON at line 1",
+        ),
+        (
+            r#"{"storage-credentials": [{"prefix": "", "config": {"s3.access-key-id": "WIDE_AK"}}]}"#,
             "s3://bucket/db/t",
             "invalid JSON at line 1",
         ),

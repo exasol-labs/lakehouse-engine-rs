@@ -7,8 +7,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use exasol_udf_sdk::error::UdfError;
+use iceberg::io::StorageCredential;
 use iceberg::spec::TableMetadata;
-use iceberg_catalog_rest::{LoadTableResult, StorageCredential};
+use iceberg_catalog_rest::LoadTableResult;
 use lakehouse_catalog::{
     AdlsCred, CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogProps,
     CatalogSession, CatalogTable, CatalogTableIdent, CatalogTableType, ColumnSourceType,
@@ -484,6 +485,7 @@ fn minimal_load_table_result(config: Vec<(&str, &str)>) -> LoadTableResult {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         storage_credentials: None,
+        labels: None,
     }
 }
 
