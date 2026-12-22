@@ -89,21 +89,3 @@ fn a_deletion_vector_outside_the_protocols_storage_kinds_is_refused_naming_the_f
         "{error}"
     );
 }
-
-/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
-#[test]
-fn a_refused_checkpoint_read_is_a_storage_failure_and_a_missing_object_is_not() {
-    use delta_kernel::KernelError;
-    let path = || "t/_delta_log/1.checkpoint.parquet".to_string();
-    let refused = object_store::Error::PermissionDenied {
-        path: path(),
-        source: "403 Forbidden".into(),
-    };
-    let missing = object_store::Error::NotFound {
-        path: path(),
-        source: "404".into(),
-    };
-    // The Parquet reader of a checkpoint wraps a failed read.
-    assert!(is_storage_failure(&KernelError::generic_err(refused)));
-    assert!(!is_storage_failure(&KernelError::generic_err(missing)));
-}

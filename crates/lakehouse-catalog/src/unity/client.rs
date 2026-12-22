@@ -11,7 +11,8 @@ use serde::de::DeserializeOwned;
 use crate::auth::redact_catalog_auth_error;
 use crate::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    ColumnSourceType, ConnectionCreds, SkipReason, SkippedTable, TableAdmission, TableFormat,
+    ColumnSourceType, ConnectionCreds, ListingError, SkipReason, SkippedTable, TableAdmission,
+    TableFormat,
 };
 
 use super::auth::{UnityAuth, resolve_unity_auth};
@@ -240,7 +241,7 @@ impl CatalogClient for UnityCatalogSession {
         &'a self,
         namespace: &[String],
         exposes: &'a (dyn Fn(&CatalogTableIdent) -> bool + Sync),
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + 'a>> {
         let namespace = namespace.to_vec();
         Box::pin(async move {
             let (catalog, schema) = unity_namespace(&namespace)?;
@@ -281,13 +282,15 @@ impl CatalogClient for UnityCatalogSession {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             let mut admissions = Vec::with_capacity(idents.len());
             for ident in idents {
-                let info = self.get_table_info(&full_name(&ident)).await?;
-                admissions.push(admit(ident, info));
+                match self.get_table_info(&full_name(&ident)).await {
+                    Ok(info) => admissions.push(admit(ident, info)),
+                    Err(error) => return Err(ListingError::Table { ident, error }),
+                }
             }
             Ok(admissions.into_iter().collect())
         })

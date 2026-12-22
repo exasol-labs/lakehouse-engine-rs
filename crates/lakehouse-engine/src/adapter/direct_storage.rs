@@ -10,7 +10,8 @@ use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    ColumnSourceType, SkipReason, SkippedTable, TableAdmission, TableFormat, error_chain,
+    ColumnSourceType, ListingError, SkipReason, SkippedTable, TableAdmission, TableFormat,
+    error_chain,
 };
 use object_store::ObjectStore;
 use std::future::Future;
@@ -152,11 +153,15 @@ impl CatalogClient for DirectStorageCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             let admissions: Vec<TableAdmission> = stream::iter(idents)
-                .map(|ident| self.admit(ident))
+                .map(|ident| async move {
+                    self.admit(ident.clone())
+                        .await
+                        .map_err(|error| ListingError::Table { ident, error })
+                })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()
                 .await?;

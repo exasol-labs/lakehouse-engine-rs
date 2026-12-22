@@ -53,10 +53,9 @@ pub(super) struct DeltaSnapshot {
 /// Why a Delta snapshot did not open.
 #[derive(Debug)]
 pub(super) enum OpenError {
-    /// The kernel refused the log it read, such as a protocol it does not support, a location
-    /// without a log, or a catalog-managed log without catalog commits, as opposed to a storage
-    /// read that failed.
-    Refused(UdfError),
+    /// The table needs a protocol the kernel does not support, or catalog commits that its catalog
+    /// does not supply.
+    Unsupported(UdfError),
     Failed(UdfError),
 }
 
@@ -69,35 +68,18 @@ impl From<UdfError> for OpenError {
 impl From<OpenError> for UdfError {
     fn from(error: OpenError) -> Self {
         match error {
-            OpenError::Refused(error) | OpenError::Failed(error) => error,
+            OpenError::Unsupported(error) | OpenError::Failed(error) => error,
         }
     }
 }
 
-/// A read the store could not complete. A missing object is the log's own state, not a fault.
-fn is_storage_failure(error: &delta_kernel::KernelError) -> bool {
+fn is_unsupported(error: &delta_kernel::KernelError) -> bool {
     use delta_kernel::KernelError;
     match error {
-        KernelError::Backtraced { source, .. } => is_storage_failure(source),
-        KernelError::ObjectStore(store) => !matches!(store, object_store::Error::NotFound { .. }),
-        KernelError::IOError(_) | KernelError::Reqwest(_) => true,
-        // The Parquet reader of a checkpoint wraps a failed read in an Arrow or Parquet error.
-        other => wraps_storage_failure(other),
+        KernelError::Backtraced { source, .. } => is_unsupported(source),
+        KernelError::Unsupported(_) => true,
+        _ => false,
     }
-}
-
-fn wraps_storage_failure(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        if let Some(store) = error.downcast_ref::<object_store::Error>() {
-            return !matches!(store, object_store::Error::NotFound { .. });
-        }
-        if error.is::<std::io::Error>() {
-            return true;
-        }
-        cause = error.source();
-    }
-    false
 }
 
 impl DeltaSnapshot {
@@ -125,13 +107,13 @@ impl DeltaSnapshot {
         let snapshot = builder.build(&engine).map_err(|cause| match cause {
             // Without catalog commits, the kernel's only such error is a catalog-managed log.
             delta_kernel::KernelError::MaxCatalogVersion(_) if without_catalog => {
-                OpenError::Refused(UdfError::User(format!(
+                OpenError::Unsupported(UdfError::User(format!(
                     "the Delta log of table root '{table_root}' declares the table \
                      catalog-managed, but the catalog supplied no ratified version for it"
                 )))
             }
-            cause if is_storage_failure(&cause) => OpenError::Failed(failed(&cause)),
-            cause => OpenError::Refused(failed(&cause)),
+            cause if is_unsupported(&cause) => OpenError::Unsupported(failed(&cause)),
+            cause => OpenError::Failed(failed(&cause)),
         })?;
         Ok(Self { engine, snapshot })
     }

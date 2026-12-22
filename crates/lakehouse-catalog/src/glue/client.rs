@@ -14,9 +14,9 @@ use crate::redaction::redact_error_text;
 use crate::sigv4::required_signing_region;
 use crate::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogTable,
-    CatalogTableIdent, ColumnSourceType, ConnectionCreds, PartitionFormat, SkipReason,
-    SkippedTable, StorageBackend, TableAdmission, TableFormat, catalog_identifier_string,
-    read_iceberg_metadata_file,
+    CatalogTableIdent, ColumnSourceType, ConnectionCreds, ListingError, PartitionFormat,
+    SkipReason, SkippedTable, StorageBackend, TableAdmission, TableFormat,
+    catalog_identifier_string, read_iceberg_metadata_file,
 };
 
 use super::partitions::neutral_partition;
@@ -280,7 +280,7 @@ impl CatalogClient for GlueCatalogSession {
         &'a self,
         namespace: &[String],
         exposes: &'a (dyn Fn(&CatalogTableIdent) -> bool + Sync),
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + 'a>> {
         let namespace = namespace.to_vec();
         Box::pin(async move {
             let database = glue_database(&namespace)?;
@@ -294,7 +294,11 @@ impl CatalogClient for GlueCatalogSession {
                     (ident, table)
                 })
                 .filter(|(ident, _)| futures::future::ready(exposes(ident)))
-                .map(|(ident, table)| self.admit(ident, table))
+                .map(|(ident, table)| async move {
+                    self.admit(ident.clone(), table)
+                        .await
+                        .map_err(|error| ListingError::Table { ident, error })
+                })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()
                 .await?;
@@ -325,13 +329,18 @@ impl CatalogClient for GlueCatalogSession {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             let admissions: Vec<TableAdmission> = stream::iter(idents)
                 .map(|ident| async move {
-                    let table = self.get_table(&ident).await?;
-                    self.admit(ident, table).await
+                    let admission = async {
+                        let table = self.get_table(&ident).await?;
+                        self.admit(ident.clone(), table).await
+                    };
+                    admission
+                        .await
+                        .map_err(|error| ListingError::Table { ident, error })
                 })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()

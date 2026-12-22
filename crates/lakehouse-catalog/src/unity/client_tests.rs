@@ -354,9 +354,7 @@ async fn request_failure_is_credential_safe_error() {
         .await
         .expect_err("a 500 must surface an error");
 
-    let UdfError::User(msg) = err else {
-        panic!("expected a UdfError::User variant");
-    };
+    let msg = err.to_string();
     assert!(
         msg.contains("list tables"),
         "error names the request kind: {msg}"
@@ -422,33 +420,36 @@ async fn a_failed_get_table_names_the_table() {
             .load_table(&ident)
             .await
             .expect_err("a 500 must surface an error");
-        let load_listed_err = session
+        let Err(ListingError::Table {
+            ident: failed,
+            error: load_listed_err,
+        }) = session
             .load_listed_tables(std::slice::from_ref(&ident))
             .await
-            .expect_err("a 500 must surface an error");
+        else {
+            panic!("a 500 must fail the listing with the table");
+        };
+        assert_eq!(failed, ident);
 
         let commits_err = session
             .catalog_commits(&ident)
             .await
             .expect_err("a 500 must surface an error");
 
-        for (err, attempted) in [
+        for (msg, attempted) in [
             (
-                load_err,
+                load_err.to_string(),
                 "failed to load Unity Catalog table 'cat.sch.orders'",
             ),
             (
-                load_listed_err,
+                load_listed_err.to_string(),
                 "failed to load Unity Catalog table 'cat.sch.orders'",
             ),
             (
-                commits_err,
+                commits_err.to_string(),
                 "failed to load the catalog commits of Unity Catalog table 'cat.sch.orders'",
             ),
         ] {
-            let UdfError::User(msg) = err else {
-                panic!("expected a UdfError::User variant");
-            };
             assert!(msg.contains(attempted), "error names the table: {msg}");
             assert!(msg.contains("500"), "error carries the status: {msg}");
             for secret in &secrets {

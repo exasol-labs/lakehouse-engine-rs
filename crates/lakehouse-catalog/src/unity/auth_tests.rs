@@ -246,9 +246,7 @@ async fn failed_oauth_grant_is_credential_safe_error() {
             .await
             .expect_err("a failed grant must surface an error");
 
-        let UdfError::User(msg) = err else {
-            panic!("expected a UdfError::User variant");
-        };
+        let msg = err.to_string();
         assert!(
             msg.contains("OAuth client-credentials grant failed") && msg.contains(cause),
             "the error names the grant failure and its cause: {msg}"

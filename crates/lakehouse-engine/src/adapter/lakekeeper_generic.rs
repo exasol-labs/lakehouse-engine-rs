@@ -13,8 +13,8 @@ use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    ColumnSourceType, ConnectionCreds, GenericTableFault, IcebergRestCatalogClient, SkipReason,
-    SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission, TableFormat,
+    ColumnSourceType, ConnectionCreds, GenericTableFault, IcebergRestCatalogClient, ListingError,
+    SkipReason, SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission, TableFormat,
     list_lakekeeper_tables, load_generic_table, redact_secret_values, with_bucket_region,
 };
 use object_store::ObjectStore;
@@ -88,8 +88,8 @@ impl LakekeeperCatalogClient {
 
     /// Loads the generic table and opens its storage as an Iceberg table's: with the vended
     /// credential when the CONNECTION vends, else with the CONNECTION's own storage. The inner
-    /// error is a fault of this table alone, which a listing skips and a query reports; a
-    /// failing catalog or storage is the outer error.
+    /// error is a fault of this table alone, which a query reports with its remedy; a failing
+    /// catalog or storage is the outer error.
     pub(crate) async fn open_generic(
         &self,
         ident: &CatalogTableIdent,
@@ -153,7 +153,7 @@ impl LakekeeperCatalogClient {
         let table = match Box::pin(self.open_generic(&ident)).await? {
             Ok(table) => table,
             Err(GenericTableFault::Stale(reason) | GenericTableFault::Refused(reason)) => {
-                return Ok(skipped(ident, reason));
+                return Err(UdfError::User(reason));
             }
         };
         let _footers = if table.format == GenericFormat::Parquet {
@@ -183,7 +183,7 @@ impl LakekeeperCatalogClient {
                     .await?
                 {
                     Ok(declared) => TableAdmission::Admitted(declared),
-                    Err(reason) => skipped(ident, format!("Delta log cannot be read: {reason}")),
+                    Err(reason) => skipped(ident, format!("unsupported Delta table: {reason}")),
                 }
             }
             GenericFormat::Parquet => {
@@ -295,7 +295,7 @@ impl CatalogClient for LakekeeperCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let (mut generic, mut iceberg) = (Vec::new(), Vec::new());
         {
             let listed_generic = self.listed_generic();
@@ -311,7 +311,11 @@ impl CatalogClient for LakekeeperCatalogClient {
             let mut listing = self.iceberg.load_listed_tables(&iceberg).await?;
             let reads = RwLock::new(());
             let admissions = stream::iter(generic)
-                .map(|(ident, format)| self.admit_generic(ident, format, &reads))
+                .map(|(ident, format)| async {
+                    self.admit_generic(ident.clone(), format, &reads)
+                        .await
+                        .map_err(|error| ListingError::Table { ident, error })
+                })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect::<Vec<TableAdmission>>()
                 .await?;

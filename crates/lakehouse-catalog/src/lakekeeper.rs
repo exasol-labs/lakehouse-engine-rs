@@ -519,8 +519,8 @@ async fn list_generic_tables(
     })
 }
 
-/// Why one generic table alone cannot be read, which a listing skips. A refresh drops either from
-/// the virtual schema, so only a stale one is worth a refresh.
+/// Why one generic table alone cannot be read. A refresh drops a stale one from the virtual
+/// schema and fails on a refused one, so only a stale one is worth a refresh.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GenericTableFault {
     /// The table is gone or has a format the adapter cannot read.

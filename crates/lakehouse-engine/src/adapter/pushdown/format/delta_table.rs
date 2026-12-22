@@ -63,7 +63,7 @@ impl DeltaTable {
 
 /// Declares a Delta table from its current snapshot alone, as a catalog would: each column's
 /// Spark type JSON, the partition columns, and the column-mapping mode in force. The inner error
-/// names why the kernel refused the snapshot. A failed storage read is the outer error. The
+/// names why the table is unsupported. Any other failure to open the log is the outer error. The
 /// protocol gate does not run: a gated table is still declared, and its queries fail at pushdown.
 pub(crate) async fn declare_from_storage(
     table_root: &str,
@@ -76,8 +76,8 @@ pub(crate) async fn declare_from_storage(
     let opened = off_the_runtime(move || Ok(DeltaSnapshot::open(store, &root, None))).await?;
     let snapshot = match opened {
         Ok(snapshot) => snapshot,
-        Err(OpenError::Refused(refusal)) => {
-            return Ok(Err(redacted(refusal, &secrets).to_string()));
+        Err(OpenError::Unsupported(cause)) => {
+            return Ok(Err(redacted(cause, &secrets).to_string()));
         }
         Err(error) => return Err(redacted(error.into(), &secrets)),
     };

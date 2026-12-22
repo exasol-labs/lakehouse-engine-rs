@@ -1711,6 +1711,7 @@ fn missing_column_declares_the_union_and_nulls_the_absent_column() {
     }
 }
 
+/// Scenario: A table that cannot be read fails the request under every catalog kind
 #[test]
 fn incompatible_pair_fails_create_naming_column_and_files() {
     setup();
@@ -1723,7 +1724,16 @@ fn incompatible_pair_fails_create_naming_column_and_files() {
         BASE_INCOMPATIBLE,
     );
     let msg = error_text(&resp, "CREATE over an incompatible file pair");
-    assert_mentions(&msg, &["X", "file1.parquet", "file2.parquet"]);
+    assert_mentions(
+        &msg,
+        &[
+            "table 'INCOMPATIBLE' cannot be read",
+            "X",
+            "file1.parquet",
+            "file2.parquet",
+            "TABLE_EXCLUDE",
+        ],
+    );
     assert!(
         !msg.contains("lhadminsecret123"),
         "error must not leak credential values: {msg}"
@@ -4158,6 +4168,7 @@ fn refresh_tracks_storage_changes_and_a_failed_refresh_keeps_the_schema() {
         &[&[Some("1"), Some("2")]],
     );
     let conflict_names = [
+        "table 'T_CONFLICT' cannot be read",
         "Parquet column 'X'",
         "Int64",
         "Utf8",

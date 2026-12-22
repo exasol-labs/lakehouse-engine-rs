@@ -154,6 +154,31 @@ pub struct CatalogListing {
     pub skipped: Vec<SkippedTable>,
 }
 
+/// Why a listing failed. An unsupported table is no failure: it is a [`SkippedTable`].
+#[derive(Debug)]
+pub enum ListingError {
+    Table {
+        ident: CatalogTableIdent,
+        error: UdfError,
+    },
+    /// The source failed outside the load of any one table.
+    Source(UdfError),
+}
+
+impl From<UdfError> for ListingError {
+    fn from(error: UdfError) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl std::fmt::Display for ListingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Table { error, .. } | Self::Source(error) => error.fmt(f),
+        }
+    }
+}
+
 /// How a listing classified one table. Each catalog kind decides it in one function that both
 /// of its listing paths call, so they agree on admission and skip reason.
 #[derive(Debug, Clone, PartialEq)]
@@ -190,7 +215,7 @@ pub trait CatalogClient: Send + Sync {
         &'a self,
         namespace: &[String],
         exposes: &'a (dyn Fn(&CatalogTableIdent) -> bool + Sync),
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + 'a>> {
         let namespace = namespace.to_vec();
         Box::pin(async move {
             let idents: Vec<CatalogTableIdent> = self
@@ -215,7 +240,7 @@ pub trait CatalogClient: Send + Sync {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>>;
 
     /// The catalog prefix a resolved session found, for a later client to reuse. `None` for a
     /// kind without one.
@@ -341,7 +366,7 @@ impl CatalogClient for IcebergRestCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             if idents.is_empty() {
@@ -352,7 +377,11 @@ impl CatalogClient for IcebergRestCatalogClient {
             }
             let session = self.session().await?;
             let admissions: Vec<TableAdmission> = stream::iter(idents)
-                .map(|ident| async move { self.admit_on_session(session, &ident).await })
+                .map(|ident| async move {
+                    self.admit_on_session(session, &ident)
+                        .await
+                        .map_err(|error| ListingError::Table { ident, error })
+                })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()
                 .await?;

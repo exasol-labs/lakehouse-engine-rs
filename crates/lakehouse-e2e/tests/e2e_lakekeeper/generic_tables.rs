@@ -3,8 +3,8 @@
 //! check. Each test owns its namespace and virtual schema in the vended warehouse.
 
 use super::common::e2e_harness::{
-    VsProps, create_virtual_schema_with_password, enumerated_table_names, error_text, exa_conn,
-    schema_notes, skipped_entries, sorted_rows, table_comment,
+    VsProps, assert_query_fails, create_virtual_schema_with_password, enumerated_table_names,
+    error_text, exa_conn, schema_notes, skipped_entries, sorted_rows, table_comment,
     try_create_virtual_schema_with_password, value_to_string,
 };
 use super::common::exasol_ws::ExaConn;
@@ -33,6 +33,7 @@ use arrow::record_batch::RecordBatch;
 use serde_json::json;
 use std::sync::Arc;
 
+const FIRST_COMMIT: &str = "_delta_log/00000000000000000000.json";
 const ORACLE_SCHEMA: &str = "GT_ORACLE";
 const CONN_GT_VENDED: &str = "GT_VENDED_CREDS";
 const CONN_GT_STATIC: &str = "GT_STATIC_CREDS";
@@ -275,10 +276,10 @@ fn generic_tables_are_listed_with_columns_from_their_files() {
     assert!(skipped_entries(&mut conn, "GT_LISTING").is_empty());
 }
 
-/// Scenario: A generic table the adapter cannot read is skipped with its reason
+/// Scenario: A generic table the adapter does not support is skipped with its reason
 /// Scenario: Every skipped table is recorded with its reason under every catalog kind
 #[test]
-fn unreadable_generic_tables_are_skipped_with_reasons() {
+fn unsupported_generic_tables_are_skipped_with_reasons() {
     setup();
     let mut conn = exa_conn();
     let ns = ["gt_skips"];
@@ -287,11 +288,8 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
     register_generic_table(WAREHOUSE_VENDED, &ns, "lance_t", "lance", None);
     register_generic_table(WAREHOUSE_VENDED, &ns, "ice_t", "iceberg", None);
     register_generic_table(WAREHOUSE_VENDED, &ns, "empty_parquet", "parquet", None);
-    let no_log = register_generic_table(WAREHOUSE_VENDED, &ns, "no_log", "delta", None);
-    write_object_under(&no_log, "README.txt", "not a delta table");
     let future = delta_generic(&ns, "future_feature", "basic_partitioned", None);
-    let first_commit = "_delta_log/00000000000000000000.json";
-    let gated = vendored_file("basic_partitioned", first_commit).replace(
+    let gated = vendored_file("basic_partitioned", FIRST_COMMIT).replace(
         r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
         r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#,
     );
@@ -299,7 +297,7 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
         gated.contains("futureFeature"),
         "the fixture's protocol line was replaced"
     );
-    write_object_under(&future, first_commit, gated);
+    write_object_under(&future, FIRST_COMMIT, gated);
 
     create_lakekeeper_vs(&mut conn, "GT_SKIPS", "gt_skips");
 
@@ -318,14 +316,13 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
         [
             "gt_skips.empty_parquet",
             "gt_skips.future_feature",
-            "gt_skips.ice_t",
-            "gt_skips.no_log"
+            "gt_skips.ice_t"
         ],
         "{skipped:?}"
     );
     assert_eq!(skipped[0].1, "holds no data file", "{skipped:?}");
     assert!(
-        skipped[1].1.starts_with("Delta log cannot be read: ")
+        skipped[1].1.starts_with("unsupported Delta table: ")
             && skipped[1].1.contains("futureFeature"),
         "{skipped:?}"
     );
@@ -334,15 +331,12 @@ fn unreadable_generic_tables_are_skipped_with_reasons() {
         "generic table format 'iceberg' is not readable as a generic table; register it as an \
          Iceberg table"
     );
-    assert!(
-        skipped[3].1.starts_with("Delta log cannot be read: "),
-        "{skipped:?}"
-    );
 }
 
-/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+/// Scenario: A generic table that cannot be read fails the request
+/// Scenario: A table that cannot be read fails the request under every catalog kind
 #[test]
-fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
+fn an_unreadable_generic_table_fails_the_request_until_it_is_excluded() {
     create_proxy_virtual_schema();
     let mut conn = exa_conn();
     // `scripts/proxy/filter` answers 403 to this table's load and to every storage request
@@ -353,6 +347,10 @@ fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
     delta_generic(&load_ns, "readable", "basic_partitioned", None);
     let files = register_generic_table(WAREHOUSE_VENDED, &load_ns, "files_t", "pdf", None);
     write_object_under(&files, "a.pdf", "a file");
+    let no_log = register_generic_table(WAREHOUSE_VENDED, &load_ns, "no_log", "delta", None);
+    write_object_under(&no_log, "README.txt", "not a delta table");
+    let corrupt = delta_generic(&load_ns, "corrupt_log", "basic_partitioned", None);
+    write_object_under(&corrupt, FIRST_COMMIT, "not a Delta log");
     let files_ns = ["gt_fail_files"];
     ensure_namespace(WAREHOUSE_VENDED, &files_ns);
     register_generic_table_at(
@@ -378,22 +376,36 @@ fn a_refused_generic_load_is_skipped_and_a_failing_storage_fails_the_request() {
             .with_catalog_kind("LAKEKEEPER")
     };
 
+    for (table, cause) in [
+        ("FORBIDDEN", "403"),
+        ("NO_LOG", "no_log"),
+        ("CORRUPT_LOG", "corrupt_log"),
+    ] {
+        let resp = try_create_virtual_schema_with_password(
+            &mut conn,
+            &props("GT_FAIL_LOAD", "gt_fail_load").with_property("TABLE_INCLUDE", table),
+            &proxy_catalog_uri(),
+            &vended().via_proxy(),
+        );
+        let message = error_text(&resp, table);
+        let named = format!("table '{table}' cannot be read");
+        for part in [named.as_str(), cause, "TABLE_EXCLUDE"] {
+            assert!(message.contains(part), "must name {part}: {message}");
+        }
+        assert!(!message.contains("eyJ"), "leaks a token: {message}");
+    }
+
     create_virtual_schema_with_password(
         &mut conn,
-        &props("GT_FAIL_LOAD", "gt_fail_load"),
+        &props("GT_FAIL_LOAD", "gt_fail_load")
+            .with_property("TABLE_EXCLUDE", "FORBIDDEN,NO_LOG,CORRUPT_LOG"),
         &proxy_catalog_uri(),
         &vended().via_proxy(),
     );
     let mut tables = enumerated_table_names(&mut conn, "GT_FAIL_LOAD");
     tables.sort();
     assert_eq!(tables, ["FILES_T", "READABLE"]);
-    let skipped = skipped_entries(&mut conn, "GT_FAIL_LOAD");
-    assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert_eq!(skipped[0].0, "gt_fail_load.forbidden");
-    assert!(
-        skipped[0].1.contains("403") && !skipped[0].1.contains("eyJ"),
-        "{skipped:?}"
-    );
+    assert!(skipped_entries(&mut conn, "GT_FAIL_LOAD").is_empty());
 
     let resp = try_create_virtual_schema_with_password(
         &mut conn,
@@ -675,7 +687,7 @@ fn scoped_refresh_loads_only_the_requested_generic_table() {
         "both tables read at CREATE: {skipped:?}"
     );
 
-    // A gap in the beta table's log makes it unreadable, so loading it would drop it.
+    // A gap in the beta table's log makes it unreadable, so loading it fails the refresh.
     write_object_under(&second, "_delta_log/00000000000000000099.json", "{}");
     conn.execute("ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES ALPHA");
     let mut tables = enumerated_table_names(&mut conn, "GT_SCOPED");
@@ -687,8 +699,18 @@ fn scoped_refresh_loads_only_the_requested_generic_table() {
         6
     );
 
-    conn.execute("ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES BETA");
-    assert_eq!(enumerated_table_names(&mut conn, "GT_SCOPED"), ["ALPHA"]);
+    assert_query_fails(
+        &mut conn,
+        "ALTER VIRTUAL SCHEMA GT_SCOPED REFRESH TABLES BETA",
+        &["table 'BETA' cannot be read", "TABLE_EXCLUDE"],
+    );
+    let mut tables = enumerated_table_names(&mut conn, "GT_SCOPED");
+    tables.sort();
+    assert_eq!(
+        tables,
+        ["ALPHA", "BETA"],
+        "a failed refresh changes nothing"
+    );
     delete_fixture_object(&broken);
 }
 

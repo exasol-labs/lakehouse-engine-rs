@@ -35,7 +35,7 @@ pub use catalog_http::RepeatSafety;
 pub use client::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogTable,
     CatalogTableIdent, ColumnSourceType, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient,
-    PartitionFormat, SkipReason, SkippedTable, TableAdmission, TableFormat,
+    ListingError, PartitionFormat, SkipReason, SkippedTable, TableAdmission, TableFormat,
     catalog_identifier_string,
 };
 pub use client_options::{
