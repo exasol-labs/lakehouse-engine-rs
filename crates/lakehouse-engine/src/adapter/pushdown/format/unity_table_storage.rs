@@ -3,12 +3,17 @@ use std::sync::Arc;
 
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogCommits, CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
+    CatalogTable, StaticStoreAddress, StorageBackend, UnityCatalogSession,
     resolve_uc_vended_storage, with_bucket_region,
 };
 use object_store::ObjectStore;
+use vs_expression::Expr;
 
-use super::{ConnectionStorage, checked_storage_location, redacted};
+use super::{
+    ConnectionStorage, DeltaTable, LoadedTable, PlannedFiles, UdfFuture, checked_storage_location,
+    redacted,
+};
+use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::build_table_root_store;
 use crate::scan::spec::{DEFAULT_S3_MAX_CONNECTIONS, LogicalField};
@@ -99,21 +104,27 @@ impl<'a> UnityTableStorage<'a> {
         with_bucket_region(backend, table_root).await
     }
 
-    /// Whether the table's Unity Catalog entry names it catalog-managed, so its commits are
-    /// worth loading before its log.
-    pub(super) fn names_catalog_managed(&self) -> bool {
-        is_catalog_managed(&self.table.properties)
-    }
-
-    /// The catalog, not `_delta_log/`, is the source of truth for a catalog-managed table's
-    /// latest version. `None` when Unity Catalog reports no ratified version.
-    pub(super) async fn catalog_commits(&self) -> Result<Option<CatalogCommits>, UdfError> {
-        self.session.catalog_commits(&self.table.ident).await
+    /// The entry alone decides whether commits are loaded. The kernel refuses a catalog-managed
+    /// log opened without them, so an entry that omits the feature never reads a stale version.
+    pub(in crate::adapter::pushdown) async fn open_delta(&self) -> Result<DeltaTable, UdfError> {
+        let (table_root, effective_storage, store) = self.open_store().await?;
+        let commits = if is_catalog_managed(&self.table.properties) {
+            self.session.catalog_commits(&self.table.ident).await?
+        } else {
+            None
+        };
+        DeltaTable::open(table_root, effective_storage, store, commits).await
     }
 
     /// Read from the properties the table load already carries, so it costs no request.
-    pub(super) fn distinct_counts(&self) -> PropertyDistinctCounts {
-        PropertyDistinctCounts::of(&self.table.properties)
+    pub(in crate::adapter::pushdown) fn with_distinct_counts(
+        &self,
+        table: Arc<dyn LoadedTable>,
+    ) -> Arc<dyn LoadedTable> {
+        Arc::new(UnityTable {
+            table,
+            distinct_counts: PropertyDistinctCounts::of(&self.table.properties),
+        })
     }
 
     fn table_name(&self) -> String {
@@ -131,13 +142,35 @@ fn is_catalog_managed(properties: &BTreeMap<String, String>) -> bool {
     .any(|key| properties.contains_key(*key))
 }
 
+/// A loaded table of any format that answers distinct counts from its Unity entry's properties.
+struct UnityTable {
+    table: Arc<dyn LoadedTable>,
+    distinct_counts: PropertyDistinctCounts,
+}
+
+impl LoadedTable for UnityTable {
+    fn prune<'a>(
+        &'a self,
+        declared: &'a DeclaredSchema,
+        filter: Option<&'a Expr>,
+    ) -> UdfFuture<'a, PlannedFiles> {
+        self.table.prune(declared, filter)
+    }
+
+    fn distinct_counts<'a>(
+        &'a self,
+        columns: &'a [&'a LogicalField],
+    ) -> UdfFuture<'a, Vec<Option<u64>>> {
+        Box::pin(async move { Ok(self.distinct_counts.answer(columns)) })
+    }
+}
+
 const COLUMN_STATISTICS_PREFIX: &str = "spark.sql.statistics.colStats.";
 const DISTINCT_COUNT_SUFFIX: &str = ".distinctCount";
 
 /// The `distinctCount` column statistics Spark records in a Unity table's properties, keyed by
 /// the column's catalog name.
-#[derive(Debug, Clone, Default)]
-pub(super) struct PropertyDistinctCounts(BTreeMap<String, u64>);
+struct PropertyDistinctCounts(BTreeMap<String, u64>);
 
 impl PropertyDistinctCounts {
     fn of(properties: &BTreeMap<String, String>) -> Self {
@@ -154,7 +187,7 @@ impl PropertyDistinctCounts {
         )
     }
 
-    pub(super) fn answer(&self, columns: &[&LogicalField]) -> Vec<Option<u64>> {
+    fn answer(&self, columns: &[&LogicalField]) -> Vec<Option<u64>> {
         columns
             .iter()
             .map(|field| self.0.get(&field.name).copied())

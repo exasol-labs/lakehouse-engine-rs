@@ -87,7 +87,7 @@ async fn lists_tables_in_catalog_schema() {
     );
     assert_eq!(
         orders.columns[1].source_type,
-        ColumnSourceType::Unity {
+        ColumnSourceType::Spark {
             type_json: Some(
                 r#"{"name":"amount","type":"decimal(10,2)","nullable":true,"metadata":{}}"#
                     .to_string()
@@ -262,7 +262,7 @@ async fn loads_table_metadata_with_columns() {
     );
     assert_eq!(
         table.columns[1].source_type,
-        ColumnSourceType::Unity {
+        ColumnSourceType::Spark {
             type_json: Some(
                 r#"{"name":"amount","type":"decimal(10,2)","nullable":true,"metadata":{}}"#
                     .to_string()

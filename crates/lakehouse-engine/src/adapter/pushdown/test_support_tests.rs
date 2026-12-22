@@ -1017,7 +1017,7 @@ pub(crate) fn iceberg_source(primitive: iceberg::spec::PrimitiveType) -> ColumnS
 }
 
 pub(crate) fn unity_column(name: &str, type_json: Option<String>) -> CatalogColumn {
-    CatalogColumn::new(name, ColumnSourceType::Unity { type_json })
+    CatalogColumn::new(name, ColumnSourceType::Spark { type_json })
 }
 
 pub(crate) fn glue_catalog_table(

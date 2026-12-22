@@ -369,7 +369,7 @@ fn neutral_column(column: ColumnInfo) -> CatalogColumn {
         comment: column.comment,
         ..CatalogColumn::new(
             column.name,
-            ColumnSourceType::Unity {
+            ColumnSourceType::Spark {
                 type_json: column.type_json,
             },
         )

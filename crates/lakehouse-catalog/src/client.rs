@@ -39,7 +39,8 @@ pub enum CatalogTableType {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnSourceType {
     Iceberg(iceberg::spec::NestedFieldRef),
-    Unity {
+    /// The `StructField` JSON of a Spark schema, as Unity Catalog and a Delta log state it.
+    Spark {
         type_json: Option<String>,
     },
     /// A scan-spec type tag, not an Arrow `DataType`: this crate must not depend on `arrow`.

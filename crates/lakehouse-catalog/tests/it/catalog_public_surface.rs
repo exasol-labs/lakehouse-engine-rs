@@ -132,7 +132,7 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
         namespace: vec!["ns".into()],
         name: "t".into(),
     };
-    let unity_source = ColumnSourceType::Unity {
+    let unity_source = ColumnSourceType::Spark {
         type_json: Some("{\"type\":\"integer\"}".into()),
     };
     let column = CatalogColumn {

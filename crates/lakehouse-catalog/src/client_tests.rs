@@ -45,7 +45,7 @@ impl FixedCatalogClient {
             metadata_location: None,
             columns: vec![CatalogColumn::new(
                 "total",
-                ColumnSourceType::Unity { type_json: None },
+                ColumnSourceType::Spark { type_json: None },
             )],
             properties: Default::default(),
         }

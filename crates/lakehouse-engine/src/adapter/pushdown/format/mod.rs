@@ -36,7 +36,7 @@ mod unity_table_storage;
 
 pub(super) use catalog_parquet_table::CatalogParquetTable;
 pub(super) use delta_table::DeltaTable;
-pub(crate) use delta_table::{DeltaDeclaration, declare_from_storage};
+pub(crate) use delta_table::declare_from_storage;
 pub(super) use file_table::FileTable;
 pub(super) use iceberg::IcebergTable;
 pub(super) use parquet_directory_table::ParquetDirectoryTable;
@@ -61,7 +61,7 @@ pub(crate) fn declare_columns(table: &CatalogTable) -> Vec<Option<String>> {
                 (None, ColumnSourceType::Iceberg(field)) => {
                     Some(iceberg::declaration(field).encode())
                 }
-                (None, ColumnSourceType::Unity { .. } | ColumnSourceType::Glue { .. }) => {
+                (None, ColumnSourceType::Spark { .. } | ColumnSourceType::Glue { .. }) => {
                     catalog_declared.get(index).map(ColumnDeclaration::encode)
                 }
                 (None, ColumnSourceType::Parquet(_)) => None,
@@ -92,8 +92,6 @@ pub(super) fn redacted(error: UdfError, secrets: &[&str]) -> UdfError {
     UdfError::User(redact_error_text(&error.to_string(), secrets))
 }
 
-/// A Delta or Hive partition value is a string, so a binary column's value travels as the lowercase
-/// hex of its UTF-8 bytes, the form the Iceberg reader writes and `scan::partition_scalar` decodes.
 /// Each field's name with the Arrow type of its tag, exactly as the scan types the column.
 pub(super) fn column_types<'f>(
     fields: impl IntoIterator<Item = &'f LogicalField>,
@@ -104,6 +102,8 @@ pub(super) fn column_types<'f>(
         .collect()
 }
 
+/// A Delta or Hive partition value is a string, so a binary column's value travels as the lowercase
+/// hex of its UTF-8 bytes, the form the Iceberg reader writes and `scan::partition_scalar` decodes.
 fn hex_binary_partition_values(files: &mut [FileEntry], logical_schema: &[LogicalField]) {
     let binary: Vec<&str> = logical_schema
         .iter()

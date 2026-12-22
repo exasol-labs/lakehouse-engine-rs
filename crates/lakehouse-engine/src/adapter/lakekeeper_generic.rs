@@ -24,7 +24,7 @@ use tokio::sync::RwLock;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::direct_storage::admit_directory;
 use crate::adapter::parquet_directory::DirectoryOptions;
-use crate::adapter::pushdown::{DeltaDeclaration, declare_from_storage};
+use crate::adapter::pushdown::declare_from_storage;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::file_attributes::file_table_fields;
@@ -183,10 +183,8 @@ impl LakekeeperCatalogClient {
                 match declare_from_storage(&table.root, &table.backend, store, ident.clone())
                     .await?
                 {
-                    DeltaDeclaration::Declared(declared) => TableAdmission::Admitted(*declared),
-                    DeltaDeclaration::Refused(reason) => {
-                        skipped(ident, format!("Delta log cannot be read: {reason}"))
-                    }
+                    Ok(declared) => TableAdmission::Admitted(declared),
+                    Err(reason) => skipped(ident, format!("Delta log cannot be read: {reason}")),
                 }
             }
             GenericFormat::Parquet => {

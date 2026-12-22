@@ -30,14 +30,13 @@ use delta_kernel::Snapshot;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::SchemaRef;
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::table_features::ColumnMappingMode;
+use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::{LogPath, PredicateRef};
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use exasol_udf_sdk::error::UdfError;
 use object_store::ObjectStore;
 
-use super::delta_protocol::ensure_readable;
 use crate::scan::spec::{DeleteMechanism, DeltaDeletionVectorStorage, FileEntry};
 
 #[cfg(test)]
@@ -54,11 +53,9 @@ pub(super) struct DeltaSnapshot {
 /// Why a Delta snapshot did not open.
 #[derive(Debug)]
 pub(super) enum OpenError {
-    /// The log and the catalog commits given, or their absence, disagree on whether the table
-    /// is catalog-managed.
-    CatalogMismatch(UdfError),
-    /// The kernel refused the log it read, such as a protocol it does not support or a location
-    /// without a log, as opposed to a storage read that failed.
+    /// The kernel refused the log it read, such as a protocol it does not support, a location
+    /// without a log, or a catalog-managed log without catalog commits, as opposed to a storage
+    /// read that failed.
     Refused(UdfError),
     Failed(UdfError),
 }
@@ -72,9 +69,7 @@ impl From<UdfError> for OpenError {
 impl From<OpenError> for UdfError {
     fn from(error: OpenError) -> Self {
         match error {
-            OpenError::CatalogMismatch(error)
-            | OpenError::Refused(error)
-            | OpenError::Failed(error) => error,
+            OpenError::Refused(error) | OpenError::Failed(error) => error,
         }
     }
 }
@@ -106,26 +101,9 @@ fn wraps_storage_failure(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 impl DeltaSnapshot {
-    /// The protocol gate runs here, so a `DeltaSnapshot`'s existence proves its protocol was
-    /// checked. `catalog` pins a catalog-managed table to its ratified version and commits.
+    /// The snapshot, without the reader-feature gate. `catalog` pins a catalog-managed table to
+    /// its ratified version and commits.
     pub(super) fn open(
-        store: Arc<dyn ObjectStore>,
-        table_root: &str,
-        catalog: Option<CatalogCommits>,
-    ) -> Result<Self, OpenError> {
-        let opened = Self::open_ungated(store, table_root, catalog)?;
-        let protocol = opened.snapshot.table_configuration().protocol();
-        ensure_readable(protocol.reader_features().unwrap_or_default()).map_err(|refusal| {
-            UdfError::User(format!(
-                "cannot read Delta table root '{table_root}': {refusal}"
-            ))
-        })?;
-        Ok(opened)
-    }
-
-    /// The snapshot without the reader-feature gate, for a declaration that must not depend on
-    /// it: a gated table is still declared, and its queries fail at pushdown.
-    pub(super) fn open_ungated(
         store: Arc<dyn ObjectStore>,
         table_root: &str,
         catalog: Option<CatalogCommits>,
@@ -147,18 +125,20 @@ impl DeltaSnapshot {
         let snapshot = builder.build(&engine).map_err(|cause| match cause {
             // Without catalog commits, the kernel's only such error is a catalog-managed log.
             delta_kernel::KernelError::MaxCatalogVersion(_) if without_catalog => {
-                OpenError::CatalogMismatch(UdfError::User(format!(
+                OpenError::Refused(UdfError::User(format!(
                     "the Delta log of table root '{table_root}' declares the table \
-                     catalog-managed, but Unity Catalog reports no ratified version for it"
+                     catalog-managed, but the catalog supplied no ratified version for it"
                 )))
-            }
-            delta_kernel::KernelError::MaxCatalogVersion(_) => {
-                OpenError::CatalogMismatch(failed(&cause))
             }
             cause if is_storage_failure(&cause) => OpenError::Failed(failed(&cause)),
             cause => OpenError::Refused(failed(&cause)),
         })?;
         Ok(Self { engine, snapshot })
+    }
+
+    pub(super) fn reader_features(&self) -> &[TableFeature] {
+        let protocol = self.snapshot.table_configuration().protocol();
+        protocol.reader_features().unwrap_or_default()
     }
 
     pub(super) fn schema(&self) -> SchemaRef {
@@ -248,7 +228,7 @@ fn catalog_log_tail(
             let name = &commit.file_name;
             let refused = || {
                 UdfError::User(format!(
-                    "Unity Catalog named '{name}' as commit {} of Delta table root \
+                    "the catalog named '{name}' as commit {} of Delta table root \
                      '{table_root}', which is not a staged commit file of that version",
                     commit.version
                 ))

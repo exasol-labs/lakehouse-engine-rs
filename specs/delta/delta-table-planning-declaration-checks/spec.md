@@ -20,9 +20,9 @@ This is a sibling of `delta/delta-table-planning`, which owns the rest of Delta 
 * *THEN* the Delta format reader SHALL compare the declaration with the gated snapshot it already
   opens, and each query SHALL fail before any file is planned with an error naming the table, stating
   which part disagrees (the log's column-mapping mode against the declared binding keys, or the log's
-  partition columns against the declared ones), and stating that the fix is to give the catalog
-  entry the Delta schema's column metadata and properties, then run `ALTER VIRTUAL SCHEMA ...
-  REFRESH`
+  partition columns against the declared ones), and stating that the fix is to run `ALTER VIRTUAL
+  SCHEMA ... REFRESH` and, if the error remains, to correct the column metadata and table properties
+  in the catalog entry and run it again
 * *AND* the reader MUST NOT re-derive a logical field, a binding key, or a partition column from the
   log, because the check refuses a disagreeing declaration and never repairs it
 * *AND* a declaration in which every non-refused field carries exactly the key the snapshot's mode

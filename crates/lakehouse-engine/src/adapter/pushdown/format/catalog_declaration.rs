@@ -9,18 +9,18 @@ use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::spec::LogicalField;
 use crate::types::hive_type::parse_hive_type;
-use crate::types::mapping::{arrow_type_to_tag, unity_spark_field};
+use crate::types::mapping::{arrow_type_to_tag, parse_spark_field};
 
 /// The table property carrying a Delta table's column-mapping mode (PROTOCOL.md § Column Mapping).
 pub(super) const COLUMN_MAPPING_MODE_PROPERTY: &str = "delta.columnMapping.mode";
 
-/// The Unity Delta, Unity Parquet, and Glue Parquet arm of [`super::declare_columns`], one entry
+/// The Delta, Unity Parquet, and Glue Parquet arm of [`super::declare_columns`], one entry
 /// per column in catalog order. Unusable metadata refuses columns, never the statement.
 pub(super) fn declare(table: &CatalogTable) -> Vec<ColumnDeclaration> {
     let (label, mode) = match (&table.format, table.columns.first().map(|c| &c.source_type)) {
-        (TableFormat::Parquet, Some(ColumnSourceType::Unity { .. })) => ("Unity Parquet", None),
+        (TableFormat::Parquet, Some(ColumnSourceType::Spark { .. })) => ("Unity Parquet", None),
         (TableFormat::Parquet, Some(ColumnSourceType::Glue { .. })) => ("Glue", None),
-        (TableFormat::Delta, Some(ColumnSourceType::Unity { .. })) => {
+        (TableFormat::Delta, Some(ColumnSourceType::Spark { .. })) => {
             ("Delta", table.properties.get(COLUMN_MAPPING_MODE_PROPERTY))
         }
         _ => return Vec::new(),
@@ -115,8 +115,8 @@ fn classify_columns(
 /// a file missing the column reads NULL, which a required declaration would fail.
 fn spark_field(column: &CatalogColumn, format: &TableFormat) -> Result<StructField, String> {
     match &column.source_type {
-        ColumnSourceType::Unity { type_json } => {
-            unity_spark_field(type_json.as_deref()).map(|field| StructField {
+        ColumnSourceType::Spark { type_json } => {
+            parse_spark_field(type_json.as_deref()).map(|field| StructField {
                 name: column.name.clone(),
                 nullable: field.nullable || *format == TableFormat::Parquet,
                 ..field
