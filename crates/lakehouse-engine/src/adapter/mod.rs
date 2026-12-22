@@ -29,7 +29,7 @@ use crate::adapter::column_notes::{checked_note, declares_not_null};
 use crate::adapter::connection::ConnectionCreds;
 use crate::adapter::connection::{Resolved, read_connection, storage_block};
 use crate::adapter::direct_storage::DirectStorageCatalogClient;
-use crate::adapter::permission::{PermissionCheck, PermissionSettings};
+use crate::adapter::permission::PermissionCheck;
 use crate::adapter::properties::{Check, PROP_CATALOG_CONNECTION, PROP_NAMESPACE, VsProperties};
 use crate::adapter::pushdown::{
     AdapterRequest, ConnectionStorage, PushdownContext, ScanCatalog, ScanUdfs, StatementClock,
@@ -44,6 +44,7 @@ use crate::adapter::tables::{
     catalog_identifier_string, flatten_table_name, reject_name_collisions,
 };
 use crate::adapter::tuning::{Tuning, metadata_read_concurrency, resolve_nr_of_cores};
+use crate::permission::PermissionSettings;
 use crate::scan::sealed::SealedStorageKey;
 use crate::scan::spec::StorageBackend;
 use crate::types::exasol_type::{ExasolType, exasol_type_to_json};

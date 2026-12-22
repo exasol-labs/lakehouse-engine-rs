@@ -6,7 +6,7 @@ A user exports an Exasol table, a query over virtual schema tables, or a query t
 
 * Statement, options, and writer count: export/export-options § Background.
 * "Read through a virtual schema" means a `SELECT` over a virtual schema that the same CONNECTION backs and that lists the table.
-* A source with no rows reaches no writer. It creates no table, adds no snapshot to an existing table, and has its columns checked by no writer, so a zero-row source with a `TIMESTAMP(7)` to `TIMESTAMP(9)` column, or with columns that an existing table does not accept, also succeeds with a row count of 0.
+* A source with no rows reaches no writer. It creates no table, adds no snapshot to an existing table, and has its columns checked by no writer, so a zero-row source with a `TIMESTAMP(7)` to `TIMESTAMP(9)` column, or with columns that an existing table does not accept, also succeeds with a row count of 0. Under the Lakekeeper permission check such an export still needs the right on its target: access-control/export-permission-check.
 
 ## Scenarios
 

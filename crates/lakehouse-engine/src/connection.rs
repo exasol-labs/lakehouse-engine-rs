@@ -77,24 +77,6 @@ pub(crate) fn check_field_names(name: &str, json: &serde_json::Value) -> Result<
     )))
 }
 
-/// A permission policy field, empty read as absent. Another JSON type is refused, so a policy is
-/// never dropped silently.
-pub(crate) fn policy_field<'a>(
-    name: &str,
-    json: &'a serde_json::Value,
-    field: &str,
-) -> Result<Option<&'a str>, UdfError> {
-    match json.get(field) {
-        None => Ok(None),
-        Some(serde_json::Value::String(value)) => {
-            Ok(Some(value.as_str()).filter(|v| !v.is_empty()))
-        }
-        Some(_) => Err(UdfError::User(format!(
-            "CONNECTION '{name}' field '{field}' must be a JSON string"
-        ))),
-    }
-}
-
 pub(crate) fn parse_creds(json: &serde_json::Value) -> ConnectionCreds {
     let text = |key: &str| {
         json.get(key)

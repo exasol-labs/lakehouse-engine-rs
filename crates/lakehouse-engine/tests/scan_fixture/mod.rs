@@ -1,13 +1,122 @@
 //! Fixtures shared by the engine's host test binaries: resolved scan storage, join specs, declared
-//! output columns, and a batch-capturing UDF context.
+//! output columns, a batch-capturing UDF context, local Parquet files, and hooked object stores.
 #![allow(dead_code)]
 
 pub mod concurrency_probe;
+pub mod hooked_store;
+pub mod local_files;
 
-use lakehouse_engine::scan::ResolvedScanStorage;
+use std::sync::Arc;
+
+use arrow::array::{Array, AsArray};
+use arrow::datatypes::{DataType, Int64Type};
+use datafusion::execution::context::SessionContext;
+use lakehouse_engine::scan::diagnostics::PhaseTimers;
 use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, JoinSpec, JoinType, ScanSpec, ScanStorage, StorageBackend,
+    CommonScanSpec, FileEntry, JoinSpec, JoinType, LogicalField, ScanSpec, ScanStorage, ScanTuning,
+    StorageBackend, StorageProps,
 };
+use lakehouse_engine::scan::{
+    ResolvedScanStorage, run_raw_scan_with_session, session_config_for_spec,
+};
+use object_store::ObjectStore;
+use object_store::local::LocalFileSystem;
+
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test runtime")
+        .block_on(future)
+}
+
+/// A storage no test reaches: each registers its own store or reads `file://` paths.
+pub fn inline_storage() -> ScanStorage {
+    ScanStorage::Inline(StorageBackend::S3(StorageProps {
+        endpoint: "http://localhost:9000".into(),
+        region: "us-east-1".into(),
+        access_key: "k".into(),
+        secret_key: "SECRETKEY".into(),
+        allow_http: true,
+        ..Default::default()
+    }))
+}
+
+pub fn small_batches() -> ScanTuning {
+    ScanTuning {
+        df_batch_size: 64,
+        ..Default::default()
+    }
+}
+
+pub fn logical_field(
+    field_id: Option<i32>,
+    name: &str,
+    arrow_type: &str,
+    nullable: bool,
+) -> LogicalField {
+    LogicalField {
+        field_id,
+        name: name.to_string(),
+        arrow_type: arrow_type.to_string(),
+        nullable,
+        initial_default: None,
+        nested: None,
+        physical_name: None,
+    }
+}
+
+/// The batches a raw scan emits when `store` serves the scheme and host of `register_url`.
+pub async fn run_scan_with_store(
+    spec: &ScanSpec,
+    register_url: &str,
+    store: Arc<dyn ObjectStore>,
+    emits: &[ExaType],
+) -> Result<Vec<RecordBatch>, UdfError> {
+    let session = SessionContext::new_with_config(session_config_for_spec(spec));
+    session
+        .runtime_env()
+        .register_object_store(&url::Url::parse(register_url).expect("register url"), store);
+    let mut ctx = BatchCapturingCtx::declaring(TestContext::scalar(vec![]), emits);
+    let mut timers = PhaseTimers::start();
+    let storage = resolved_storage(spec);
+    run_raw_scan_with_session(&mut ctx, &session, spec, &storage, &mut timers).await?;
+    Ok(ctx.into_batches())
+}
+
+pub fn run_local_scan(spec: &ScanSpec, register_url: &str, emits: &[ExaType]) -> Vec<RecordBatch> {
+    let store = Arc::new(LocalFileSystem::new());
+    block_on(run_scan_with_store(spec, register_url, store, emits)).expect("raw scan must succeed")
+}
+
+pub fn total_rows(batches: &[RecordBatch]) -> usize {
+    batches.iter().map(|b| b.num_rows()).sum()
+}
+
+/// The sorted integers of the first column.
+pub fn ids_of(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut ids: Vec<i64> = batches.iter().flat_map(first_column_ids).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The first two columns in emit order. A plan may yield text as `Utf8View`, the emit path `Utf8`.
+pub fn id_name_rows(batches: &[RecordBatch]) -> Vec<(i64, String)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let names = arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("text column");
+        let names = names.as_string::<i32>().iter();
+        let names = names.map(|name| name.expect("a non-null name").to_string());
+        rows.extend(first_column_ids(batch).into_iter().zip(names));
+    }
+    rows
+}
+
+fn first_column_ids(batch: &RecordBatch) -> Vec<i64> {
+    let ids = arrow::compute::cast(batch.column(0), &DataType::Int64).expect("integer column");
+    assert_eq!(ids.null_count(), 0, "ids must not be NULL");
+    ids.as_primitive::<Int64Type>().values().to_vec()
+}
 
 pub fn resolved_storage(spec: &ScanSpec) -> ResolvedScanStorage {
     ResolvedScanStorage::from_backends(

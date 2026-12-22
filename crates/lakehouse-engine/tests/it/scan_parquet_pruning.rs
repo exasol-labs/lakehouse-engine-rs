@@ -1,11 +1,15 @@
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{
+    local_file, row_groups_of, write_id_name_parquet, write_parquet,
+};
+use crate::scan_fixture::{id_name_rows, ids_of, inline_storage};
 
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, ListBuilder, StringArray,
-    StringBuilder, StringViewArray, TimestampNanosecondArray,
+    BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, ListBuilder, StringArray,
+    StringBuilder, TimestampNanosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -14,67 +18,22 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::prelude::SessionConfig;
 use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, LogicalField, NestedMembers, ProjectionItem, ScanSpec, ScanStorage,
-    StorageBackend, StorageProps,
+    CommonScanSpec, LogicalField, NestedMembers, ProjectionItem, ScanSpec,
 };
 use lakehouse_engine::scan::{
     build_raw_scan_physical_plan, register_files, scan_session_context, session_config_for_spec,
 };
 use object_store::local::LocalFileSystem;
-use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 
-fn write_local_parquet(dir: &std::path::Path) -> String {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-
-    let path = dir.join("pruning_data.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-
-    let total = 1_000i64;
-    let ids: Vec<i64> = (0..total).collect();
-    let names: Vec<String> = (0..total).map(|i| format!("row-{i:04}")).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
-}
-
 fn pruning_spec(file_url: String) -> ScanSpec {
-    let size = std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(&file_url))
-        .map(|m| m.len())
-        .unwrap_or(0);
     CommonScanSpec {
         projection: vec!["ID".into(), "NAME".into()],
         filter: Some(r#""ID" >= 200 AND "ID" < 400"#.into()),
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
+        storage: inline_storage(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 async fn collect_rows(
@@ -93,30 +52,7 @@ async fn collect_rows(
         .await
         .expect("collect");
 
-    let mut rows: Vec<(i64, String)> = Vec::new();
-    for batch in &batches {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("col 0 Int64");
-        // `schema_force_view_types` defaults on, so strings may arrive as Utf8View.
-        let name_col = batch.column(1);
-        let name_at: Box<dyn Fn(usize) -> String> =
-            if let Some(v) = name_col.as_any().downcast_ref::<StringViewArray>() {
-                Box::new(move |i| v.value(i).to_string())
-            } else if let Some(s) = name_col.as_any().downcast_ref::<StringArray>() {
-                Box::new(move |i| s.value(i).to_string())
-            } else {
-                panic!(
-                    "col 1 must be a string array, got {:?}",
-                    name_col.data_type()
-                );
-            };
-        for i in 0..batch.num_rows() {
-            rows.push((ids.value(i), name_at(i)));
-        }
-    }
+    let mut rows = id_name_rows(&batches);
     rows.sort();
     rows
 }
@@ -125,7 +61,7 @@ async fn collect_rows(
 async fn scan_enables_rowgroup_and_page_pruning() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let file_url = write_local_parquet(dir);
+    let file_url = write_id_name_parquet(dir, "data.parquet", 0..1_000, 100);
     let spec = pruning_spec(file_url.clone());
 
     let on = session_config_for_spec(&spec);
@@ -170,14 +106,11 @@ fn write_nested_parquet(dir: &std::path::Path, rows_per_group: usize) -> String 
         ),
     ]));
 
-    let path = dir.join(format!("nested_{rows_per_group}.parquet"));
-    let file = std::fs::File::create(&path).expect("create parquet file");
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(rows_per_group))
         .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
         .set_bloom_filter_enabled(true)
         .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
 
     let mut tags = ListBuilder::new(StringBuilder::new());
     for row in [vec!["hello", "world"], vec!["zzz"]] {
@@ -194,18 +127,15 @@ fn write_nested_parquet(dir: &std::path::Path, rows_per_group: usize) -> String 
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
+    write_parquet(
+        dir,
+        &format!("nested_{rows_per_group}.parquet"),
+        &batch,
+        Some(props),
+    )
 }
 
 fn nested_spec(file_url: String, filter: &str) -> ScanSpec {
-    let size = std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(&file_url))
-        .map(|m| m.len())
-        .unwrap_or(0);
     let field = |name: &str, arrow_type: &str, nested: Option<NestedMembers>| LogicalField {
         field_id: None,
         name: name.into(),
@@ -225,17 +155,10 @@ fn nested_spec(file_url: String, filter: &str) -> ScanSpec {
             field("id", "int64", None),
             field("tags", "utf8", Some(NestedMembers::List { element: None })),
         ],
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
+        storage: inline_storage(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 async fn run_nested_scan(spec: &ScanSpec) -> (Vec<(i64, String)>, Arc<dyn ExecutionPlan>) {
@@ -259,29 +182,7 @@ async fn run_nested_scan(spec: &ScanSpec) -> (Vec<(i64, String)>, Arc<dyn Execut
         .await
         .expect("collect nested scan");
 
-    let mut rows: Vec<(i64, String)> = Vec::new();
-    for batch in &batches {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("col 0 Int64");
-        let rendered = batch.column(1);
-        let tag_at: Box<dyn Fn(usize) -> String> =
-            if let Some(v) = rendered.as_any().downcast_ref::<StringViewArray>() {
-                Box::new(move |i| v.value(i).to_string())
-            } else if let Some(s) = rendered.as_any().downcast_ref::<StringArray>() {
-                Box::new(move |i| s.value(i).to_string())
-            } else {
-                panic!(
-                    "the rendered nested column must be a string array, got {:?}",
-                    rendered.data_type()
-                );
-            };
-        for i in 0..batch.num_rows() {
-            rows.push((ids.value(i), tag_at(i)));
-        }
-    }
+    let mut rows = id_name_rows(&batches);
     rows.sort();
     (rows, plan)
 }
@@ -448,12 +349,6 @@ fn write_binary_parquet(dir: &std::path::Path) -> String {
         Field::new("b", DataType::Binary, true),
         Field::new("f", DataType::FixedSizeBinary(2), true),
     ]));
-    let path = dir.join("binary.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
     let ids: Vec<i64> = (0..400).collect();
     let bytes: Vec<[u8; 2]> = ids
         .iter()
@@ -468,19 +363,12 @@ fn write_binary_parquet(dir: &std::path::Path) -> String {
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
+    write_parquet(dir, "binary.parquet", &batch, row_groups_of(100))
 }
 
 /// A scan of `ID` under `filter` over one local file whose columns are `fields`, as
 /// (name, Arrow type tag) pairs.
 fn id_scan_spec(file_url: &str, filter: &str, fields: &[(&str, &str)]) -> ScanSpec {
-    let size = std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(file_url))
-        .map(|m| m.len())
-        .unwrap_or(0);
     let field = |(name, arrow_type): &(&str, &str)| LogicalField {
         field_id: None,
         name: (*name).into(),
@@ -496,7 +384,7 @@ fn id_scan_spec(file_url: &str, filter: &str, fields: &[(&str, &str)]) -> ScanSp
         logical_schema: fields.iter().map(field).collect(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url.to_string(), size)])
+    .with_files(vec![local_file(file_url)])
 }
 
 fn binary_spec(file_url: &str, filter: &str) -> ScanSpec {
@@ -532,20 +420,7 @@ async fn run_id_scan(spec: &ScanSpec) -> (Vec<i64>, Arc<dyn ExecutionPlan>) {
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
         .await
         .expect("collect the scan");
-    let mut ids: Vec<i64> = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("col 0 Int64")
-                .values()
-                .to_vec()
-        })
-        .collect();
-    ids.sort_unstable();
-    (ids, plan)
+    (ids_of(&batches), plan)
 }
 
 /// The filters are the text the adapter renders for a lowercase hex literal on a binary column
@@ -583,12 +458,6 @@ fn write_string_parquet(dir: &std::path::Path) -> String {
         Field::new("id", DataType::Int64, false),
         Field::new("s", DataType::Utf8, true),
     ]));
-    let path = dir.join("string.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
     let ids: Vec<i64> = (0..400).collect();
     let values: Vec<Option<String>> = ids
         .iter()
@@ -610,11 +479,7 @@ fn write_string_parquet(dir: &std::path::Path) -> String {
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
+    write_parquet(dir, "string.parquet", &batch, row_groups_of(100))
 }
 
 /// The filters are the text the adapter renders over a bare string column
@@ -654,12 +519,6 @@ fn write_double_parquet(dir: &std::path::Path) -> String {
         Field::new("id", DataType::Int64, false),
         Field::new("val", DataType::Float64, true),
     ]));
-    let path = dir.join("double.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(4))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -681,11 +540,7 @@ fn write_double_parquet(dir: &std::path::Path) -> String {
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
+    write_parquet(dir, "double.parquet", &batch, row_groups_of(4))
 }
 
 /// Pins the DataFusion behavior the DOUBLE guard works around: a row group whose NaN-free
@@ -728,12 +583,6 @@ fn write_nanosecond_parquet(dir: &std::path::Path) -> String {
             true,
         ),
     ]));
-    let path = dir.join("nanosecond.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
     let ids: Vec<i64> = (0..400).collect();
     let values: Vec<i64> = ids
         .iter()
@@ -747,11 +596,7 @@ fn write_nanosecond_parquet(dir: &std::path::Path) -> String {
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
+    write_parquet(dir, "nanosecond.parquet", &batch, row_groups_of(100))
 }
 
 const NANOSECOND_FIELDS: [(&str, &str); 2] = [("id", "int64"), ("ts_ns", "timestamp_ns")];

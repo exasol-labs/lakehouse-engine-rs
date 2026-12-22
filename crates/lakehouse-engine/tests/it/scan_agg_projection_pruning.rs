@@ -3,6 +3,8 @@
 
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::inline_storage;
+use crate::scan_fixture::local_files::{local_file, write_parquet};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,16 +14,11 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
-use lakehouse_engine::scan::spec::{
-    AggKind, AggregatePlan, CommonScanSpec, FileEntry, ScanSpec, ScanStorage, StorageBackend,
-    StorageProps,
-};
+use lakehouse_engine::scan::spec::{AggKind, AggregatePlan, CommonScanSpec, ScanSpec};
 use lakehouse_engine::scan::{
     build_alias_items, build_grouped_partial_agg_sql, build_partial_agg_sql_filtered,
     register_files, session_config_for_spec,
 };
-
-use parquet::arrow::ArrowWriter;
 
 const TABLE_COLUMNS: [&str; 3] = ["region", "score", "category"];
 
@@ -31,10 +28,6 @@ fn write_local_parquet(dir: &std::path::Path) -> String {
         Field::new("score", DataType::Int64, false),
         Field::new("category", DataType::Utf8, false),
     ]));
-
-    let path = dir.join("agg_pruning_data.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
 
     let regions = vec!["north", "south", "north", "east", "south", "west"];
     let scores: Vec<i64> = vec![10, 20, 30, 40, 50, 60];
@@ -48,32 +41,16 @@ fn write_local_parquet(dir: &std::path::Path) -> String {
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-
-    url::Url::from_file_path(&path)
-        .expect("file path must be absolute")
-        .to_string()
+    write_parquet(dir, "agg_pruning_data.parquet", &batch, None)
 }
 
 /// `projection` stays empty: proving it plays no part in the physical read is the point.
 fn agg_spec(file_url: String) -> ScanSpec {
-    let path = file_url.strip_prefix("file://").unwrap_or(&file_url);
-    let size = std::fs::metadata(path)
-        .unwrap_or_else(|e| panic!("stat test parquet file {path}: {e}"))
-        .len();
     CommonScanSpec {
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
+        storage: inline_storage(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 async fn build_agg_physical_plan(

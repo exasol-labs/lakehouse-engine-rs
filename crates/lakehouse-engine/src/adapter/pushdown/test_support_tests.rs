@@ -1660,7 +1660,7 @@ pub(crate) fn resolved_connection(
         connection_name: TEST_CONNECTION_NAME.to_string(),
         sealed_storage_key: Some(test_sealing_key()),
         metadata_read_concurrency: crate::adapter::tuning::DEFAULT_METADATA_READ_CONCURRENCY,
-        permission: crate::adapter::permission::PermissionSettings::Off,
+        permission: crate::permission::PermissionSettings::Off,
     }
 }
 
