@@ -21,6 +21,22 @@ fn session_config_applies_batch_size_and_clamps_floor() {
     );
 }
 
+/// `once_it_runs` says what to do when an upgraded DataFusion runs `sql`.
+fn assert_datafusion_still_fails(
+    ctx: &SessionContext,
+    sql: &str,
+    reason: &str,
+    once_it_runs: &str,
+) {
+    match current_thread_runtime().block_on(async { ctx.sql(sql).await?.collect().await }) {
+        Ok(_) => panic!("DataFusion now runs `{sql}`: {once_it_runs}"),
+        Err(e) => assert!(
+            e.to_string().contains(reason),
+            "`{sql}` must fail for `{reason}`, not: {e}"
+        ),
+    }
+}
+
 #[test]
 fn datafusion_still_rejects_a_boolean_as_a_number() {
     let ctx = scan_session_context(SessionConfig::new(), Arc::default());
@@ -31,15 +47,64 @@ fn datafusion_still_rejects_a_boolean_as_a_number() {
         ),
         ("SELECT b = 1 FROM (VALUES (true)) t(b)", "Boolean = Int64"),
     ] {
-        match current_thread_runtime().block_on(async { ctx.sql(sql).await?.collect().await }) {
-            Ok(_) => panic!(
-                "DataFusion now runs `{sql}`, so the scan typing's BOOLEAN_NUMBER_NODE rewrite can go (#613)"
-            ),
-            Err(e) => assert!(
-                e.to_string().contains(reason),
-                "`{sql}` must fail for `{reason}`, not: {e}"
-            ),
+        assert_datafusion_still_fails(
+            &ctx,
+            sql,
+            reason,
+            "the scan typing's BOOLEAN_NUMBER_NODE rewrite can go (#613)",
+        );
+    }
+}
+
+// The two pins below use a plain session, because the scan session's own nanosecond guard could
+// hide an upstream fix.
+#[test]
+fn datafusion_date_trunc_still_fails_outside_nanoseconds() {
+    let ctx = SessionContext::new();
+    for unit in ["month", "year"] {
+        for value in ["9999-12-31 00:00:00", "1601-01-01 00:00:00"] {
+            assert_datafusion_still_fails(
+                &ctx,
+                &format!(
+                    "SELECT date_trunc('{unit}', arrow_cast('{value}', 'Timestamp(Microsecond, None)'))"
+                ),
+                "out of range",
+                "apache/datafusion#27976 has landed, so vs_date_trunc can go for TIMESTAMP inputs",
+            );
         }
+        assert_datafusion_still_fails(
+            &ctx,
+            &format!("SELECT date_trunc('{unit}', DATE '9999-12-31')"),
+            "Failed to cast field 'lit' from Date32 to Timestamp(ns)",
+            "vs_date_trunc can go for DATE inputs too, but only if date_trunc also returns a DATE \
+             for a DATE, which apache/datafusion#27976 does not change",
+        );
+    }
+}
+
+// If apache/datafusion#27995 lands as an opt-in setting, this test keeps passing until the setting
+// is enabled here and in the scan session.
+#[test]
+fn datafusion_still_casts_a_timestamp_literal_to_nanoseconds() {
+    let ctx = SessionContext::new();
+    current_thread_runtime()
+        .block_on(
+            ctx.sql("CREATE TABLE t AS SELECT arrow_cast(0, 'Timestamp(Microsecond, None)') AS ts"),
+        )
+        .expect("the microsecond table must be created");
+    for literal in [
+        "TIMESTAMP '9999-12-31 00:00:00'",
+        "DATE '1000-01-01'",
+        "'1000-01-01T00:00:00'",
+    ] {
+        assert_datafusion_still_fails(
+            &ctx,
+            &format!("SELECT ts FROM t WHERE ts = {literal}"),
+            "to Timestamp(ns)",
+            "apache/datafusion#27995 has changed this comparison, so the explicit unit that \
+             vs-expression's scan_sql::timestamp_literal writes can go, but only if the other \
+             literals here and an uncompared TIMESTAMP '9999-12-31 00:00:00' run too",
+        );
     }
 }
 
