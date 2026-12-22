@@ -89,10 +89,3 @@
 * *WHEN* the user exports a source whose rows raise an error when they are read
 * *THEN* the export SHALL fail before any source row is read, without contacting AWS STS, the catalog, or the management API
 * *AND* the error SHALL name the user and state why `user_mapping` cannot map it
-
-### Scenario: A CONNECTION with permission_check OPA_TRINO is refused
-
-* *GIVEN* a CONNECTION whose payload sets `permission_check` to `OPA_TRINO` with valid OPA fields, and a source whose rows raise an error when they are read
-* *WHEN* a user exports the source through it, with or without `SINGLE_COMMIT = 'true'`
-* *THEN* the export SHALL fail before any source row is read and before it contacts the catalog or OPA, with an error that names the CONNECTION and `OPA_TRINO` and states that the export applies only the `LAKEKEEPER` permission check
-* *AND* the export SHALL NOT create the table
