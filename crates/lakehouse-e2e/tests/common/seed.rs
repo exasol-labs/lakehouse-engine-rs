@@ -882,15 +882,6 @@ fn dim_customer_schema() -> Result<IcebergSchema> {
 
 /// `dim_customer` and `fact_orders` in `namespace`.
 async fn seed_star_tables(catalog: &impl Catalog, namespace: &str) -> Result<()> {
-    let ns = NamespaceIdent::new(namespace.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for star schema")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     create_and_append_files(
         catalog,
         namespace,
@@ -1047,15 +1038,6 @@ pub fn line_extendedprice(row: usize) -> f64 {
 pub async fn seed_multi_table_join_extension(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog =
         build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-multijoin").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for multi-table join extension")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let supplier_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -1128,15 +1110,6 @@ fn make_blank_label_batch() -> RecordBatch {
 pub async fn seed_blank_label_table(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog =
         build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-blank-label").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for dim_blank_label")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -1707,40 +1680,15 @@ pub const EVO_NEW_COL: &str = "rating";
 /// Not idempotent: drops and recreates `evo` so every run starts from a known state.
 pub async fn seed_renamed_column(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-evo").await?;
-
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    let ident = TableIdent::new(ns.clone(), E2E_EVO_TABLE.to_string());
-
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for evo")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
-    if catalog
-        .table_exists(&ident)
-        .await
-        .context("check evo table exists")?
-    {
-        catalog
-            .drop_table(&ident)
-            .await
-            .context("drop existing evo table")?;
-    }
-
-    let partition_spec = UnboundPartitionSpec::builder().with_spec_id(0).build();
-    let creation = TableCreation::builder()
-        .name(E2E_EVO_TABLE.to_string())
-        .schema(evo_schema(0, EVO_OLD_COL)?)
-        .partition_spec(partition_spec)
-        .properties(HashMap::new())
-        .build();
-    let table = catalog
-        .create_table(&ns, creation)
-        .await
-        .context("create evo table")?;
+    let table = recreate_table(
+        &catalog,
+        E2E_EVO_TABLE,
+        evo_schema(0, EVO_OLD_COL)?,
+        unpartitioned(),
+        FormatVersion::V2,
+    )
+    .await?;
+    let ident = table.identifier().clone();
 
     let (a0, a1) = EVO_PRE_RENAME_IDS;
     write_one_file_append(
@@ -2075,52 +2023,15 @@ async fn seed_v3_added_columns(
         &format!("lakehouse-e2e-seed-{table_name}"),
     )
     .await?;
-
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    let ident = TableIdent::new(ns.clone(), table_name.to_string());
-
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .with_context(|| format!("check namespace for {table_name}"))?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
-    if catalog
-        .table_exists(&ident)
-        .await
-        .with_context(|| format!("check {table_name} table exists"))?
-    {
-        catalog
-            .drop_table(&ident)
-            .await
-            .with_context(|| format!("drop existing {table_name} table"))?;
-    }
-
-    // The REST catalog takes the format version only from the `format-version` property, so it
-    // is set there and asserted below.
-    let partition_spec = UnboundPartitionSpec::builder().with_spec_id(0).build();
-    let creation = TableCreation::builder()
-        .name(table_name.to_string())
-        .schema(initdef_pre_add_schema()?)
-        .partition_spec(partition_spec)
-        .properties(HashMap::from([(
-            "format-version".to_string(),
-            "3".to_string(),
-        )]))
-        .format_version(FormatVersion::V3)
-        .build();
-    let table = catalog
-        .create_table(&ns, creation)
-        .await
-        .with_context(|| format!("create {table_name} table"))?;
-    assert_eq!(
-        table.metadata().format_version(),
+    let table = recreate_table(
+        &catalog,
+        table_name,
+        initdef_pre_add_schema()?,
+        unpartitioned(),
         FormatVersion::V3,
-        "{table_name} table was not created at format-version 3 (non-null initial-default \
-         requires v3); the REST catalog ignored the format-version request"
-    );
+    )
+    .await?;
+    let ident = table.identifier().clone();
 
     let (a0, a1) = EVO_INITDEF_PRE_ADD_IDS;
     write_one_file_append(
@@ -2222,12 +2133,14 @@ fn unknown_promo_struct() -> NestedField {
     )
 }
 
-/// Drops `name` when it exists and creates it as an empty format-version 3 table.
-async fn recreate_v3_table(
+/// Drops `name` when it exists and creates it empty. The REST catalog takes the format version only
+/// from the `format-version` property.
+async fn recreate_table(
     catalog: &impl Catalog,
     name: &str,
     schema: IcebergSchema,
     partition_spec: UnboundPartitionSpec,
+    format_version: FormatVersion,
 ) -> Result<Table> {
     let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
     let ident = TableIdent::new(ns.clone(), name.to_string());
@@ -2254,15 +2167,15 @@ async fn recreate_v3_table(
         .partition_spec(partition_spec)
         .properties(HashMap::from([(
             "format-version".to_string(),
-            "3".to_string(),
+            (format_version as u8).to_string(),
         )]))
-        .format_version(FormatVersion::V3)
+        .format_version(format_version)
         .build();
     let table = catalog
         .create_table(&ns, creation)
         .await
         .with_context(|| format!("create {name}"))?;
-    assert_eq!(table.metadata().format_version(), FormatVersion::V3);
+    assert_eq!(table.metadata().format_version(), format_version);
     Ok(table)
 }
 
@@ -2270,11 +2183,12 @@ async fn recreate_v3_table(
 /// that, as the spec requires, stores none of them.
 pub async fn seed_unknown_promotion_before(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-unknown").await?;
-    let table = recreate_v3_table(
+    let table = recreate_table(
         &catalog,
         UNKNOWN_PROMO_TABLE,
         unknown_promo_schema(0, PrimitiveType::Unknown, PrimitiveType::Unknown)?,
         unpartitioned(),
+        FormatVersion::V3,
     )
     .await?;
 
@@ -2427,9 +2341,9 @@ pub async fn seed_unknown_promotion_after(catalog_url: &str, warehouse: &str) ->
     Ok(())
 }
 
-/// 2024-01-15 12:34:56.123456 and 2024-06-01 00:00:00.
+/// 2024-01-15 12:34:56.123 and 2024-06-01 00:00:00. Exasol 8 holds no digit below the millisecond.
 const DATE_PROMO_POST_MICROS: [i64; 2] = [
-    19_737 * MICROS_PER_DAY + 45_296_123_456,
+    19_737 * MICROS_PER_DAY + 45_296_123_000,
     19_875 * MICROS_PER_DAY,
 ];
 
@@ -2520,7 +2434,7 @@ pub async fn seed_date_promotion(
         let value = value.map(|value| transform.transform_literal_result(&value));
         Ok(Struct::from_iter([value.transpose()?.map(Literal::from)]))
     };
-    let table = recreate_v3_table(
+    let table = recreate_table(
         &catalog,
         fixture.name,
         date_promo_schema(0, PrimitiveType::Date, PrimitiveType::Date)?,
@@ -2538,6 +2452,7 @@ pub async fn seed_date_promotion(
                 .build(),
             None => unpartitioned(),
         },
+        FormatVersion::V3,
     )
     .await?;
 
@@ -2839,15 +2754,6 @@ pub const HIGH_CARD_ROWS: usize = 30_000;
 
 pub async fn seed_distinct_probe(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-distinct").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for distinct_probe")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let iceberg_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -2941,15 +2847,6 @@ fn make_distinct_probe_batch(first_id: i64, last_id: i64) -> RecordBatch {
 
 pub async fn seed_high_card_probe(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-highcard").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for high_card_probe")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let iceberg_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -3016,14 +2913,6 @@ pub const JSON_DOCS: [Option<&str>; 10] = [
 
 pub async fn seed_json_docs(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-json").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for json_docs")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
     let iceberg_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -3347,15 +3236,6 @@ pub fn typed_decimal_b_avg_stddev() -> (f64, f64) {
 
 pub async fn seed_typed_distinct_probe(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-typed").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for typed_distinct_probe")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let (da_p, da_s) = TYPED_DECIMAL_A_PS;
     let (db_p, db_s) = TYPED_DECIMAL_B_PS;
     let iceberg_schema = IcebergSchema::builder()
@@ -3547,15 +3427,6 @@ pub const CHAR_PAD_TOTAL_ROWS: usize = 4;
 
 pub async fn seed_char_pad_table(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-char-pad").await?;
-    let ns = NamespaceIdent::new(E2E_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for CHAR-padding probe")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let iceberg_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -3606,15 +3477,6 @@ pub const NONASCII_LIKE_MATCH_COUNT: i64 = 2;
 
 pub async fn seed_non_ascii_identifier(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-nonascii").await?;
-    let ns = NamespaceIdent::new(E2E_NONASCII_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for straße table")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let iceberg_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -3914,15 +3776,6 @@ pub const TSPRECISION_NANOS: [i64; 4] = [
 pub async fn seed_timestamp_precision_probe(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog =
         build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-tsprecision").await?;
-    let ns = NamespaceIdent::new(E2E_TSPRECISION_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for timestamp precision probe table")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
-
     let iceberg_schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -4046,14 +3899,6 @@ fn fixture_days(text: Option<&str>) -> Option<i32> {
 /// columns, and a table of microsecond and DATE join keys.
 pub async fn seed_timestamp_unit_tables(catalog_url: &str, warehouse: &str) -> Result<()> {
     let catalog = build_seed_catalog(catalog_url, warehouse, "lakehouse-e2e-seed-tsunit").await?;
-    let ns = NamespaceIdent::new(E2E_TSPRECISION_NAMESPACE.to_string());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .context("check namespace for timestamp unit tables")?
-    {
-        let _ = catalog.create_namespace(&ns, HashMap::new()).await;
-    }
     let field = |id, name: &str, ty| NestedField::optional(id, name, Type::Primitive(ty)).into();
     let arrow_field = |name: &str, ty| Field::new(name, ty, true);
     let micros = || DataType::Timestamp(TimeUnit::Microsecond, None);

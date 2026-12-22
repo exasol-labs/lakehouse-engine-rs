@@ -19,126 +19,51 @@ use iceberg::spec::Transform;
 
 use parquet::basic::ConvertedType;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet::schema::types::ColumnDescPtr;
-
-fn find_column(schema: &parquet::schema::types::SchemaDescriptor, column: &str) -> ColumnDescPtr {
-    schema
-        .columns()
-        .iter()
-        .find(|c| c.name().eq_ignore_ascii_case(column))
-        .unwrap_or_else(|| {
-            let names: Vec<&str> = schema.columns().iter().map(|c| c.name()).collect();
-            panic!("committed Parquet file must have a '{column}' column, got columns {names:?}")
-        })
-        .clone()
-}
 
 #[test]
 fn e2e_type_promotion_pre_promotion_data_file_is_physically_narrow() {
     stack();
-
-    let rt = runtime();
-
-    let files = rt.block_on(resolve_fixture_files(
+    let files = runtime().block_on(resolve_fixture_files(
         NAMESPACE,
         ICEBERG_TYPE_PROMOTION_TABLE,
     ));
     assert_eq!(
         files.len(),
         2,
-        "{ICEBERG_TYPE_PROMOTION_TABLE} must resolve exactly 2 data files (one written before \
-         the promotions, one after), got {}: {files:?}",
-        files.len()
+        "one file per side of the promotions: {files:?}"
     );
 
-    let readers: Vec<(String, SerializedFileReader<bytes::Bytes>)> = files
+    // Per file and column: (physical type, converted type, precision, scale).
+    let encodings: Vec<_> = files
         .iter()
         .map(|file| {
-            let bytes = get_fixture_object(&file.path);
-            let reader = SerializedFileReader::new(bytes)
-                .unwrap_or_else(|e| panic!("open committed Parquet file {}: {e}", file.path));
-            (file.path.clone(), reader)
+            let reader = SerializedFileReader::new(get_fixture_object(&file.path))
+                .unwrap_or_else(|e| panic!("open {}: {e}", file.path));
+            let schema = reader.metadata().file_metadata().schema_descr_ptr();
+            [INT_LONG_COLUMN, FLOAT_DOUBLE_COLUMN, DECIMAL_DECIMAL_COLUMN].map(|name| {
+                let column = schema
+                    .columns()
+                    .iter()
+                    .find(|c| c.name().eq_ignore_ascii_case(name))
+                    .unwrap_or_else(|| panic!("{} has no column '{name}'", file.path));
+                (
+                    column.physical_type().to_string(),
+                    column.converted_type(),
+                    column.type_precision(),
+                    column.type_scale(),
+                )
+            })
         })
         .collect();
 
-    let int_long_physical_types: Vec<(&String, parquet::basic::Type)> = readers
+    let [_, float_double, decimal] = encodings
         .iter()
-        .map(|(path, reader)| {
-            let physical_type = find_column(
-                reader.metadata().file_metadata().schema_descr(),
-                INT_LONG_COLUMN,
-            )
-            .physical_type();
-            (path, physical_type)
-        })
-        .collect();
-
-    let pre_promotion_index = int_long_physical_types
-        .iter()
-        .position(|(_, physical_type)| *physical_type == parquet::basic::Type::INT32)
-        .unwrap_or_else(|| {
-            panic!(
-                "exactly one of the 2 committed data files must carry '{INT_LONG_COLUMN}' as \
-                 physical INT32 (the pre-promotion encoding); got physical types \
-                 {int_long_physical_types:?}"
-            )
-        });
-    let (pre_promotion_path, pre_promotion_reader) = &readers[pre_promotion_index];
-
-    let schema_descr = pre_promotion_reader
-        .metadata()
-        .file_metadata()
-        .schema_descr();
-
-    let int_long_col = find_column(schema_descr, INT_LONG_COLUMN);
-    assert_eq!(
-        int_long_col.physical_type().to_string(),
-        INT_LONG_PRE_PROMOTION_PHYSICAL_TYPE,
-        "fixture guard: pre-promotion file {pre_promotion_path}'s '{INT_LONG_COLUMN}' column \
-         must still be physically {INT_LONG_PRE_PROMOTION_PHYSICAL_TYPE}, got {:?}",
-        int_long_col.physical_type()
-    );
-
-    let float_double_col = find_column(schema_descr, FLOAT_DOUBLE_COLUMN);
-    assert_eq!(
-        float_double_col.physical_type().to_string(),
-        FLOAT_DOUBLE_PRE_PROMOTION_PHYSICAL_TYPE,
-        "fixture guard: pre-promotion file {pre_promotion_path}'s '{FLOAT_DOUBLE_COLUMN}' \
-         column must still be physically {FLOAT_DOUBLE_PRE_PROMOTION_PHYSICAL_TYPE}, got {:?}",
-        float_double_col.physical_type()
-    );
-
-    let decimal_col = find_column(schema_descr, DECIMAL_DECIMAL_COLUMN);
-    assert_eq!(
-        decimal_col.physical_type().to_string(),
-        DECIMAL_DECIMAL_PRE_PROMOTION_PHYSICAL_TYPE,
-        "fixture guard: pre-promotion file {pre_promotion_path}'s '{DECIMAL_DECIMAL_COLUMN}' \
-         column must still be physically {DECIMAL_DECIMAL_PRE_PROMOTION_PHYSICAL_TYPE} — Iceberg \
-         encodes a decimal of precision <= 18 as physical INT64, never \
-         FIXED_LEN_BYTE_ARRAY — got {:?}",
-        decimal_col.physical_type()
-    );
-    assert_eq!(
-        decimal_col.converted_type(),
-        ConvertedType::DECIMAL,
-        "fixture guard: pre-promotion file {pre_promotion_path}'s '{DECIMAL_DECIMAL_COLUMN}' \
-         column must carry the DECIMAL converted-type annotation, got {:?}",
-        decimal_col.converted_type()
-    );
-    assert_eq!(
-        decimal_col.type_precision(),
-        10,
-        "fixture guard: pre-promotion file {pre_promotion_path}'s '{DECIMAL_DECIMAL_COLUMN}' \
-         column must carry DECIMAL(10,2) precision 10, got {}",
-        decimal_col.type_precision()
-    );
-    assert_eq!(
-        decimal_col.type_scale(),
-        2,
-        "fixture guard: pre-promotion file {pre_promotion_path}'s '{DECIMAL_DECIMAL_COLUMN}' \
-         column must carry DECIMAL(10,2) scale 2, got {}",
-        decimal_col.type_scale()
-    );
+        .find(|[int_long, ..]| int_long.0 == INT_LONG_PRE_PROMOTION_PHYSICAL_TYPE)
+        .unwrap_or_else(|| panic!("no file predates the promotions: {encodings:?}"));
+    assert_eq!(float_double.0, FLOAT_DOUBLE_PRE_PROMOTION_PHYSICAL_TYPE);
+    // Iceberg encodes a decimal of precision <= 18 as INT64, never FIXED_LEN_BYTE_ARRAY.
+    let expected = DECIMAL_DECIMAL_PRE_PROMOTION_PHYSICAL_TYPE.to_string();
+    assert_eq!(*decimal, (expected, ConvertedType::DECIMAL, 10, 2));
 }
 
 #[test]
@@ -294,7 +219,7 @@ fn a_date_promoted_to_timestamp_or_timestamp_ns_reads_its_rows_and_prunes_its_fi
             Some("1969-12-31 00:00:00.000000"),
             Some("2024-01-15 00:00:00.000000"),
             None,
-            Some("2024-01-15 12:34:56.123456"),
+            Some("2024-01-15 12:34:56.123000"),
             Some("2024-06-01 00:00:00.000000"),
         ];
         let text = |value: &str| format!("TO_CHAR({value}, 'YYYY-MM-DD HH24:MI:SS.FF6')");
@@ -314,7 +239,7 @@ fn a_date_promoted_to_timestamp_or_timestamp_ns_reads_its_rows_and_prunes_its_fi
                 Some(r#"{"d":"1969-12-31"}"#),
                 Some(r#"{"d":"2024-01-15"}"#),
                 Some(r#"{"d":null}"#),
-                Some(r#"{"d":"2024-01-15T12:34:56.123456"}"#),
+                Some(r#"{"d":"2024-01-15T12:34:56.123"}"#),
                 Some(r#"{"d":"2024-06-01T00:00:00"}"#),
             ]],
         );

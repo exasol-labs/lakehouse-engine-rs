@@ -102,7 +102,7 @@ Renders every list, struct, and map column as one valid JSON document per value,
 * *GIVEN* an Iceberg struct column whose `date` member was promoted to `timestamp`, with data files written before and after the promotion
 * *WHEN* a query reads the struct column
 * *THEN* a row of an old file SHALL render the member as an ISO 8601 date, such as `2024-01-15`
-* *AND* a row of a later file SHALL render it as an ISO 8601 date and time, such as `2024-01-15T12:34:56.123456`
+* *AND* a row of a later file SHALL render it as an ISO 8601 date and time, such as `2024-01-15T12:34:56.123`
 
 ### Scenario: A predicate over a rendered nested column is evaluated, never silently dropped
 
