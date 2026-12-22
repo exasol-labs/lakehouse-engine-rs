@@ -124,7 +124,7 @@ fn plan_export(ctx: &mut dyn UdfContext, json: &str) -> Result<ExportPlan, UdfEr
         connection,
         connection_name: options.connection_name,
         table: options.table_name,
-        export_id: new_export_id(),
+        export_id: new_export_id(ctx),
         columns,
         allow_http: options.allow_http,
         partition_by,
@@ -145,6 +145,14 @@ struct WriterPlan {
 fn plan_writer(ctx: &dyn UdfContext) -> Result<WriterPlan, UdfError> {
     let spec = WriterSpec::read(ctx)?;
     let connection = read_connection(ctx, &spec.connection, spec.allow_http)?;
+    // A creating writer takes, or drops, a table that carries its export ID, on `create_table`
+    // alone. Bound to the statement, a forged ID names no table that another export created.
+    if connection.gate.is_some()
+        && spec.mode != WriterMode::Append
+        && !spec.export_id.starts_with(&statement_prefix(ctx))
+    {
+        return Err(not_an_export_target());
+    }
     let source = SourceColumns {
         names: spec.columns.clone(),
         columns: source_columns(ctx, spec.columns.len())?,
@@ -220,9 +228,14 @@ impl WriterSpec {
     }
 }
 
-/// 16 random bytes in hex, drawn once per statement.
-fn new_export_id() -> String {
-    random_hex::<16>()
+/// The statement's prefix and 4 random bytes in hex, drawn once per statement.
+fn new_export_id(ctx: &dyn UdfContext) -> String {
+    statement_prefix(ctx) + &random_hex::<4>()
+}
+
+/// What the export ID of the running statement starts with, the same in the hook and its writers.
+fn statement_prefix(ctx: &dyn UdfContext) -> String {
+    format!("{:016x}{:08x}", ctx.session_id(), ctx.statement_id())
 }
 
 /// 8 random bytes in hex, drawn once per writer invocation.

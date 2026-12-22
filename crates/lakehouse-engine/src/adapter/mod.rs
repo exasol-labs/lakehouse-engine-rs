@@ -9,7 +9,7 @@ pub mod direct_storage_properties;
 mod lakekeeper_generic;
 pub use lakekeeper_generic::LakekeeperCatalogClient;
 pub mod parquet_directory;
-mod permission;
+pub(crate) mod permission;
 mod properties;
 pub mod pushdown;
 pub mod scoped_refresh;

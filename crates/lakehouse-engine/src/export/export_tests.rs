@@ -585,12 +585,53 @@ fn an_appending_writer_derives_no_table_schema_from_its_source() {
 
 #[test]
 fn export_and_writer_ids_are_fresh_hex_of_their_length() {
-    let (export_id, writer_id) = (new_export_id(), new_writer_id());
+    let ctx = hook_context();
+    let (export_id, writer_id) = (new_export_id(&ctx), new_writer_id());
 
     assert_eq!((export_id.len(), writer_id.len()), (32, 16));
     assert!(export_id.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(writer_id.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_ne!(new_export_id(), export_id);
+    assert_ne!(new_export_id(&ctx), export_id);
+}
+
+#[test]
+fn a_checked_creating_writer_takes_only_an_export_id_of_its_own_statement() {
+    let plan = |export_id: String, mode: &str| {
+        let spec = writer_spec(false)
+            .replace("00ff", &export_id)
+            .replace(r#""mode":"create""#, &format!(r#""mode":"{mode}""#));
+        let password = serde_json::json!({
+            "warehouse": "wh",
+            "token": "t",
+            "permission_check": "LAKEKEEPER",
+            "user_mapping": "oidc~{{ user }}",
+        });
+        let mut ctx = group(&spec, 1, "DECIMAL(18,0)")
+            .with_session_id(7)
+            .with_statement_id(3)
+            .with_connection(
+                CONNECTION,
+                connection_object("https://lk.example/catalog", "", &password.to_string()),
+            );
+        writer_plan(&mut ctx).map(drop)
+    };
+
+    let id_of = |session, statement| {
+        let ctx = hook_context()
+            .with_session_id(session)
+            .with_statement_id(statement);
+        new_export_id(&ctx)
+    };
+
+    for mode in ["create", "create_with_data"] {
+        plan(id_of(7, 3), mode).expect("the statement's own export");
+        for (session, statement) in [(8, 3), (7, 2)] {
+            let error = plan(id_of(session, statement), mode).expect_err("another export");
+            assert!(error.to_string().contains("runs as the target"), "{error}");
+        }
+    }
+    // An append is checked on the table itself, so its ID admits nothing.
+    plan(id_of(8, 3), "append").expect("an append");
 }
 
 #[test]

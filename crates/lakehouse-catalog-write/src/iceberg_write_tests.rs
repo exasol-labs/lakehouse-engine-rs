@@ -1158,12 +1158,31 @@ fn a_reloaded_table_upgraded_to_format_version_3_takes_no_files() {
             .unwrap()
             .metadata
     };
-    let checked = TableShape::of(&reloaded(2));
+    let written = reloaded(2);
 
-    assert_eq!(refuse_reloaded(checked, &reloaded(2)), Ok(()));
+    assert_eq!(refuse_reloaded(&written, &reloaded(2)), Ok(()));
     assert_eq!(
-        refuse_reloaded(checked, &reloaded(3)),
+        refuse_reloaded(&written, &reloaded(3)),
         Err("it was upgraded to format version 3 after the writer checked the table".into())
+    );
+}
+
+#[test]
+fn another_table_under_the_same_name_takes_no_files() {
+    let with_uuid = |uuid: &str| {
+        let mut answer: serde_json::Value = serde_json::from_str(LOAD_TABLE_NO_SNAPSHOTS).unwrap();
+        answer["metadata"]["table-uuid"] = uuid.into();
+        serde_json::from_value::<LoadTableResult>(answer)
+            .unwrap()
+            .metadata
+    };
+
+    assert_eq!(
+        refuse_reloaded(
+            &with_uuid("00000000-0000-0000-0000-000000000001"),
+            &with_uuid("00000000-0000-0000-0000-000000000002"),
+        ),
+        Err("another table took its name after the writer checked the table".into())
     );
 }
 
@@ -1178,7 +1197,7 @@ fn a_reloaded_table_with_a_partition_field_named_like_a_column_takes_no_files() 
         .metadata;
 
     assert_eq!(
-        refuse_reloaded(TableShape::of(&reloaded), &reloaded),
+        refuse_reloaded(&reloaded, &reloaded),
         Err("it keeps the dropped partition field V (void) under the name of a column".into())
     );
 }

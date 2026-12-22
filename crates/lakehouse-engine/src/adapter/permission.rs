@@ -1,15 +1,18 @@
 //! The opt-in permission check, against Lakekeeper (#415) or against a Trino deployment's OPA
-//! policy (#750): its CONNECTION fields, the `user_mapping` template, and the gate that authorizes
-//! a request's tables. No other module names the template engine.
+//! policy (#750): its CONNECTION fields, the `user_mapping` template, and the gates that authorize
+//! a request's tables and an export's writes. No other module names the template engine.
 
 use crate::adapter::catalog_kind::CatalogKind;
 use crate::adapter::virtual_table::VirtualTable;
-use crate::connection::{CHECK_FIELD, MAPPING_FIELD, OPA_ROW_FILTERS_FIELD, OPA_URI_FIELD};
+use crate::connection::{
+    CHECK_FIELD, MAPPING_FIELD, OPA_CATALOG_FIELD, OPA_ROW_FILTERS_FIELD, OPA_URI_FIELD,
+    policy_field,
+};
 use exasol_udf_sdk::error::UdfError;
 use lakehouse_catalog::{
-    CatalogSession, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision, check_opa_uri,
-    lakekeeper_batch_check, lakekeeper_management_url, opa_read_decisions, opa_row_filters,
-    trino_name,
+    CatalogSession, CatalogWrite, ConnectionCreds, OpaReadCheck, OpaTable, TableReadDecision,
+    check_opa_uri, lakekeeper_batch_check, lakekeeper_management_url, lakekeeper_write_check,
+    opa_read_decisions, opa_row_filters, trino_name,
 };
 use minijinja::{AutoEscape, Environment, UndefinedBehavior, context};
 use vs_expression::{Expr, parse_trino_row_filter};
@@ -78,6 +81,19 @@ impl PolicySource {
 }
 
 impl PermissionSettings {
+    /// The settings of the password `json` of CONNECTION `name`, read alike for the adapter and
+    /// the export.
+    pub(crate) fn of_connection(name: &str, json: &serde_json::Value) -> Result<Self, UdfError> {
+        Self::parse(PolicyFields {
+            permission_check: policy_field(name, json, CHECK_FIELD)?,
+            user_mapping: policy_field(name, json, MAPPING_FIELD)?,
+            opa_policy_uri: policy_field(name, json, OPA_URI_FIELD)?,
+            opa_row_filters_uri: policy_field(name, json, OPA_ROW_FILTERS_FIELD)?,
+            opa_trino_catalog: policy_field(name, json, OPA_CATALOG_FIELD)?,
+        })
+        .map_err(|error| UdfError::User(format!("CONNECTION '{name}': {error}")))
+    }
+
     /// Compiles `user_mapping` without rendering it, so createVirtualSchema, refresh, and
     /// setProperties reject a template syntax error without knowing any user.
     pub(crate) fn parse(fields: PolicyFields<'_>) -> Result<Self, UdfError> {
@@ -169,6 +185,82 @@ impl PermissionSettings {
             principal,
             policy: policy.clone(),
         }))
+    }
+}
+
+/// An export's Exasol user and the Lakekeeper principal whose grants decide what it may write.
+#[derive(Debug, Clone)]
+pub(crate) struct WriteGate {
+    user: String,
+    principal: String,
+}
+
+impl WriteGate {
+    /// The gate of an export through the catalog at `catalog_uri`, or `None` while the check is
+    /// off. Sends no request, so a refused CONNECTION or user costs none.
+    pub(crate) fn of_export(
+        settings: &PermissionSettings,
+        catalog_uri: &str,
+        creds: &ConnectionCreds,
+        current_user: impl FnOnce() -> Option<String>,
+    ) -> Result<Option<Self>, UdfError> {
+        if let PermissionSettings::Enabled {
+            policy: PolicySource::Opa { .. },
+            ..
+        } = settings
+        {
+            return Err(UdfError::User(format!(
+                "{CHECK_FIELD} = '{OPA_TRINO}' decides reads only, so the export refuses the \
+                 CONNECTION; an export applies only {CHECK_FIELD} = '{LAKEKEEPER}'"
+            )));
+        }
+        settings.require_connection(CatalogKind::IcebergRest, catalog_uri, creds)?;
+        match settings.check_for(current_user)? {
+            PermissionCheck::Off => Ok(None),
+            PermissionCheck::Enforced(PermissionGate {
+                user, principal, ..
+            }) => Ok(Some(Self { user, principal })),
+        }
+    }
+
+    /// Refuses `write` unless Lakekeeper allows it to the principal.
+    pub(crate) async fn authorize(
+        &self,
+        session: &CatalogSession,
+        write: CatalogWrite<'_>,
+        creds: &ConnectionCreds,
+    ) -> Result<(), UdfError> {
+        if lakekeeper_write_check(session, &self.principal, write, creds).await? {
+            return Ok(());
+        }
+        Err(self.denial(write))
+    }
+
+    fn denial(&self, write: CatalogWrite<'_>) -> UdfError {
+        let (refused, scope, grant) = match write {
+            CatalogWrite::Append(table) => (
+                format!("append to table {table}"),
+                format!("table {table}"),
+                "modify",
+            ),
+            CatalogWrite::CreateTable(table) => (
+                format!("create table {table}"),
+                format!("namespace {}", table.namespace.as_ref().join(".")),
+                "create",
+            ),
+            CatalogWrite::CreateNamespace(namespace) => (
+                format!("create namespace {}", namespace.as_ref().join(".")),
+                "the warehouse".to_string(),
+                "create",
+            ),
+        };
+        let (user, principal) = (&self.user, &self.principal);
+        UdfError::User(format!(
+            "the Lakekeeper permission check refuses the export: Exasol user '{user}', mapped by \
+             '{MAPPING_FIELD}' to the Lakekeeper principal '{principal}', may not {refused}. \
+             Lakekeeper denies {} on {scope}, which the grant '{grant}' to the principal allows",
+            write.action()
+        ))
     }
 }
 

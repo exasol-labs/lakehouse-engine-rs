@@ -194,7 +194,7 @@ Iceberg REST makes a new table appear with its data through staged table creatio
 - A NULL for a required column and a value outside an `int` or `long` column's range show only in the rows of the writer that reads them. With `SINGLE_COMMIT` the export then leaves the table unchanged. Without it, writers that committed first keep their commits.
 - Parallel writers that append to one table retry conflicting commits up to the table's `commit.retry.num-retries`, and at least 20 times, as often as on a table the export creates. Many writers on one table can still exhaust it: lower `WRITERS_PER_NODE`, or raise the property above 20.
 - Between two attempts of one commit a writer waits the table's `commit.retry.min-wait-ms` (default 100 ms), doubled after each retry up to its `commit.retry.max-wait-ms` (default 60 s), plus up to a tenth more at random.
-- Each writer commits into the schema and partition spec it checked (see [How an export runs](#how-an-export-runs)). Each commit reloads the table first and fails if it was upgraded to format version 3. An upgrade that lands between that reload and the commit, and changes neither the snapshot, the schema, nor the partition spec, is not detected.
+- Each writer commits into the schema and partition spec it checked (see [How an export runs](#how-an-export-runs)). Each commit reloads the table first and fails if it was upgraded to format version 3, or if another table took its name. An upgrade that lands between that reload and the commit, and changes neither the snapshot, the schema, nor the partition spec, is not detected.
 - A failed writer deletes the data files it wrote and did not commit, best effort. The files of a writer that crashed, was killed, or could not delete them remain. When the table exists they lie under the table location, where Iceberg orphan-file removal finds them. After a failed `SINGLE_COMMIT` export into a new table no table exists, so they need a cleanup in storage, under the location the catalog chose for the table.
 - A writer whose commit outcome is unknown keeps its data files, because the table may hold them.
 
@@ -205,12 +205,32 @@ The export uses the same CONNECTION as a virtual schema over the catalog (see [C
 - The catalog is an Iceberg REST catalog that needs no AWS SigV4 signing. A CONNECTION with `"use_sigv4": true`, as for AWS Glue's Iceberg REST endpoint, is refused.
 - The storage is S3-compatible or ADLS Gen2, with the storage fields a virtual schema reads with: S3 keys, an IAM role, an Azure `account_name` with `account_key` or `sas_token`, or vended credentials. A CONNECTION that `CREATE VIRTUAL SCHEMA` refuses before it contacts the catalog, such as one with Azure storage fields and `aws_assume_role_arn`, is refused with the same error.
 - The table location must be one the storage can address: `s3://` or `s3a://` for S3 keys or a role, `abfss://` for Azure fields, and any of these or `abfs://` for vended credentials. A writer refuses any other location, with an error that names the table and the scheme, before it writes a data file.
-- The CONNECTION sets no `permission_check`. The export applies neither the [Lakekeeper](security.md#lakekeeper-permission-check) nor the [OPA](security.md#opa-permission-check) permission check, so it refuses such a CONNECTION before it reads any row, with or without `SINGLE_COMMIT`. A `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` without `permission_check` is ignored.
+- A CONNECTION that sets `permission_check` to `LAKEKEEPER` makes the export apply the [Lakekeeper permission check](#lakekeeper-permission-check) to the exporting user. The export refuses `permission_check = 'OPA_TRINO'`, because the [OPA check](security.md#opa-permission-check) decides reads only. It refuses every invalid permission field with the error `CREATE VIRTUAL SCHEMA` gives. A `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` without `permission_check` is ignored.
 - The catalog identity may create namespaces and tables and commit to them. Static storage keys need write access to the warehouse location. A read-only CONNECTION cannot export.
 
 With `"use_vended_credentials": true`, the writers use the storage credentials that the catalog vends for the table: S3 keys, or an ADLS SAS for the table location's host. A writer renews them through the catalog's `loadCredentials` endpoint five minutes before they expire, at the expiry the catalog states in `s3.session-token-expires-at-ms` or `adls.sas-token-expires-at-ms.<host>`, and signs every later storage request with the renewed credentials. Credentials without a stated expiry are used as vended and never renewed. Lakekeeper vends credentials for one hour, states their expiry, and offers `loadCredentials`. On a catalog without that endpoint, a writer that outlives its credentials fails, with an error that names the table and their expiry. An OAuth2 token is renewed before it expires.
 
 With `aws_assume_role_arn`, a writer must finish within the role session, one hour by default, because the export does not renew assumed-role credentials.
+
+## Lakekeeper permission check
+
+With `"permission_check": "LAKEKEEPER"` in the CONNECTION, the export maps the exporting Exasol user to a Lakekeeper principal through [`user_mapping`](security.md#user_mapping), and asks Lakekeeper whether that principal may make the write. It asks before it reads any source row, and every writer asks again before it writes. The same CONNECTION serves the virtual schema and the export.
+
+| What the export does | Lakekeeper action | Grant that allows it |
+|---|---|---|
+| Appends to an existing table | `commit` on the table | `modify` on the table, its namespace, or the warehouse |
+| Creates a table in an existing namespace | `create_table` on the namespace | `create` on the namespace or the warehouse |
+| Creates a missing namespace level, and the table | `create_namespace` on the warehouse | `create` on the warehouse |
+
+A grant of `create` alone does not let a user append to the table that their export created, because the CONNECTION's identity owns that table. Grant `modify` as well.
+
+The CONNECTION's identity needs `manage_grants` on the namespace or the warehouse to ask for another user, as for the [permission check of queries](security.md#lakekeeper-permission-check). For an export that may create a namespace it needs `manage_grants` on the warehouse: a grant on a namespace only fails with 403 `CannotInspectPermissions`.
+
+A refused export creates no namespace and no table and writes no row. Its error names the user, the principal, the target, and the denied action:
+
+```text
+LAKEHOUSE_EXPORT: the Lakekeeper permission check refuses the export: Exasol user 'ALICE', mapped by 'user_mapping' to the Lakekeeper principal 'oidc~alice@corp.net', may not append to table sales.orders_copy. Lakekeeper denies commit on table sales.orders_copy, which the grant 'modify' to the principal allows
+```
 
 ## Export role
 

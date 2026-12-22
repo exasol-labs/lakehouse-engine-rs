@@ -441,7 +441,7 @@ fn export_plain_http_needs_allow_http() {
 /// Scenario: A CONNECTION the export does not support is refused before any data is read
 /// Scenario: A source column name the new table cannot hold is refused before any data is read
 /// Scenario: A CONNECTION payload with an unknown field is refused
-/// Scenario: A CONNECTION that sets permission_check is refused before any data is read
+/// Scenario: A CONNECTION whose permission check the export cannot apply is refused
 #[test]
 fn export_refuses_unwritable_connections_and_column_names() {
     stack();
@@ -503,8 +503,8 @@ fn export_refuses_unwritable_connections_and_column_names() {
         "CREATE VIRTUAL SCHEMA",
     );
     assert!(vs_error.contains(role_refusal), "{vs_error}");
-    let permission_refusal = "CONNECTION 'EXPORT_E2E_PERMISSION_CREDS' sets permission_check, \
-                              but the export does not apply the permission check";
+    let permission_refusal = "CONNECTION 'EXPORT_E2E_PERMISSION_CREDS': the Lakekeeper \
+                              permission check needs a catalog URI ending in '/catalog'";
     let sigv4_refusal =
         "sets use_sigv4, but the export does not sign catalog requests with AWS SigV4";
     let repeated_name = new_table();
@@ -547,8 +547,7 @@ fn export_refuses_unwritable_connections_and_column_names() {
         (
             "permission_check = 'OPA_TRINO'",
             through("EXPORT_E2E_OPA_CREDS", ""),
-            "CONNECTION 'EXPORT_E2E_OPA_CREDS' sets permission_check, but the export does not \
-             apply the permission check",
+            "CONNECTION 'EXPORT_E2E_OPA_CREDS': permission_check = 'OPA_TRINO' decides reads only",
         ),
         // Exasol refuses the repeated name itself, before the export hook runs.
         (
@@ -585,6 +584,64 @@ fn export_refuses_unwritable_connections_and_column_names() {
         10,
         "opa_policy_uri and opa_row_filters_uri without permission_check are ignored"
     );
+}
+
+/// Scenario: The export refuses the permission fields that the adapter refuses, with the same error
+#[test]
+fn export_refuses_invalid_permission_fields_with_the_adapters_error() {
+    stack();
+    setup();
+    let mut sys = exa_conn();
+    let catalog = iceberg_catalog_url_internal();
+    let connection = "EXPORT_E2E_BAD_POLICY_CREDS";
+    let checked = || local_stack_connection_password().with_permission_check("{{ user }}");
+    let cases = [
+        (
+            checked().with_field("user_mapping", 42),
+            "field 'user_mapping' must be a JSON string",
+        ),
+        (
+            checked().with_field("user_mapping", ""),
+            "requires a 'user_mapping' template",
+        ),
+        (
+            checked().with_field("user_mapping", "{{ user"),
+            "the 'user_mapping' template does not compile",
+        ),
+        (
+            checked().with_field("permission_check", "RANGER"),
+            "unrecognized 'permission_check' value 'RANGER'",
+        ),
+        (
+            checked().with_field("permission_check", "OPA_TRINO"),
+            "requires 'opa_policy_uri'",
+        ),
+        (
+            local_stack_connection_password().with_field("user_mapping", 42),
+            "field 'user_mapping' must be a JSON string",
+        ),
+    ];
+
+    for (password, refusal) in cases {
+        let props =
+            VsProps::new("EXPORT_E2E_BAD_POLICY_VS", "ns").with_catalog_conn_name(connection);
+        let vs_error = error_text(
+            &try_create_virtual_schema_with_password(&mut sys, &props, &catalog, &password),
+            "CREATE VIRTUAL SCHEMA",
+        );
+        assert!(vs_error.contains(refusal), "{refusal}: {vs_error}");
+        let route = ExportRoute {
+            connection,
+            ..DIRECT
+        };
+        assert_refused_before_reading(
+            refusal,
+            &mut sys,
+            &route.export(&FAILING_SOURCE, &new_table(), ""),
+            &[&format!("CONNECTION '{connection}'"), refusal],
+            &connection_secrets(),
+        );
+    }
 }
 
 /// Scenario: A table location the CONNECTION's storage cannot address is refused

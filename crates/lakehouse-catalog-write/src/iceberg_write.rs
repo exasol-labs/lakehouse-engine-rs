@@ -187,6 +187,11 @@ impl TableWriteSession {
         self.session.catalog_uri()
     }
 
+    /// The catalog session, for a request that writes no table.
+    pub fn catalog(&self) -> &CatalogSession {
+        &self.session
+    }
+
     /// Whether the catalog holds `table`.
     pub async fn table_exists(&self, table: &TableIdent) -> Result<bool, UdfError> {
         self.session.table_exists(table).await
@@ -359,7 +364,7 @@ impl TableWriteSession {
             .load_table_with_all_snapshots(ident)
             .await
             .map_err(|error| CommitError::new(ident, error, false))?;
-        refuse_reloaded(checked, &reloaded.metadata)
+        refuse_reloaded(written.table.metadata(), &reloaded.metadata)
             .map_err(|change| CommitError::new(ident, change, false))?;
         // The rebuilt table keeps `written`'s FileIO, so the reload's own credentials sign nothing.
         let mut base = rebuilt(&written.table, reloaded)
@@ -392,7 +397,7 @@ impl TableWriteSession {
             if tag.is_on(&reloaded.metadata) {
                 return Ok(());
             }
-            refuse_reloaded(checked, &reloaded.metadata)
+            refuse_reloaded(written.table.metadata(), &reloaded.metadata)
                 .map_err(|change| CommitError::new(ident, change, false))?;
             if !may_retry {
                 return Err(exhausted_commit_error(ident, &retries, &failure));
@@ -630,8 +635,12 @@ impl TableShape {
 /// Why the writer's files cannot go onto `reloaded`: a schema or partition spec other than the one
 /// it checked, or a table the export cannot append to. No Iceberg REST requirement asserts the
 /// format version, so only a reload can see an upgrade.
-fn refuse_reloaded(checked: TableShape, reloaded: &TableMetadata) -> Result<(), String> {
-    refuse_changed(checked, TableShape::of(reloaded))?;
+fn refuse_reloaded(written: &TableMetadata, reloaded: &TableMetadata) -> Result<(), String> {
+    // The commit addresses the table by name, which a drop or a rename can give to another table.
+    if reloaded.uuid() != written.uuid() {
+        return Err("another table took its name after the writer checked the table".to_string());
+    }
+    refuse_changed(TableShape::of(written), TableShape::of(reloaded))?;
     refuse_unappendable(reloaded).map_err(|refused| match refused {
         Refusal::FormatVersion(version) => format!(
             "it was upgraded to format version {version} after the writer checked the table"

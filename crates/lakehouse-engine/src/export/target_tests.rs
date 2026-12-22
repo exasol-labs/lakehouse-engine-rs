@@ -180,6 +180,66 @@ fn plain_http_is_refused_per_field_without_allow_http_and_accepted_with_it() {
     }
 }
 
+fn checked(extra: serde_json::Value) -> serde_json::Value {
+    let check = serde_json::json!({
+        "permission_check": "LAKEKEEPER",
+        "user_mapping": "oidc~{{ user|lower }}",
+    });
+    with(with(static_keys(), check), extra)
+}
+
+#[test]
+fn a_permission_check_the_export_cannot_apply_is_refused_naming_the_connection() {
+    let catalog = "https://lk.example.com/catalog";
+    let opa = serde_json::json!({
+        "permission_check": "OPA_TRINO",
+        "opa_policy_uri": "https://opa.example.com/allow",
+    });
+    let cases = [
+        (catalog, opa, "'OPA_TRINO' decides reads only"),
+        (
+            catalog,
+            serde_json::json!({ "user_mapping": 42 }),
+            "'user_mapping' must be a JSON string",
+        ),
+        (
+            catalog,
+            serde_json::json!({ "user_mapping": "{{ '' }}" }),
+            "Exasol user 'EXPORTER': 'user_mapping' cannot map it",
+        ),
+        (
+            "https://lk.example.com/rest",
+            serde_json::json!({}),
+            "needs a catalog URI ending in '/catalog'",
+        ),
+    ];
+
+    for (address, extra, reason) in cases {
+        let message = refusal_of(address, checked(extra), false);
+        assert!(
+            message.contains("CONNECTION 'LAKEHOUSE_CATALOG_CREDS'") && message.contains(reason),
+            "needs {reason}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_connection_carries_a_gate_only_with_a_permission_check() {
+    let gated = |password| {
+        read_connection(
+            &context("https://lk.example.com/catalog", password),
+            CONNECTION,
+            false,
+        )
+        .expect("a supported CONNECTION")
+        .gate
+        .is_some()
+    };
+
+    assert!(gated(checked(serde_json::json!({}))));
+    assert!(!gated(static_keys()));
+}
+
 #[test]
 fn a_connection_with_user_mapping_and_no_permission_check_is_read() {
     let password = with(

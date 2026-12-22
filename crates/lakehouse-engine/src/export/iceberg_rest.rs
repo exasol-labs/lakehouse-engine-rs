@@ -12,7 +12,9 @@ use exasol_udf_sdk::error::UdfError;
 use iceberg::TableIdent;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::spec::UnboundPartitionSpec;
-use lakehouse_catalog::{CatalogSession, ConnectionCreds, ResolvedIdentity, resolve_aws_identity};
+use lakehouse_catalog::{
+    CatalogSession, CatalogWrite, ConnectionCreds, ResolvedIdentity, resolve_aws_identity,
+};
 use lakehouse_catalog_write::{
     CommitTag, Refusal, TableWriteSession, WriteStorage, refuse_unappendable,
 };
@@ -53,6 +55,7 @@ impl IcebergRestTarget {
             address,
             creds,
             allow_http,
+            gate: _,
         } = &self.connection;
         // A writer can outlive the assumed role's session, so its storage renews through `role`.
         let ResolvedIdentity { creds, role } =
@@ -67,6 +70,21 @@ impl IcebergRestTarget {
             })?;
         Ok(TableWriteSession::new(session, storage, *allow_http))
     }
+
+    /// Asks the permission check, if the CONNECTION sets one, whether the user may make `write`.
+    async fn authorize(
+        &self,
+        session: &TableWriteSession,
+        write: CatalogWrite<'_>,
+    ) -> Result<(), UdfError> {
+        match &self.connection.gate {
+            Some(gate) => gate
+                .authorize(session.catalog(), write, &self.connection.creds)
+                .await
+                .map_err(refusal),
+            None => Ok(()),
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -74,9 +92,19 @@ impl ExportTarget for IcebergRestTarget {
     async fn prepare(&self) -> Result<bool, UdfError> {
         let session = self.session().await?;
         if session.table_exists(&self.ident).await? {
+            self.authorize(&session, CatalogWrite::Append(&self.ident))
+                .await?;
             return Ok(true);
         }
-        session.ensure_namespace(&self.ident.namespace).await?;
+        let namespace = &self.ident.namespace;
+        if session.catalog().namespace_exists(namespace).await? {
+            self.authorize(&session, CatalogWrite::CreateTable(&self.ident))
+                .await?;
+        } else {
+            self.authorize(&session, CatalogWrite::CreateNamespace(namespace))
+                .await?;
+            session.ensure_namespace(namespace).await?;
+        }
         Ok(false)
     }
 
@@ -90,6 +118,8 @@ impl ExportTarget for IcebergRestTarget {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
         let session = self.session().await?;
+        self.authorize(&session, CatalogWrite::CreateTable(&self.ident))
+            .await?;
         let created = session
             .create_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -108,6 +138,8 @@ impl ExportTarget for IcebergRestTarget {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
         let session = self.session().await?;
+        self.authorize(&session, CatalogWrite::CreateTable(&self.ident))
+            .await?;
         let staged = session
             .stage_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -122,6 +154,8 @@ impl ExportTarget for IcebergRestTarget {
         budget: usize,
     ) -> Result<Box<dyn ExportSink>, UdfError> {
         let session = self.session().await?;
+        self.authorize(&session, CatalogWrite::Append(&self.ident))
+            .await?;
         let table = session.load_table(&self.ident).await?;
         refuse_unappendable(table.table().metadata())
             .map_err(|refused| unappendable(&self.ident, refused))?;

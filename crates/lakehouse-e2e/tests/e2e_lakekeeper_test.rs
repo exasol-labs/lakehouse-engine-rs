@@ -9,6 +9,8 @@
 //! the adapter's own `ClientCredentialsGrant` (scan/file resolution).
 
 mod common;
+#[path = "e2e_lakekeeper/export_permission.rs"]
+mod export_permission;
 #[path = "e2e_lakekeeper/export_write.rs"]
 mod export_write;
 #[path = "e2e_lakekeeper/file_tables.rs"]
@@ -1179,6 +1181,7 @@ fn assert_no_secret_or_token(message: &str) {
     for secret in [
         OPERATOR.client_secret,
         READER_B.client_secret,
+        CHECKER.client_secret,
         "eyJ",
         "Bearer ",
     ] {

@@ -7,9 +7,8 @@ use super::iceberg_rest;
 use super::options::ALLOW_HTTP;
 use super::partition_by::PartitionField;
 use super::{EXPORT_SCRIPT_NAME, refusal};
-use crate::connection::{
-    CHECK_FIELD, check_field_names, parse_creds, password_object, validate_shared_creds,
-};
+use crate::adapter::permission::{PermissionSettings, WriteGate};
+use crate::connection::{check_field_names, parse_creds, password_object, validate_shared_creds};
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -29,7 +28,8 @@ pub(super) struct WriterIdentity {
 #[async_trait(?Send)]
 pub(super) trait ExportTarget {
     /// Connects and authenticates and answers whether the table exists, with catalog calls only.
-    /// For a missing table it also creates the missing namespace levels.
+    /// For a missing table it also creates the missing namespace levels. Under the permission
+    /// check it first refuses a user who may not make the write, as every method below does.
     async fn prepare(&self) -> Result<bool, UdfError>;
 
     /// Creates the table, partitioned by `partition_by`, or takes the one another writer of the
@@ -87,6 +87,8 @@ pub(super) struct ExportConnection {
     pub(super) creds: ConnectionCreds,
     /// The statement's consent to plain-HTTP requests.
     pub(super) allow_http: bool,
+    /// Present iff the CONNECTION sets `permission_check`.
+    pub(super) gate: Option<WriteGate>,
 }
 
 /// Reads CONNECTION `name` through the export script's own grant and refuses, before any
@@ -101,20 +103,17 @@ pub(super) fn read_connection(
         .map_err(|cause| missing_access(ctx, name, cause))?;
     let json = password_object(name, &object.password).map_err(refusal)?;
     check_field_names(name, &json).map_err(refusal)?;
-    // Refused whatever its value, because the export applies no permission check.
-    if json.get(CHECK_FIELD).is_some_and(|value| value != "") {
-        return Err(refusal(format_args!(
-            "CONNECTION '{name}' sets {CHECK_FIELD}, but the export does not apply the \
-             permission check"
-        )));
-    }
+    let permission = PermissionSettings::of_connection(name, &json).map_err(refusal)?;
     let creds = parse_creds(&json);
     check_connection(name, &creds)?;
     validate_shared_creds(name, &creds, &object.address).map_err(refusal)?;
+    let gate = WriteGate::of_export(&permission, &object.address, &creds, || ctx.current_user())
+        .map_err(|error| refusal(format_args!("CONNECTION '{name}': {error}")))?;
     let connection = ExportConnection {
         address: object.address,
         creds,
         allow_http,
+        gate,
     };
     refuse_plain_http(name, &connection)?;
     Ok(connection)
