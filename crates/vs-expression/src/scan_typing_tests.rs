@@ -1185,6 +1185,11 @@ fn version_dependent_forms_take_each_versions_type() {
             [timestamp(3), timestamp(6), partial],
         ),
         (
+            "TO_TIMESTAMP over a TIMESTAMP of unproven precision",
+            to_timestamp(to_timestamp(col("S"))),
+            [timestamp(3), timestamp(9), partial],
+        ),
+        (
             "TO_TIMESTAMP over a TIMESTAMP(3)",
             to_timestamp(col("TS3")),
             [timestamp(3), timestamp(3), timestamp(3)],
