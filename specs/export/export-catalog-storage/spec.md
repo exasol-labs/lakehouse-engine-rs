@@ -79,10 +79,9 @@ The export reaches the Iceberg REST catalog that the CONNECTION names and the ta
 * *THEN* the writer SHALL fail with an error that names the table and the scheme, before it writes any data file
 * *AND* under vended credentials an `abfs` location SHALL be refused unless `ALLOW_HTTP = 'true'`, with an error that names the plaintext scheme and the export option `ALLOW_HTTP`
 
-### Scenario: A CONNECTION that sets permission_check is refused before any data is read
+### Scenario: A CONNECTION with permission_check OPA_TRINO is refused
 
-* *GIVEN* a source whose rows raise an error when they are read, and a CONNECTION whose payload sets a non-empty `permission_check`, with or without `user_mapping`
-* *WHEN* a user exports the source through that CONNECTION, with or without `SINGLE_COMMIT`
-* *THEN* the export SHALL fail before any source row is read, with an error that names the CONNECTION and `permission_check` and states that the export does not apply the permission check
+* *GIVEN* a CONNECTION whose payload sets `permission_check` to `OPA_TRINO` with valid OPA fields, and a source whose rows raise an error when they are read
+* *WHEN* a user exports the source through it, with or without `SINGLE_COMMIT = 'true'`
+* *THEN* the export SHALL fail before any source row is read and before it contacts the catalog or OPA, with an error that names the CONNECTION and `OPA_TRINO` and states that the export applies only the `LAKEKEEPER` permission check
 * *AND* the export SHALL NOT create the table
-* *AND* a CONNECTION that sets `user_mapping`, `opa_policy_uri`, `opa_row_filters_uri`, or `opa_trino_catalog` and no `permission_check`, or an empty one, SHALL export as it does without any of these fields

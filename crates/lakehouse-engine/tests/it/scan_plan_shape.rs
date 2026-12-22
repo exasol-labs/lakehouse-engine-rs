@@ -1,5 +1,10 @@
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{
+    delete_ref, local_file, local_file_with_deletes, write_delete_parquet, write_id_name_parquet,
+    write_parquet,
+};
+use crate::scan_fixture::{id_name_rows, ids_of, inline_storage};
 
 use std::sync::Arc;
 
@@ -17,68 +22,29 @@ use lakehouse_engine::adapter::pushdown::{
     ProjectedColumn, ScanUdfs, Shards, build_scan_driving_sql,
 };
 use lakehouse_engine::scan::spec::{
-    ColumnRef, CommonScanSpec, DeleteMechanism, FileEntry, JoinSpec, ProjectionItem, ScanSpec,
-    ScanStorage, SortKey, StorageBackend, StorageProps,
+    ColumnRef, CommonScanSpec, FileEntry, JoinSpec, ProjectionItem, ScanSpec, ScanStorage, SortKey,
+    StorageBackend, StorageProps,
 };
 use lakehouse_engine::scan::{
     build_join_physical_plan, build_raw_scan_physical_plan, register_files, session_config_for_spec,
 };
 use lakehouse_engine::types::exasol_type::ExasolType;
 
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use parquet::file::properties::WriterProperties;
-
-fn write_local_parquet(dir: &std::path::Path) -> String {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let path = dir.join("plan_shape.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
-    let ids: Vec<i64> = (0..100).collect();
-    let names: Vec<String> = (0..100).map(|i| format!("row-{i}")).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
 fn single_partition_spec(file_url: String) -> ScanSpec {
-    let size = std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(&file_url))
-        .map(|m| m.len())
-        .unwrap_or(0);
     CommonScanSpec {
         projection: vec!["ID".into(), "NAME".into()],
         filter: Some(r#""ID" >= 10"#.into()),
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
+        storage: inline_storage(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_scan_plan_has_no_repartition_stage() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let file_url = write_local_parquet(dir);
+    let file_url = write_id_name_parquet(dir, "data.parquet", 0..100, 100);
     let spec = single_partition_spec(file_url);
 
     let ctx = SessionContext::new_with_config(session_config_for_spec(&spec));
@@ -148,9 +114,6 @@ fn write_local_parquet_with_score(dir: &std::path::Path) -> String {
         Field::new("score", DataType::Float64, false),
         Field::new("name", DataType::Utf8, false),
     ]));
-    let path = dir.join("mixed_projection.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let ids: Vec<i64> = (1..=3).collect();
     let scores: Vec<f64> = vec![5.0, 10.0, 15.0];
     let names: Vec<String> = (1..=3).map(|i| format!("event-{i:02}")).collect();
@@ -163,11 +126,7 @@ fn write_local_parquet_with_score(dir: &std::path::Path) -> String {
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
+    write_parquet(dir, "mixed_projection.parquet", &batch, None)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -249,29 +208,7 @@ async fn collect_rows(ctx: &SessionContext, spec: &ScanSpec) -> Vec<(i64, String
     let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .expect("collect");
-    let mut rows: Vec<(i64, String)> = Vec::new();
-    for batch in &batches {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("col 0 Int64");
-        let name_col = batch.column(1);
-        let name_at: Box<dyn Fn(usize) -> String> =
-            if let Some(v) = name_col.as_any().downcast_ref::<StringViewArray>() {
-                Box::new(move |i| v.value(i).to_string())
-            } else if let Some(s) = name_col.as_any().downcast_ref::<StringArray>() {
-                Box::new(move |i| s.value(i).to_string())
-            } else {
-                panic!(
-                    "col 1 must be a string array, got {:?}",
-                    name_col.data_type()
-                );
-            };
-        for i in 0..batch.num_rows() {
-            rows.push((ids.value(i), name_at(i)));
-        }
-    }
+    let mut rows = id_name_rows(&batches);
     rows.sort();
     rows
 }
@@ -283,7 +220,7 @@ async fn order_by_spec_emits_bounded_topk_not_global_sort() {
     // `TopK(fetch=` versus `SortExec: expr=[`.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let file_url = write_local_parquet(dir);
+    let file_url = write_id_name_parquet(dir, "data.parquet", 0..100, 100);
 
     let mut spec = single_partition_spec(file_url);
     spec.common.filter = None;
@@ -346,8 +283,8 @@ async fn every_plan_shape_keeps_the_file_groups_the_scan_built() {
         .map(|i| {
             let dir = tmp.path().join(format!("f{i}"));
             std::fs::create_dir(&dir).unwrap();
-            let url = write_local_parquet(&dir);
-            FileEntry::new(url.clone(), local_size(&url))
+            let url = write_id_name_parquet(&dir, "data.parquet", 0..100, 100);
+            local_file(&url)
         })
         .collect();
     let mut base = single_partition_spec(files[0].path.clone());
@@ -606,68 +543,6 @@ fn broadcast_fact_side_uses_distributor_scalar_scan() {
     );
 }
 
-fn write_multi_row_group_parquet(dir: &std::path::Path) -> String {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let path = dir.join("access_plan_pruning.parquet");
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    let total = 1_000i64;
-    let ids: Vec<i64> = (0..total).collect();
-    let names: Vec<String> = (0..total).map(|i| format!("row-{i:04}")).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
-/// Deletes `pos = 250`, inside a row group the pruning predicate keeps.
-fn write_positional_delete_parquet(dir: &std::path::Path, data_file_url: &str) -> String {
-    use std::collections::HashMap;
-    let field_id_meta =
-        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("file_path", DataType::Utf8, false).with_metadata(field_id_meta(2_147_483_546)),
-        Field::new("pos", DataType::Int64, false).with_metadata(field_id_meta(2_147_483_545)),
-    ]));
-    let path = dir.join("access_plan_pruning-delete.parquet");
-    let file = std::fs::File::create(&path).expect("create delete parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(vec![data_file_url])),
-            Arc::new(Int64Array::from(vec![250_i64])),
-        ],
-    )
-    .expect("delete record batch");
-    writer.write(&batch).expect("write delete batch");
-    writer.close().expect("close delete writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
-fn local_size(file_url: &str) -> u64 {
-    std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(file_url))
-        .map(|m| m.len())
-        .unwrap_or(0)
-}
-
 pub(crate) fn sum_row_groups_pruned(plan: &dyn ExecutionPlan) -> usize {
     let mut total = 0;
     if let Some(metrics) = plan.metrics() {
@@ -693,17 +568,14 @@ async fn raw_plan_lean_and_prunes_with_access_plan() {
     // Uses `register_files`: `register_parquet` never attaches a base `ParquetAccessPlan`.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let data_url = write_multi_row_group_parquet(dir);
-    let delete_url = write_positional_delete_parquet(dir, &data_url);
+    let data_url = write_id_name_parquet(dir, "data.parquet", 0..1_000, 100);
+    // Position 250 is inside a row group the pruning predicate keeps.
+    let delete_url = write_delete_parquet(dir, "delete.parquet", &[(&data_url, 250)]);
 
     let mut spec = single_partition_spec(data_url.clone());
-    spec.files = vec![FileEntry::with_deletes(
-        data_url.clone(),
-        local_size(&data_url),
-        vec![DeleteMechanism::IcebergPositionalDelete {
-            path: delete_url.clone(),
-            size: local_size(&delete_url),
-        }],
+    spec.files = vec![local_file_with_deletes(
+        &data_url,
+        vec![delete_ref(&delete_url)],
     )];
     spec.common.filter = Some(r#""ID" >= 200 AND "ID" < 400"#.into());
 
@@ -744,18 +616,7 @@ async fn raw_plan_lean_and_prunes_with_access_plan() {
          (deletes must compose WITH pruning, not defeat it); pruned = {pruned}\n{rendered}"
     );
 
-    let mut rows: Vec<i64> = Vec::new();
-    for batch in &batches {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("col 0 Int64");
-        for i in 0..batch.num_rows() {
-            rows.push(ids.value(i));
-        }
-    }
-    rows.sort_unstable();
+    let rows = ids_of(&batches);
 
     assert!(
         !rows.contains(&250),

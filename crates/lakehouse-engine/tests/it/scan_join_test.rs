@@ -1,5 +1,9 @@
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{
+    field_id_meta, file_size, file_url, row_groups_of, write_parquet,
+};
+use crate::scan_fixture::{block_on, id_name_rows, logical_field, total_rows};
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -17,55 +21,27 @@ use exasol_udf_sdk::test_support::{EmitPolicy, TestContext};
 use exasol_udf_sdk::value::{ExaType, Value};
 use lakehouse_engine::scan::diagnostics::PhaseTimers;
 use lakehouse_engine::scan::spec::{
-    AggKind, AggregatePlan, ColumnRef, CommonScanSpec, FileEntry, JoinSpec, JoinType, LogicalField,
+    AggKind, AggregatePlan, ColumnRef, CommonScanSpec, FileEntry, JoinSpec, JoinType,
     ProjectionItem, ScanSpec, ScanStorage, ScanTuning, SortKey, StorageBackend, StorageProps,
 };
 use lakehouse_engine::scan::{
     build_join_physical_plan, run_raw_scan_with_session, run_scan_one, session_config_for_spec,
 };
 
-use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
-use parquet::file::properties::WriterProperties;
-
 use crate::scan_plan_shape::sum_row_groups_pruned;
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-fn total_rows(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(|b| b.num_rows()).sum()
-}
-
-fn file_url(path: &std::path::Path) -> String {
-    url::Url::from_file_path(path)
-        .expect("absolute path")
-        .to_string()
-}
-
 fn sized(url: String) -> (String, u64) {
-    let len = std::fs::metadata(url.strip_prefix("file://").unwrap_or(&url))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    (url, len)
+    let size = file_size(&url);
+    (url, size)
 }
 
 /// The orders fact relation: [`qualified`] binds every column without the `C_` prefix to it.
 fn write_orders(dir: &std::path::Path) -> (String, u64) {
-    let field_id_meta =
-        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false).with_metadata(field_id_meta(1)),
         Field::new("o_custkey", DataType::Int64, false).with_metadata(field_id_meta(2)),
         Field::new("o_totalprice", DataType::Float64, false).with_metadata(field_id_meta(3)),
     ]));
-    let path = dir.join("orders.parquet");
-    let file = std::fs::File::create(&path).expect("create orders parquet");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -77,21 +53,14 @@ fn write_orders(dir: &std::path::Path) -> (String, u64) {
         ],
     )
     .expect("orders batch");
-    writer.write(&batch).expect("write orders");
-    writer.close().expect("close orders");
-    sized(file_url(&path))
+    sized(write_parquet(dir, "orders.parquet", &batch, None))
 }
 
 fn write_customer(dir: &std::path::Path) -> (String, u64) {
-    let field_id_meta =
-        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("c_custkey", DataType::Int64, false).with_metadata(field_id_meta(1)),
         Field::new("c_name", DataType::Utf8, false).with_metadata(field_id_meta(2)),
     ]));
-    let path = dir.join("customer.parquet");
-    let file = std::fs::File::create(&path).expect("create customer parquet");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -100,9 +69,7 @@ fn write_customer(dir: &std::path::Path) -> (String, u64) {
         ],
     )
     .expect("customer batch");
-    writer.write(&batch).expect("write customer");
-    writer.close().expect("close customer");
-    sized(file_url(&path))
+    sized(write_parquet(dir, "customer.parquet", &batch, None))
 }
 
 /// Custkey 10's empty name is emitted as `""`, which Exasol receives as NULL.
@@ -111,9 +78,6 @@ fn write_customer_with_blank_names(dir: &std::path::Path) -> (String, u64) {
         Field::new("c_custkey", DataType::Int64, false),
         Field::new("c_name", DataType::Utf8, false),
     ]));
-    let path = dir.join("customer_blank_names.parquet");
-    let file = std::fs::File::create(&path).expect("create customer parquet");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -122,9 +86,12 @@ fn write_customer_with_blank_names(dir: &std::path::Path) -> (String, u64) {
         ],
     )
     .expect("customer batch");
-    writer.write(&batch).expect("write customer");
-    writer.close().expect("close customer");
-    sized(file_url(&path))
+    sized(write_parquet(
+        dir,
+        "customer_blank_names.parquet",
+        &batch,
+        None,
+    ))
 }
 
 /// The first two rows match no dimension row, so a pre-join `LIMIT 2` would emit zero rows.
@@ -134,9 +101,6 @@ fn write_orders_leading_unmatched(dir: &std::path::Path) -> (String, u64) {
         Field::new("o_custkey", DataType::Int64, false),
         Field::new("o_totalprice", DataType::Float64, false),
     ]));
-    let path = dir.join("orders_leading_unmatched.parquet");
-    let file = std::fs::File::create(&path).expect("create orders parquet");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![
@@ -146,9 +110,12 @@ fn write_orders_leading_unmatched(dir: &std::path::Path) -> (String, u64) {
         ],
     )
     .expect("orders batch");
-    writer.write(&batch).expect("write orders");
-    writer.close().expect("close orders");
-    sized(file_url(&path))
+    sized(write_parquet(
+        dir,
+        "orders_leading_unmatched.parquet",
+        &batch,
+        None,
+    ))
 }
 
 fn s3_backend(endpoint: &str, secret: &str) -> StorageBackend {
@@ -288,26 +255,6 @@ fn sort_key(column: &str, ascending: bool, nulls_last: bool) -> SortKey {
         ascending,
         nulls_last,
     }
-}
-
-fn orderkey_name_rows(batches: &[RecordBatch]) -> Vec<(i64, String)> {
-    let mut rows = Vec::new();
-    for batch in batches {
-        let keys = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("O_ORDERKEY must be Int64");
-        let names = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("C_NAME must be Utf8");
-        for i in 0..batch.num_rows() {
-            rows.push((keys.value(i), names.value(i).to_string()));
-        }
-    }
-    rows
 }
 
 /// Scenario: Scan reconstitutes a join scan spec carrying two file lists
@@ -564,18 +511,18 @@ fn each_join_side_materializes_its_own_partition_columns() {
             .map(|name| ProjectionItem::Column(qualified(name)))
             .collect(),
         logical_schema: vec![
-            logical_field(1, "o_orderkey", "int64"),
-            logical_field(2, "o_custkey", "int64"),
-            logical_field(3, "o_totalprice", "float64"),
-            logical_field(4, "o_region", "utf8"),
+            logical_field(Some(1), "o_orderkey", "int64", false),
+            logical_field(Some(2), "o_custkey", "int64", false),
+            logical_field(Some(3), "o_totalprice", "float64", false),
+            logical_field(Some(4), "o_region", "utf8", false),
         ],
         partition_columns: vec!["o_region".to_string()],
         join: Some(JoinSpec {
             files: vec![dim_file],
             logical_schema: vec![
-                logical_field(1, "c_custkey", "int64"),
-                logical_field(2, "c_name", "utf8"),
-                logical_field(3, "c_country", "utf8"),
+                logical_field(Some(1), "c_custkey", "int64", false),
+                logical_field(Some(2), "c_name", "utf8", false),
+                logical_field(Some(3), "c_country", "utf8", false),
             ],
             condition: JOIN_CONDITION.into(),
             partition_columns: vec!["c_country".to_string()],
@@ -681,7 +628,7 @@ fn join_order_by_limit_emits_bounded_top_n_after_join() {
 
     let batches = run_join(&spec, &[ExaType::Int64, scan_fixture::varchar()]);
     assert_eq!(
-        orderkey_name_rows(&batches),
+        id_name_rows(&batches),
         vec![(3, "Carol".to_string()), (2, "Bob".to_string())],
         "the shard must emit its own top-2 under the join block's ordering"
     );
@@ -758,7 +705,7 @@ fn join_top_n_ranks_an_empty_string_key_as_null() {
             2,
         );
         assert_eq!(
-            orderkey_name_rows(&run_join(&spec, &emits)),
+            id_name_rows(&run_join(&spec, &emits)),
             expected,
             "{message}"
         );
@@ -843,11 +790,12 @@ fn write_clustered_orders(dir: &std::path::Path) -> (String, u64) {
         ("o_custkey", Arc::new(keys) as ArrayRef),
     ])
     .expect("orders batch");
-    write_parquet(
-        &dir.join("orders_clustered.parquet"),
+    sized(write_parquet(
+        dir,
+        "orders_clustered.parquet",
         &batch,
-        Some(CLUSTERED_ROWS_PER_GROUP as usize),
-    )
+        row_groups_of(CLUSTERED_ROWS_PER_GROUP as usize),
+    ))
 }
 
 /// Customer `k` is named `c{k}`; a NULL key is named `c_null`.
@@ -864,22 +812,7 @@ fn write_keyed_customer(dir: &std::path::Path, name: &str, keys: &[Option<i64>])
         ("c_name", Arc::new(names) as ArrayRef),
     ])
     .expect("customer batch");
-    write_parquet(&dir.join(format!("{name}.parquet")), &batch, None)
-}
-
-fn write_parquet(
-    path: &std::path::Path,
-    batch: &RecordBatch,
-    max_row_group_rows: Option<usize>,
-) -> (String, u64) {
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(max_row_group_rows)
-        .build();
-    let file = std::fs::File::create(path).expect("create parquet");
-    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).expect("arrow writer");
-    writer.write(batch).expect("write parquet");
-    writer.close().expect("close parquet");
-    sized(file_url(path))
+    sized(write_parquet(dir, &format!("{name}.parquet"), &batch, None))
 }
 
 fn clustered_rows(groups: impl IntoIterator<Item = i64>) -> Vec<(i64, String)> {
@@ -964,11 +897,12 @@ fn write_clustered_orders_with_two_keys(dir: &std::path::Path) -> (String, u64) 
         ("o_region", Arc::new(group_key(10)) as ArrayRef),
     ])
     .expect("orders batch");
-    write_parquet(
-        &dir.join("orders_clustered_two_keys.parquet"),
+    sized(write_parquet(
+        dir,
+        "orders_clustered_two_keys.parquet",
         &batch,
-        Some(CLUSTERED_ROWS_PER_GROUP as usize),
-    )
+        row_groups_of(CLUSTERED_ROWS_PER_GROUP as usize),
+    ))
 }
 
 /// Customer `(k, r)` is named `c{k}`.
@@ -990,7 +924,12 @@ fn write_two_key_customer(dir: &std::path::Path, keys: &[(i64, i64)]) -> (String
         ),
     ])
     .expect("customer batch");
-    write_parquet(&dir.join("customer_two_keys.parquet"), &batch, None)
+    sized(write_parquet(
+        dir,
+        "customer_two_keys.parquet",
+        &batch,
+        None,
+    ))
 }
 
 /// The rows, the pruned fact row groups, the hash join's partition mode, and the rendered physical
@@ -1010,17 +949,7 @@ fn execute_join_plan(spec: &ScanSpec) -> (Vec<(i64, String)>, usize, PartitionMo
             .downcast_ref::<HashJoinExec>()
             .expect("downcast HashJoinExec")
             .partition_mode();
-        // The plan reads text as `Utf8View`; only the emit path casts it to the declared `Utf8`.
-        let batches: Vec<RecordBatch> = batches
-            .iter()
-            .map(|batch| {
-                let mut columns = batch.columns().to_vec();
-                columns[1] = arrow::compute::cast(&columns[1], &DataType::Utf8).expect("cast");
-                RecordBatch::try_from_iter(["o_orderkey", "c_name"].into_iter().zip(columns))
-                    .expect("batch")
-            })
-            .collect();
-        let mut rows = orderkey_name_rows(&batches);
+        let mut rows = id_name_rows(&batches);
         rows.sort();
         (
             rows,
@@ -1147,7 +1076,7 @@ fn join_returns_exact_rows_whatever_the_dimension_side_keeps() {
             filter,
             None,
         );
-        let mut got = orderkey_name_rows(&run_join(&spec, &emits));
+        let mut got = id_name_rows(&run_join(&spec, &emits));
         got.sort();
         assert_eq!(got, expected, "{name}");
     }
@@ -1160,7 +1089,7 @@ fn join_returns_exact_rows_whatever_the_dimension_side_keeps() {
         3,
     );
     assert_eq!(
-        orderkey_name_rows(&run_join(&spec, &emits)),
+        id_name_rows(&run_join(&spec, &emits)),
         vec![
             (511, "c7".to_string()),
             (510, "c7".to_string()),
@@ -1277,18 +1206,6 @@ fn refusing_endpoint(message: &str) -> String {
     url
 }
 
-fn logical_field(field_id: i32, name: &str, arrow_type: &str) -> LogicalField {
-    LogicalField {
-        field_id: Some(field_id),
-        name: name.into(),
-        arrow_type: arrow_type.into(),
-        nullable: false,
-        initial_default: None,
-        nested: None,
-        physical_name: None,
-    }
-}
-
 #[test]
 fn a_dimension_side_read_failure_redacts_the_dimension_sides_credential() {
     // The marker proves the refusal body reached the message, so the secret beside it would
@@ -1306,15 +1223,15 @@ fn a_dimension_side_read_failure_redacts_the_dimension_sides_credential() {
             ProjectionItem::Column(qualified("C_NAME")),
         ],
         logical_schema: vec![
-            logical_field(1, "o_orderkey", "int64"),
-            logical_field(2, "o_custkey", "int64"),
+            logical_field(Some(1), "o_orderkey", "int64", false),
+            logical_field(Some(2), "o_custkey", "int64", false),
         ],
         join: Some(JoinSpec {
             table_root: "s3://test-bucket/db/dim".into(),
             files: vec![FileEntry::new("data/dim-0.parquet", 4096)],
             logical_schema: vec![
-                logical_field(1, "c_custkey", "int64"),
-                logical_field(2, "c_name", "utf8"),
+                logical_field(Some(1), "c_custkey", "int64", false),
+                logical_field(Some(2), "c_name", "utf8", false),
             ],
             condition: JOIN_CONDITION.into(),
             ..scan_fixture::join_spec(ScanStorage::Inline(s3_backend(

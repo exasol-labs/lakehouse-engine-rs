@@ -6,6 +6,7 @@ The export script needs a script-scoped CONNECTION grant of its own. With `--wit
 
 * Statement and options: export/export-options § Background.
 * An exporting user needs the `EXPORT` system privilege, `EXECUTE` on `LAKEHOUSE_EXPORT`, and `GRANT ACCESS ON CONNECTION <connection> FOR SCRIPT <schema>.LAKEHOUSE_EXPORT`, granted directly or through a role.
+* When the CONNECTION sets `permission_check` to `LAKEKEEPER`, the user also needs the right on the target in Lakekeeper: access-control/export-permission-check.
 
 ## Scenarios
 

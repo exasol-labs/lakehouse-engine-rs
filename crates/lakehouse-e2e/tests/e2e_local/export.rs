@@ -441,7 +441,6 @@ fn export_plain_http_needs_allow_http() {
 /// Scenario: A CONNECTION the export does not support is refused before any data is read
 /// Scenario: A source column name the new table cannot hold is refused before any data is read
 /// Scenario: A CONNECTION payload with an unknown field is refused
-/// Scenario: A CONNECTION that sets permission_check is refused before any data is read
 #[test]
 fn export_refuses_unwritable_connections_and_column_names() {
     stack();
@@ -453,16 +452,6 @@ fn export_refuses_unwritable_connections_and_column_names() {
         ..local_stack_connection_password()
     }
     .with_field("Warehouse", "s3://warehouse/");
-    let permission_checked =
-        local_stack_connection_password().with_permission_check("oidc~{{ user }}");
-    let opa_uri = "http://opa.invalid/v1/data/trino/allow";
-    let opa_checked = local_stack_connection_password().with_opa_check("{{ user }}", opa_uri);
-    let opa_uri_alone = local_stack_connection_password()
-        .with_field("opa_policy_uri", opa_uri)
-        .with_field(
-            "opa_row_filters_uri",
-            "http://opa.invalid/v1/data/trino/rowFilters",
-        );
     let azure_role = CatalogConnectionPassword {
         aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/export-e2e".to_string()),
         ..azure_connection_password()
@@ -476,9 +465,6 @@ fn export_refuses_unwritable_connections_and_column_names() {
         ("EXPORT_E2E_AZURE_ROLE_CREDS", &azure_role),
         ("EXPORT_E2E_SIGV4_CREDS", &sigv4),
         ("EXPORT_E2E_MISSPELLED_CREDS", &misspelled),
-        ("EXPORT_E2E_PERMISSION_CREDS", &permission_checked),
-        ("EXPORT_E2E_OPA_CREDS", &opa_checked),
-        ("EXPORT_E2E_OPA_URI_CREDS", &opa_uri_alone),
     ] {
         sys.execute(&build_create_connection_sql(name, &catalog, password));
     }
@@ -503,8 +489,6 @@ fn export_refuses_unwritable_connections_and_column_names() {
         "CREATE VIRTUAL SCHEMA",
     );
     assert!(vs_error.contains(role_refusal), "{vs_error}");
-    let permission_refusal = "CONNECTION 'EXPORT_E2E_PERMISSION_CREDS' sets permission_check, \
-                              but the export does not apply the permission check";
     let sigv4_refusal =
         "sets use_sigv4, but the export does not sign catalog requests with AWS SigV4";
     let repeated_name = new_table();
@@ -534,22 +518,6 @@ fn export_refuses_unwritable_connections_and_column_names() {
             through("EXPORT_E2E_MISSPELLED_CREDS", ""),
             "unknown field 'Warehouse' (did you mean 'warehouse'?)",
         ),
-        (
-            "permission_check",
-            through("EXPORT_E2E_PERMISSION_CREDS", ""),
-            permission_refusal,
-        ),
-        (
-            "permission_check, SINGLE_COMMIT",
-            through("EXPORT_E2E_PERMISSION_CREDS", "SINGLE_COMMIT = 'true'"),
-            permission_refusal,
-        ),
-        (
-            "permission_check = 'OPA_TRINO'",
-            through("EXPORT_E2E_OPA_CREDS", ""),
-            "CONNECTION 'EXPORT_E2E_OPA_CREDS' sets permission_check, but the export does not \
-             apply the permission check",
-        ),
         // Exasol refuses the repeated name itself, before the export hook runs.
         (
             "repeated column name",
@@ -574,17 +542,172 @@ fn export_refuses_unwritable_connections_and_column_names() {
         );
         assert!(!table_exists(&table), "{case}: {table} must not exist");
     }
+}
 
+/// The refusal in `error` from the CONNECTION it names on, without what Exasol adds around it.
+#[track_caller]
+fn connection_refusal(error: &str) -> &str {
+    let start = error
+        .find("CONNECTION '")
+        .unwrap_or_else(|| panic!("the error must name the CONNECTION: {error}"));
+    let end = error.find(" (Session").unwrap_or(error.len());
+    &error[start..end]
+}
+
+/// Scenario: The export refuses the permission fields that the virtual schema refuses
+#[test]
+fn export_and_virtual_schema_refuse_the_same_permission_fields() {
+    setup();
+    let mut sys = exa_conn();
+    // Any request to this catalog fails with another error than a refused field.
+    let unreachable = "http://catalog.invalid/api";
+    let mapping = "{{ user }}";
+    let plain = local_stack_connection_password;
+    let opa_without_address = plain()
+        .with_field("permission_check", "OPA_TRINO")
+        .with_field("user_mapping", mapping);
+    let cases = [
+        (
+            plain().with_field("user_mapping", 42),
+            "'user_mapping' must be a JSON string",
+        ),
+        (
+            plain()
+                .with_permission_check(mapping)
+                .with_field("user_mapping", 42),
+            "'user_mapping' must be a JSON string",
+        ),
+        (
+            plain().with_field("permission_check", true),
+            "'permission_check' must be a JSON string",
+        ),
+        (
+            plain().with_field("opa_policy_uri", serde_json::json!([])),
+            "'opa_policy_uri' must be a JSON string",
+        ),
+        (
+            plain().with_field("opa_row_filters_uri", serde_json::json!({})),
+            "'opa_row_filters_uri' must be a JSON string",
+        ),
+        (
+            plain().with_field("opa_trino_catalog", serde_json::Value::Null),
+            "'opa_trino_catalog' must be a JSON string",
+        ),
+        (
+            plain().with_field("permission_check", "LAKEKEEPR"),
+            "unrecognized 'permission_check' value 'LAKEKEEPR'",
+        ),
+        (
+            plain().with_field("permission_check", "LAKEKEEPER"),
+            "requires a 'user_mapping' template",
+        ),
+        (
+            plain().with_permission_check("{{ user "),
+            "the 'user_mapping' template does not compile",
+        ),
+        (
+            plain().with_permission_check(mapping),
+            "a catalog URI ending in '/catalog'",
+        ),
+        (opa_without_address, "requires 'opa_policy_uri'"),
+    ];
+    let connection = "EXPORT_E2E_POLICY_CREDS";
     let route = ExportRoute {
-        connection: "EXPORT_E2E_OPA_URI_CREDS",
+        connection,
         ..DIRECT
     };
+
+    for (password, refusal) in cases {
+        // Also creates the CONNECTION that the export goes through.
+        let vs_error = error_text(
+            &try_create_virtual_schema_with_password(
+                &mut sys,
+                &VsProps::new("EXPORT_E2E_POLICY_VS", "ns").with_catalog_conn_name(connection),
+                unreachable,
+                &password,
+            ),
+            refusal,
+        );
+        let export_error = assert_refused_before_reading(
+            refusal,
+            &mut sys,
+            &route.export(&FAILING_SOURCE, &new_table(), ""),
+            &[refusal],
+            &connection_secrets(),
+        );
+        assert_eq!(
+            connection_refusal(&export_error),
+            connection_refusal(&vs_error),
+            "{refusal}"
+        );
+    }
+
+    stack();
+    let unchecked = plain()
+        .with_field("user_mapping", "{{ user ")
+        .with_field("opa_policy_uri", "http://opa.invalid/v1/data/trino/allow")
+        .with_field("opa_row_filters_uri", "no address")
+        .with_field("opa_trino_catalog", "iceberg");
     let source = format!("(SELECT * FROM {SOURCE_TABLE} WHERE ID <= 10)");
-    assert_eq!(
-        exported_rows(&mut sys, &route.export(&source, &new_table(), "")),
-        10,
-        "opa_policy_uri and opa_row_filters_uri without permission_check are ignored"
-    );
+    for (case, password) in [
+        (
+            "empty",
+            unchecked.clone().with_field("permission_check", ""),
+        ),
+        ("absent", unchecked),
+    ] {
+        sys.execute(&build_create_connection_sql(
+            connection,
+            &iceberg_catalog_url_internal(),
+            &password,
+        ));
+        assert_eq!(
+            exported_rows(&mut sys, &route.export(&source, &new_table(), "")),
+            10,
+            "{case} permission_check: the other permission fields are ignored"
+        );
+    }
+}
+
+/// Scenario: A CONNECTION with permission_check OPA_TRINO is refused
+#[test]
+fn export_refuses_an_opa_connection_before_reading() {
+    stack();
+    setup();
+    let mut sys = exa_conn();
+    let password = local_stack_connection_password()
+        .with_opa_check("{{ user }}", "http://opa.invalid/v1/data/trino/allow");
+    // An export that reached its catalog first would fail on the second address.
+    for (connection, catalog) in [
+        ("EXPORT_E2E_OPA_CREDS", iceberg_catalog_url_internal()),
+        (
+            "EXPORT_E2E_OPA_NO_CATALOG_CREDS",
+            "http://catalog.invalid/api".to_string(),
+        ),
+    ] {
+        sys.execute(&build_create_connection_sql(
+            connection, &catalog, &password,
+        ));
+        let refusal = format!(
+            "CONNECTION '{connection}' sets permission_check = 'OPA_TRINO', but the export \
+             applies only the LAKEKEEPER permission check"
+        );
+        for options in ["", "SINGLE_COMMIT = 'true'"] {
+            let table = new_table();
+            let route = ExportRoute {
+                connection,
+                ..DIRECT
+            };
+            assert_refused_before_reading(
+                connection,
+                &mut sys,
+                &route.export(&FAILING_SOURCE, &table, options),
+                &[&refusal],
+                &connection_secrets(),
+            );
+            assert!(!table_exists(&table), "{table} must not exist");
+        }
+    }
 }
 
 /// Scenario: A table location the CONNECTION's storage cannot address is refused

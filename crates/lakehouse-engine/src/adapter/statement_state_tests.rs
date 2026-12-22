@@ -1,12 +1,13 @@
 use super::*;
 use crate::adapter::catalog_kind::CatalogKind;
-use crate::adapter::permission::test_support::{lakekeeper, opa};
-use crate::adapter::permission::{Admission, PolicyFields};
+use crate::adapter::permission::Admission;
 use crate::adapter::properties::Check;
 use crate::adapter::pushdown::test_support::{
     UNREACHABLE_CATALOG, adapter_request, endpoint_storage, involved_table_json,
     resolved_connection, statement_over, unauthenticated_creds, with_identifier_notes,
 };
+use crate::permission::PolicyFields;
+use crate::permission::test_support::{lakekeeper, opa};
 use crate::types::exasol_type::ExasolType;
 use serde_json::Value as Json;
 

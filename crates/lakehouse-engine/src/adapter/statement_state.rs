@@ -11,13 +11,12 @@ use futures::future::try_join_all;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
-use crate::adapter::permission::{
-    Admission, PermissionCheck, PermissionGate, PermissionSettings, TableRead,
-};
+use crate::adapter::permission::{Admission, PermissionCheck, PermissionGate, TableRead};
 use crate::adapter::properties::VsProperties;
 use crate::adapter::pushdown::{AdapterRequest, LoadedTable, ScanCatalog};
 use crate::adapter::virtual_table::VirtualTable;
 use crate::adapter::{ResolvedConnectionConfig, construct_catalog_client};
+use crate::permission::PermissionSettings;
 use lakehouse_catalog::TableIdentifier;
 use vs_expression::Expr;
 

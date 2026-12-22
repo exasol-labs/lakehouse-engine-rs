@@ -4,42 +4,33 @@
 
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
-use crate::scan_fixture::concurrency_probe::ConcurrencyProbe;
+use crate::scan_fixture::hooked_store::{count_gets_matching, probed_store, tracking_store};
+use crate::scan_fixture::local_files::{
+    delete_ref, dir_url, file_size, file_url, local_file_with_deletes, write_delete_parquet,
+    write_parquet,
+};
+use crate::scan_fixture::{
+    block_on, inline_storage, run_local_scan, run_scan_with_store, small_batches, total_rows,
+};
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use arrow::array::{Int32Array, Int64Array, StringArray};
+use arrow::array::{Int32Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use async_trait::async_trait;
 use datafusion::execution::context::SessionContext;
-use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::test_support::TestContext;
 use exasol_udf_sdk::value::ExaType;
-use futures::stream::BoxStream;
 use lakehouse_engine::scan::diagnostics::PhaseTimers;
 use lakehouse_engine::scan::spec::{
-    CommonScanSpec, DeleteMechanism, DeltaDeletionVectorStorage, FileEntry, ScanSpec, ScanStorage,
-    ScanTuning, StorageBackend, StorageProps,
+    CommonScanSpec, DeleteMechanism, DeltaDeletionVectorStorage, FileEntry, ScanSpec,
 };
 use lakehouse_engine::scan::{register_files, run_raw_scan_with_session, session_config_for_spec};
 use object_store::local::LocalFileSystem;
-use object_store::path::Path as ObjectStorePath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use url::Url;
-
-/// Iceberg reserved field-ids; duplicated because the engine's constants are `pub(crate)`.
-const FIELD_ID_POSITIONAL_DELETE_FILE_PATH: i32 = 2_147_483_546;
-const FIELD_ID_POSITIONAL_DELETE_POS: i32 = 2_147_483_545;
 
 const FIXTURE_LOGGED_PATH: &str = "vBn[lx{q8@P<9BNH/isA";
 const FIXTURE_SIDECAR_NAME: &str = "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin";
@@ -57,31 +48,11 @@ fn fixture_dir() -> PathBuf {
         .join("../../scripts/unity/fixtures/table-with-dv-small")
 }
 
-fn file_url(path: &Path) -> String {
-    Url::from_file_path(path)
-        .expect("absolute path")
-        .to_string()
-}
-
-fn dir_url(path: &Path) -> String {
-    let mut url = file_url(path);
-    if !url.ends_with('/') {
-        url.push('/');
-    }
-    url
-}
-
-fn file_size(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
-        .len()
-}
-
 fn copy_fixture_data_file(dir: &Path, name: &str) -> (PathBuf, u64) {
     let dest = dir.join(name);
     std::fs::copy(fixture_dir().join(FIXTURE_DATA_FILE_NAME), &dest)
         .unwrap_or_else(|e| panic!("copy fixture data file: {e}"));
-    let size = file_size(&dest);
+    let size = file_size(&file_url(&dest));
     (dest, size)
 }
 
@@ -122,17 +93,6 @@ fn inline_deletion_vector() -> DeleteMechanism {
     }
 }
 
-fn dummy_storage() -> StorageBackend {
-    StorageBackend::S3(StorageProps {
-        endpoint: "http://localhost:9000".into(),
-        region: "us-east-1".into(),
-        access_key: "k".into(),
-        secret_key: "SECRETKEY".into(),
-        allow_http: true,
-        ..Default::default()
-    })
-}
-
 fn scan_spec(
     files: Vec<FileEntry>,
     table_root: &str,
@@ -144,55 +104,14 @@ fn scan_spec(
         projection: vec!["VALUE".into()],
         filter,
         limit,
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(files)
 }
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-async fn try_run_scan_with_store(
-    spec: &ScanSpec,
-    register_url: &str,
-    store: Arc<dyn ObjectStore>,
-) -> Result<Vec<RecordBatch>, UdfError> {
-    let session = SessionContext::new_with_config(session_config_for_spec(spec));
-    session
-        .runtime_env()
-        .register_object_store(&Url::parse(register_url).expect("register url"), store);
-    let mut ctx =
-        scan_fixture::BatchCapturingCtx::declaring(TestContext::scalar(vec![]), &[ExaType::Int32]);
-    let mut timers = PhaseTimers::start();
-    run_raw_scan_with_session(
-        &mut ctx,
-        &session,
-        spec,
-        &scan_fixture::resolved_storage(spec),
-        &mut timers,
-    )
-    .await?;
-    Ok(ctx.into_batches())
-}
-
-fn run_scan(spec: &ScanSpec, register_url: &str) -> Vec<RecordBatch> {
-    block_on(try_run_scan_with_store(
-        spec,
-        register_url,
-        Arc::new(LocalFileSystem::new()),
-    ))
-    .expect("raw scan must succeed")
-}
+const VALUE_EMITS: [ExaType; 1] = [ExaType::Int32];
 
 fn values_of(batches: &[RecordBatch]) -> Vec<i32> {
     let mut out = Vec::new();
@@ -210,10 +129,6 @@ fn values_of(batches: &[RecordBatch]) -> Vec<i32> {
     out
 }
 
-fn total_rows(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(|b| b.num_rows()).sum()
-}
-
 /// Scenario: A UUID-relative deletion vector removes exactly its flagged rows
 #[test]
 fn uuid_relative_deletion_vector_removes_its_flagged_rows() {
@@ -228,7 +143,7 @@ fn uuid_relative_deletion_vector_removes_its_flagged_rows() {
         vec![fixture_deletion_vector()],
     );
     let spec = scan_spec(vec![entry], &dir_url(dir), None, None);
-    let rows = run_scan(&spec, &file_url(&data_path));
+    let rows = run_local_scan(&spec, &file_url(&data_path), &VALUE_EMITS);
 
     assert_eq!(total_rows(&rows), 8, "10 physical rows minus 2 deleted");
     let values = values_of(&rows);
@@ -250,18 +165,19 @@ fn inline_deletion_vector_decodes_without_object_store_access() {
     );
     let spec = scan_spec(vec![entry], &dir_url(dir), None, None);
 
-    let store = Arc::new(RefusingReadStore::refusing(".bin"));
-    let rows = block_on(try_run_scan_with_store(
+    let (store, gets) = tracking_store();
+    let rows = block_on(run_scan_with_store(
         &spec,
         &file_url(&data_path),
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        store,
+        &VALUE_EMITS,
     ))
     .expect("an inline vector must decode without ever reading a sidecar body");
 
     assert_eq!(total_rows(&rows), 8, "10 physical rows minus 2 deleted");
     assert_eq!(values_of(&rows), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(
-        store.refused_count(),
+        count_gets_matching(&gets, ".bin"),
         0,
         "no sidecar read was even attempted for an inline vector"
     );
@@ -281,7 +197,7 @@ fn absolute_path_deletion_vector_is_read_verbatim() {
     );
     let decoy_root = "file:///nonexistent/decoy/root/";
     let spec = scan_spec(vec![entry], decoy_root, None, None);
-    let rows = run_scan(&spec, &file_url(&data_path));
+    let rows = run_local_scan(&spec, &file_url(&data_path), &VALUE_EMITS);
 
     assert_eq!(
         total_rows(&rows),
@@ -307,14 +223,14 @@ fn shared_deletion_vector_file_is_fetched_once_per_shard() {
     ];
     let spec = scan_spec(entries, &dir_url(dir), None, None);
 
-    let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let tracking = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::clone(&gets),
-        concurrency: None,
-    });
-    let rows = block_on(try_run_scan_with_store(&spec, &file_url(&data_a), tracking))
-        .expect("raw scan must succeed");
+    let (store, gets) = tracking_store();
+    let rows = block_on(run_scan_with_store(
+        &spec,
+        &file_url(&data_a),
+        store,
+        &VALUE_EMITS,
+    ))
+    .expect("raw scan must succeed");
 
     assert_eq!(
         total_rows(&rows),
@@ -322,12 +238,7 @@ fn shared_deletion_vector_file_is_fetched_once_per_shard() {
         "two 10-row files minus 2 deletes each"
     );
 
-    let sidecar_reads = gets
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| p.as_ref().contains(FIXTURE_SIDECAR_NAME))
-        .count();
+    let sidecar_reads = count_gets_matching(&gets, FIXTURE_SIDECAR_NAME);
     assert_eq!(
         sidecar_reads, 1,
         "a sidecar shared by two data files must be fetched exactly once for the shard"
@@ -363,18 +274,13 @@ fn deletion_vector_reads_stay_within_the_connection_budget() {
     // A file's vector loads when its stream opens it, so more streams than permits are needed.
     spec.common.tuning.df_target_partitions = UNIQUE_SIDECARS;
 
-    let (probe, peak) = ConcurrencyProbe::new(needles, BUDGET);
-    let store = Arc::new(TrackingStore {
-        inner: Arc::new(LocalFileSystem::new()),
-        gets: Arc::new(std::sync::Mutex::new(Vec::new())),
-        concurrency: Some(probe),
-    });
+    let (store, peak) = probed_store(needles, BUDGET);
 
     let register_url = dir_url(dir);
     let rows = block_on(async {
         tokio::time::timeout(
             DV_READ_TIMEOUT,
-            try_run_scan_with_store(&spec, &register_url, store),
+            run_scan_with_store(&spec, &register_url, store, &VALUE_EMITS),
         )
         .await
         .expect("bounded deletion-vector-read fan-out must finish within the timeout, not hang")
@@ -415,7 +321,7 @@ fn deletion_vectors_compose_with_projection_filter_limit_and_aggregation() {
         Some("\"VALUE\" > 2".to_string()),
         None,
     );
-    let filter_rows = run_scan(&filter_spec, &file_url(&data_path));
+    let filter_rows = run_local_scan(&filter_spec, &file_url(&data_path), &VALUE_EMITS);
     assert_eq!(
         values_of(&filter_rows),
         vec![3, 4, 5, 6, 7, 8],
@@ -423,7 +329,7 @@ fn deletion_vectors_compose_with_projection_filter_limit_and_aggregation() {
     );
 
     let limit_spec = scan_spec(vec![entry], &table_root, None, Some(3));
-    let limit_rows = run_scan(&limit_spec, &file_url(&data_path));
+    let limit_rows = run_local_scan(&limit_spec, &file_url(&data_path), &VALUE_EMITS);
     assert_eq!(
         values_of(&limit_rows),
         vec![1, 2, 3],
@@ -477,7 +383,7 @@ fn delta_file_without_a_deletion_vector_scans_unchanged() {
 
     let entry = FileEntry::new(FIXTURE_DATA_FILE_NAME, data_size);
     let spec = scan_spec(vec![entry], &dir_url(dir), None, None);
-    let rows = run_scan(&spec, &file_url(&data_path));
+    let rows = run_local_scan(&spec, &file_url(&data_path), &VALUE_EMITS);
 
     assert_eq!(
         total_rows(&rows),
@@ -487,47 +393,15 @@ fn delta_file_without_a_deletion_vector_scans_unchanged() {
     assert_eq!(values_of(&rows), (0..10).collect::<Vec<_>>());
 }
 
-fn write_iceberg_delete_parquet(dir: &Path, relative: &str, entries: &[(&str, i64)]) -> String {
-    let field_id_meta =
-        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("file_path", DataType::Utf8, false)
-            .with_metadata(field_id_meta(FIELD_ID_POSITIONAL_DELETE_FILE_PATH)),
-        Field::new("pos", DataType::Int64, false)
-            .with_metadata(field_id_meta(FIELD_ID_POSITIONAL_DELETE_POS)),
-    ]));
-    let path = dir.join(relative);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
-    let paths: Vec<&str> = entries.iter().map(|(p, _)| *p).collect();
-    let positions: Vec<i64> = entries.iter().map(|(_, pos)| *pos).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(paths)),
-            Arc::new(Int64Array::from(positions)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    file_url(&path)
-}
-
 fn write_iceberg_data_parquet(dir: &Path, relative: &str, values: &[i32]) -> String {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "value",
         DataType::Int32,
         false,
     )]));
-    let path = dir.join(relative);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(values.to_vec()))])
         .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    file_url(&path)
+    write_parquet(dir, relative, &batch, None)
 }
 
 #[test]
@@ -537,27 +411,17 @@ fn mixed_iceberg_and_delta_shard_shares_one_position_map_and_limiter() {
 
     let iceberg_data_url =
         write_iceberg_data_parquet(dir, "iceberg_data.parquet", &[100, 101, 102, 103, 104]);
-    let iceberg_delete_url = write_iceberg_delete_parquet(
+    let iceberg_delete_url = write_delete_parquet(
         dir,
         "iceberg_deletes.parquet",
         &[(&iceberg_data_url, 1), (&iceberg_data_url, 3)],
     );
-    let iceberg_delete_size = file_size(Path::new(
-        iceberg_delete_url.strip_prefix("file://").unwrap(),
-    ));
 
     let (delta_data_path, delta_data_size) = copy_fixture_data_file(dir, FIXTURE_DATA_FILE_NAME);
     copy_fixture_sidecar(dir, FIXTURE_SIDECAR_NAME);
 
     let entries = vec![
-        FileEntry::with_deletes(
-            iceberg_data_url.clone(),
-            file_size(Path::new(iceberg_data_url.strip_prefix("file://").unwrap())),
-            vec![DeleteMechanism::IcebergPositionalDelete {
-                path: iceberg_delete_url,
-                size: iceberg_delete_size,
-            }],
-        ),
+        local_file_with_deletes(&iceberg_data_url, vec![delete_ref(&iceberg_delete_url)]),
         FileEntry::with_deletes(
             FIXTURE_DATA_FILE_NAME,
             delta_data_size,
@@ -565,7 +429,7 @@ fn mixed_iceberg_and_delta_shard_shares_one_position_map_and_limiter() {
         ),
     ];
     let spec = scan_spec(entries, &dir_url(dir), None, None);
-    let rows = run_scan(&spec, &file_url(&delta_data_path));
+    let rows = run_local_scan(&spec, &file_url(&delta_data_path), &VALUE_EMITS);
 
     let values = values_of(&rows);
     assert_eq!(
@@ -676,179 +540,5 @@ fn malformed_deletion_vector_containers_fail_the_scan_without_panicking() {
             "{label}: no batch may be emitted before the scan fails: {:?}",
             ctx.into_batches()
         );
-    }
-}
-
-/// Errors on any non-HEAD read matching `needle`, so an unneeded read fails the scan itself.
-#[derive(Debug)]
-struct RefusingReadStore {
-    inner: LocalFileSystem,
-    needle: String,
-    refused: AtomicUsize,
-}
-
-impl RefusingReadStore {
-    fn refusing(needle: &str) -> Self {
-        Self {
-            inner: LocalFileSystem::new(),
-            needle: needle.to_string(),
-            refused: AtomicUsize::new(0),
-        }
-    }
-
-    fn refused_count(&self) -> usize {
-        self.refused.load(Ordering::SeqCst)
-    }
-}
-
-impl std::fmt::Display for RefusingReadStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RefusingReadStore({})", self.inner)
-    }
-}
-
-#[async_trait]
-impl ObjectStore for RefusingReadStore {
-    async fn put_opts(
-        &self,
-        location: &ObjectStorePath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjectStorePath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &ObjectStorePath,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if !options.head && location.as_ref().contains(self.needle.as_str()) {
-            self.refused.fetch_add(1, Ordering::SeqCst);
-            return Err(object_store::Error::Generic {
-                store: "RefusingReadStore",
-                source: format!("refused: read of '{location}' was never expected").into(),
-            });
-        }
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &ObjectStorePath,
-        to: &ObjectStorePath,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-
-#[derive(Debug)]
-struct TrackingStore {
-    inner: Arc<dyn ObjectStore>,
-    gets: Arc<std::sync::Mutex<Vec<ObjectStorePath>>>,
-    concurrency: Option<ConcurrencyProbe>,
-}
-
-impl std::fmt::Display for TrackingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "TrackingStore({})", self.inner)
-    }
-}
-
-#[async_trait]
-impl ObjectStore for TrackingStore {
-    async fn put_opts(
-        &self,
-        location: &ObjectStorePath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjectStorePath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &ObjectStorePath,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if !options.head {
-            self.gets.lock().unwrap().push(location.clone());
-        }
-        if !options.head
-            && let Some(probe) = &self.concurrency
-            && probe.is_probed_read(location)
-        {
-            let _in_flight = probe.enter().await;
-            return self.inner.get_opts(location, options).await;
-        }
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectStorePath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &ObjectStorePath,
-        to: &ObjectStorePath,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
     }
 }

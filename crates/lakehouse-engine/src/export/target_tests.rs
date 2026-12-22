@@ -194,3 +194,26 @@ fn a_connection_with_user_mapping_and_no_permission_check_is_read() {
     )
     .expect("user_mapping alone is ignored");
 }
+
+/// Exasol always names a user, so only a unit test reaches this state.
+#[test]
+fn a_statement_without_a_current_user_is_refused_while_the_check_is_on() {
+    let password = with(
+        static_keys(),
+        serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": "{{ user }}" }),
+    );
+    let context = TestContext::set(vec![]).with_connection(
+        CONNECTION,
+        connection_object("https://lk.example.com/catalog", "", &password.to_string()),
+    );
+
+    let Err(error) = read_connection(&context, CONNECTION, false) else {
+        panic!("an export without a user must never run unchecked");
+    };
+
+    let message = error.to_string();
+    assert!(
+        message.contains("refuses the export: the request names no current Exasol user"),
+        "{message}"
+    );
+}
