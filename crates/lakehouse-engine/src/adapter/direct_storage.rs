@@ -160,7 +160,7 @@ impl CatalogClient for DirectStorageCatalogClient {
                 .map(|ident| async move {
                     self.admit(ident.clone())
                         .await
-                        .map_err(|error| ListingError::Table { ident, error })
+                        .map_err(ListingError::loading(&ident))
                 })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()

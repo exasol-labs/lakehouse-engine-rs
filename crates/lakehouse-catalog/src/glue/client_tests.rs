@@ -184,7 +184,7 @@ async fn listing_error(session: &GlueCatalogSession) -> String {
     let error = session
         .list_tables(&[DATABASE.to_string()], &|_| true)
         .await;
-    error.expect_err("the Glue call fails").to_string()
+    user_message(error.expect_err("the Glue call fails").error)
 }
 
 fn assert_no_credential(text: &str) {
@@ -391,21 +391,15 @@ async fn an_unreadable_metadata_file_fails_the_listing_naming_the_table() {
     })
     .await;
 
-    for result in [
+    for listed in [
         session
             .list_tables(&[DATABASE.to_string()], &|_| true)
             .await,
         session.load_listed_tables(&[ident("orders")]).await,
     ] {
-        let Err(ListingError::Table {
-            ident: failed,
-            error,
-        }) = result
-        else {
-            panic!("the listing must fail with the table");
-        };
-        assert_eq!(failed, ident("orders"));
-        let message = error.to_string();
+        let failed = listed.expect_err("the metadata file is unreadable");
+        assert_eq!(failed.table, Some(ident("orders")));
+        let message = user_message(failed.error);
         assert!(message.contains("sales.orders"), "{message}");
         assert!(message.contains(&metadata_location("orders")), "{message}");
         assert_no_credential(&message);
@@ -636,11 +630,13 @@ async fn a_namespace_naming_more_or_less_than_one_database_fails_before_any_glue
         Vec::new(),
         vec![String::new()],
     ] {
-        let message = session
-            .list_tables(&namespace, &|_| true)
-            .await
-            .expect_err("only one database segment is accepted")
-            .to_string();
+        let message = user_message(
+            session
+                .list_tables(&namespace, &|_| true)
+                .await
+                .expect_err("only one database segment is accepted")
+                .error,
+        );
 
         assert!(message.contains("exactly one database"), "{message}");
     }

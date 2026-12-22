@@ -352,9 +352,12 @@ async fn request_failure_is_credential_safe_error() {
     let err = session
         .list_tables(&["cat".to_string(), "sch".to_string()], &|_| true)
         .await
-        .expect_err("a 500 must surface an error");
+        .expect_err("a 500 must surface an error")
+        .error;
 
-    let msg = err.to_string();
+    let UdfError::User(msg) = err else {
+        panic!("expected a UdfError::User variant");
+    };
     assert!(
         msg.contains("list tables"),
         "error names the request kind: {msg}"
@@ -420,36 +423,34 @@ async fn a_failed_get_table_names_the_table() {
             .load_table(&ident)
             .await
             .expect_err("a 500 must surface an error");
-        let Err(ListingError::Table {
-            ident: failed,
-            error: load_listed_err,
-        }) = session
+        let load_listed_err = session
             .load_listed_tables(std::slice::from_ref(&ident))
             .await
-        else {
-            panic!("a 500 must fail the listing with the table");
-        };
-        assert_eq!(failed, ident);
+            .expect_err("a 500 must surface an error");
+        assert_eq!(load_listed_err.table.as_ref(), Some(&ident));
 
         let commits_err = session
             .catalog_commits(&ident)
             .await
             .expect_err("a 500 must surface an error");
 
-        for (msg, attempted) in [
+        for (err, attempted) in [
             (
-                load_err.to_string(),
+                load_err,
                 "failed to load Unity Catalog table 'cat.sch.orders'",
             ),
             (
-                load_listed_err.to_string(),
+                load_listed_err.error,
                 "failed to load Unity Catalog table 'cat.sch.orders'",
             ),
             (
-                commits_err.to_string(),
+                commits_err,
                 "failed to load the catalog commits of Unity Catalog table 'cat.sch.orders'",
             ),
         ] {
+            let UdfError::User(msg) = err else {
+                panic!("expected a UdfError::User variant");
+            };
             assert!(msg.contains(attempted), "error names the table: {msg}");
             assert!(msg.contains("500"), "error carries the status: {msg}");
             for secret in &secrets {

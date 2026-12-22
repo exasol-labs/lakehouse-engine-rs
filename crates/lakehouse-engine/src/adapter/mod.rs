@@ -270,7 +270,7 @@ fn handle_create_virtual_schema(
             &props.checked.table_filter,
             request,
         ))
-        .map_err(|e| redact_error(&config.storage, e))?;
+        .map_err(|e| redact_error(&config.storage, listing_error(&configured_ns, e)))?;
 
     let engine_timestamps =
         EngineTimestampSupport::from(ExasolVersion::of(&ctx.database_version()));
@@ -306,40 +306,37 @@ async fn list_source(
     configured_ns: &[String],
     table_filter: &TableFilter,
     request: &Json,
-) -> Result<(CatalogListing, SkippedTables), UdfError> {
+) -> Result<(CatalogListing, SkippedTables), ListingError> {
     let exposes =
         |ident: &CatalogTableIdent| table_filter.exposes(&flatten_table_name(configured_ns, ident));
-    let unreadable = |error| listing_error(configured_ns, error);
     let Some(requested) = RequestedTables::from_request(request)? else {
-        let listing = client
-            .list_tables(configured_ns, &exposes)
-            .await
-            .map_err(unreadable)?;
+        let listing = client.list_tables(configured_ns, &exposes).await?;
         let skipped_tables = SkippedTables::listed(&listing.skipped);
         return Ok((listing, skipped_tables));
     };
     let mut listed = client.list_table_idents(configured_ns).await?;
     listed.retain(|ident| exposes(ident));
     let scope = ScopedRefresh::new(&requested, configured_ns, &listed);
-    let listing = client
-        .load_listed_tables(&scope.selection())
-        .await
-        .map_err(unreadable)?;
+    let listing = client.load_listed_tables(&scope.selection()).await?;
     let persisted = SkippedTables::persisted(&parse_adapter_notes(request));
     let skipped_tables = scope.merge_skipped_tables(&listing.skipped, &persisted);
     Ok((listing, skipped_tables))
 }
 
-/// Names the table as `TABLE_EXCLUDE` matches it, whatever the catalog kind.
-fn listing_error(configured_ns: &[String], error: ListingError) -> UdfError {
-    match error {
-        ListingError::Table { ident, error } => UdfError::User(format!(
-            "table '{}' cannot be read: {error}\n\
-             If only this table is affected, exclude it with the TABLE_EXCLUDE property.",
-            flatten_table_name(configured_ns, &ident)
-        )),
-        ListingError::Source(error) => error,
-    }
+/// Names the table as `TABLE_EXCLUDE` matches it.
+fn listing_error(configured_ns: &[String], failed: ListingError) -> UdfError {
+    let ListingError {
+        table: Some(ident),
+        error,
+    } = failed
+    else {
+        return failed.error;
+    };
+    UdfError::User(format!(
+        "table '{}' cannot be read: {error}\n\
+         If only this table is affected, exclude it with the TABLE_EXCLUDE property.",
+        flatten_table_name(configured_ns, &ident)
+    ))
 }
 
 fn skip_warning(entry: &SkippedTable) -> String {

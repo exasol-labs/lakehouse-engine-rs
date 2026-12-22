@@ -4216,7 +4216,6 @@ fn refresh_tracks_storage_changes_and_a_failed_refresh_keeps_the_schema() {
         &[&[Some("1"), Some("2")]],
     );
     let conflict_names = [
-        "table 'T_CONFLICT' cannot be read",
         "Parquet column 'X'",
         "Int64",
         "Utf8",

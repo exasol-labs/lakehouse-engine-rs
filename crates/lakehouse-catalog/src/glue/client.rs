@@ -297,7 +297,7 @@ impl CatalogClient for GlueCatalogSession {
                 .map(|(ident, table)| async move {
                     self.admit(ident.clone(), table)
                         .await
-                        .map_err(|error| ListingError::Table { ident, error })
+                        .map_err(ListingError::loading(&ident))
                 })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()
@@ -334,13 +334,9 @@ impl CatalogClient for GlueCatalogSession {
         Box::pin(async move {
             let admissions: Vec<TableAdmission> = stream::iter(idents)
                 .map(|ident| async move {
-                    let admission = async {
-                        let table = self.get_table(&ident).await?;
-                        self.admit(ident.clone(), table).await
-                    };
-                    admission
-                        .await
-                        .map_err(|error| ListingError::Table { ident, error })
+                    let failed = ListingError::loading(&ident);
+                    let table = self.get_table(&ident).await.map_err(failed)?;
+                    self.admit(ident.clone(), table).await.map_err(failed)
                 })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()

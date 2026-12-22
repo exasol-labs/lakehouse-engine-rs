@@ -309,12 +309,12 @@ impl CatalogClient for LakekeeperCatalogClient {
         Box::pin(async move {
             // One branch after the other, so the two never add their read budgets together.
             let mut listing = self.iceberg.load_listed_tables(&iceberg).await?;
-            let reads = RwLock::new(());
+            let reads = &RwLock::new(());
             let admissions = stream::iter(generic)
-                .map(|(ident, format)| async {
-                    self.admit_generic(ident.clone(), format, &reads)
+                .map(|(ident, format)| async move {
+                    self.admit_generic(ident.clone(), format, reads)
                         .await
-                        .map_err(|error| ListingError::Table { ident, error })
+                        .map_err(ListingError::loading(&ident))
                 })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect::<Vec<TableAdmission>>()

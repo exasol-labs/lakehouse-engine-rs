@@ -75,11 +75,10 @@ An Exasol user registers every Iceberg table in a configured namespace as a virt
 
 ### Scenario: A table that cannot be read fails the request under every catalog kind
 
-* *GIVEN* a virtual schema of any catalog kind over a source that lists a table of a supported kind whose load fails, for example because the catalog or the storage refuses the read with HTTP 403, a metadata or data file is missing or corrupt, two files store a column at types no widening rule folds, or the catalog or the storage stops answering
+* *GIVEN* a virtual schema of any catalog kind over a source that lists a supported table whose load fails, for example because the catalog or the storage refuses the read, a file is missing or corrupt, or two files store a column at types no widening rule folds
 * *WHEN* the adapter loads that table for a `createVirtualSchema`, `refresh`, or `setProperties` request
 * *THEN* the request SHALL fail at the first such table with an error that names the table by its Exasol name, carries the cause, and says to exclude the table with the `TABLE_EXCLUDE` property if only this table is affected
-* *AND* the adapter MUST NOT skip the table or record it in `SKIPPED_TABLES`, which holds only a table the adapter does not support and a location without a data file
-* *AND* the same request SHALL succeed once `TABLE_EXCLUDE` hides the table, per `vs-properties/table-filter`
+* *AND* `SKIPPED_TABLES` SHALL hold only tables the adapter does not support and locations without a data file
 * *AND* for a table of an Iceberg REST catalog the cause SHALL name the table by its dotted catalog identifier, per the scenario "A failed loadTable names the table it loads" of `catalog/pushdown-catalog-session`
 * *AND* the error message MUST NOT contain storage access keys, secret keys, session tokens, or any SigV4 signing key
 

@@ -341,10 +341,10 @@ USING LHVS.LAKEHOUSE_ADAPTER WITH
 
 - **Catalog URI.** `TO` must end in `/catalog`. The adapter reaches the generic-table API at the same address with `/catalog` replaced by `/lakekeeper`. Any other URI fails with `the LAKEKEEPER catalog kind needs a catalog URI ending in '/catalog'`.
 - **Credentials.** Generic tables are read with the same storage credential as the Iceberg tables: the one Lakekeeper vends for each table with `"use_vended_credentials": true`, otherwise the CONNECTION's static keys or assumed role.
-- **Grant.** The CONNECTION's identity needs `select` on each generic table it exposes, or on the table's namespace or warehouse. Lakekeeper vends a generic table's credentials only to a caller that can read its data. Without the grant, `CREATE`, `REFRESH`, and `SET PROPERTIES` fail with an error that names the table. Grant `select`, or hide the table with `TABLE_EXCLUDE`.
+- **Grant.** The CONNECTION's identity needs `select` on each generic table it exposes, or on the table's namespace or warehouse. Lakekeeper vends a generic table's credentials only to a caller that can read its data. Without the grant, the table [cannot be read](#unsupported-and-unreadable-tables).
 - **Formats.** A `delta` generic table is read as a Delta table at its base location, with its columns and partition columns from the Delta log, and a `parquet` generic table as a Parquet directory, with `MERGE_SCHEMA` and `HIVE_PARTITIONING` applied as under [direct storage](#direct-storage-raw-parquet-no-catalog). The format is matched without regard to case. A generic table of any other format, such as `pdf` or `png`, is a [file table](file-tables.md): one row per file under its base location, with fixed columns and a presigned `FILE_URL`. A generic table that reports no format, or the format `iceberg`, is skipped with `generic table reports no format` or `generic table format 'iceberg' is not readable as a generic table; register it as an Iceberg table`.
 - **Comment.** A generic table's `doc` becomes the virtual table's comment.
-- **Skipped and failed tables.** A generic table without a format, one of format `iceberg`, a Delta table that needs a protocol the adapter does not support, and a Parquet directory without a data file are [skipped](#unsupported-and-unreadable-tables). Any other problem fails the `CREATE`, `REFRESH`, or `SET PROPERTIES`, for example when Lakekeeper refuses to load the table (HTTP 403), vending is on and no vended credential covers its base location, or its Delta log is missing or corrupt. A file table reads no storage until a query lists it, so a failing storage fails that query, naming the table.
+- **Skipped and failed tables.** A generic table without a format, one of format `iceberg`, a Delta table that needs a protocol the adapter does not support, and a Parquet directory without a data file are [skipped](#unsupported-and-unreadable-tables). Any other problem fails the statement. A file table reads no storage until a query lists it, so a failing storage fails that query, naming the table.
 - **Renamed, dropped, or reformatted.** A query reads a generic table in the format Lakekeeper reports when the query runs. A query on a generic table that Lakekeeper no longer holds, that now has a format the adapter cannot read, or that changed between a file table and a Delta or Parquet table, fails and asks for `ALTER VIRTUAL SCHEMA ... REFRESH`.
 - **Permission check.** [`"permission_check": "LAKEKEEPER"`](security.md#lakekeeper-permission-check) covers generic tables too: the adapter asks Lakekeeper whether the user may read each generic table, the same as each Iceberg table. With `"permission_check": "OPA_TRINO"` the OPA policy decides generic tables, and the Lakekeeper OPA bridge needs [one more rule](security.md#generic-tables) to allow them.
 
@@ -831,28 +831,20 @@ A `REFRESH TABLES` after an upgrade writes the identifier note of the named tabl
 
 ## Unsupported and unreadable tables
 
-`CREATE VIRTUAL SCHEMA`, `REFRESH`, and `SET PROPERTIES` follow one rule under every catalog kind:
+`CREATE VIRTUAL SCHEMA`, `REFRESH`, and `SET PROPERTIES` skip a table the adapter does not support, such as a view or an ORC table, and a location without a data file. [SKIPPED_TABLES](#reading-skipped_tables) holds the reason.
 
-- **An unsupported table is skipped.** The adapter cannot read a table of this kind, for example a view, an ORC table, or a Lakekeeper Delta generic table with an unknown reader feature. The virtual schema leaves it out and records the reason in [SKIPPED_TABLES](#reading-skipped_tables). A location without a data file is skipped too.
-- **A table that cannot be read fails the statement.** The table is of a supported kind, but its load fails: the catalog or the storage refuses the read (HTTP 403), a file is missing or corrupt, two files store a column at types that do not fold, or the catalog or the storage is down. The error names the first such table and the cause.
-- **A listing finds only the problems of what it reads.** For a Unity Catalog table and a Glue Parquet table it reads the catalog entry alone. A missing, corrupt, or refused file, and an unsupported reader feature of a Unity Catalog Delta table, therefore fail the query that reads the table.
+Any other table that cannot be read fails the statement, for example because the storage refuses the read or a file is corrupt. The error names the first such table:
 
 ```text
 table 'SALES__ORDERS' cannot be read: failed to load table 'prod.sales.orders': catalog request failed with HTTP 403: ...
 If only this table is affected, exclude it with the TABLE_EXCLUDE property.
 ```
 
-To use the other tables before the cause is fixed, hide the table. `SET` replaces the previous value, so repeat the patterns that `TABLE_EXCLUDE` already holds:
-
-```sql
-ALTER VIRTUAL SCHEMA MY_LAKEHOUSE SET TABLE_EXCLUDE = 'SALES__ORDERS';
-```
-
-A hidden table stays hidden after the cause is fixed, until you remove it from `TABLE_EXCLUDE`. A failed `REFRESH` changes nothing: every declared table keeps its declaration.
+A Unity Catalog table and a Glue Parquet table are declared from the catalog entry alone, so a problem in their files fails the query instead.
 
 ## Reading SKIPPED_TABLES
 
-When a table is missing from a virtual schema, `SKIPPED_TABLES` says why. Every catalog kind records there the unsupported tables its listing skips. List them with:
+When a table is missing from a virtual schema, `SKIPPED_TABLES` says why. The adapter also writes one warning line per skip. List the skips of every catalog kind with:
 
 ```sql
 SELECT SCHEMA_NAME,
@@ -861,8 +853,6 @@ SELECT SCHEMA_NAME,
 FROM SYS.EXA_ALL_VIRTUAL_SCHEMAS
 WHERE ADAPTER_NOTES LIKE '%"reason"%';
 ```
-
-The query returns no row for a virtual schema that skips nothing. The adapter also writes one warning line per skip.
 
 `ADAPTER_NOTES` holds a JSON object. Its `SKIPPED_TABLES` value is an array with one object per skipped entry, in listing order. `table` is the catalog identifier. `reason` states why the entry was skipped.
 

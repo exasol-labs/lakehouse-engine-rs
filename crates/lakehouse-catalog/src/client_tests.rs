@@ -591,11 +591,15 @@ async fn non_404_load_failure_aborts_the_batch() {
 
     let result = client.list_tables(&["prod".to_string()], &|_| true).await;
 
-    let Err(ListingError::Table { ident, error }) = result else {
-        panic!("a 500 on loadTable must fail the listing with the table, not skip it");
+    let Err(ListingError { table, error }) = result else {
+        panic!(
+            "a 500 on loadTable is a catalog fault and must abort enumeration, \
+             not be routed into a skipped entry"
+        );
     };
-    assert_eq!(catalog_identifier_string(&ident), "prod.hive_events");
+    assert_eq!(table.expect("the failed table").name, "hive_events");
     let message = error.to_string();
+    assert!(message.contains("prod.hive_events"), "{message}");
     assert!(message.contains("HTTP 500"), "{message}");
 }
 

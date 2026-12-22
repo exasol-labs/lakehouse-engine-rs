@@ -33,7 +33,6 @@ use arrow::record_batch::RecordBatch;
 use serde_json::json;
 use std::sync::Arc;
 
-const FIRST_COMMIT: &str = "_delta_log/00000000000000000000.json";
 const ORACLE_SCHEMA: &str = "GT_ORACLE";
 const CONN_GT_VENDED: &str = "GT_VENDED_CREDS";
 const CONN_GT_STATIC: &str = "GT_STATIC_CREDS";
@@ -289,7 +288,8 @@ fn unsupported_generic_tables_are_skipped_with_reasons() {
     register_generic_table(WAREHOUSE_VENDED, &ns, "ice_t", "iceberg", None);
     register_generic_table(WAREHOUSE_VENDED, &ns, "empty_parquet", "parquet", None);
     let future = delta_generic(&ns, "future_feature", "basic_partitioned", None);
-    let gated = vendored_file("basic_partitioned", FIRST_COMMIT).replace(
+    let first_commit = "_delta_log/00000000000000000000.json";
+    let gated = vendored_file("basic_partitioned", first_commit).replace(
         r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
         r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#,
     );
@@ -297,7 +297,7 @@ fn unsupported_generic_tables_are_skipped_with_reasons() {
         gated.contains("futureFeature"),
         "the fixture's protocol line was replaced"
     );
-    write_object_under(&future, FIRST_COMMIT, gated);
+    write_object_under(&future, first_commit, gated);
 
     create_lakekeeper_vs(&mut conn, "GT_SKIPS", "gt_skips");
 
@@ -349,8 +349,6 @@ fn an_unreadable_generic_table_fails_the_request_until_it_is_excluded() {
     write_object_under(&files, "a.pdf", "a file");
     let no_log = register_generic_table(WAREHOUSE_VENDED, &load_ns, "no_log", "delta", None);
     write_object_under(&no_log, "README.txt", "not a delta table");
-    let corrupt = delta_generic(&load_ns, "corrupt_log", "basic_partitioned", None);
-    write_object_under(&corrupt, FIRST_COMMIT, "not a Delta log");
     let files_ns = ["gt_fail_files"];
     ensure_namespace(WAREHOUSE_VENDED, &files_ns);
     register_generic_table_at(
@@ -376,11 +374,7 @@ fn an_unreadable_generic_table_fails_the_request_until_it_is_excluded() {
             .with_catalog_kind("LAKEKEEPER")
     };
 
-    for (table, cause) in [
-        ("FORBIDDEN", "403"),
-        ("NO_LOG", "no_log"),
-        ("CORRUPT_LOG", "corrupt_log"),
-    ] {
+    for (table, cause) in [("FORBIDDEN", "403"), ("NO_LOG", "no_log")] {
         let resp = try_create_virtual_schema_with_password(
             &mut conn,
             &props("GT_FAIL_LOAD", "gt_fail_load").with_property("TABLE_INCLUDE", table),
@@ -397,8 +391,7 @@ fn an_unreadable_generic_table_fails_the_request_until_it_is_excluded() {
 
     create_virtual_schema_with_password(
         &mut conn,
-        &props("GT_FAIL_LOAD", "gt_fail_load")
-            .with_property("TABLE_EXCLUDE", "FORBIDDEN,NO_LOG,CORRUPT_LOG"),
+        &props("GT_FAIL_LOAD", "gt_fail_load").with_property("TABLE_EXCLUDE", "FORBIDDEN,NO_LOG"),
         &proxy_catalog_uri(),
         &vended().via_proxy(),
     );

@@ -287,10 +287,11 @@ impl CatalogClient for UnityCatalogSession {
         Box::pin(async move {
             let mut admissions = Vec::with_capacity(idents.len());
             for ident in idents {
-                match self.get_table_info(&full_name(&ident)).await {
-                    Ok(info) => admissions.push(admit(ident, info)),
-                    Err(error) => return Err(ListingError::Table { ident, error }),
-                }
+                let info = self
+                    .get_table_info(&full_name(&ident))
+                    .await
+                    .map_err(ListingError::loading(&ident))?;
+                admissions.push(admit(ident, info));
             }
             Ok(admissions.into_iter().collect())
         })

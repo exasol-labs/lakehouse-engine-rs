@@ -154,28 +154,26 @@ pub struct CatalogListing {
     pub skipped: Vec<SkippedTable>,
 }
 
-/// Why a listing failed. An unsupported table is no failure: it is a [`SkippedTable`].
+/// Why a listing failed, with the table whose load failed, if one did.
 #[derive(Debug)]
-pub enum ListingError {
-    Table {
-        ident: CatalogTableIdent,
-        error: UdfError,
-    },
-    /// The source failed outside the load of any one table.
-    Source(UdfError),
+pub struct ListingError {
+    pub table: Option<CatalogTableIdent>,
+    pub error: UdfError,
+}
+
+impl ListingError {
+    /// For `map_err` on the load of `table`.
+    pub fn loading(table: &CatalogTableIdent) -> impl Fn(UdfError) -> Self + Copy + '_ {
+        move |error| Self {
+            table: Some(table.clone()),
+            error,
+        }
+    }
 }
 
 impl From<UdfError> for ListingError {
     fn from(error: UdfError) -> Self {
-        Self::Source(error)
-    }
-}
-
-impl std::fmt::Display for ListingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Table { error, .. } | Self::Source(error) => error.fmt(f),
-        }
+        Self { table: None, error }
     }
 }
 
@@ -380,7 +378,7 @@ impl CatalogClient for IcebergRestCatalogClient {
                 .map(|ident| async move {
                     self.admit_on_session(session, &ident)
                         .await
-                        .map_err(|error| ListingError::Table { ident, error })
+                        .map_err(ListingError::loading(&ident))
                 })
                 .buffered(self.metadata_read_concurrency.get())
                 .try_collect()
