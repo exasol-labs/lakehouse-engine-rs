@@ -41,6 +41,8 @@ futures    = { workspace = true }
 # Exasol sends DOUBLE as shortest round-trip text; the default parser misreads ~10% by an ULP or two.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 anyhow     = { workspace = true }
+serde      = { workspace = true }
+typetag    = { workspace = true }
 chrono     = { workspace = true }
 percent-encoding = { workspace = true }
 base64     = "0.22"

@@ -8,6 +8,18 @@ fn tag_summary() -> HashMap<String, String> {
 }
 
 #[tokio::test]
+async fn the_capture_refuses_a_catalog_call_it_does_not_serve() {
+    let capture = CommitCapture {
+        table: memory_table(LOAD_TABLE_NO_SNAPSHOTS, &ident("ns", "t")),
+        recorded: Mutex::new(None),
+    };
+
+    let refused = capture.unregister_table(&ident("ns", "t")).await;
+
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::FeatureUnsupported);
+}
+
+#[tokio::test]
 async fn a_fast_append_captures_one_snapshot_on_the_current_main_and_writes_its_manifests() {
     let table = memory_table(LOAD_TABLE_NO_SNAPSHOTS, &ident("ns", "t"));
     let files = vec![data_file(&table, "a"), data_file(&table, "b")];

@@ -1,6 +1,6 @@
 # Feature: Iceberg Type Promotion
 
-Decides at plan time which Iceberg type promotions this engine reads. The engine reads `int` to `long`, `float` to `double`, and decimal precision widening through the format-neutral relaxation cast, reads an `unknown` column and its promotion to any type through the absent-field NULL fill, as Delta `void` is read, and refuses a `date` to `timestamp` or `timestamp_ns` promotion by name. A promoted table either returns correct rows or says why it cannot.
+Decides at plan time which Iceberg type promotions this engine reads. The engine reads `int` to `long`, `float` to `double`, `date` to `timestamp` or `timestamp_ns`, and decimal precision widening through the format-neutral relaxation cast, and reads an `unknown` column and its promotion to any type through the absent-field NULL fill, as Delta `void` is read. A promoted table either returns correct rows or says why it cannot.
 
 ## Background
 
@@ -18,10 +18,9 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
 
 * The decimal rule is precision-only: the scale `S` is unchanged and `P' > P`.
 * Bounds-width inference, § Schema Evolution: "Iceberg's Avro manifest format does not store the type of lower and upper bounds, and type promotion does not rewrite existing bounds. For example, when a `float` is promoted to `double`, existing data file bounds are encoded as 4 little-endian bytes rather than 8 little-endian bytes for `double`." The original type must be inferred from the width, and the spec's table includes `timestamp` with 4 bytes as `date` and `timestamp_ns` with 4 bytes as `date`.
-* The Iceberg library this engine uses implements that inference for `long` and `double` only. It reads every `timestamp`, `timestamp_ns`, `timestamptz`, and `timestamptz_ns` bound as 8 bytes, so a 4-byte bound under a `timestamp` column fails with `DataInvalid: failed to convert byte slice to array`. It decodes a decimal bound of any length at the unchanged scale.
-* That failure is not limited to pruning. The library decodes bounds while it reads a manifest, so an unfiltered `SELECT *`, which reads every manifest, fails too. A second bounds decode in the library can panic, which aborts the UDF's VM and makes the engine SIGKILL every sibling VM of the statement part.
-* The refusal is therefore a plan-time gate on the table's schema history, decided before any manifest is read.
-* The gate is conservative: it refuses on the recorded promotion alone, without checking whether a pre-promotion data file survives. Establishing that requires the manifest read that fails.
+* The Iceberg library infers the original type from the bound's width for `long`, `double`, `timestamp`, and `timestamp_ns`, and decodes a decimal bound of any length at the unchanged scale. It decodes a manifest with the schema that manifest carries, so a 4-byte bound sits under a `timestamp` column only in a manifest written after the promotion.
+* Partition rule, § Schema Evolution: "Type promotion is not allowed for a field that is referenced by `source-id` or `source-ids` of a partition field if the partition transform would produce a different value after promoting the type." The spec names `date` to `timestamp` or `timestamp_ns` as a promotion where this may happen. The rule binds the writer, and the adapter does not check it: a filter on such a column can miss rows of a table that breaks the rule with an identity or bucket partition field.
+* A promoted member of a nested column renders as `scan-types/nested-json-rendering` states.
 * The spec's read rule for `unknown`: § Primitive Types requires it to be "Must be optional with `null` defaults; not stored in data files", and § Parquet states "When reading an `unknown` column, any corresponding column must be ignored and replaced with `null` values". Such a column is absent from every data file, which the per-file NULL fill of `scan-read-path/scan-execution-field-id-projection-absent-fields` already answers.
 * An Iceberg table's logical schema comes from its current schema, so a promoted column has its current type. `scan-types/type-relaxation` owns the scan's cast.
 * Every failure returns an error, never a panic, and no error text carries a credential value.
@@ -51,29 +50,21 @@ Decides at plan time which Iceberg type promotions this engine reads. The engine
   promotion allow-list exists on the read path, the spec's own writer-side rules already bound which
   pairs a conforming table can present
 
-### Scenario: A date-to-timestamp promotion is refused at plan time by name
+### Scenario: A date column promoted to timestamp or timestamp_ns reads its rows and prunes its files
 
-* *GIVEN* an Iceberg table whose schema history records a field id declared `date` in an earlier
-  schema and `timestamp` or `timestamp_ns` in the current schema, the spec's v3+ `date` promotion
-* *WHEN* the adapter resolves a pushdown request against that table
-* *THEN* the adapter SHALL refuse the request with a `UdfError` naming the table, the column, both
-  the earlier and the current Iceberg type, and issue #355, the repository issue that tracks this
-  gap, so the refusal reads as scoped work rather than a permanent limitation
-* *AND* the refusal SHALL be decided from `TableMetadata::schemas_iter` alone, BEFORE any manifest is
-  loaded and before `plan_files` runs, because the failure it replaces occurs
-  inside manifest deserialization and would otherwise surface as `failed to convert byte slice to
-  array`, naming neither the column nor the promotion
-* *AND* the refusal SHALL fire for an unfiltered request as well as a filtered one, because the
-  bounds decode this gate stands in front of runs during manifest deserialization rather than during
-  pruning, so scoping the gate to requests carrying a predicate would leave `SELECT *` broken
-* *AND* the gate SHALL refuse the table on the recorded promotion ALONE, without establishing that a
-  pre-promotion data file survives, and this conservatism SHALL be stated in the gate's own doc
-  comment, proving no old file remains requires the manifest read that fails
-* *AND* a table whose `date` column was never promoted SHALL be unaffected, and a table promoted
-  `int` → `long`, `float` → `double`, or decimal-precision SHALL keep planning normally, so the gate
-  refuses exactly the two `date` rows and nothing adjacent
-* *AND* the refusal SHALL be returned as a `UdfError` value, never raised as a panic, and MUST NOT
-  contain any vended or static credential value
+* *GIVEN* a format-version 3 Iceberg table whose `date` columns were promoted to `timestamp` and to `timestamp_ns`, with data files written before and after the promotion, and the old files recorded either in a manifest written before the promotion or in one written after it
+* *WHEN* a query reads, filters, or aggregates a promoted column
+* *THEN* a date from an old file SHALL read as midnight of that day, a NULL SHALL read as NULL, and a value from a later file SHALL read unchanged
+* *AND* a filter that compares the column with a `TIMESTAMP` literal SHALL keep exactly the rows whose promoted value matches
+* *AND* the adapter SHALL prune old and later files alike on such a filter, so the scan reads only the files whose bounds can match
+
+### Scenario: A date outside the timestamp_ns range fails the query that reads it
+
+* *GIVEN* an Iceberg table whose `date` column was promoted to `timestamp_ns`, and an old data file that holds the date 9999-12-31, which `timestamp_ns` cannot represent
+* *WHEN* a query reads the column or filters on it
+* *THEN* the query SHALL fail with an error naming the column and the value, and MUST NOT return an altered value or NULL
+* *AND* a `date` column of the same file promoted to `timestamp` SHALL read the date
+* *AND* when a manifest written after the promotion records that date as a bound, every query that reads the manifest SHALL fail with an error naming the value and the type, because the manifest cannot be decoded
 
 ### Scenario: A top-level unknown column reads as an all-NULL VARCHAR column
 

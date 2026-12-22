@@ -21,7 +21,7 @@ pub fn widen(left: &DataType, right: &DataType) -> Option<DataType> {
     None
 }
 
-fn widens_to(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn widens_to(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
         (DataType::Int8 | DataType::Int16, DataType::Int32 | DataType::Int64) => true,
         (DataType::Int32, DataType::Int64) => true,
@@ -36,7 +36,10 @@ fn widens_to(from: &DataType, to: &DataType) -> bool {
         (DataType::Int64, DataType::Decimal128(to_p, to_s)) => {
             widens_decimal((INT64_SOURCE_DECIMAL_PRECISION, 0), (*to_p, *to_s))
         }
-        (DataType::Date32, DataType::Timestamp(TimeUnit::Microsecond, None)) => true,
+        (
+            DataType::Date32,
+            DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None),
+        ) => true,
         _ => false,
     }
 }

@@ -537,10 +537,10 @@ pub fn vended_storage_config<'a>(
         .and_then(|credentials| {
             credentials
                 .iter()
-                .filter(|entry| !entry.prefix.is_empty() && location.starts_with(&entry.prefix))
-                .max_by_key(|entry| entry.prefix.len())
+                .filter(|entry| location.starts_with(entry.prefix()))
+                .max_by_key(|entry| entry.prefix().len())
         })
-        .map_or(&result.config, |entry| &entry.config)
+        .map_or(&result.config, |entry| entry.config())
 }
 
 #[cfg(test)]

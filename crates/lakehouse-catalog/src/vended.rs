@@ -7,7 +7,8 @@ use crate::storage::{
     location_host, s3_backend, scheme_of,
 };
 use exasol_udf_sdk::error::UdfError;
-use iceberg_catalog_rest::{LoadTableResult, StorageCredential};
+use iceberg::io::StorageCredential;
+use iceberg_catalog_rest::LoadTableResult;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -155,7 +156,7 @@ pub(crate) fn vended_credential_config<'a>(
         .unwrap_or(config)
 }
 
-/// The config of the longest non-empty `prefix` entry that `location` starts with. Schemes are
+/// The config of the longest `prefix` entry that `location` starts with. Schemes are
 /// compared lowercased (RFC 3986 §3.1).
 pub(crate) fn covering_credential<'a>(
     credentials: &'a [StorageCredential],
@@ -164,12 +165,9 @@ pub(crate) fn covering_credential<'a>(
     let location = lowercase_scheme(location);
     credentials
         .iter()
-        .filter(|entry| {
-            !entry.prefix.is_empty()
-                && location.starts_with(lowercase_scheme(&entry.prefix).as_ref())
-        })
-        .max_by_key(|entry| entry.prefix.len())
-        .map(|entry| &entry.config)
+        .filter(|entry| location.starts_with(lowercase_scheme(entry.prefix()).as_ref()))
+        .max_by_key(|entry| entry.prefix().len())
+        .map(StorageCredential::config)
 }
 
 /// Only the scheme is folded (RFC 3986 §3.1); buckets and keys are case-sensitive.

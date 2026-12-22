@@ -1,12 +1,15 @@
 use crate::types::exasol_type::Decimal as ExasolDecimal;
+use arrow::datatypes::DataType as ArrowType;
 use delta_kernel::schema::{
-    ColumnMetadataKey, DataType, DecimalType, MetadataValue, PrimitiveType, StructField,
+    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField,
 };
 use delta_kernel::table_features::ColumnMappingMode;
 
 use crate::scan::spec::{LogicalField, NestedField, NestedMembers};
 
+use super::delta_predicate::arrow_type;
 use crate::adapter::column_notes::{column_refusal, variant_cause};
+use crate::types::widening::widens_to;
 
 #[cfg(test)]
 #[path = "delta_schema_tests.rs"]
@@ -415,51 +418,17 @@ fn malformed_type_change(path: &FieldPath, problem: String) -> Refusal {
     }
 }
 
-/// All of `Byte`, `Short`, `Int` are stored as `INT32`, so the protocol's supported decimal
-/// target is `Decimal(10 + k1, k2)` for each, not one derived from the source's own range.
-const INT32_SOURCE_DECIMAL_PRECISION: u8 = 10;
-
-/// `Long` → `Decimal(20 + k1, k2)`, `INT64` being the physical form.
-const INT64_SOURCE_DECIMAL_PRECISION: u8 = 20;
-
-/// The protocol's § Type Widening supported list and nothing else. `long` → `double` is
-/// refused: the list omits `Long` (lossy above 2^53) even though arrow-cast would do it.
-/// A non-primitive type name answers `false`, not malformed: every protocol change is
-/// primitive to primitive.
+/// The protocol's § Type Widening supported list. `long` → `double` is refused: the list omits
+/// it (lossy above 2^53). A non-primitive type name answers `false`, not malformed: every
+/// protocol change is primitive to primitive.
 fn is_supported_type_change(change: &RecordedTypeChange) -> bool {
-    match (
-        parse_delta_type(&change.from_type),
-        parse_delta_type(&change.to_type),
-    ) {
-        (Some(from), Some(to)) => widens(&from, &to),
+    let arrow = |raw: &str| arrow_type(&parse_delta_type(raw)?);
+    match (arrow(&change.from_type), arrow(&change.to_type)) {
+        // Absent from the shared rule, because this engine declares both types `int32`.
+        (Some(ArrowType::Int8), Some(ArrowType::Int16)) => true,
+        (Some(from), Some(to)) => widens_to(&from, &to),
         _ => false,
     }
-}
-
-fn widens(from: &PrimitiveType, to: &PrimitiveType) -> bool {
-    use PrimitiveType::*;
-    match (from, to) {
-        (Byte, Short | Integer | Long) | (Short, Integer | Long) | (Integer, Long) => true,
-        (Float, Double) => true,
-        (Byte | Short | Integer, Double) => true,
-        (Date, TimestampNtz) => true,
-        (Decimal(source), Decimal(target)) => {
-            widens_decimal((source.precision(), source.scale()), target)
-        }
-        (Byte | Short | Integer, Decimal(target)) => {
-            widens_decimal((INT32_SOURCE_DECIMAL_PRECISION, 0), target)
-        }
-        (Long, Decimal(target)) => widens_decimal((INT64_SOURCE_DECIMAL_PRECISION, 0), target),
-        _ => false,
-    }
-}
-
-/// `Decimal(p, s)` → `Decimal(p + k1, s + k2)` with `k1 >= k2 >= 0`: integral digits may not
-/// shrink, so `decimal(10,1)` → `decimal(11,3)` is refused.
-fn widens_decimal((from_precision, from_scale): (u8, u8), to: &DecimalType) -> bool {
-    let precision_growth = i32::from(to.precision()) - i32::from(from_precision);
-    let scale_growth = i32::from(to.scale()) - i32::from(from_scale);
-    scale_growth >= 0 && precision_growth >= scale_growth
 }
 
 /// Uses the same deserializer as `schemaString` so the two never disagree on a spelling.
