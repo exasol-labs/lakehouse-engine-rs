@@ -184,7 +184,7 @@ async fn listing_error(session: &GlueCatalogSession) -> String {
     let error = session
         .list_tables(&[DATABASE.to_string()], &|_| true)
         .await;
-    user_message(error.expect_err("the Glue call fails"))
+    user_message(error.expect_err("the Glue call fails").error)
 }
 
 fn assert_no_credential(text: &str) {
@@ -386,15 +386,24 @@ async fn an_iceberg_table_lists_its_metadata_columns_and_plans_without_reading_t
 async fn an_unreadable_metadata_file_fails_the_listing_naming_the_table() {
     let (session, _) = fake_glue(|label, _| match label {
         "GetTables" => ok(json!({ "TableList": [iceberg_table("orders", "ICEBERG")] })),
+        "GetTable" => ok(json!({ "Table": iceberg_table("orders", "ICEBERG") })),
         _ => (404, json!({})),
     })
     .await;
 
-    let message = listing_error(&session).await;
-
-    assert!(message.contains("sales.orders"), "{message}");
-    assert!(message.contains(&metadata_location("orders")), "{message}");
-    assert_no_credential(&message);
+    for listed in [
+        session
+            .list_tables(&[DATABASE.to_string()], &|_| true)
+            .await,
+        session.load_listed_tables(&[ident("orders")]).await,
+    ] {
+        let failed = listed.expect_err("the metadata file is unreadable");
+        assert_eq!(failed.table, Some(ident("orders")));
+        let message = user_message(failed.error);
+        assert!(message.contains("sales.orders"), "{message}");
+        assert!(message.contains(&metadata_location("orders")), "{message}");
+        assert_no_credential(&message);
+    }
 }
 
 /// Scenario: A Parquet table declares its Glue columns and partition keys
@@ -625,7 +634,8 @@ async fn a_namespace_naming_more_or_less_than_one_database_fails_before_any_glue
             session
                 .list_tables(&namespace, &|_| true)
                 .await
-                .expect_err("only one database segment is accepted"),
+                .expect_err("only one database segment is accepted")
+                .error,
         );
 
         assert!(message.contains("exactly one database"), "{message}");

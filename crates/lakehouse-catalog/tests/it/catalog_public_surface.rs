@@ -13,12 +13,12 @@ use iceberg_catalog_rest::LoadTableResult;
 use lakehouse_catalog::{
     AdlsCred, CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogProps,
     CatalogSession, CatalogTable, CatalogTableIdent, ColumnSourceType, ConnectionCreds,
-    GlueCatalogSession, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient, PartitionFormat,
-    ResolvedIdentity, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend, StorageCreds,
-    StorageProps, TableAdmission, TableFormat, TemporaryTableCredentials, UnityCatalogSession,
-    catalog_identifier_string, load_table_any_auth, parse_glue_table_ident, parse_table_ident,
-    read_iceberg_metadata_file, redact_credentials, redact_secret_values, resolve_aws_identity,
-    resolve_uc_vended_storage, resolve_vended_storage,
+    GlueCatalogSession, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient, ListingError,
+    PartitionFormat, ResolvedIdentity, SkipReason, SkippedTable, StaticStoreAddress,
+    StorageBackend, StorageCreds, StorageProps, TableAdmission, TableFormat,
+    TemporaryTableCredentials, UnityCatalogSession, catalog_identifier_string, load_table_any_auth,
+    parse_glue_table_ident, parse_table_ident, read_iceberg_metadata_file, redact_credentials,
+    redact_secret_values, resolve_aws_identity, resolve_uc_vended_storage, resolve_vended_storage,
 };
 
 const CATALOG_SOURCES: &[(&str, &str)] = &[
@@ -197,7 +197,7 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
     let _idents: Pin<
         Box<dyn Future<Output = Result<Vec<CatalogTableIdent>, UdfError>> + Send + '_>,
     > = unity.list_table_idents(&ident.namespace);
-    let _loaded: Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> =
+    let _loaded: Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> =
         unity.load_listed_tables(std::slice::from_ref(&ident));
 
     let listing = CatalogListing {
@@ -449,7 +449,7 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
         let _: Result<Vec<CatalogPartition>, UdfError> = session.partitions(&table).await;
     };
     let listing = async {
-        let _: Result<CatalogListing, UdfError> =
+        let _: Result<CatalogListing, ListingError> =
             session.list_tables(&ident.namespace, &|_| true).await;
     };
     drop((load, partitions, listing));

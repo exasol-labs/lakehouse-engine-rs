@@ -36,9 +36,9 @@ fn a_declared_field_binds_to_the_snapshot_field_holding_its_physical_name() {
     );
 }
 
-/// Scenario: A generic table with a fault of its own is skipped and a failing catalog or storage fails the request
+/// Scenario: A generic table the adapter does not support is skipped with its reason
 #[tokio::test]
-async fn a_catalog_managed_log_without_catalog_commits_is_refused_not_failed() {
+async fn a_catalog_managed_log_without_catalog_commits_is_unsupported_not_failed() {
     use object_store::ObjectStoreExt;
     let plain = include_str!(
         "../../../../../../scripts/unity/fixtures/basic_partitioned/_delta_log/00000000000000000000.json"

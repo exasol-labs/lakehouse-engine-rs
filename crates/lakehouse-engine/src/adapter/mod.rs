@@ -54,7 +54,7 @@ use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::udf_log;
 use lakehouse_catalog::{
     CatalogClient, CatalogListing, CatalogTableIdent, GlueCatalogSession, IcebergRestCatalogClient,
-    SkippedTable, UnityCatalogSession, resolve_aws_identity,
+    ListingError, SkippedTable, UnityCatalogSession, resolve_aws_identity,
 };
 use serde_json::{Value as Json, json};
 use std::num::NonZeroUsize;
@@ -270,7 +270,7 @@ fn handle_create_virtual_schema(
             &props.checked.table_filter,
             request,
         ))
-        .map_err(|e| redact_error(&config.storage, e))?;
+        .map_err(|e| redact_error(&config.storage, listing_error(&configured_ns, e)))?;
 
     let engine_timestamps =
         EngineTimestampSupport::from(ExasolVersion::of(&ctx.database_version()));
@@ -306,7 +306,7 @@ async fn list_source(
     configured_ns: &[String],
     table_filter: &TableFilter,
     request: &Json,
-) -> Result<(CatalogListing, SkippedTables), UdfError> {
+) -> Result<(CatalogListing, SkippedTables), ListingError> {
     let exposes =
         |ident: &CatalogTableIdent| table_filter.exposes(&flatten_table_name(configured_ns, ident));
     let Some(requested) = RequestedTables::from_request(request)? else {
@@ -321,6 +321,22 @@ async fn list_source(
     let persisted = SkippedTables::persisted(&parse_adapter_notes(request));
     let skipped_tables = scope.merge_skipped_tables(&listing.skipped, &persisted);
     Ok((listing, skipped_tables))
+}
+
+/// Names the table as `TABLE_EXCLUDE` matches it.
+fn listing_error(configured_ns: &[String], failed: ListingError) -> UdfError {
+    let ListingError {
+        table: Some(ident),
+        error,
+    } = failed
+    else {
+        return failed.error;
+    };
+    UdfError::User(format!(
+        "table '{}' cannot be read: {error}\n\
+         If only this table is affected, exclude it with the TABLE_EXCLUDE property.",
+        flatten_table_name(configured_ns, &ident)
+    ))
 }
 
 fn skip_warning(entry: &SkippedTable) -> String {

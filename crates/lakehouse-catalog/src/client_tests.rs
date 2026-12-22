@@ -96,7 +96,7 @@ impl CatalogClient for FixedCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             Ok(idents
@@ -583,7 +583,6 @@ async fn unloadable_table_is_reported_skipped_not_failed() {
     );
 }
 
-/// Scenario: Any other per-table load failure aborts createVirtualSchema
 #[tokio::test]
 async fn non_404_load_failure_aborts_the_batch() {
     let (uri, _log) =
@@ -592,12 +591,13 @@ async fn non_404_load_failure_aborts_the_batch() {
 
     let result = client.list_tables(&["prod".to_string()], &|_| true).await;
 
-    let Err(error) = result else {
+    let Err(ListingError { table, error }) = result else {
         panic!(
             "a 500 on loadTable is a catalog fault and must abort enumeration, \
              not be routed into a skipped entry"
         );
     };
+    assert_eq!(table.expect("the failed table").name, "hive_events");
     let message = error.to_string();
     assert!(message.contains("prod.hive_events"), "{message}");
     assert!(message.contains("HTTP 500"), "{message}");

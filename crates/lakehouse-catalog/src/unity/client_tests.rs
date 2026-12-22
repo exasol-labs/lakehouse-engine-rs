@@ -352,7 +352,8 @@ async fn request_failure_is_credential_safe_error() {
     let err = session
         .list_tables(&["cat".to_string(), "sch".to_string()], &|_| true)
         .await
-        .expect_err("a 500 must surface an error");
+        .expect_err("a 500 must surface an error")
+        .error;
 
     let UdfError::User(msg) = err else {
         panic!("expected a UdfError::User variant");
@@ -426,6 +427,7 @@ async fn a_failed_get_table_names_the_table() {
             .load_listed_tables(std::slice::from_ref(&ident))
             .await
             .expect_err("a 500 must surface an error");
+        assert_eq!(load_listed_err.table.as_ref(), Some(&ident));
 
         let commits_err = session
             .catalog_commits(&ident)
@@ -438,7 +440,7 @@ async fn a_failed_get_table_names_the_table() {
                 "failed to load Unity Catalog table 'cat.sch.orders'",
             ),
             (
-                load_listed_err,
+                load_listed_err.error,
                 "failed to load Unity Catalog table 'cat.sch.orders'",
             ),
             (

@@ -167,8 +167,8 @@ async fn open_generic_table(
     })
 }
 
-/// Only a stale table gets the refresh hint: a refresh would drop a table whose CONNECTION or
-/// grant is at fault.
+/// Only a stale table gets the refresh hint: a refresh fails while the CONNECTION or a grant is at
+/// fault.
 fn unplannable_generic_table(table_identifier: &str, fault: GenericTableFault) -> UdfError {
     let (reason, hint) = match fault {
         GenericTableFault::Stale(reason) => (
