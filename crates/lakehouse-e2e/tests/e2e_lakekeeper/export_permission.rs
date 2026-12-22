@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{ExasolUser, authz_fixture, connect_as, grant, recreate_users};
+use super::{ExaConn, ExasolUser, authz_fixture, connect_as, grant, recreate_users};
 use crate::common::e2e_harness::{
     EXPORT_SCRIPT_NAME, ExportRoute, SCHEMA_NAME, assert_refused_before_reading, exa_conn,
     export_error, exported_rows, failing_source, query_error, run_namespace,
@@ -46,16 +46,20 @@ const DENIED_USER: ExasolUser = ("LK_XPERM_DENIED", "LkXpermDenied2026x");
 const VIEW_OWNER: ExasolUser = ("LK_XPERM_VIEWOWNER", "LkXpermViewOwner2026x");
 const OWN_TABLE_USER: ExasolUser = ("LK_XPERM_OWNTABLE", "LkXpermOwnTable2026x");
 const REVOKED_USER: ExasolUser = ("LK_XPERM_REVOKED", "LkXpermRevoked2026x");
+const REVOKED_APPENDER: ExasolUser = ("LK_XPERM_REVOKEDAPPENDER", "LkXpermRevokedAppender2026x");
 const FORGER: ExasolUser = ("LK_XPERM_FORGER", "LkXpermForger2026x");
+const REPEATER: ExasolUser = ("LK_XPERM_REPEATER", "LkXpermRepeater2026x");
 const UNINSPECTED_USER: ExasolUser = ("LK_XPERM_UNINSPECTED", "LkXpermUninspected2026x");
 const NARROW_USER: ExasolUser = ("LK_XPERM_NARROWUSER", "LkXpermNarrowUser2026x");
-const USERS: [ExasolUser; 8] = [
+const USERS: [ExasolUser; 10] = [
     RIGHT_USER,
     DENIED_USER,
     VIEW_OWNER,
     OWN_TABLE_USER,
     REVOKED_USER,
+    REVOKED_APPENDER,
     FORGER,
+    REPEATER,
     UNINSPECTED_USER,
     NARROW_USER,
 ];
@@ -424,63 +428,123 @@ fn export_writers_refuse_a_right_revoked_after_the_start() {
     }
 }
 
+/// Scenario: A right revoked after the statement started refuses the writers
+#[test]
+fn export_appending_writer_refuses_a_grant_revoked_after_the_start() {
+    setup();
+    let table = format!("{}.t", existing_namespace("xwa"));
+    create_table(&table);
+    let before = snapshot_ids(&metadata(&table).unwrap());
+    grant_on(RunObject::Table(&table), REVOKED_APPENDER, &["modify"]);
+    let sql = export(CHECKED, SLOW_SOURCE, &table, "");
+    // The slow source counts whole seconds, so it can answer up to one second early.
+    let delay = Duration::from_secs((SLOW_SECONDS - 1).into());
+
+    let started = Instant::now();
+    let running =
+        std::thread::spawn(move || export_error(&mut connect_as(REVOKED_APPENDER), &sql, &SECRETS));
+    std::thread::sleep(delay / 2);
+    grant_on(RunObject::Table(&table), REVOKED_APPENDER, &[]);
+    let error = running.join().expect("the export thread");
+
+    // The first call refuses before it reads the slow source, so a later refusal is a writer's.
+    assert!(started.elapsed() >= delay, "after {:?}", started.elapsed());
+    for fragment in [
+        principal(REVOKED_APPENDER),
+        format!("may not write into table '{table}'. Lakekeeper denies commit on it"),
+    ] {
+        assert!(error.contains(&fragment), "{fragment}: {error}");
+    }
+    assert_eq!(snapshot_ids(&metadata(&table).unwrap()), before);
+}
+
+/// The `lakehouse.export-id` of the export that created `table`.
+fn export_id(table: &str) -> String {
+    metadata(table).expect("an exported table")["properties"][EXPORT_ID]
+        .as_str()
+        .expect("a table that an export created carries its ID")
+        .to_string()
+}
+
+/// A direct writer call over the source's rows, with the writer spec that an export of them would
+/// generate for `mode` and `export_id`.
+fn direct_call(connection: &str, table: &str, mode: &str, export_id: &str) -> String {
+    let spec = json!({
+        "connection": connection,
+        "table": table,
+        "export_id": export_id,
+        "columns": ["ID", "LABEL"],
+        "mode": mode,
+        "allow_http": true,
+        "partition_by": [],
+    });
+    format!("SELECT {SCHEMA_NAME}.{EXPORT_SCRIPT_NAME}('{spec}', ID, LABEL) FROM {SOURCE_TABLE}")
+}
+
+/// Asserts that Exasol user `conn` cannot create, or add rows to, `table` as a creating writer.
+#[track_caller]
+fn assert_bound_to_its_statement(conn: &mut ExaConn, table: &str, export_id: &str) {
+    for mode in ["create", "create_with_data"] {
+        let error = query_error(conn, &direct_call(CHECKED, table, mode, export_id));
+        for fragment in [
+            format!("CONNECTION '{CHECKED}' sets permission_check"),
+            "this writer spec belongs to another statement".to_string(),
+        ] {
+            assert!(error.contains(&fragment), "{mode} {export_id}: {error}");
+        }
+    }
+}
+
 /// Scenario: A direct call of the writer cannot skip the check
 #[test]
-fn export_writer_refuses_a_spec_no_export_signed() {
+fn export_writer_refuses_a_forged_spec() {
     setup();
     let namespace = existing_namespace("xf");
     let table = format!("{namespace}.t");
     create_table(&table);
     grant_on(RunObject::Namespace(&namespace), FORGER, &["create"]);
-    let before = metadata(&table).expect("the earlier export's table");
-    let export_id = before["properties"][EXPORT_ID]
-        .as_str()
-        .expect("a table that an export created carries its ID")
-        .to_string();
-    let spec = |connection: &str, mode: &str, export_id: &str| {
-        json!({
-            "connection": connection,
-            "table": table,
-            "export_id": export_id,
-            "columns": ["ID", "LABEL"],
-            "mode": mode,
-            "allow_http": true,
-            "partition_by": [],
-        })
-    };
-    let call = |spec: &Value| {
-        format!(
-            "SELECT {SCHEMA_NAME}.{EXPORT_SCRIPT_NAME}('{spec}', ID, LABEL) FROM {SOURCE_TABLE}"
-        )
-    };
-    let mut wrongly_signed = spec(CHECKED, "create", &export_id);
-    wrongly_signed["signature"] = "00".repeat(32).into();
+    let before = snapshot_ids(&metadata(&table).unwrap());
+    let created_by = export_id(&table);
+    let mut forger = connect_as(FORGER);
 
-    for forged in [
-        spec(CHECKED, "create", &export_id),
-        wrongly_signed,
-        spec(CHECKED, "create", "made-up"),
-        spec(CHECKED, "append", &export_id),
-        spec(CHECKED, "create_with_data", "made-up"),
-    ] {
-        let error = query_error(&mut connect_as(FORGER), &call(&forged));
-        for fragment in [
-            format!("CONNECTION '{CHECKED}'"),
-            "the writer accepts only a writer spec that an EXPORT statement of the same user \
-             generated through the CONNECTION as it is now"
-                .to_string(),
-        ] {
-            assert!(error.contains(&fragment), "{forged}: {error}");
-        }
+    for forged in [created_by.as_str(), "made-up"] {
+        assert_bound_to_its_statement(&mut forger, &table, forged);
     }
-    assert_eq!(
-        snapshot_ids(&metadata(&table).unwrap()),
-        snapshot_ids(&before)
+    let missing = format!("{namespace}.missing");
+    assert_bound_to_its_statement(&mut forger, &missing, "made-up");
+    let append = query_error(
+        &mut forger,
+        &direct_call(CHECKED, &table, "append", &created_by),
     );
+    assert!(
+        append.contains("Lakekeeper denies commit on it")
+            && append.contains(&format!("may not write into table '{table}'")),
+        "{append}"
+    );
+    assert_eq!(snapshot_ids(&metadata(&table).unwrap()), before);
+    assert!(metadata(&missing).is_none(), "{missing} must not exist");
 
-    // Without the check the same spec appends, so only the signature stopped it above.
-    exa_conn().execute(&call(&spec(UNCHECKED, "create", &export_id)));
+    // Without the check the same spec appends, so only the binding stopped it above.
+    exa_conn().execute(&direct_call(UNCHECKED, &table, "create", &created_by));
     assert_eq!(added_rows(&table), Some(2 * SOURCE_ROWS));
+}
+
+/// Scenario: A creating writer accepts only the writer spec of its own statement
+#[test]
+fn export_writer_refuses_the_spec_of_the_users_earlier_export() {
+    setup();
+    let namespace = existing_namespace("xp");
+    let table = format!("{namespace}.t");
+    grant_on(RunObject::Namespace(&namespace), REPEATER, &["create"]);
+    let mut user = connect_as(REPEATER);
+    let sql = export(CHECKED, SOURCE_TABLE, &table, "");
+    assert_eq!(exported_rows(&mut user, &sql), SOURCE_ROWS);
+    let before = snapshot_ids(&metadata(&table).unwrap());
+
+    // The same session, so only the statement differs.
+    assert_bound_to_its_statement(&mut user, &table, &export_id(&table));
+
+    assert_eq!(snapshot_ids(&metadata(&table).unwrap()), before);
 }
 
 /// Leaves the CONNECTION identity of `NARROW` exactly `relations` on `namespace`.

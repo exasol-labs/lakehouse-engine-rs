@@ -7,6 +7,8 @@
 * Statement and options: export/export-options § Background.
 * `access-control/lakekeeper-permission-check` § Background states the permission fields and how `user_mapping` maps a user to a principal. The check is on when `permission_check` is `LAKEKEEPER`, in any letter case.
 * The exporting user is the Exasol user who runs the statement.
+* The export ID, `lakehouse.export-id`, starts with the IDs of the Exasol session and statement that run the export, so it belongs to that one statement.
+* The export creates only the namespace levels that were missing when it asked for the right.
 * The rights are Lakekeeper actions: `commit` on a table, `create_table` on a namespace, and `create_namespace` on a namespace or on the warehouse.
 
 ## Scenarios
@@ -48,17 +50,17 @@
 ### Scenario: A direct call of the writer cannot skip the check
 
 * *GIVEN* a CONNECTION with the check on, a table that an earlier export created, and a user who holds the export privileges and whose mapped principal may create tables in the table's namespace but may not `commit` to the table
-* *WHEN* the user calls `LAKEHOUSE_EXPORT` in a `SELECT` with a writer spec that no export generated for this user, such as one that carries the table's `lakehouse.export-id` and no signature, or a made-up one
-* *THEN* the call SHALL fail with an error that names the CONNECTION and states that the writer accepts only a writer spec that an `EXPORT` statement of the same user generated through the CONNECTION as it is now
-* *AND* the table SHALL gain no snapshot
+* *WHEN* the user calls `LAKEHOUSE_EXPORT` in a `SELECT` with a writer spec of their own
+* *THEN* a writer spec that creates a table, under the table's `lakehouse.export-id` or a made-up one, SHALL be refused, with an error that names the CONNECTION and states that the writer spec belongs to another statement
+* *AND* a writer spec that appends to the table SHALL be refused for the missing right `commit`
+* *AND* no table SHALL be created, and the table SHALL gain no snapshot
 
-### Scenario: A writer spec's signature covers the user, the CONNECTION, and every field
+### Scenario: A creating writer accepts only the writer spec of its own statement
 
-* *GIVEN* a writer spec that the export signed for one user through a CONNECTION with the check on
-* *WHEN* the writer verifies it for another user, under another CONNECTION password, or after any field of the spec changed
-* *THEN* the writer SHALL refuse the spec
-* *AND* the unchanged spec SHALL be accepted for the same user and CONNECTION password
-* *AND* the signature SHALL reveal no value of the CONNECTION
+* *GIVEN* a CONNECTION with the check on, a user whose mapped principal holds only the `create` grant on a namespace, and the writer spec of an export by which this user created a table there
+* *WHEN* the user calls the writer with that writer spec in a later statement of the same session, or in another session
+* *THEN* the writer SHALL refuse it before it sends any request, and the table SHALL gain no snapshot
+* *AND* every writer of the statement that generated the writer spec SHALL accept it
 
 ### Scenario: A failed check refuses the export and names the cause
 

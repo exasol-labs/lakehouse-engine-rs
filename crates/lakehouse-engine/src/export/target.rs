@@ -126,7 +126,7 @@ pub(super) fn read_connection(
     let check = permission
         .mapped_user("export", || ctx.current_user())
         .map_err(refusal)?
-        .map(|mapped| ExportCheck::new(mapped, &object.password));
+        .map(ExportCheck);
     Ok(ExportConnection {
         check,
         ..connection

@@ -197,29 +197,29 @@ impl TableWriteSession {
         &self.session
     }
 
-    /// The first level of `namespace`, top-down, that the catalog does not hold, or `None` when it
-    /// holds every one.
-    pub async fn first_missing_level(
+    /// The levels of `namespace` that the catalog does not hold, top-down. A caller creates only
+    /// these, so a user who may create tables but not namespaces can export into an existing one.
+    pub async fn missing_namespace_levels(
         &self,
         namespace: &NamespaceIdent,
-    ) -> Result<Option<NamespaceIdent>, UdfError> {
-        for level in levels(namespace)? {
+    ) -> Result<Vec<NamespaceIdent>, UdfError> {
+        let levels = namespace.as_ref();
+        let mut missing = Vec::new();
+        for depth in 1..=levels.len() {
+            let level = NamespaceIdent::from_vec(levels[..depth].to_vec())
+                .map_err(|error| UdfError::User(error.to_string()))?;
             if !self.session.namespace_exists(&level).await? {
-                return Ok(Some(level));
+                missing.push(level);
             }
         }
-        Ok(None)
+        Ok(missing)
     }
 
-    /// Creates each level of `namespace` that the catalog does not hold, top-down. A level is
-    /// looked up first and created only on a 404, so a user who may create tables but not
-    /// namespaces can export into an existing one. A level created meanwhile answers HTTP 409,
-    /// which counts as created, so a repeat after an unknown outcome is safe.
-    pub async fn ensure_namespace(&self, namespace: &NamespaceIdent) -> Result<(), UdfError> {
-        for level in levels(namespace)? {
-            if !self.session.namespace_exists(&level).await? {
-                self.create_namespace_level(&level).await?;
-            }
+    /// Creates each of `levels`, top-down, and looks nothing up again. A level created meanwhile
+    /// answers HTTP 409, which counts as created, so a repeat after an unknown outcome is safe.
+    pub async fn create_namespace_levels(&self, levels: &[NamespaceIdent]) -> Result<(), UdfError> {
+        for level in levels {
+            self.create_namespace_level(level).await?;
         }
         Ok(())
     }
@@ -613,17 +613,6 @@ impl TableWriteSession {
             staged: false,
         })
     }
-}
-
-/// `namespace` and each namespace above it, top-down.
-fn levels(namespace: &NamespaceIdent) -> Result<Vec<NamespaceIdent>, UdfError> {
-    let parts: &[String] = namespace.as_ref();
-    (1..=parts.len())
-        .map(|depth| {
-            NamespaceIdent::from_vec(parts[..depth].to_vec())
-                .map_err(|error| UdfError::User(error.to_string()))
-        })
-        .collect()
 }
 
 /// What a writer's data files depend on: the field IDs of the current schema, and the partition

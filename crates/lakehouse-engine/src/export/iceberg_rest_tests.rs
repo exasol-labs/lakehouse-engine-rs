@@ -1,6 +1,9 @@
 use super::*;
+use crate::export::check::ExportCheck;
 use crate::export::target;
 use crate::export::test_support::{CONNECTION, static_key_connection};
+use crate::permission::{MappedUser, PolicySource};
+use lakehouse_catalog::exported_test_support::spawn_server;
 
 fn connection() -> ExportConnection {
     static_key_connection("https://catalog.example", false)
@@ -82,6 +85,53 @@ fn an_unappendable_table_is_refused_naming_it_and_the_rule() {
         assert_eq!(
             unappendable(&table, refused).to_string(),
             format!("LAKEHOUSE_EXPORT: {text}")
+        );
+    }
+}
+
+/// Scenario: A failed check refuses the export and names the cause
+#[tokio::test]
+async fn an_export_without_a_readable_lakekeeper_answer_creates_nothing() {
+    for (status, body, cause) in [
+        (200, r#"{"results":[]}"#, "batch-check"),
+        (400, r#"{"error":{"type":"Broken"}}"#, "HTTP 400"),
+    ] {
+        let (uri, requests) = spawn_server("application/json", move |request| {
+            if request.starts_with("GET /catalog/v1/config") {
+                (200, r#"{"defaults":{"prefix":"p"}}"#.into())
+            } else if request.starts_with("POST /management/v1/action/batch-check ") {
+                (status, body.into())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let mapped = MappedUser {
+            user: "EXPORTER".into(),
+            principal: "oidc~exporter".into(),
+            policy: PolicySource::Lakekeeper,
+        };
+        let connection = ExportConnection {
+            check: Some(ExportCheck(mapped)),
+            ..static_key_connection(&format!("{uri}/catalog"), true)
+        };
+        let target = target::of(connection, "a.b.t").expect("a target");
+
+        let refused = target.prepare().await.expect_err(cause).to_string();
+
+        assert!(refused.contains(cause), "{refused}");
+        let requests = requests.lock().unwrap();
+        let sent: Vec<&str> = requests
+            .iter()
+            .filter(|request| request.starts_with("POST "))
+            .filter_map(|request| request.lines().next())
+            .collect();
+        assert_eq!(sent, ["POST /management/v1/action/batch-check HTTP/1.1"]);
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("create_namespace")),
+            "{requests:?}"
         );
     }
 }

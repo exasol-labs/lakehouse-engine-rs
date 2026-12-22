@@ -1,28 +1,28 @@
 # Decisions: add-export-lakekeeper-permission-check
 
-## ADR: Export writer spec signed under the CONNECTION password
+## ADR: Export writers bound to the running statement
 
-**ID:** export-writer-spec-signed-under-connection-password
+**ID:** export-writers-bound-to-the-running-statement
 **Plan:** add-export-lakekeeper-permission-check
 **Status:** Accepted
 
 ### Context
 
-A holder of the export role can call the export script directly in a `SELECT` with a writer spec of their own, and a writer that creates a table appends to any table that carries the spec's export ID. Only the engine's scripts can read the CONNECTION password, and the export keeps no secret of its own.
+A holder of the export role can call the export script directly in a `SELECT` with a writer spec of their own. The parallel writers of one export share the table that the first of them creates, so a creating writer adds its rows to any table that carries its export ID, and it cannot ask Lakekeeper for `commit`, which the exporting user does not hold on a new table.
 
 ### Decision
 
-While the Lakekeeper permission check is on, the export signs the exporting user and the whole writer spec with a keyed hash under a key derived from the CONNECTION password. Each writer refuses a spec whose signature does not match, and asks Lakekeeper again.
+The export ID starts with the IDs of the Exasol session and statement. While the Lakekeeper permission check is on, a creating writer refuses an export ID of any other statement, and every writer asks Lakekeeper again before it opens the table.
 
 ### Options Considered
 
 | Option | Verdict |
 |--------|---------|
-| Sign the writer spec, and ask Lakekeeper again in each writer | ✓ Chosen: refuses a forged or edited spec and a right revoked after the statement started |
-| Only ask Lakekeeper again | ✗ Rejected: a forged spec that carries a table's export ID still appends to that table |
-| Only sign the writer spec | ✗ Rejected: a right revoked after the statement started still lets the writers write |
+| Bind the export ID to the statement, and ask Lakekeeper again in each writer | ✓ Chosen: a copied or repeated writer spec reaches no table of an earlier statement, and no secret is involved |
+| Sign the writer spec under a key derived from the CONNECTION password | ✗ Rejected: a user can repeat their own signed writer spec into the table it created, a password change breaks a running export, and a user whose own scripts can read the CONNECTION can sign any spec |
+| Only ask Lakekeeper again | ✗ Rejected: a writer spec that carries a table's export ID still adds rows to that table |
 
 ### Consequences
 
-- The signature assumes that exporting users hold only the script-scoped `ACCESS` grant. A wider grant lets their own scripts read the CONNECTION password and sign any spec.
-- An `ALTER CONNECTION` that changes the password during an export fails the writers that have not opened the table.
+- The binding needs Exasol to report the same session and statement ID to the export call and to every writer, and a new statement ID to every later statement.
+- A direct call can still choose its own options, such as `allow_http`, for a target that the user holds the right on.

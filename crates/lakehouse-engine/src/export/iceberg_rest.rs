@@ -86,27 +86,6 @@ impl IcebergRestTarget {
             None => Ok(()),
         }
     }
-
-    /// Refuses a user without the right that creating the missing table needs: on its namespace,
-    /// or, while a level of that is missing, on the level above. Looks nothing up while the check
-    /// is off.
-    async fn require_creation(&self, session: &TableWriteSession) -> Result<(), UdfError> {
-        if self.connection.check.is_none() {
-            return Ok(());
-        }
-        let namespace = &self.ident.namespace;
-        match session.first_missing_level(namespace).await? {
-            None => {
-                self.require(session, ExportRight::CreateTable(namespace))
-                    .await
-            }
-            Some(level) => {
-                let above: Option<NamespaceIdent> = level.parent();
-                self.require(session, ExportRight::CreateNamespace(above.as_ref()))
-                    .await
-            }
-        }
-    }
 }
 
 #[async_trait(?Send)]
@@ -118,8 +97,15 @@ impl ExportTarget for IcebergRestTarget {
                 .await?;
             return Ok(true);
         }
-        self.require_creation(&session).await?;
-        session.ensure_namespace(&self.ident.namespace).await?;
+        let namespace = &self.ident.namespace;
+        let missing = session.missing_namespace_levels(namespace).await?;
+        let above: Option<Option<NamespaceIdent>> = missing.first().map(NamespaceIdent::parent);
+        let right = match &above {
+            None => ExportRight::CreateTable(namespace),
+            Some(above) => ExportRight::CreateNamespace(above.as_ref()),
+        };
+        self.require(&session, right).await?;
+        session.create_namespace_levels(&missing).await?;
         Ok(false)
     }
 

@@ -130,11 +130,12 @@ A holder of the [export role](#export-grants) can call `LAKEHOUSE_EXPORT` direct
 
 Grant the export role for a CONNECTION without a permission check only to users who may write any rows into any table through it.
 
-Through a CONNECTION with `"permission_check": "LAKEKEEPER"`, the writer accepts only a writer spec that an `EXPORT` statement of the same Exasol user generated. The export signs the user and the whole writer spec with a key derived from the CONNECTION password, and each writer refuses a spec whose signature does not match, before it sends any request. The writer then asks Lakekeeper again. These limits remain:
+Through a CONNECTION with `"permission_check": "LAKEKEEPER"`, a direct call writes only where Lakekeeper lets the calling user write:
 
-- **Replay.** A user who captures the signed writer spec of their own export can call the writer with it again, with other rows. The writer still asks Lakekeeper, so the call reaches only a target the user holds the right on, or the table that this export created.
-- **A wider `ACCESS` grant.** The signature assumes that exporting users hold only the script-scoped `ACCESS` grant of the [export role](#export-grants). With a per-schema or unscoped grant, a user's own script can read the CONNECTION password and sign any spec.
-- **A changed password.** An `ALTER CONNECTION` that changes the password while an export runs fails the writers that have not opened the table yet, because their signature no longer matches.
+- A call that appends needs `commit` on the table, and a call that creates a table needs `create_table` on its namespace.
+- A call that creates a table must carry an export ID of the statement that runs it. The writer refuses any other ID before it sends a request, so neither a table's `lakehouse.export-id` nor the writer spec of the user's own earlier export adds rows to an existing table.
+
+A direct call can still set its own `allow_http` under the permission check, and it skips the same checks of the export call as without it.
 
 ## Lakekeeper permission check
 

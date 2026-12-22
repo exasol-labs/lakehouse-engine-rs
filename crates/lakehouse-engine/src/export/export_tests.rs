@@ -229,7 +229,7 @@ fn the_writer_reads_the_spec_the_hook_renders_with_a_fresh_export_id() {
     let (first, second) = (render(), render());
 
     let export_id = first["export_id"].as_str().expect("an export ID");
-    assert_eq!(export_id.len(), 32, "{export_id}");
+    assert_eq!(export_id.len(), 56, "{export_id}");
     assert!(
         export_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "{export_id}"
@@ -257,113 +257,58 @@ fn the_writer_reads_the_spec_the_hook_renders_with_a_fresh_export_id() {
     }
 }
 
-/// The two CONNECTIONs of a signature test, both with the permission check on and `secret`.
-fn checked(ctx: TestContext, secret: &str) -> TestContext {
-    let password = serde_json::json!({
-        "warehouse": "wh",
-        "token": secret,
-        "permission_check": "LAKEKEEPER",
-        "user_mapping": "oidc~{{ user }}",
-    });
-    let connection =
-        || connection_object("https://catalog.example/catalog", "", &password.to_string());
-    ctx.with_connection(CONNECTION, connection())
-        .with_connection("OTHER", connection())
-}
-
-/// Scenario: A writer spec's signature covers the user, the CONNECTION, and every field
+/// Scenario: A creating writer accepts only the writer spec of its own statement
 #[test]
-fn a_signature_holds_only_for_its_user_password_and_unchanged_spec() {
-    let secret = SENTINELS[2];
+fn a_creating_writer_refuses_the_spec_of_another_statement() {
+    let password = |check: &str| {
+        serde_json::json!({
+            "warehouse": "wh",
+            "token": SENTINELS[2],
+            "permission_check": check,
+            "user_mapping": "oidc~{{ user }}",
+        })
+        .to_string()
+    };
+    let through = |ctx: TestContext, check: &str, (session, statement): (u64, u32)| {
+        ctx.with_connection(
+            CONNECTION,
+            connection_object("https://catalog.example/catalog", "", &password(check)),
+        )
+        .with_current_user("EXPORTER")
+        .with_session_id(session)
+        .with_statement_id(statement)
+    };
+    let own = (1_885_267_578_706_591_744, 3);
     let sql = hook(
-        &mut checked(hook_context(), secret),
+        &mut through(hook_context(), "LAKEKEEPER", own),
         &export_spec_with_columns(&[r#""T"."ID""#]),
     )
     .expect("a valid export yields SQL");
     assert_no_connection_value(&sql, "the generated SQL");
-    let signed = rendered_writer_spec(&sql);
-    let refusal = |spec: &serde_json::Value, user: &str, secret: &str| {
-        let ctx = checked(group(&spec.to_string(), 1, "DECIMAL(9,0)"), secret);
-        writer_plan(&mut ctx.with_current_user(user))
+    let refusal = |mode: &str, check: &str, statement: (u64, u32)| {
+        let mut spec = rendered_writer_spec(&sql);
+        spec["mode"] = mode.into();
+        let group = group(&spec.to_string(), 1, "DECIMAL(9,0)");
+        writer_plan(&mut through(group, check, statement))
             .err()
             .map(|error| error.to_string())
     };
-    let changed = |field: &str, value: serde_json::Value| {
-        let mut spec = signed.clone();
-        assert_ne!(spec[field], value, "{field} must change");
-        spec[field] = value;
-        spec
-    };
-    let mut unsigned = signed.clone();
-    unsigned.as_object_mut().unwrap().remove("signature");
 
-    assert_eq!(refusal(&signed, "EXPORTER", secret), None);
-    let day = serde_json::json!([{"transform": "identity", "column": "ID", "name": "ID"}]);
-    for (case, spec, user, secret) in [
-        ("another user", signed.clone(), "OTHER_USER", secret),
-        ("another password", signed.clone(), "EXPORTER", "rotated"),
-        (
-            "connection",
-            changed("connection", "OTHER".into()),
-            "EXPORTER",
-            secret,
-        ),
-        ("table", changed("table", "ns.u".into()), "EXPORTER", secret),
-        (
-            "export_id",
-            changed("export_id", "00ff".into()),
-            "EXPORTER",
-            secret,
-        ),
-        (
-            "columns",
-            changed("columns", serde_json::json!(["X"])),
-            "EXPORTER",
-            secret,
-        ),
-        ("mode", changed("mode", "append".into()), "EXPORTER", secret),
-        (
-            "allow_http",
-            changed("allow_http", true.into()),
-            "EXPORTER",
-            secret,
-        ),
-        (
-            "partition_by",
-            changed("partition_by", day),
-            "EXPORTER",
-            secret,
-        ),
-        (
-            "empty signature",
-            changed("signature", "".into()),
-            "EXPORTER",
-            secret,
-        ),
-        (
-            "no hex",
-            changed("signature", "zz".into()),
-            "EXPORTER",
-            secret,
-        ),
-        ("no signature", unsigned, "EXPORTER", secret),
-    ] {
-        let refused = refusal(&spec, user, secret)
-            .unwrap_or_else(|| panic!("{case}: the writer must refuse the spec"));
-        assert!(
-            refused
-                .contains("accepts only a writer spec that an EXPORT statement of the same user"),
-            "{case}: {refused}"
-        );
+    let others = [(own.0, 4), (own.0 + 1, 3), (own.0, 0x30), (0, 0)];
+    for mode in ["create", "create_with_data"] {
+        assert_eq!(refusal(mode, "LAKEKEEPER", own), None, "{mode}");
+        for other in others {
+            let refused = refusal(mode, "LAKEKEEPER", other)
+                .unwrap_or_else(|| panic!("{mode} {other:?}: the writer must refuse the spec"));
+            assert!(
+                refused.contains("this writer spec belongs to another statement"),
+                "{mode} {other:?}: {refused}"
+            );
+            assert_eq!(refusal(mode, "", other), None, "{mode}: the check is off");
+        }
     }
-}
-
-#[test]
-fn a_writer_ignores_a_signature_while_the_check_is_off() {
-    let mut spec: serde_json::Value = serde_json::from_str(&writer_spec(false)).unwrap();
-    spec["signature"] = "zz".into();
-
-    writer_plan(&mut group(&spec.to_string(), 1, "DECIMAL(9,0)")).expect("the check is off");
+    // An append asks Lakekeeper for `commit` on the table instead.
+    assert_eq!(refusal("append", "LAKEKEEPER", others[0]), None);
 }
 
 fn export_spec_partitioned_by(partition_by: &str) -> String {
@@ -694,12 +639,12 @@ fn an_appending_writer_derives_no_table_schema_from_its_source() {
 
 #[test]
 fn export_and_writer_ids_are_fresh_hex_of_their_length() {
-    let (export_id, writer_id) = (new_export_id(), new_writer_id());
+    let (export_id, writer_id) = (new_export_id(&hook_context()), new_writer_id());
 
-    assert_eq!((export_id.len(), writer_id.len()), (32, 16));
+    assert_eq!((export_id.len(), writer_id.len()), (56, 16));
     assert!(export_id.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(writer_id.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_ne!(new_export_id(), export_id);
+    assert_ne!(new_export_id(&hook_context()), export_id);
 }
 
 #[test]

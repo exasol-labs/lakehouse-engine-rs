@@ -14,7 +14,6 @@ use crate::connection::CHECK_FIELD;
 use crate::exasol::{group_count, quote_ident, sql_string_literal};
 use arrow::datatypes::Schema;
 use batch::{BatchBuilder, SourceColumns, arrow_schema};
-use check::ExportCheck;
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::spec::ExportSpec;
@@ -97,7 +96,7 @@ impl ExportPlan {
             (false, WriterLayout::SingleCommit) => WriterMode::CreateWithData,
             (false, WriterLayout::PerNode(_)) => WriterMode::Create,
         };
-        let spec = WriterSpec {
+        Ok(WriterSpec {
             connection: self.connection_name.clone(),
             table: self.table.clone(),
             export_id: self.export_id.clone(),
@@ -105,11 +104,6 @@ impl ExportPlan {
             mode,
             allow_http: self.allow_http,
             partition_by: self.partition_by.clone(),
-            signature: None,
-        };
-        Ok(match &self.connection.check {
-            Some(check) => spec.signed(check),
-            None => spec,
         })
     }
 }
@@ -133,7 +127,7 @@ fn plan_export(ctx: &mut dyn UdfContext, json: &str) -> Result<ExportPlan, UdfEr
         connection,
         connection_name: options.connection_name,
         table: options.table_name,
-        export_id: new_export_id(),
+        export_id: new_export_id(ctx),
         columns,
         allow_http: options.allow_http,
         partition_by,
@@ -154,8 +148,8 @@ struct WriterPlan {
 fn plan_writer(ctx: &dyn UdfContext) -> Result<WriterPlan, UdfError> {
     let spec = WriterSpec::read(ctx)?;
     let connection = read_connection(ctx, &spec.connection, spec.allow_http)?;
-    if let Some(check) = &connection.check {
-        spec.require_signature(check)?;
+    if connection.check.is_some() {
+        spec.require_running_statement(ctx)?;
     }
     let source = SourceColumns {
         names: spec.columns.clone(),
@@ -191,7 +185,7 @@ enum WriterMode {
 }
 
 /// The first argument of every writer call. A direct `SELECT` call can forge it, so the
-/// writer parses it strictly, never echoes it, and under the permission check requires its signature.
+/// writer parses it strictly and never echoes it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriterSpec {
@@ -205,23 +199,10 @@ struct WriterSpec {
     allow_http: bool,
     /// The partition fields of a table the writers create, empty for an unpartitioned one.
     partition_by: Vec<PartitionField>,
-    /// The permission check's signature over the user and every other field, absent while the
-    /// check is off.
-    #[serde(default)]
-    signature: Option<String>,
 }
 
 impl WriterSpec {
     fn render(&self) -> String {
-        let mut spec = self.unsigned();
-        if let Some(signature) = &self.signature {
-            spec["signature"] = signature.as_str().into();
-        }
-        spec.to_string()
-    }
-
-    /// Every field but the signature, whose text is what the signature covers.
-    fn unsigned(&self) -> serde_json::Value {
         serde_json::json!({
             "connection": self.connection,
             "table": self.table,
@@ -231,24 +212,20 @@ impl WriterSpec {
             "allow_http": self.allow_http,
             "partition_by": self.partition_by,
         })
+        .to_string()
     }
 
-    fn signed(self, check: &ExportCheck) -> Self {
-        let signature = Some(check.sign(&self.unsigned().to_string()));
-        Self { signature, ..self }
-    }
-
-    /// Refuses a spec that no `EXPORT` statement of `check`'s user generated.
-    fn require_signature(&self, check: &ExportCheck) -> Result<(), UdfError> {
-        let spec = self.unsigned().to_string();
-        match &self.signature {
-            Some(signature) if check.verifies(&spec, signature) => Ok(()),
-            _ => Err(refusal(format_args!(
-                "CONNECTION '{}' sets {CHECK_FIELD}, so the writer accepts only a writer spec that \
-                 an EXPORT statement of the same user generated through the CONNECTION as it is now",
-                self.connection
-            ))),
+    /// Refuses to create the table for another statement. A creating writer takes a table that
+    /// carries its export ID without asking for `commit`, so a copied ID would append to it.
+    fn require_running_statement(&self, ctx: &dyn UdfContext) -> Result<(), UdfError> {
+        if self.mode == WriterMode::Append || self.export_id.starts_with(&statement_prefix(ctx)) {
+            return Ok(());
         }
+        Err(refusal(format_args!(
+            "CONNECTION '{}' sets {CHECK_FIELD}, so a writer creates a table only for the EXPORT \
+             statement that runs it, and this writer spec belongs to another statement",
+            self.connection
+        )))
     }
 
     fn read(ctx: &dyn UdfContext) -> Result<Self, UdfError> {
@@ -262,9 +239,15 @@ impl WriterSpec {
     }
 }
 
-/// 16 random bytes in hex, drawn once per statement.
-fn new_export_id() -> String {
-    random_hex::<16>()
+/// The statement's prefix and 16 random bytes in hex, drawn once per statement.
+fn new_export_id(ctx: &dyn UdfContext) -> String {
+    statement_prefix(ctx) + &random_hex::<16>()
+}
+
+/// What only the export IDs of the running statement start with. Exasol reports the same session
+/// and statement ID to the hook and to every writer of one export.
+fn statement_prefix(ctx: &dyn UdfContext) -> String {
+    format!("{:016x}{:08x}", ctx.session_id(), ctx.statement_id())
 }
 
 /// 8 random bytes in hex, drawn once per writer invocation.
