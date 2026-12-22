@@ -3,6 +3,8 @@
 //! Full numbers: `cargo test --workspace --test it micro_bench -- --ignored --nocapture`.
 
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::inline_storage;
+use crate::scan_fixture::local_files::local_file;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,9 +19,7 @@ use datafusion::execution::context::SessionContext;
 use exasol_udf_sdk::value::{ColumnInfo, ExaType};
 use futures::StreamExt;
 use lakehouse_engine::scan::emit::coerce_batch_to_exa_types;
-use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, ScanSpec, ScanStorage, StorageBackend, StorageProps,
-};
+use lakehouse_engine::scan::spec::{CommonScanSpec, ScanSpec};
 use lakehouse_engine::scan::{build_raw_scan_physical_plan, session_config_for_spec};
 use parquet::arrow::ArrowWriter;
 
@@ -261,21 +261,11 @@ fn write_lineitem_parquet(path: &std::path::Path, n: usize) -> (String, u64) {
 }
 
 fn scan_spec(file_url: String) -> ScanSpec {
-    let size = std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(&file_url))
-        .map(|m| m.len())
-        .unwrap_or(0);
     CommonScanSpec {
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
+        storage: inline_storage(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 async fn drain_scan(file_url: &str) -> (u64, u64) {
