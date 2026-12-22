@@ -6,9 +6,11 @@ use object_store::ObjectStore;
 use vs_expression::Expr;
 
 use super::partition_predicate::PartitionPredicate;
-use super::{LoadedTable, PlannedFiles, UdfFuture, redacted};
+use super::{
+    LoadedTable, PlannedFiles, UdfFuture, column_types, hex_binary_partition_values, redacted,
+};
 use crate::adapter::column_notes::DeclaredSchema;
-use crate::adapter::parquet_directory::{ParquetFile, ParquetListing, PartitionKeepPredicate};
+use crate::adapter::parquet_directory::{ParquetFile, ParquetListing};
 use crate::scan::ObjectLocation;
 use crate::scan::spec::FileEntry;
 
@@ -17,7 +19,7 @@ use crate::scan::spec::FileEntry;
 mod tests;
 
 /// A directory's full listing, against which each reference declares its partition columns; no
-/// footer is read. Serves a direct-storage table and a Unity Catalog Parquet table alike.
+/// footer is read. Serves direct-storage, Unity Catalog, and Lakekeeper Parquet tables alike.
 pub(in crate::adapter::pushdown) struct ParquetDirectoryTable {
     listing: ParquetListing,
     table_root: ObjectLocation,
@@ -41,41 +43,34 @@ impl ParquetDirectoryTable {
             storage: storage.clone(),
         })
     }
-
-    /// The listed files whose `partition_columns` values `keep` admits.
-    pub(super) fn plan(
-        &self,
-        partition_columns: &[String],
-        keep: &PartitionKeepPredicate,
-    ) -> Result<PlannedFiles, UdfError> {
-        let files = self
-            .listing
-            .kept_files(partition_columns, keep)?
-            .into_iter()
-            .map(|file| file_entry(file, &self.table_root))
-            .collect();
-        Ok(PlannedFiles {
-            files,
-            effective_storage: self.storage.clone(),
-            table_root: self.table_root.to_wire(),
-            name_mapping: Vec::new(),
-            row_source: crate::scan::spec::RowSource::FileContents,
-        })
-    }
 }
 
 impl LoadedTable for ParquetDirectoryTable {
-    /// Prunes files by partition-column predicates; other predicates never prune (no file
-    /// statistics).
+    /// Prunes files by partition-column predicates under each column's declared type; other
+    /// predicates never prune (no file statistics).
     fn prune<'a>(
         &'a self,
         declared: &'a DeclaredSchema,
         filter: Option<&'a Expr>,
     ) -> UdfFuture<'a, PlannedFiles> {
         Box::pin(async move {
-            let predicate = PartitionPredicate::from_filter(filter, &[]);
+            let types = column_types(&declared.logical_schema);
+            let predicate = PartitionPredicate::from_filter(filter, &types);
             let keep = move |values: &_| predicate.keeps(values);
-            self.plan(&declared.partition_columns, &keep)
+            let mut files: Vec<FileEntry> = self
+                .listing
+                .kept_files(&declared.partition_columns, &keep)?
+                .into_iter()
+                .map(|file| file_entry(file, &self.table_root))
+                .collect();
+            hex_binary_partition_values(&mut files, &declared.logical_schema);
+            Ok(PlannedFiles {
+                files,
+                effective_storage: self.storage.clone(),
+                table_root: self.table_root.to_wire(),
+                name_mapping: Vec::new(),
+                row_source: crate::scan::spec::RowSource::FileContents,
+            })
         })
     }
 }

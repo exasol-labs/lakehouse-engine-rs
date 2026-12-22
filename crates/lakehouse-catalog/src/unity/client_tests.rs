@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::base_creds;
 use crate::unity::mock_server::spawn;
-use crate::{CatalogClient, CatalogTableIdent, CatalogTableType, ColumnSourceType, TableFormat};
+use crate::{CatalogClient, CatalogTableIdent, ColumnSourceType, TableFormat};
 use exasol_udf_sdk::error::UdfError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,7 +72,6 @@ async fn lists_tables_in_catalog_schema() {
         orders.ident.namespace,
         vec!["cat".to_string(), "sch".to_string()]
     );
-    assert_eq!(orders.table_type, CatalogTableType::Table);
     assert_eq!(
         orders.storage_location.as_deref(),
         Some("s3://bucket/orders")
@@ -87,7 +86,7 @@ async fn lists_tables_in_catalog_schema() {
     );
     assert_eq!(
         orders.columns[1].source_type,
-        ColumnSourceType::Unity {
+        ColumnSourceType::Spark {
             type_json: Some(
                 r#"{"name":"amount","type":"decimal(10,2)","nullable":true,"metadata":{}}"#
                     .to_string()
@@ -181,9 +180,6 @@ async fn includes_managed_and_external_delta_base_tables() {
         ],
         "the MANAGED, EXTERNAL, MANAGED_SHALLOW_CLONE, and EXTERNAL_SHALLOW_CLONE entries are all returned"
     );
-    for table in &listing.tables {
-        assert_eq!(table.table_type, CatalogTableType::Table);
-    }
 }
 
 #[tokio::test]
@@ -262,7 +258,7 @@ async fn loads_table_metadata_with_columns() {
     );
     assert_eq!(
         table.columns[1].source_type,
-        ColumnSourceType::Unity {
+        ColumnSourceType::Spark {
             type_json: Some(
                 r#"{"name":"amount","type":"decimal(10,2)","nullable":true,"metadata":{}}"#
                     .to_string()

@@ -43,7 +43,7 @@ The adapter reads a Unity Catalog through its native REST API. It lists the tabl
 
 * *GIVEN* a `UnityCatalogSession` and a fully-qualified table identifier naming a catalog, a schema, and a table
 * *WHEN* a caller loads that single table's metadata through the shared trait
-* *THEN* the client SHALL issue `GET /tables/{catalog.schema.table}` on the session and return one neutral table carrying its table type, storage location, neutral format tag, credential-vending key, partition columns, and ordered columns, each column carrying its name and its `type_json`
+* *THEN* the client SHALL issue `GET /tables/{catalog.schema.table}` on the session and return one neutral table carrying its storage location, neutral format tag, credential-vending key, partition columns, and ordered columns, each column carrying its name and its `type_json`
 * *AND* the returned column order SHALL preserve the order the Unity Catalog response declares, so downstream column mapping keeps the table's declared schema order
 
 ### Scenario: The single-table load refuses a data source format the crate cannot name

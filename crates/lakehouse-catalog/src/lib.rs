@@ -34,9 +34,9 @@ pub use aws_credential::{AwsCredential, aws_lease};
 pub use catalog_http::RepeatSafety;
 pub use client::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogTable,
-    CatalogTableIdent, CatalogTableType, ColumnSourceType, HIVE_DEFAULT_PARTITION,
-    IcebergRestCatalogClient, PartitionFormat, SkipReason, SkippedTable, TableAdmission,
-    TableFormat, catalog_identifier_string,
+    CatalogTableIdent, ColumnSourceType, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient,
+    PartitionFormat, SkipReason, SkippedTable, TableAdmission, TableFormat,
+    catalog_identifier_string,
 };
 pub use client_options::{
     SharedHttp, adls_store_builder, caching_client_options, upload_client_options,

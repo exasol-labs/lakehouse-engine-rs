@@ -13,10 +13,9 @@ use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    CatalogTableType, ColumnSourceType, ConnectionCreds, GenericTableFault,
-    IcebergRestCatalogClient, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend,
-    TableAdmission, TableFormat, list_lakekeeper_tables, load_generic_table, redact_secret_values,
-    with_bucket_region,
+    ColumnSourceType, ConnectionCreds, GenericTableFault, IcebergRestCatalogClient, SkipReason,
+    SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission, TableFormat,
+    list_lakekeeper_tables, load_generic_table, redact_secret_values, with_bucket_region,
 };
 use object_store::ObjectStore;
 use tokio::sync::RwLock;
@@ -24,7 +23,7 @@ use tokio::sync::RwLock;
 use crate::adapter::column_notes::ColumnDeclaration;
 use crate::adapter::direct_storage::admit_directory;
 use crate::adapter::parquet_directory::DirectoryOptions;
-use crate::adapter::pushdown::{DeltaDeclaration, declare_from_storage};
+use crate::adapter::pushdown::declare_from_storage;
 use crate::adapter::table_identity::GenericFormat;
 use crate::adapter::tables::catalog_identifier_string;
 use crate::scan::file_attributes::file_table_fields;
@@ -183,10 +182,8 @@ impl LakekeeperCatalogClient {
                 match declare_from_storage(&table.root, &table.backend, store, ident.clone())
                     .await?
                 {
-                    DeltaDeclaration::Declared(declared) => TableAdmission::Admitted(*declared),
-                    DeltaDeclaration::Refused(reason) => {
-                        skipped(ident, format!("Delta log cannot be read: {reason}"))
-                    }
+                    Ok(declared) => TableAdmission::Admitted(declared),
+                    Err(reason) => skipped(ident, format!("Delta log cannot be read: {reason}")),
                 }
             }
             GenericFormat::Parquet => {
@@ -259,7 +256,6 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
         .collect();
     CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(root.to_string()),
         format: TableFormat::Files,
         vended_credential_key: None,
