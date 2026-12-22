@@ -181,6 +181,69 @@ fn plain_http_is_refused_per_field_without_allow_http_and_accepted_with_it() {
 }
 
 #[test]
+fn the_permission_fields_are_checked_in_order_before_the_user_is_mapped() {
+    let https = "https://lk.example/catalog";
+    let lakekeeper = |mapping: &str| serde_json::json!({ "permission_check": "LAKEKEEPER", "user_mapping": mapping });
+    let opa = serde_json::json!({
+        "permission_check": "OPA_TRINO",
+        "user_mapping": "{{ '' }}",
+        "opa_policy_uri": "http://opa.example/allow",
+    });
+    let unmappable = lakekeeper("{{ '' }}");
+    let without_warehouse = |mut password: serde_json::Value| {
+        password["warehouse"] = "".into();
+        password
+    };
+    let cases = [
+        (
+            "a policy field before a credential field",
+            https,
+            without_warehouse(with(static_keys(), lakekeeper("{{ user"))),
+            "does not compile",
+        ),
+        (
+            "a credential field before the policy's needs",
+            https,
+            without_warehouse(with(static_keys(), opa.clone())),
+            "missing required field: warehouse",
+        ),
+        (
+            "an address without a management API",
+            "http://lk.example/api",
+            with(static_keys(), unmappable.clone()),
+            "needs a catalog URI ending in '/catalog'",
+        ),
+        (
+            "OPA_TRINO before plain HTTP",
+            "http://lk.example/catalog",
+            with(static_keys(), opa),
+            "the export applies only the LAKEKEEPER permission check",
+        ),
+        (
+            "plain HTTP before the user",
+            "http://lk.example/catalog",
+            with(static_keys(), unmappable.clone()),
+            "plain HTTP",
+        ),
+        (
+            "the user",
+            https,
+            with(static_keys(), unmappable),
+            "refuses the export of Exasol user 'EXPORTER': 'user_mapping' cannot map it",
+        ),
+    ];
+
+    for (case, address, password, refusal) in cases {
+        let message = refusal_of(address, password, false);
+        assert!(message.contains(refusal), "{case}: {message}");
+        assert!(
+            message.starts_with("LAKEHOUSE_EXPORT: "),
+            "{case}: {message}"
+        );
+    }
+}
+
+#[test]
 fn a_connection_with_user_mapping_and_no_permission_check_is_read() {
     let password = with(
         static_keys(),

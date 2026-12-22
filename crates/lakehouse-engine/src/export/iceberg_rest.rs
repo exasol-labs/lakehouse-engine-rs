@@ -1,6 +1,7 @@
 //! The export's first target: an Iceberg table that the export creates through an Iceberg REST
 //! catalog, or an existing one it appends to.
 
+use super::access::creation_check;
 use super::iceberg_sink::IcebergSink;
 use super::options::TABLE_NAME;
 use super::partition_by::{PartitionField, unbound_spec};
@@ -12,7 +13,9 @@ use exasol_udf_sdk::error::UdfError;
 use iceberg::TableIdent;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::spec::UnboundPartitionSpec;
-use lakehouse_catalog::{CatalogSession, ConnectionCreds, ResolvedIdentity, resolve_aws_identity};
+use lakehouse_catalog::{
+    CatalogSession, ConnectionCreds, LakekeeperCheck, ResolvedIdentity, resolve_aws_identity,
+};
 use lakehouse_catalog_write::{
     CommitTag, Refusal, TableWriteSession, WriteStorage, refuse_unappendable,
 };
@@ -53,6 +56,7 @@ impl IcebergRestTarget {
             address,
             creds,
             allow_http,
+            ..
         } = &self.connection;
         // A writer can outlive the assumed role's session, so its storage renews through `role`.
         let ResolvedIdentity { creds, role } =
@@ -67,6 +71,36 @@ impl IcebergRestTarget {
             })?;
         Ok(TableWriteSession::new(session, storage, *allow_http))
     }
+
+    /// Refuses the export unless the CONNECTION's permission check, if any, allows `check`.
+    async fn require(
+        &self,
+        session: &TableWriteSession,
+        check: LakekeeperCheck,
+    ) -> Result<(), UdfError> {
+        match &self.connection.access {
+            Some(access) => {
+                access
+                    .require(session.catalog(), &self.connection.creds, check)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The session of a writer that may create the table.
+    async fn creating_session(&self) -> Result<TableWriteSession, UdfError> {
+        let session = self.session().await?;
+        let check = LakekeeperCheck::CreateTableIn(self.ident.namespace.clone());
+        self.require(&session, check).await?;
+        Ok(session)
+    }
+
+    /// Refuses the export unless the user may append to the table.
+    async fn require_append(&self, session: &TableWriteSession) -> Result<(), UdfError> {
+        let check = LakekeeperCheck::CommitToTable(self.ident.clone());
+        self.require(session, check).await
+    }
 }
 
 #[async_trait(?Send)]
@@ -74,9 +108,14 @@ impl ExportTarget for IcebergRestTarget {
     async fn prepare(&self) -> Result<bool, UdfError> {
         let session = self.session().await?;
         if session.table_exists(&self.ident).await? {
+            self.require_append(&session).await?;
             return Ok(true);
         }
-        session.ensure_namespace(&self.ident.namespace).await?;
+        let namespace = &self.ident.namespace;
+        let missing = session.missing_namespace_levels(namespace).await?;
+        self.require(&session, creation_check(namespace, &missing))
+            .await?;
+        session.create_namespace_levels(&missing).await?;
         Ok(false)
     }
 
@@ -89,7 +128,7 @@ impl ExportTarget for IcebergRestTarget {
     ) -> Result<Box<dyn ExportSink>, UdfError> {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
-        let session = self.session().await?;
+        let session = self.creating_session().await?;
         let created = session
             .create_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -107,7 +146,7 @@ impl ExportTarget for IcebergRestTarget {
     ) -> Result<Box<dyn ExportSink>, UdfError> {
         let tag = commit_tag(writer);
         let (schema, spec) = table_definition(schema, partition_by)?;
-        let session = self.session().await?;
+        let session = self.creating_session().await?;
         let staged = session
             .stage_table(&self.ident, schema, spec, &tag.export_id)
             .await?;
@@ -122,6 +161,7 @@ impl ExportTarget for IcebergRestTarget {
         budget: usize,
     ) -> Result<Box<dyn ExportSink>, UdfError> {
         let session = self.session().await?;
+        self.require_append(&session).await?;
         let table = session.load_table(&self.ident).await?;
         refuse_unappendable(table.table().metadata())
             .map_err(|refused| unappendable(&self.ident, refused))?;

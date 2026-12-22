@@ -9,7 +9,7 @@ use crate::storage::StaticStoreAddress;
 use crate::vended::resolve_vended_storage_in;
 use crate::{CatalogSession, CatalogTableIdent, ConnectionCreds, StorageBackend};
 use exasol_udf_sdk::error::UdfError;
-use iceberg::NamespaceIdent;
+use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::StorageCredential;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,6 @@ const CATALOG_SEGMENT: &str = "/catalog";
 const MANAGEMENT_SEGMENT: &str = "/management";
 const LAKEKEEPER_SEGMENT: &str = "/lakekeeper";
 const BATCH_CHECK_PATH: &str = "/v1/action/batch-check";
-const READ_CHECK_ID: &str = "read-data";
 const CANNOT_INSPECT_ERROR_TYPE: &str = "CannotInspectPermissions";
 const NEEDS_LAKEKEEPER: &str = "The catalog must be a Lakekeeper server.";
 
@@ -47,6 +46,37 @@ impl TableIdentifier {
 pub struct TableReadDecision {
     pub table: String,
     pub allowed: bool,
+}
+
+/// One action on one object of the session's warehouse, which a batch-check decides.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LakekeeperCheck {
+    ReadTable(TableIdentifier),
+    CommitToTable(TableIdent),
+    CreateTableIn(NamespaceIdent),
+    CreateNamespaceIn(NamespaceIdent),
+    CreateNamespaceInWarehouse,
+}
+
+impl LakekeeperCheck {
+    /// Lakekeeper's name of the action.
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::ReadTable(_) => "read_data",
+            Self::CommitToTable(_) => "commit",
+            Self::CreateTableIn(_) => "create_table",
+            Self::CreateNamespaceIn(_) | Self::CreateNamespaceInWarehouse => "create_namespace",
+        }
+    }
+
+    fn id(&self, index: usize) -> String {
+        let id = self.action().replace('_', "-");
+        if index == 0 {
+            id
+        } else {
+            format!("{id}-{index}")
+        }
+    }
 }
 
 /// Swaps `/catalog` for `/management` under one base, so a bearer token goes only to the catalog's
@@ -85,15 +115,16 @@ fn beside_catalog(catalog_uri: &str, segment: &str) -> Option<String> {
     }
 }
 
-/// One decision per distinct table, in first-seen order; the warehouse is the session's
-/// `/v1/config` prefix. A timeout or unreadable answer is an error naming the URL, never an allow.
+/// Whether `principal` may do each of `checks`, in their order; a repeated check is sent once. The
+/// warehouse is the session's `/v1/config` prefix, and a missing object is denied. A timeout or
+/// unreadable answer is an error naming the URL, never an allow.
 pub async fn lakekeeper_batch_check(
     session: &CatalogSession,
     principal: &str,
-    tables: &[&TableIdentifier],
+    checks: &[LakekeeperCheck],
     creds: &ConnectionCreds,
-) -> Result<Vec<TableReadDecision>, UdfError> {
-    let distinct = distinct_in_first_seen_order(tables);
+) -> Result<Vec<bool>, UdfError> {
+    let distinct = distinct_in_first_seen_order(checks);
     if distinct.is_empty() {
         return Ok(Vec::new());
     }
@@ -112,7 +143,7 @@ pub async fn lakekeeper_batch_check(
             ))
         })?;
 
-    match answer {
+    let decisions = match answer {
         PostAnswer::Accepted {
             status,
             body,
@@ -126,16 +157,13 @@ pub async fn lakekeeper_batch_check(
             ))
         }),
         PostAnswer::Refused { status, body } => Err(refusal(&url, status, &body)),
-    }
+    }?;
+    Ok(checks.iter().map(|check| decisions[check]).collect())
 }
 
-fn distinct_in_first_seen_order<'a>(tables: &[&'a TableIdentifier]) -> Vec<&'a TableIdentifier> {
+fn distinct_in_first_seen_order(checks: &[LakekeeperCheck]) -> Vec<&LakekeeperCheck> {
     let mut seen = HashSet::new();
-    tables
-        .iter()
-        .copied()
-        .filter(|table| seen.insert(*table))
-        .collect()
+    checks.iter().filter(|check| seen.insert(*check)).collect()
 }
 
 fn refusal(url: &str, status: u16, redacted_body: &str) -> UdfError {
@@ -143,7 +171,7 @@ fn refusal(url: &str, status: u16, redacted_body: &str) -> UdfError {
         && names_cannot_inspect(redacted_body)
     {
         "The CONNECTION's identity needs a Lakekeeper grant that includes \
-         can_read_assignments on the checked tables, such as manage_grants on the warehouse or \
+         can_read_assignments on the checked objects, such as manage_grants on the warehouse or \
          the namespace."
     } else {
         NEEDS_LAKEKEEPER
@@ -160,23 +188,15 @@ fn names_cannot_inspect(body: &str) -> bool {
         .is_some_and(|error_type| error_type == CANNOT_INSPECT_ERROR_TYPE)
 }
 
-fn check_id(index: usize) -> String {
-    if index == 0 {
-        READ_CHECK_ID.to_string()
-    } else {
-        format!("{READ_CHECK_ID}-{index}")
-    }
-}
-
 #[derive(Serialize)]
 struct BatchCheckRequest<'a> {
-    checks: Vec<TableCheck<'a>>,
+    checks: Vec<Check<'a>>,
     #[serde(rename = "error-on-not-found")]
     error_on_not_found: bool,
 }
 
 #[derive(Serialize)]
-struct TableCheck<'a> {
+struct Check<'a> {
     id: String,
     identity: Identity<'a>,
     operation: Operation<'a>,
@@ -193,6 +213,8 @@ struct Identity<'a> {
 enum Operation<'a> {
     Table(TableOperation<'a>),
     GenericTable(TableOperation<'a>),
+    Namespace(NamespaceOperation<'a>),
+    Warehouse(WarehouseOperation<'a>),
 }
 
 #[derive(Serialize)]
@@ -201,6 +223,21 @@ struct TableOperation<'a> {
     warehouse_id: &'a str,
     namespace: Vec<String>,
     table: String,
+    action: Action,
+}
+
+#[derive(Serialize)]
+struct NamespaceOperation<'a> {
+    #[serde(rename = "warehouse-id")]
+    warehouse_id: &'a str,
+    namespace: Vec<String>,
+    action: Action,
+}
+
+#[derive(Serialize)]
+struct WarehouseOperation<'a> {
+    #[serde(rename = "warehouse-id")]
+    warehouse_id: &'a str,
     action: Action,
 }
 
@@ -222,30 +259,17 @@ struct CheckResult {
 
 fn build_batch_check<'a>(
     principal: &'a str,
-    tables: &[&TableIdentifier],
+    checks: &[&LakekeeperCheck],
     warehouse_id: &'a str,
 ) -> Result<BatchCheckRequest<'a>, UdfError> {
-    let checks = tables
+    let checks = checks
         .iter()
         .enumerate()
-        .map(|(index, checked)| {
-            let (namespace, table) = parse_table_ident(&checked.name)?;
-            let target = TableOperation {
-                warehouse_id,
-                namespace: namespace.inner(),
-                table,
-                action: Action {
-                    action: "read_data",
-                },
-            };
-            Ok(TableCheck {
-                id: check_id(index),
+        .map(|(index, check)| {
+            Ok(Check {
+                id: check.id(index),
                 identity: Identity { user: principal },
-                operation: if checked.generic {
-                    Operation::GenericTable(target)
-                } else {
-                    Operation::Table(target)
-                },
+                operation: operation(check, warehouse_id)?,
             })
         })
         .collect::<Result<Vec<_>, UdfError>>()?;
@@ -255,9 +279,55 @@ fn build_batch_check<'a>(
     })
 }
 
+fn operation<'a>(
+    check: &LakekeeperCheck,
+    warehouse_id: &'a str,
+) -> Result<Operation<'a>, UdfError> {
+    let action = Action {
+        action: check.action(),
+    };
+    Ok(match check {
+        LakekeeperCheck::ReadTable(checked) => {
+            let (namespace, table) = parse_table_ident(&checked.name)?;
+            let target = TableOperation {
+                warehouse_id,
+                namespace: namespace.inner(),
+                table,
+                action,
+            };
+            if checked.generic {
+                Operation::GenericTable(target)
+            } else {
+                Operation::Table(target)
+            }
+        }
+        LakekeeperCheck::CommitToTable(table) => Operation::Table(TableOperation {
+            warehouse_id,
+            namespace: table.namespace.clone().inner(),
+            table: table.name.clone(),
+            action,
+        }),
+        LakekeeperCheck::CreateTableIn(namespace)
+        | LakekeeperCheck::CreateNamespaceIn(namespace) => {
+            Operation::Namespace(NamespaceOperation {
+                warehouse_id,
+                namespace: namespace.clone().inner(),
+                action,
+            })
+        }
+        LakekeeperCheck::CreateNamespaceInWarehouse => Operation::Warehouse(WarehouseOperation {
+            warehouse_id,
+            action,
+        }),
+    })
+}
+
 /// A body is a batch-check answer only when its `results` hold exactly one boolean `allowed`
 /// for each check id. Anything else is `None`, never a partial answer.
-fn read_decisions(distinct: &[&TableIdentifier], body: &str) -> Option<Vec<TableReadDecision>> {
+fn read_decisions<'a>(
+    distinct: &[&'a LakekeeperCheck],
+    body: &str,
+) -> Option<HashMap<&'a LakekeeperCheck, bool>> {
     let answer: BatchCheckAnswer = serde_json::from_str(body).ok()?;
     let mut allowed_by_id = HashMap::with_capacity(answer.results.len());
     for result in answer.results {
@@ -271,12 +341,7 @@ fn read_decisions(distinct: &[&TableIdentifier], body: &str) -> Option<Vec<Table
     distinct
         .iter()
         .enumerate()
-        .map(|(index, table)| {
-            Some(TableReadDecision {
-                table: table.name.clone(),
-                allowed: *allowed_by_id.get(&check_id(index))?,
-            })
-        })
+        .map(|(index, check)| Some((*check, *allowed_by_id.get(&check.id(index))?)))
         .collect()
 }
 

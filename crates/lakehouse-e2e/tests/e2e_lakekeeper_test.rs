@@ -9,6 +9,8 @@
 //! the adapter's own `ClientCredentialsGrant` (scan/file resolution).
 
 mod common;
+#[path = "e2e_lakekeeper/export_permission.rs"]
+mod export_permission;
 #[path = "e2e_lakekeeper/export_write.rs"]
 mod export_write;
 #[path = "e2e_lakekeeper/file_tables.rs"]
@@ -33,7 +35,7 @@ use common::lakekeeper::{
 };
 use common::lakekeeper_authz::{
     AuthzFixture, CHECK_ID, CHECKER, Grant, MAPPED_DENIED, OPERATOR, Principal, READER_A, READER_B,
-    Scope, TABLE_ALPHA, TABLE_BETA, TABLE_MISSING, batch_check, batch_check_request,
+    Scope, TABLE_ALPHA, TABLE_BETA, TABLE_MISSING, Write, batch_check, batch_check_request,
     ensure_authz_fixture, ensure_role, ensure_role_member, jwt_claims, lakekeeper_server_info,
     post_batch_check, provision_authz_fixture, whoami_id,
 };
@@ -685,7 +687,7 @@ fn authz_fixture() -> &'static AuthzFixture {
     ensure_authz_fixture()
 }
 
-fn grant(scope: Scope, relation: &'static str) -> Grant {
+fn grant<'a>(scope: Scope<'a>, relation: &'static str) -> Grant<'a> {
     Grant { scope, relation }
 }
 
@@ -894,36 +896,62 @@ struct FixtureCase {
     name: &'static str,
     caller: &'static Principal,
     identity: &'static Principal,
-    table: &'static str,
+    action: CheckedAction,
+}
+
+#[derive(Clone, Copy)]
+enum CheckedAction {
+    Read(&'static str),
+    Write(Write),
 }
 
 const ALLOWED_CASE: FixtureCase = FixtureCase {
     name: "allowed",
     caller: &OPERATOR,
     identity: &READER_A,
-    table: TABLE_ALPHA,
+    action: CheckedAction::Read(TABLE_ALPHA),
 };
 const DENIED_CASE: FixtureCase = FixtureCase {
     name: "denied",
     caller: &OPERATOR,
     identity: &READER_A,
-    table: TABLE_BETA,
+    action: CheckedAction::Read(TABLE_BETA),
 };
 const MISSING_CASE: FixtureCase = FixtureCase {
     name: "missing",
     caller: &OPERATOR,
     identity: &READER_A,
-    table: TABLE_MISSING,
+    action: CheckedAction::Read(TABLE_MISSING),
 };
 const CANNOT_INSPECT_CASE: FixtureCase = FixtureCase {
     name: "cannot-inspect",
     caller: &READER_B,
     identity: &READER_A,
-    table: TABLE_ALPHA,
+    action: CheckedAction::Read(TABLE_ALPHA),
 };
 
-const FIXTURE_CASES: [FixtureCase; 4] =
-    [ALLOWED_CASE, DENIED_CASE, MISSING_CASE, CANNOT_INSPECT_CASE];
+const fn write_case(name: &'static str, write: Write) -> FixtureCase {
+    FixtureCase {
+        name,
+        caller: &OPERATOR,
+        identity: &READER_A,
+        action: CheckedAction::Write(write),
+    }
+}
+
+const FIXTURE_CASES: [FixtureCase; 8] = [
+    ALLOWED_CASE,
+    DENIED_CASE,
+    MISSING_CASE,
+    CANNOT_INSPECT_CASE,
+    write_case("commit", Write::Commit(TABLE_ALPHA)),
+    write_case("create-table", Write::CreateTable),
+    write_case("create-namespace", Write::CreateNamespace),
+    write_case(
+        "create-namespace-in-warehouse",
+        Write::CreateNamespaceInWarehouse,
+    ),
+];
 
 const CAPTURE_VARIABLE: &str = "LH_LAKEKEEPER_FIXTURE_CAPTURE";
 
@@ -935,7 +963,11 @@ fn fixture_path(case: &str) -> String {
 }
 
 fn normalized_exchange(fixture: &AuthzFixture, case: &FixtureCase) -> Value {
-    let request = batch_check_request(&[fixture.read_check(case.identity, case.table)]);
+    let check = match case.action {
+        CheckedAction::Read(table) => fixture.read_check(case.identity, table),
+        CheckedAction::Write(write) => fixture.write_check(case.identity, write),
+    };
+    let request = batch_check_request(&[check]);
     let answer = post_batch_check(&case.caller.token(), &request);
     fixture.normalize(&serde_json::json!({
         "case": case.name,
@@ -1062,6 +1094,15 @@ fn mapped_principal((user, _): ExasolUser) -> String {
     )
 }
 
+/// `password` with a role whose STS endpoint is a closed port, so any request shows an STS error.
+fn with_unassumable_role(password: CatalogConnectionPassword) -> CatalogConnectionPassword {
+    CatalogConnectionPassword {
+        aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-perm".to_string()),
+        aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
+        ..password
+    }
+}
+
 /// The operator's CONNECTION with the permission check on.
 fn permission_password() -> CatalogConnectionPassword {
     lakekeeper_connection_password(WAREHOUSE_AUTHZ, false)
@@ -1123,15 +1164,13 @@ fn permission_setup() {
             );
         }
         // Swapped in after the create, which these payloads would fail: `lakehouse-reader-b`
-        // cannot list the namespace, and the role's STS endpoint is a closed port.
-        let unassumable_role = CatalogConnectionPassword {
-            aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-perm".to_string()),
-            aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
-            ..permission_password()
-        };
+        // cannot list the namespace, and the role cannot be assumed.
         for (conn, password) in [
             (CONN_UNINSPECTING, uninspecting_password()),
-            (CONN_UNMAPPABLE, unassumable_role),
+            (
+                CONN_UNMAPPABLE,
+                with_unassumable_role(permission_password()),
+            ),
         ] {
             sys.execute(&build_create_connection_sql(
                 conn,
@@ -1228,7 +1267,7 @@ fn grant_only(user: ExasolUser, grants: &[Grant]) {
     authz_fixture().set_user_assignments(&mapped_principal(user), grants);
 }
 
-fn select_table(table: &'static str) -> Grant {
+fn select_table(table: &'static str) -> Grant<'static> {
     grant(Scope::Table(table), "select")
 }
 

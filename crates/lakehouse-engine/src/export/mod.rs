@@ -1,12 +1,14 @@
 //! `EXPORT ... INTO SCRIPT` through one SET script: its export hook answers a SELECT that
 //! calls the same script as the writer. No log event, script output, or CONNECTION value.
 
+mod access;
 mod batch;
 mod fanout;
 mod iceberg_rest;
 mod iceberg_sink;
 mod options;
 mod partition_by;
+mod signature;
 mod target;
 
 use crate::exasol::{group_count, quote_ident, sql_string_literal};
@@ -93,7 +95,7 @@ impl ExportPlan {
             (false, WriterLayout::SingleCommit) => WriterMode::CreateWithData,
             (false, WriterLayout::PerNode(_)) => WriterMode::Create,
         };
-        Ok(WriterSpec {
+        let mut spec = WriterSpec {
             connection: self.connection_name.clone(),
             table: self.table.clone(),
             export_id: self.export_id.clone(),
@@ -101,7 +103,11 @@ impl ExportPlan {
             mode,
             allow_http: self.allow_http,
             partition_by: self.partition_by.clone(),
-        })
+            signature: None,
+        };
+        let access = self.connection.access.as_ref();
+        spec.signature = access.map(|access| access.sign(&spec.unsigned().to_string()));
+        Ok(spec)
     }
 }
 
@@ -145,6 +151,10 @@ struct WriterPlan {
 fn plan_writer(ctx: &dyn UdfContext) -> Result<WriterPlan, UdfError> {
     let spec = WriterSpec::read(ctx)?;
     let connection = read_connection(ctx, &spec.connection, spec.allow_http)?;
+    if let Some(access) = &connection.access {
+        let unsigned = spec.unsigned().to_string();
+        access.require_signed(&spec.connection, &unsigned, spec.signature.as_deref())?;
+    }
     let source = SourceColumns {
         names: spec.columns.clone(),
         columns: source_columns(ctx, spec.columns.len())?,
@@ -179,7 +189,8 @@ enum WriterMode {
 }
 
 /// The first argument of every writer call. A direct `SELECT` call can forge it, so the
-/// writer parses it strictly and never echoes it.
+/// writer parses it strictly, never echoes it, and under the permission check runs only a spec
+/// that the hook signed.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriterSpec {
@@ -193,10 +204,22 @@ struct WriterSpec {
     allow_http: bool,
     /// The partition fields of a table the writers create, empty for an unpartitioned one.
     partition_by: Vec<PartitionField>,
+    /// The hook's signature of every other field, absent when the CONNECTION sets no
+    /// permission check.
+    signature: Option<String>,
 }
 
 impl WriterSpec {
     fn render(&self) -> String {
+        let mut spec = self.unsigned();
+        if let Some(signature) = &self.signature {
+            spec["signature"] = signature.as_str().into();
+        }
+        spec.to_string()
+    }
+
+    /// Every field but the signature, which the signature covers.
+    fn unsigned(&self) -> serde_json::Value {
         serde_json::json!({
             "connection": self.connection,
             "table": self.table,
@@ -206,7 +229,6 @@ impl WriterSpec {
             "allow_http": self.allow_http,
             "partition_by": self.partition_by,
         })
-        .to_string()
     }
 
     fn read(ctx: &dyn UdfContext) -> Result<Self, UdfError> {

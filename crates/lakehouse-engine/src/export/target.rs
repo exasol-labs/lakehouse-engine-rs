@@ -2,14 +2,14 @@
 //! table, and the sink it returns takes Arrow batches and writes and commits them its own way.
 //! Also the export's CONNECTION, read and checked before any request.
 
+use super::access::{ExportAccess, refuse_unenforceable};
 use super::batch::TableColumns;
 use super::iceberg_rest;
 use super::options::ALLOW_HTTP;
 use super::partition_by::PartitionField;
 use super::{EXPORT_SCRIPT_NAME, refusal};
-use crate::connection::{
-    CHECK_FIELD, check_field_names, parse_creds, password_object, validate_shared_creds,
-};
+use crate::connection::{check_field_names, parse_creds, password_object, validate_shared_creds};
+use crate::permission::PermissionSettings;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -29,7 +29,9 @@ pub(super) struct WriterIdentity {
 #[async_trait(?Send)]
 pub(super) trait ExportTarget {
     /// Connects and authenticates and answers whether the table exists, with catalog calls only.
-    /// For a missing table it also creates the missing namespace levels.
+    /// For a missing table it also creates the missing namespace levels. Refuses an exporting user
+    /// whom the CONNECTION's permission check does not allow the export, before it creates any.
+    /// The three calls that open a table for a writer refuse such a user too, before they do.
     async fn prepare(&self) -> Result<bool, UdfError>;
 
     /// Creates the table, partitioned by `partition_by`, or takes the one another writer of the
@@ -87,10 +89,13 @@ pub(super) struct ExportConnection {
     pub(super) creds: ConnectionCreds,
     /// The statement's consent to plain-HTTP requests.
     pub(super) allow_http: bool,
+    /// The permission check of the exporting user, `None` when the CONNECTION sets none.
+    pub(super) access: Option<ExportAccess>,
 }
 
 /// Reads CONNECTION `name` through the export script's own grant and refuses, before any
-/// request, a CONNECTION the export does not write through. No error carries a CONNECTION value.
+/// request, a CONNECTION the export does not write through and, under its permission check, a
+/// user it cannot map. No error carries a CONNECTION value.
 pub(super) fn read_connection(
     ctx: &dyn UdfContext,
     name: &str,
@@ -101,23 +106,21 @@ pub(super) fn read_connection(
         .map_err(|cause| missing_access(ctx, name, cause))?;
     let json = password_object(name, &object.password).map_err(refusal)?;
     check_field_names(name, &json).map_err(refusal)?;
-    // Refused whatever its value, because the export applies no permission check.
-    if json.get(CHECK_FIELD).is_some_and(|value| value != "") {
-        return Err(refusal(format_args!(
-            "CONNECTION '{name}' sets {CHECK_FIELD}, but the export does not apply the \
-             permission check"
-        )));
-    }
+    let permission = PermissionSettings::read(name, &json).map_err(refusal)?;
     let creds = parse_creds(&json);
     check_connection(name, &creds)?;
     validate_shared_creds(name, &creds, &object.address).map_err(refusal)?;
-    let connection = ExportConnection {
+    refuse_unenforceable(name, &permission, &object.address)?;
+    if !allow_http {
+        refuse_plain_http(name, &object.address, &creds)?;
+    }
+    let access = ExportAccess::of(&permission, &object.password, || ctx.current_user())?;
+    Ok(ExportConnection {
         address: object.address,
         creds,
         allow_http,
-    };
-    refuse_plain_http(name, &connection)?;
-    Ok(connection)
+        access,
+    })
 }
 
 fn missing_access(ctx: &dyn UdfContext, connection: &str, cause: UdfError) -> UdfError {
@@ -155,13 +158,9 @@ pub(super) fn check_connection(name: &str, creds: &ConnectionCreds) -> Result<()
 
 /// The export's plaintext gate. The catalog crate's own checks cover only vended storage and
 /// the STS client, and name the virtual schema property, so the export checks every field.
-fn refuse_plain_http(name: &str, connection: &ExportConnection) -> Result<(), UdfError> {
-    if connection.allow_http {
-        return Ok(());
-    }
-    let creds = &connection.creds;
+fn refuse_plain_http(name: &str, address: &str, creds: &ConnectionCreds) -> Result<(), UdfError> {
     let fields = [
-        ("address", Some(connection.address.as_str())),
+        ("address", Some(address)),
         ("oauth2_server_uri", creds.oauth2_server_uri.as_deref()),
         ("aws_sts_endpoint", creds.aws_sts_endpoint.as_deref()),
         ("endpoint", Some(creds.endpoint.as_str())),

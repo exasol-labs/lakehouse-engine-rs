@@ -22,15 +22,15 @@ use crate::common::table_state::{
     EXPORT_ID, assert_one_new_export, iceberg_columns, snapshot_ids, snapshots, summary_values,
 };
 
-const SOURCE_SCHEMA: &str = "LK_EXPORT_E2E";
-const SOURCE_TABLE: &str = "LK_EXPORT_E2E.SRC_ROWS";
-const SOURCE_ROWS: i64 = 1_000;
+pub(super) const SOURCE_SCHEMA: &str = "LK_EXPORT_E2E";
+pub(super) const SOURCE_TABLE: &str = "LK_EXPORT_E2E.SRC_ROWS";
+pub(super) const SOURCE_ROWS: i64 = 1_000;
 const TYPES_TABLE: &str = "LK_EXPORT_E2E.ALL_TYPES";
 const ROWS_16K: &str = "LK_EXPORT_E2E.ROWS_16K";
-static FAILING_SOURCE: LazyLock<String> = LazyLock::new(|| failing_source(SOURCE_TABLE));
+pub(super) static FAILING_SOURCE: LazyLock<String> = LazyLock::new(|| failing_source(SOURCE_TABLE));
 
 /// The Exasol source tables of the exports.
-fn sources() {
+pub(super) fn sources() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
         setup();

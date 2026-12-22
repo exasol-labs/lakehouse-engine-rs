@@ -9,6 +9,7 @@ use super::generic_tables::{delta_generic, grant_on_vended_warehouse};
 use super::{
     ExasolUser, assert_no_secret_or_token, connect_as, create_proxy_virtual_schema,
     proxy_catalog_uri, recreate_users, select_table, setup, sorted_rows, token_post,
+    with_unassumable_role,
 };
 use crate::common::e2e_harness::{
     VsProps, create_virtual_schema_with_password, error_text, exa_conn, explain_virtual_sql,
@@ -518,12 +519,10 @@ fn opa_check_refuses_without_a_boolean_decision() {
 #[test]
 fn opa_check_refuses_an_unmappable_user_before_any_request() {
     opa_setup();
-    // The role's STS endpoint is a closed port, so any earlier request shows an STS error.
-    swap_connection(&CatalogConnectionPassword {
-        aws_assume_role_arn: Some("arn:aws:iam::000000000000:role/lk-opa".to_string()),
-        aws_sts_endpoint: Some(stack::closed_proxy_url_internal()),
-        ..checked_password(&format!("{}/allow", stack::closed_proxy_url_internal()))
-    });
+    swap_connection(&with_unassumable_role(checked_password(&format!(
+        "{}/allow",
+        stack::closed_proxy_url_internal()
+    ))));
 
     // SYS falls outside the template's `LK_OPA_` branch, so it maps to an empty name.
     let sql = select(&["id"], VS_SWAPPED, OPA_ALLOWED);

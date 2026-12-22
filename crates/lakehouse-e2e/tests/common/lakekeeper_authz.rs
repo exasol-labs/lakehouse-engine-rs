@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::e2e_harness::runtime;
 use super::lakekeeper::{
     self, WAREHOUSE_AUTHZ, WarehouseProfile, http_client, keycloak_client_credentials_token,
-    keycloak_client_credentials_token_for, management_base,
+    keycloak_client_credentials_token_for, management_base, rest_namespace,
 };
 use super::opa_fixture::{
     OPA_ALLOWED, OPA_DENIED, OPA_DENIED_COLUMN, OPA_DENIED_MIXED, OPA_FILTERED, OPA_NAMESPACE,
@@ -37,7 +37,7 @@ pub const MAPPED_UNKNOWN: &str = "oidc~lk.unknown@lakehouse.test";
 
 const ERROR_ID_PREFIX: &str = "Error ID: ";
 
-/// The id every batch check carries, so a denied and a missing table answer identically.
+/// The id every read check carries, so a denied and a missing table answer identically.
 pub const CHECK_ID: &str = "read-data";
 
 const RECREATE_HINT: &str = "Lakekeeper does not rebuild grants when its authz backend changes \
@@ -191,24 +191,35 @@ fn register(principal: &Principal) {
     );
 }
 
+/// What an export asks to do: in the `authz` namespace, or in the warehouse.
+#[derive(Clone, Copy)]
+pub enum Write {
+    Commit(&'static str),
+    CreateTable,
+    CreateNamespace,
+    CreateNamespaceInWarehouse,
+}
+
+/// Where a grant sits. A name that no fixture provisions is a dotted name of a namespace, or of a
+/// table with its namespace, that a test created.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
+pub enum Scope<'a> {
     Server,
     Project,
     Warehouse,
-    Namespace(&'static str),
-    Table(&'static str),
+    Namespace(&'a str),
+    Table(&'a str),
 }
 
 #[derive(Clone, Copy)]
-pub struct Grant {
-    pub scope: Scope,
+pub struct Grant<'a> {
+    pub scope: Scope<'a>,
     pub relation: &'static str,
 }
 
 /// Every scope a fixture grant can reach a fixture table through, so reconciling them all
 /// leaves no stale inherited grant behind.
-const ALL_SCOPES: [Scope; 16] = [
+const ALL_SCOPES: [Scope<'static>; 16] = [
     Scope::Server,
     Scope::Project,
     Scope::Warehouse,
@@ -239,16 +250,21 @@ impl AuthzFixture {
         &self.principal_ids[principal.client_id]
     }
 
-    fn namespace_id(&self, namespace: &str) -> &str {
-        self.namespace_ids
-            .get(namespace)
-            .unwrap_or_else(|| panic!("'{namespace}' is not a fixture namespace"))
+    fn namespace_id(&self, namespace: &str) -> String {
+        match self.namespace_ids.get(namespace) {
+            Some(id) => id.clone(),
+            None => namespace_uuid(&self.warehouse_id, namespace),
+        }
     }
 
-    pub fn table_id(&self, table: &str) -> &str {
-        self.table_ids
-            .get(table)
-            .unwrap_or_else(|| panic!("'{table}' is not a fixture table"))
+    pub fn table_id(&self, table: &str) -> String {
+        if let Some(id) = self.table_ids.get(table) {
+            return id.clone();
+        }
+        let (namespace, name) = table
+            .rsplit_once('.')
+            .unwrap_or_else(|| panic!("'{table}' is neither a fixture table nor a dotted name"));
+        table_uuid(&self.warehouse_id, namespace, name)
     }
 
     fn placeholders(&self) -> Vec<(String, &str)> {
@@ -319,6 +335,50 @@ impl AuthzFixture {
         })
     }
 
+    /// The check an export sends for `principal`, whose id is the action's name with dashes.
+    pub fn write_check(&self, principal: &Principal, write: Write) -> Value {
+        let wh = &self.warehouse_id;
+        let (action, operation) = match write {
+            Write::Commit(table) => (
+                "commit",
+                json!({"table": {
+                    "warehouse-id": wh,
+                    "namespace": [AUTHZ_NAMESPACE],
+                    "table": table,
+                    "action": {"action": "commit"},
+                }}),
+            ),
+            Write::CreateTable => (
+                "create-table",
+                json!({"namespace": {
+                    "warehouse-id": wh,
+                    "namespace": [AUTHZ_NAMESPACE],
+                    "action": {"action": "create_table"},
+                }}),
+            ),
+            Write::CreateNamespace => (
+                "create-namespace",
+                json!({"namespace": {
+                    "warehouse-id": wh,
+                    "namespace": [AUTHZ_NAMESPACE],
+                    "action": {"action": "create_namespace"},
+                }}),
+            ),
+            Write::CreateNamespaceInWarehouse => (
+                "create-namespace",
+                json!({"warehouse": {
+                    "warehouse-id": wh,
+                    "action": {"action": "create_namespace"},
+                }}),
+            ),
+        };
+        json!({
+            "id": action,
+            "identity": {"user": self.principal_id(principal)},
+            "operation": operation,
+        })
+    }
+
     fn assignments_url(&self, scope: Scope) -> String {
         let base = management_base();
         let wh = &self.warehouse_id;
@@ -385,15 +445,30 @@ impl AuthzFixture {
         }
     }
 
+    /// Takes `grant` from `user_id`, which must hold it.
+    pub fn revoke(&self, user_id: &str, grant: Grant) {
+        let diff = AssignmentDiff {
+            writes: vec![],
+            deletes: vec![grant.relation],
+        };
+        let token = keycloak_client_credentials_token();
+        self.update_assignments(&token, grant.scope, user_id, &diff);
+    }
+
     /// Replaces the principal's grants with exactly `grants`; a no-op when it already holds them.
     pub fn set_assignments(&self, principal: &Principal, grants: &[Grant]) {
         self.set_user_assignments(self.principal_id(principal), grants);
     }
 
-    /// [`Self::set_assignments`] for a Lakekeeper id that need never have logged in.
+    /// [`Self::set_assignments`] for a Lakekeeper id that need never have logged in. A grant on a
+    /// scope that a test created stays until the test revokes it.
     pub fn set_user_assignments(&self, user_id: &str, grants: &[Grant]) {
         let token = keycloak_client_credentials_token();
-        for scope in ALL_SCOPES {
+        let created = grants.iter().map(|grant| grant.scope);
+        for scope in ALL_SCOPES
+            .into_iter()
+            .chain(created.filter(|scope| !ALL_SCOPES.contains(scope)))
+        {
             let wanted: Vec<&str> = grants
                 .iter()
                 .filter(|g| g.scope == scope)
@@ -510,7 +585,11 @@ fn ensure_authz_namespace(warehouse_id: &str) -> String {
 }
 
 fn namespace_uuid(warehouse_id: &str, namespace: &str) -> String {
-    let url = format!("{}/namespaces/{namespace}", catalog_url(warehouse_id));
+    let url = format!(
+        "{}/namespaces/{}",
+        catalog_url(warehouse_id),
+        rest_namespace(namespace)
+    );
     let fetched = get(&url, &keycloak_client_credentials_token());
     expect_status(
         &fetched,
@@ -551,8 +630,9 @@ fn ensure_table(warehouse_id: &str, table: &str) -> String {
 
 fn table_uuid(warehouse_id: &str, namespace: &str, table: &str) -> String {
     let url = format!(
-        "{}/namespaces/{namespace}/tables/{table}",
-        catalog_url(warehouse_id)
+        "{}/namespaces/{}/tables/{table}",
+        catalog_url(warehouse_id),
+        rest_namespace(namespace)
     );
     let fetched = get(&url, &keycloak_client_credentials_token());
     expect_status(

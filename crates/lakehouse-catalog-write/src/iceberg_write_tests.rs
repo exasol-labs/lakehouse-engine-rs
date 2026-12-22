@@ -103,6 +103,15 @@ fn json_body(request: &str) -> serde_json::Value {
     serde_json::from_str(request_body(request)).unwrap()
 }
 
+/// Looks up `namespace` and creates its missing levels, as the export does.
+async fn create_missing(
+    writes: &TableWriteSession,
+    namespace: &NamespaceIdent,
+) -> Result<(), UdfError> {
+    let missing = writes.missing_namespace_levels(namespace).await?;
+    writes.create_namespace_levels(&missing).await
+}
+
 #[tokio::test]
 async fn a_namespace_level_the_catalog_refuses_fails_at_once_naming_the_namespace() {
     let (uri, requests) = catalog(PREFIX_CONFIG, |line| {
@@ -115,8 +124,7 @@ async fn a_namespace_level_the_catalog_refuses_fails_at_once_naming_the_namespac
     .await;
     let writes = static_writes(&uri).await;
 
-    let refused = writes
-        .ensure_namespace(&NamespaceIdent::new("a".into()))
+    let refused = create_missing(&writes, &NamespaceIdent::new("a".into()))
         .await
         .unwrap_err()
         .to_string();
@@ -143,8 +151,7 @@ async fn a_namespace_level_without_an_answer_is_sent_again() {
     .await;
     let writes = static_writes(&uri).await;
 
-    writes
-        .ensure_namespace(&NamespaceIdent::new("a".into()))
+    create_missing(&writes, &NamespaceIdent::new("a".into()))
         .await
         .unwrap();
 
@@ -505,9 +512,7 @@ async fn an_existing_namespace_is_not_created_even_where_creating_is_refused() {
     .await;
     let writes = static_writes(&uri).await;
 
-    let ensured = writes
-        .ensure_namespace(&NamespaceIdent::from_strs(["a", "b"]).unwrap())
-        .await;
+    let ensured = create_missing(&writes, &NamespaceIdent::from_strs(["a", "b"]).unwrap()).await;
 
     assert!(ensured.is_ok(), "{ensured:?}");
 }
@@ -524,8 +529,7 @@ async fn a_missing_namespace_level_is_created_and_one_created_meanwhile_counts_a
     .await;
     let writes = static_writes(&uri).await;
 
-    writes
-        .ensure_namespace(&NamespaceIdent::new("a".into()))
+    create_missing(&writes, &NamespaceIdent::new("a".into()))
         .await
         .unwrap();
 

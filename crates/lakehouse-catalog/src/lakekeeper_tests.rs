@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const WAREHOUSE_ID: &str = "5c25f9c4-be40-11f1-a87d-17102559a460";
 const PRINCIPAL: &str = "oidc~lakehouse-reader-a@corp.net";
 
+fn read(table: &str) -> LakekeeperCheck {
+    LakekeeperCheck::ReadTable(TableIdentifier::iceberg(table))
+}
+
 fn recorded(text: &str) -> Value {
     let text = text
         .replace("<warehouse-id>", WAREHOUSE_ID)
@@ -19,10 +23,12 @@ fn a_generic_table_is_checked_as_a_generic_table_operation_beside_an_iceberg_tab
         generic: true,
         ..TableIdentifier::iceberg("ns.delta_t")
     };
-    let tables = [&delta, &TableIdentifier::iceberg("ns.ice")];
+    let checks = [LakekeeperCheck::ReadTable(delta), read("ns.ice")];
 
-    let json =
-        serde_json::to_value(build_batch_check(PRINCIPAL, &tables, WAREHOUSE_ID).unwrap()).unwrap();
+    let json = serde_json::to_value(
+        build_batch_check(PRINCIPAL, &checks.each_ref(), WAREHOUSE_ID).unwrap(),
+    )
+    .unwrap();
 
     assert_eq!(
         json["checks"][0]["operation"],
@@ -50,27 +56,50 @@ fn the_request_equals_the_one_recorded_from_lakekeeper() {
         "../tests/fixtures/lakekeeper/batch-check/allowed.json"
     ));
 
-    let request = build_batch_check(
-        PRINCIPAL,
-        &[&TableIdentifier::iceberg("authz.authz_alpha")],
-        WAREHOUSE_ID,
-    )
-    .unwrap();
+    let request =
+        build_batch_check(PRINCIPAL, &[&read("authz.authz_alpha")], WAREHOUSE_ID).unwrap();
 
     assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
 }
 
 #[test]
+fn each_write_request_equals_the_one_recorded_from_lakekeeper() {
+    let namespace = NamespaceIdent::new("authz".into());
+    let table = TableIdent::new(namespace.clone(), "authz_alpha".into());
+    for (check, fixture) in [
+        (
+            LakekeeperCheck::CommitToTable(table),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/commit.json"),
+        ),
+        (
+            LakekeeperCheck::CreateTableIn(namespace.clone()),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/create-table.json"),
+        ),
+        (
+            LakekeeperCheck::CreateNamespaceIn(namespace),
+            include_str!("../tests/fixtures/lakekeeper/batch-check/create-namespace.json"),
+        ),
+        (
+            LakekeeperCheck::CreateNamespaceInWarehouse,
+            include_str!(
+                "../tests/fixtures/lakekeeper/batch-check/create-namespace-in-warehouse.json"
+            ),
+        ),
+    ] {
+        let request = build_batch_check(PRINCIPAL, &[&check], WAREHOUSE_ID).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            recorded(fixture)["request"],
+            "{check:?}"
+        );
+    }
+}
+
+#[test]
 fn each_table_gets_its_own_check_id_and_a_nested_namespace_is_split() {
-    let request = build_batch_check(
-        PRINCIPAL,
-        &[
-            &TableIdentifier::iceberg("a.b.t"),
-            &TableIdentifier::iceberg("c.u"),
-        ],
-        WAREHOUSE_ID,
-    )
-    .unwrap();
+    let request =
+        build_batch_check(PRINCIPAL, &[&read("a.b.t"), &read("c.u")], WAREHOUSE_ID).unwrap();
 
     let json = serde_json::to_value(request).unwrap();
     let ids: Vec<&str> = json["checks"]
@@ -88,23 +117,16 @@ fn each_table_gets_its_own_check_id_and_a_nested_namespace_is_split() {
 
 #[test]
 fn a_table_without_a_namespace_is_refused() {
-    assert!(
-        build_batch_check(
-            PRINCIPAL,
-            &[&TableIdentifier::iceberg("bare")],
-            WAREHOUSE_ID
-        )
-        .is_err()
-    );
+    assert!(build_batch_check(PRINCIPAL, &[&read("bare")], WAREHOUSE_ID).is_err());
 }
 
 #[test]
 fn repeated_tables_are_checked_once_in_first_seen_order() {
-    let (a, b) = (
-        &TableIdentifier::iceberg("a.t"),
-        &TableIdentifier::iceberg("b.u"),
+    let checks = [read("a.t"), read("b.u"), read("a.t")];
+    assert_eq!(
+        distinct_in_first_seen_order(&checks),
+        [&checks[0], &checks[1]]
     );
-    assert_eq!(distinct_in_first_seen_order(&[a, b, a]), [a, b]);
 }
 
 /// Scenario: A denied table refuses the whole query
@@ -122,27 +144,24 @@ fn recorded_answers_read_as_allowed_or_denied() {
     ] {
         let body = recorded(text)["response"]["body"].to_string();
 
-        let decisions =
-            read_decisions(&[&TableIdentifier::iceberg("authz.authz_alpha")], &body).unwrap();
+        let check = read("authz.authz_alpha");
 
-        assert_eq!(decisions[0].allowed, allowed);
+        let decisions = read_decisions(&[&check], &body).unwrap();
+
+        assert_eq!(decisions[&check], allowed);
     }
 }
 
 #[test]
 fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
-    let tables = ["a.t", "b.u"];
+    let checks = ["a.t", "b.u"].map(read);
     let good = json!({"results": [
         {"id": "read-data", "allowed": true},
         {"id": "read-data-1", "allowed": false}
     ]});
-    let decisions = read_decisions(
-        &tables.map(TableIdentifier::iceberg).each_ref(),
-        &good.to_string(),
-    )
-    .unwrap();
+    let decisions = read_decisions(&checks.each_ref(), &good.to_string()).unwrap();
     assert_eq!(
-        decisions.iter().map(|d| d.allowed).collect::<Vec<_>>(),
+        checks.each_ref().map(|check| decisions[check]),
         [true, false]
     );
 
@@ -157,11 +176,7 @@ fn an_answer_is_read_only_when_it_holds_one_boolean_per_check() {
     ]});
     for body in [missing, duplicate, not_boolean, json!({"error": {}})] {
         assert!(
-            read_decisions(
-                &tables.map(TableIdentifier::iceberg).each_ref(),
-                &body.to_string()
-            )
-            .is_none(),
+            read_decisions(&checks.each_ref(), &body.to_string()).is_none(),
             "{body}"
         );
     }
@@ -200,11 +215,7 @@ fn a_catalog_uri_without_a_trailing_catalog_segment_is_refused() {
     }
 }
 
-async fn check_against(
-    status: u16,
-    body: String,
-    tables: &[&str],
-) -> Result<Vec<TableReadDecision>, UdfError> {
+async fn check_against(status: u16, body: String, tables: &[&str]) -> Result<Vec<bool>, UdfError> {
     let (uri, _) = crate::test_support::spawn_server("application/json", move |request| {
         if request.starts_with("GET /catalog/v1/config") {
             (
@@ -222,18 +233,8 @@ async fn check_against(
     };
     let catalog_uri = format!("{uri}/catalog");
     let session = CatalogSession::resolve(&catalog_uri, "wh", None, &creds).await?;
-    let checked: Vec<_> = tables
-        .iter()
-        .copied()
-        .map(TableIdentifier::iceberg)
-        .collect();
-    lakekeeper_batch_check(
-        &session,
-        PRINCIPAL,
-        &checked.iter().collect::<Vec<_>>(),
-        &creds,
-    )
-    .await
+    let checks: Vec<_> = tables.iter().copied().map(read).collect();
+    lakekeeper_batch_check(&session, PRINCIPAL, &checks, &creds).await
 }
 
 fn recorded_response(text: &str) -> (u16, String) {
@@ -248,13 +249,12 @@ async fn recorded_lakekeeper_answers_become_decisions_or_errors() {
     let (status, body) = recorded_response(include_str!(
         "../tests/fixtures/lakekeeper/batch-check/allowed.json"
     ));
-    let decisions = check_against(status, body, &tables).await.unwrap();
-    assert!(decisions[0].allowed);
+    assert_eq!(check_against(status, body, &tables).await.unwrap(), [true]);
 
     let (status, body) = recorded_response(include_str!(
         "../tests/fixtures/lakekeeper/batch-check/denied.json"
     ));
-    assert!(!check_against(status, body, &tables).await.unwrap()[0].allowed);
+    assert_eq!(check_against(status, body, &tables).await.unwrap(), [false]);
 
     let (status, body) = recorded_response(include_str!(
         "../tests/fixtures/lakekeeper/batch-check/cannot-inspect.json"
@@ -321,16 +321,11 @@ async fn a_batch_check_answered_503_once_succeeds_at_the_second_attempt() {
         .await
         .expect("the config lookup succeeds");
 
-    let decisions = lakekeeper_batch_check(
-        &session,
-        PRINCIPAL,
-        &tables.map(TableIdentifier::iceberg).each_ref(),
-        &creds,
-    )
-    .await
-    .expect("a 503 on the batch-check is retried to success");
+    let decisions = lakekeeper_batch_check(&session, PRINCIPAL, &tables.map(read), &creds)
+        .await
+        .expect("a 503 on the batch-check is retried to success");
 
-    assert!(decisions[0].allowed);
+    assert_eq!(decisions, [true]);
     let posts = requests
         .lock()
         .unwrap()

@@ -1231,6 +1231,31 @@ impl ExportRoute {
     }
 }
 
+/// Direct calls of the writer, which skip the export call.
+impl ExportRoute {
+    /// A handwritten, unsigned writer spec over one source column `ID`.
+    pub fn writer_spec(self, table: &str, mode: &str, export_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "connection": self.connection,
+            "table": table,
+            "export_id": export_id,
+            "columns": ["ID"],
+            "mode": mode,
+            "allow_http": true,
+            "partition_by": [],
+        })
+    }
+
+    /// A `SELECT` that calls the writer with `spec` over the `ID` column of `source`.
+    pub fn call_writer(self, spec: &serde_json::Value, source: &str) -> String {
+        format!(
+            "SELECT {}.{EXPORT_SCRIPT_NAME}('{}', ID) FROM {source}",
+            self.script_schema,
+            spec.to_string().replace('\'', "''")
+        )
+    }
+}
+
 /// The `secrets` argument of an export whose error has no secret to hide.
 pub const NO_SECRETS: &[&str] = &[];
 

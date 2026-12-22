@@ -1,23 +1,29 @@
 # Lakekeeper `batch-check` fixtures
 
 Recorded exchanges with `POST /management/v1/action/batch-check`, captured from the
-`lakekeeper-e2e` stack. They are input for #415 (the adapter's permission client) and describe what
-Lakekeeper answers, not what the adapter does.
+`lakekeeper-e2e` stack. They are input for the permission client that the adapter and the export share,
+and describe what Lakekeeper answers, not what the engine does.
 
 Lakekeeper, OpenFGA, and Keycloak run at the versions `docker-compose.lakekeeper.yml` pins. A version
 change needs a recapture.
 
 ## Files
 
-| File | Caller | Identity checked | Table | Answer |
+| File | Caller | Identity checked | Object | Answer |
 |------|--------|------------------|-------|--------|
 | `allowed.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_alpha` | 200, `allowed: true` |
 | `denied.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_beta` | 200, `allowed: false` |
 | `missing.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_missing` | 200, `allowed: false` |
 | `cannot-inspect.json` | `lakehouse-reader-b` | `lakehouse-reader-a` | `authz_alpha` | 403 `CannotInspectPermissions`, no `results` |
+| `commit.json` | `lakehouse` (operator) | `lakehouse-reader-a` | `authz_alpha` | 200, `allowed: false` |
+| `create-table.json` | `lakehouse` (operator) | `lakehouse-reader-a` | namespace `authz` | 200, `allowed: false` |
+| `create-namespace.json` | `lakehouse` (operator) | `lakehouse-reader-a` | namespace `authz` | 200, `allowed: false` |
+| `create-namespace-in-warehouse.json` | `lakehouse` (operator) | `lakehouse-reader-a` | the warehouse | 200, `allowed: false` |
 
-Every request carries `error-on-not-found: false` and one `read_data` table check with the id
-`read-data`. A denied and a missing table answer identically.
+Every request carries `error-on-not-found: false` and one check. The first four files hold a
+`read_data` table check with the id `read-data`. Each of the others holds the write check it is named
+after: `commit` on a table, `create_table` or `create_namespace` on a namespace, and
+`create_namespace` on the warehouse. A denied and a missing table answer identically.
 
 Each file is one JSON object: `case`, `caller` (the Keycloak client id), `request` (the body sent),
 and `response` (`status` and `body`; a body that is not JSON is a JSON string).
@@ -71,6 +77,14 @@ by hand against OpenFGA `v1.14.2` during implementation.
   routes stay at the root, so a gateway that rewrites paths is the case that breaks deriving the
   management base from the catalog URI. No config value names the management API, so #415 still needs
   an explicit management-base property for path-rewriting gateways.
+
+- A write check takes `operation` `{"table": {..., "action": {"action": "commit"}}}`,
+  `{"namespace": {"warehouse-id", "namespace", "action": {"action": "create_table"}}}` (also
+  `create_namespace`), or `{"warehouse": {"warehouse-id", "action": {"action": "create_namespace"}}}`.
+  Asserted by `authz_batch_check_fixtures_match_live_contract`.
+- `modify` includes `commit`. `create` includes `create_table` and `create_namespace` and does not
+  include `commit`. A `create` grant reaches the namespaces below its own. Asserted by the
+  `export_permission` tests of the same suite.
 
 ### Principal ids
 

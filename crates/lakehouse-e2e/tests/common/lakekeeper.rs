@@ -487,6 +487,32 @@ pub fn load_table_with_vended_credentials(
         .unwrap_or_else(|e| panic!("Lakekeeper loadTable {url} is not a LoadTableResult: {e}"))
 }
 
+/// The REST path segment of the dotted `namespace`, whose levels the unit separator joins.
+pub fn rest_namespace(namespace: &str) -> String {
+    namespace.replace('.', "%1F")
+}
+
+/// Whether the warehouse holds the dotted `namespace`.
+pub fn namespace_exists(warehouse_name: &str, namespace: &str) -> bool {
+    let url = format!(
+        "{}/v1/{}/namespaces/{}",
+        catalog_uri_host(),
+        warehouse_prefix(warehouse_name),
+        rest_namespace(namespace)
+    );
+    let status = http_client()
+        .get(&url)
+        .bearer_auth(keycloak_client_credentials_token())
+        .send()
+        .unwrap_or_else(|e| panic!("Lakekeeper GET {url} failed to send: {e}"))
+        .status();
+    assert!(
+        status.is_success() || status == reqwest::StatusCode::NOT_FOUND,
+        "Lakekeeper GET {url} returned {status}"
+    );
+    status.is_success()
+}
+
 /// The metadata of `table`, a `<namespace>.<table>` name, with every snapshot and the
 /// `metadata-log`, or `None` when the warehouse holds no such table.
 pub fn table_metadata(warehouse_name: &str, table: &str) -> Option<serde_json::Value> {
@@ -495,8 +521,7 @@ pub fn table_metadata(warehouse_name: &str, table: &str) -> Option<serde_json::V
     let (namespace, name) = table
         .rsplit_once('.')
         .unwrap_or_else(|| panic!("{table} is not a <namespace>.<table> name"));
-    // The Iceberg REST path joins namespace levels with the unit separator.
-    let namespace = namespace.replace('.', "%1F");
+    let namespace = rest_namespace(namespace);
     let url = format!(
         "{}/v1/{prefix}/namespaces/{namespace}/tables/{name}",
         catalog_uri_host()

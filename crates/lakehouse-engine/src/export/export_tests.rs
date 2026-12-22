@@ -485,6 +485,67 @@ fn writer_spec(single_commit: bool) -> String {
     .to_string()
 }
 
+/// A CONNECTION whose permission check is on; every user maps to its own lower-cased name.
+fn checked_connection(token: &str) -> exasol_udf_sdk::connection::ConnectionObject {
+    let password = serde_json::json!({
+        "warehouse": "wh",
+        "token": token,
+        "permission_check": "LAKEKEEPER",
+        "user_mapping": "oidc~{{ user | lower }}",
+    });
+    connection_object("https://lk.example/catalog", "", &password.to_string())
+}
+
+/// Plans a writer over `spec` as `user`, through a checked CONNECTION whose token is `token`.
+fn checked_writer(spec: &serde_json::Value, user: &str, token: &str) -> Result<(), UdfError> {
+    let mut ctx = group(&spec.to_string(), 1, "DECIMAL(18,0)")
+        .with_current_user(user)
+        .with_connection(CONNECTION, checked_connection(token))
+        .with_connection("OTHER_CREDS", checked_connection(token));
+    writer_plan(&mut ctx).map(drop)
+}
+
+#[test]
+fn under_the_check_a_writer_runs_only_the_spec_the_hook_signed_for_its_user() {
+    let mut hook_ctx = hook_context().with_connection(CONNECTION, checked_connection("t"));
+    let mut export: serde_json::Value =
+        serde_json::from_str(&export_spec_with_columns(&[r#""T"."ID""#])).unwrap();
+    let options = export["parameters"].as_array_mut().unwrap();
+    options.push(serde_json::json!({"key": "PARTITION_BY", "value": "bucket(4, id)"}));
+    let signed = rendered_writer_spec(&hook(&mut hook_ctx, &export.to_string()).unwrap());
+
+    checked_writer(&signed, "EXPORTER", "t").expect("the writer accepts the signed spec");
+
+    let changed = [
+        ("connection", serde_json::json!("OTHER_CREDS")),
+        ("table", serde_json::json!("ns.other")),
+        ("export_id", serde_json::json!("00ff")),
+        ("columns", serde_json::json!(["OTHER"])),
+        ("mode", serde_json::json!("append")),
+        ("allow_http", serde_json::json!(true)),
+        ("partition_by", serde_json::json!([])),
+        ("signature", serde_json::json!("00ff")),
+        ("signature", serde_json::Value::Null),
+    ];
+    let mut refused: Vec<_> = changed
+        .into_iter()
+        .map(|(field, value)| {
+            let mut spec = signed.clone();
+            spec[field] = value;
+            (field, checked_writer(&spec, "EXPORTER", "t"))
+        })
+        .collect();
+    refused.push(("user", checked_writer(&signed, "OTHER", "t")));
+    refused.push(("password", checked_writer(&signed, "EXPORTER", "rotated")));
+    for (case, result) in refused {
+        let message = error_text(result);
+        assert!(
+            message.contains("the export did not generate this writer spec"),
+            "{case}: {message}"
+        );
+    }
+}
+
 /// `writer_spec(false)` without the field `name`.
 fn spec_without(name: &str) -> String {
     let mut spec: serde_json::Value = serde_json::from_str(&writer_spec(false)).unwrap();
