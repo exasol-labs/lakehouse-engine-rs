@@ -10,8 +10,7 @@ use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    CatalogTableType, ColumnSourceType, SkipReason, SkippedTable, TableAdmission, TableFormat,
-    error_chain,
+    ColumnSourceType, SkipReason, SkippedTable, TableAdmission, TableFormat, error_chain,
 };
 use object_store::ObjectStore;
 use std::future::Future;
@@ -103,7 +102,6 @@ pub(crate) async fn admit_directory(
     }
     Ok(TableAdmission::Admitted(CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(table_root.to_string()),
         format: TableFormat::Parquet,
         vended_credential_key: None,

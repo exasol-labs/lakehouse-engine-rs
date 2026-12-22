@@ -11,7 +11,7 @@ use lakehouse_catalog::{
 };
 
 use super::format::{
-    CatalogParquetTable, DeltaTable, FileTable, IcebergTable, ParquetDirectoryTable, UdfFuture,
+    DeltaTable, FileTable, GlueParquetTable, IcebergTable, ParquetDirectoryTable, UdfFuture,
     UnityTableStorage,
 };
 use super::{ConnectionStorage, LoadedTable};
@@ -252,7 +252,7 @@ async fn open_unity_table(
     let storage = UnityTableStorage::new(session, table, connection);
     let loaded: Arc<dyn LoadedTable> = match table.format {
         TableFormat::Delta => Arc::new(storage.open_delta().await?),
-        TableFormat::Parquet => Arc::new(CatalogParquetTable::from_unity(&storage).await?),
+        TableFormat::Parquet => Arc::new(storage.open_parquet().await?),
         TableFormat::Iceberg | TableFormat::Files => {
             return Err(unplanned_format("Unity Catalog", table));
         }
@@ -275,9 +275,7 @@ async fn open_glue_table(
             )
             .await?,
         ),
-        TableFormat::Parquet => {
-            Arc::new(CatalogParquetTable::from_glue(session, table, storage).await?)
-        }
+        TableFormat::Parquet => Arc::new(GlueParquetTable::open(session, table, storage).await?),
         // The Glue client tags no table Delta or Files; the arm keeps the match exhaustive.
         TableFormat::Delta | TableFormat::Files => return Err(unplanned_format("Glue", table)),
     })

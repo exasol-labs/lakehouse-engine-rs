@@ -18,7 +18,6 @@ use crate::types::mapping::arrow_type_from_tag;
 pub use crate::adapter::column_notes::RefusedColumn;
 
 mod catalog_declaration;
-mod catalog_parquet_table;
 mod delta_predicate;
 mod delta_protocol;
 mod delta_replay;
@@ -26,6 +25,7 @@ mod delta_schema;
 mod delta_table;
 mod file_table;
 pub(super) mod filter_operands;
+mod glue_parquet_table;
 mod iceberg;
 mod iceberg_predicate;
 mod literal;
@@ -34,10 +34,10 @@ mod partition_predicate;
 mod pruning_filter;
 mod unity_table_storage;
 
-pub(super) use catalog_parquet_table::CatalogParquetTable;
 pub(super) use delta_table::DeltaTable;
 pub(crate) use delta_table::declare_from_storage;
 pub(super) use file_table::FileTable;
+pub(super) use glue_parquet_table::GlueParquetTable;
 pub(super) use iceberg::IcebergTable;
 pub(super) use parquet_directory_table::ParquetDirectoryTable;
 pub(super) use unity_table_storage::UnityTableStorage;

@@ -14,9 +14,9 @@ use crate::redaction::redact_error_text;
 use crate::sigv4::required_signing_region;
 use crate::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogTable,
-    CatalogTableIdent, CatalogTableType, ColumnSourceType, ConnectionCreds, PartitionFormat,
-    SkipReason, SkippedTable, StorageBackend, TableAdmission, TableFormat,
-    catalog_identifier_string, read_iceberg_metadata_file,
+    CatalogTableIdent, ColumnSourceType, ConnectionCreds, PartitionFormat, SkipReason,
+    SkippedTable, StorageBackend, TableAdmission, TableFormat, catalog_identifier_string,
+    read_iceberg_metadata_file,
 };
 
 use super::partitions::neutral_partition;
@@ -439,7 +439,6 @@ fn planned_table(
         .flatten();
     Ok(CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: descriptor
             .and_then(|descriptor| descriptor.location())
             .filter(|location| !location.is_empty())

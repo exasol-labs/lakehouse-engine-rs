@@ -13,7 +13,6 @@ impl FixedCatalogClient {
                 namespace,
                 name: "orders".to_string(),
             },
-            table_type: CatalogTableType::Table,
             storage_location: Some("s3://warehouse/orders".to_string()),
             format: TableFormat::Iceberg,
             vended_credential_key: None,
@@ -37,7 +36,6 @@ impl FixedCatalogClient {
                 namespace,
                 name: "payments".to_string(),
             },
-            table_type: CatalogTableType::Table,
             storage_location: Some("s3://warehouse/payments".to_string()),
             format: TableFormat::Delta,
             vended_credential_key: Some("payments-uuid".to_string()),
@@ -507,7 +505,6 @@ async fn rest_listing_projects_the_loaded_metadata_into_the_neutral_table() {
     let expected = CatalogTable {
         comment: None,
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/orders".to_string()),
         format: TableFormat::Iceberg,
         vended_credential_key: None,

@@ -13,10 +13,9 @@ use exasol_udf_sdk::error::UdfError;
 use futures::{StreamExt, TryStreamExt, stream};
 use lakehouse_catalog::{
     CatalogClient, CatalogColumn, CatalogListing, CatalogTable, CatalogTableIdent,
-    CatalogTableType, ColumnSourceType, ConnectionCreds, GenericTableFault,
-    IcebergRestCatalogClient, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend,
-    TableAdmission, TableFormat, list_lakekeeper_tables, load_generic_table, redact_secret_values,
-    with_bucket_region,
+    ColumnSourceType, ConnectionCreds, GenericTableFault, IcebergRestCatalogClient, SkipReason,
+    SkippedTable, StaticStoreAddress, StorageBackend, TableAdmission, TableFormat,
+    list_lakekeeper_tables, load_generic_table, redact_secret_values, with_bucket_region,
 };
 use object_store::ObjectStore;
 use tokio::sync::RwLock;
@@ -257,7 +256,6 @@ fn file_table(ident: CatalogTableIdent, root: &str) -> CatalogTable {
         .collect();
     CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(root.to_string()),
         format: TableFormat::Files,
         vended_credential_key: None,

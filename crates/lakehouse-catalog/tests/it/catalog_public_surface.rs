@@ -11,13 +11,13 @@ use iceberg::spec::TableMetadata;
 use iceberg_catalog_rest::{LoadTableResult, StorageCredential};
 use lakehouse_catalog::{
     AdlsCred, CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogProps,
-    CatalogSession, CatalogTable, CatalogTableIdent, CatalogTableType, ColumnSourceType,
-    ConnectionCreds, GlueCatalogSession, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient,
-    PartitionFormat, ResolvedIdentity, SkipReason, SkippedTable, StaticStoreAddress,
-    StorageBackend, StorageCreds, StorageProps, TableAdmission, TableFormat,
-    TemporaryTableCredentials, UnityCatalogSession, catalog_identifier_string, load_table_any_auth,
-    parse_glue_table_ident, parse_table_ident, read_iceberg_metadata_file, redact_credentials,
-    redact_secret_values, resolve_aws_identity, resolve_uc_vended_storage, resolve_vended_storage,
+    CatalogSession, CatalogTable, CatalogTableIdent, ColumnSourceType, ConnectionCreds,
+    GlueCatalogSession, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient, PartitionFormat,
+    ResolvedIdentity, SkipReason, SkippedTable, StaticStoreAddress, StorageBackend, StorageCreds,
+    StorageProps, TableAdmission, TableFormat, TemporaryTableCredentials, UnityCatalogSession,
+    catalog_identifier_string, load_table_any_auth, parse_glue_table_ident, parse_table_ident,
+    read_iceberg_metadata_file, redact_credentials, redact_secret_values, resolve_aws_identity,
+    resolve_uc_vended_storage, resolve_vended_storage,
 };
 
 const CATALOG_SOURCES: &[(&str, &str)] = &[
@@ -165,7 +165,6 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
     let table = CatalogTable {
         comment: None,
         ident: ident.clone(),
-        table_type: CatalogTableType::Table,
         storage_location: None,
         format: TableFormat::Delta,
         vended_credential_key: Some("opaque-vending-key".into()),
@@ -264,7 +263,6 @@ fn added_neutral_variants_are_reachable_from_outside_the_crate() {
         tables: vec![CatalogTable {
             comment: None,
             ident: ident.clone(),
-            table_type: CatalogTableType::Table,
             storage_location: None,
             format: TableFormat::Parquet,
             vended_credential_key: None,
@@ -410,7 +408,6 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
     let table = CatalogTable {
         comment: None,
         ident: ident.clone(),
-        table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/orders".into()),
         format: TableFormat::Iceberg,
         vended_credential_key: None,

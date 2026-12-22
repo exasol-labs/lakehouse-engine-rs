@@ -10,13 +10,13 @@ use object_store::ObjectStore;
 use vs_expression::Expr;
 
 use super::{
-    ConnectionStorage, DeltaTable, LoadedTable, PlannedFiles, UdfFuture, checked_storage_location,
-    redacted,
+    ConnectionStorage, DeltaTable, LoadedTable, ParquetDirectoryTable, PlannedFiles, UdfFuture,
+    checked_storage_location, redacted,
 };
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::tables::catalog_identifier_string;
-use crate::scan::build_table_root_store;
 use crate::scan::spec::{DEFAULT_S3_MAX_CONNECTIONS, LogicalField};
+use crate::scan::{ObjectLocation, build_table_root_store};
 
 #[cfg(test)]
 #[path = "unity_table_storage_tests.rs"]
@@ -48,7 +48,7 @@ impl<'a> UnityTableStorage<'a> {
 
     /// The table root, the backend that reads it, and a store over it. A store error is redacted
     /// against that backend's secrets, because this layer decided which credential it carries.
-    pub(super) async fn open_store(
+    async fn open_store(
         &self,
     ) -> Result<(&'a str, StorageBackend, Arc<dyn ObjectStore>), UdfError> {
         let table_root = checked_storage_location(self.table, "Unity Catalog")?;
@@ -114,6 +114,16 @@ impl<'a> UnityTableStorage<'a> {
             None
         };
         DeltaTable::open(table_root, effective_storage, store, commits).await
+    }
+
+    /// Every `.parquet` object below the table directory, valued by its `key=value` path segments.
+    pub(in crate::adapter::pushdown) async fn open_parquet(
+        &self,
+    ) -> Result<ParquetDirectoryTable, UdfError> {
+        let (table_root, effective_storage, store) = self.open_store().await?;
+        // A Unity storage location is a URL, as the Delta kernel reads it, so its path decodes once.
+        let table_root = ObjectLocation::from_url(table_root)?;
+        ParquetDirectoryTable::open(&store, &table_root, &effective_storage).await
     }
 
     /// Read from the properties the table load already carries, so it costs no request.

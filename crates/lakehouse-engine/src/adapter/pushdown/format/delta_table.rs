@@ -13,8 +13,8 @@ use super::{LoadedTable, PlannedFiles, UdfFuture, hex_binary_partition_values, r
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::scan::spec::{FileEntry, LogicalField};
 use lakehouse_catalog::{
-    CatalogColumn, CatalogCommits, CatalogTable, CatalogTableIdent, CatalogTableType,
-    ColumnSourceType, StorageBackend, TableFormat,
+    CatalogColumn, CatalogCommits, CatalogTable, CatalogTableIdent, ColumnSourceType,
+    StorageBackend, TableFormat,
 };
 use object_store::ObjectStore;
 
@@ -96,7 +96,6 @@ pub(crate) async fn declare_from_storage(
     };
     Ok(Ok(CatalogTable {
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some(table_root.to_string()),
         format: TableFormat::Delta,
         vended_credential_key: None,
