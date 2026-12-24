@@ -1,11 +1,12 @@
 # Feature: VS Expression Translator, Floating-Point Division
 
-Renders `FLOAT_DIV` (Exasol's `/`) as true `DOUBLE` division. The scan computes it over a DOUBLE operand or two integers of at most 15 digits, except an exact operand divided by an integer literal whose only prime factors are 2 and 5, and Exasol computes every other division. The DataFusion dialect calls a checked division function that raises on a zero divisor in every position, and the Exasol dialect keeps the bare `/` operator. `FLOAT_DIV` is an operator wire name, not an Exasol function name, so it never takes the verbatim rule in `sql-functions/vs-expression-translator-scalar-fns`.
+Renders `FLOAT_DIV` (Exasol's `/`). The scan computes an exact operand divided by a literal whose only prime factors are 2 and 5 as an exact product with the divisor's reciprocal, and every other division as true `DOUBLE` division. The DataFusion dialect calls a checked division function that raises on a zero divisor in every position, and the Exasol dialect keeps the bare `/` operator. `FLOAT_DIV` is an operator wire name, not an Exasol function name, so it never takes the verbatim rule in `sql-functions/vs-expression-translator-scalar-fns`.
 
 ## Background
 
-* Exasol's `FN_FLOAT_DIV` divides as true `DOUBLE`, except that it divides an exact operand by an integer literal whose only prime factors are 2 and 5 into an exact `DECIMAL`: `a / 25` over a `DECIMAL(10,0)` `a` is `DECIMAL(11,2)`, `a / 2` is `DECIMAL(11,1)`, while `a / 3`, `a / b`, and `a / LENGTH(s)` are `DOUBLE` (live-checked on Exasol 2026.2). It raises `data exception - division by zero` (SQL state `22012`) on a zero divisor. DataFusion's `/` is operand-typed: it truncates integer operands and caps decimal results at scale 6, so a bare `/` returns wrong values.
-* Exasol divides two exact operands before it rounds the quotient to `DOUBLE`. Converting each operand to `Float64` first gives the same quotient only for an integer of at most 15 digits, which `Float64` holds exactly, and for a DOUBLE operand.
+* Exasol's `FN_FLOAT_DIV` divides as true `DOUBLE`, except that it divides an exact operand by a literal whose only prime factors are 2 and 5 into an exact `DECIMAL`: `a / 25` over a `DECIMAL(10,0)` `a` is `DECIMAL(11,2)`, `a / 2` is `DECIMAL(11,1)`, `a / 0.5` is `DECIMAL(11,0)`, while `a / 3`, `a / b`, and `a / LENGTH(s)` are `DOUBLE`, and so is a quotient past 36 digits, such as `d / 2` over a `DECIMAL(36,0)` `d` (live-checked on Exasol 2026.2).
+* The reciprocal of such a literal is an exact decimal, `1 / 25` is `0.04` and `1 / 0.001` is `1000`, so the dividend times it is Exasol's exact quotient. The pushdown request carries Exasol's type of each select-list item, and the adapter casts the scan's result to it. It raises `data exception - division by zero` (SQL state `22012`) on a zero divisor. DataFusion's `/` is operand-typed: it truncates integer operands and caps decimal results at scale 6, so a bare `/` returns wrong values.
+* Exasol divides two exact operands before it rounds the quotient to `DOUBLE`. Converting each operand to `Float64` first gives the same quotient only for an integer of at most 15 digits, which `Float64` holds exactly, and for a DOUBLE operand. Over a wider integer or a `DECIMAL` with decimal places the last digits can differ, which `docs/semantic-differences.md` lists.
 * The DataFusion dialect renders `vs_checked_float_div(<left>, <right>)`. The function coerces both operands to `Float64`, divides, propagates NULL, and raises when its result is not finite. The check sits at the division, so a zero divisor fails the same way in a projection and in a filter predicate.
 * The Exasol dialect renders the bare `(<left> / <right>)`, because Exasol's `/` is `FN_FLOAT_DIV`.
 * Exasol admits no non-finite `DOUBLE`, so a stored `+/-Inf` operand makes the checked division raise. This is a named Exasol target-type trade-off. A stored `NaN` operand reads as NULL (`pushdown-types/pushdown-planning-scan-double-nan`).
@@ -16,7 +17,7 @@ Renders `FLOAT_DIV` (Exasol's `/`) as true `DOUBLE` division. The scan computes 
 ### Scenario: FLOAT_DIV renders true float division in the DataFusion dialect
 
 * *GIVEN* a VS expression node of type `function_scalar` named `FLOAT_DIV`, the wire name for Exasol's `/`, advertised as `FN_FLOAT_DIV`
-* *AND* the typed pass derives one operand as a DOUBLE, or both operands as integers of at most 15 digits, such as `CAST(L_ORDERKEY AS DOUBLE) / L_LINENUMBER`, `qty / 7` over an INT column `qty`, or `(a - b) / 3` and `a / LENGTH(s)` over INT columns `a` and `b`, whose integer precision the typed pass derives
+* *AND* the typed pass derives both operands as numbers, and the right operand is no literal of only factors 2 and 5 under an exact left operand, such as `CAST(L_ORDERKEY AS DOUBLE) / L_LINENUMBER`, `qty / 7` over an INT column `qty`, `(a - b) / 3` and `a / LENGTH(s)` over INT columns `a` and `b`, or `b / qty` over a BIGINT column `b`
 * *AND* Exasol's `FN_FLOAT_DIV` performs true float division and results in `DOUBLE` for these operand pairs, verified live against the Docker Exasol container: `7/2 = 3.5` (NOT `3`), `CAST(711.56 AS DECIMAL(18,2))/CAST(7 AS DECIMAL(18,0)) = 101.65142857142857` at full double precision (NOT scale-capped), and a CTAS over each operand pairing types the result column `DOUBLE` in `EXA_ALL_COLUMNS`
 * *WHEN* the node is rendered through the DataFusion-dialect entry points (`ScanTyping::render_expression`, `ScanTyping::render_filter`), the ones whose output DataFusion's SQL frontend parses inside the scan UDF
 * *THEN* the translator SHALL return `vs_checked_float_div(<left>, <right>)`, a call to the single checked-division function the crate declares, with both operands rendered recursively and each cast to its Exasol type as `scan-types/scan-numeric-typing` states
@@ -25,10 +26,11 @@ Renders `FLOAT_DIV` (Exasol's `/`) as true `DOUBLE` division. The scan computes 
 * *AND* it MUST NOT return the bare `(<left> / <right>)`, which DataFusion evaluates by operand type: `L_ORDERKEY / L_LINENUMBER` at `(7, 2)` gives `3.0` against `3.5`, and `COUNT(*) WHERE L_ORDERKEY / L_LINENUMBER > 3 AND L_ORDERKEY = 7` gives `1` against `2`, so a truncated quotient changes row counts as well as values
 * *AND* it MUST NOT return `(CAST(<left> AS DOUBLE) / <right>)` either: that shape fixes the truncation but leaves the `/` operator deciding the zero-divisor outcome
 * *AND* the rendering SHALL be the same for every operand pair the scan computes, because the called function, not the SQL text, performs the coercion to `Float64`
-* *AND* the typed pass SHALL type the quotient `DOUBLE`, as Exasol does, so a quotient divided again, such as `(f / 3) / 7` over a DOUBLE `f` or `(i / 3) / 7` over an INT `i`, stays in the scan
+* *AND* the typed pass SHALL type the quotient `DOUBLE`, as Exasol does, where `Float64` holds both operands, a DOUBLE or an integer of at most 15 digits, and a number of unproven type otherwise, because its last digits can differ from Exasol's
+* *AND* a quotient divided again, such as `(f / 3) / 7` over a DOUBLE `f` or `(i / 3) / 7` over an INT `i`, SHALL stay in the scan
 * *AND* NULL SHALL propagate unchanged, a NULL left operand, a NULL right operand, and a NULL left operand over a zero right operand each yield NULL, not an error and not `NaN`
 * *AND* the resulting `Float64` column SHALL match the `DOUBLE PRECISION` EMITS type the adapter declares for the item from Exasol's own `selectListDataTypes`, live-confirmed as `{"type":"DOUBLE"}` with `"emit_exa_types":["DOUBLE PRECISION"]`, so the emit-boundary type coercion keeps the column on its zero-copy fast path
-* *AND* the result SHALL equal native Exasol's bit-exactly over two integers of at most 15 digits whose quotient Exasol types `DOUBLE` and over two DOUBLE operands, and over a DOUBLE beside a DECIMAL as `docs/semantic-differences.md` states
+* *AND* the result SHALL equal native Exasol's bit-exactly over two integers of at most 15 digits whose quotient Exasol types `DOUBLE` and over two DOUBLE operands, and MAY differ in the last digits over a wider integer or a `DECIMAL` with decimal places, as `docs/semantic-differences.md` states
 
 ### Scenario: The Exasol dialect keeps rendering FLOAT_DIV as a bare division operator
 
@@ -86,19 +88,23 @@ Renders `FLOAT_DIV` (Exasol's `/`) as true `DOUBLE` division. The scan computes 
 * *THEN* `FLOAT_DIV` SHALL keep its shaped declaration and MUST NOT be moved to the verbatim form, because Exasol has no function called `FLOAT_DIV`, a verbatim rendering would emit `FLOAT_DIV(<l>, <r>)`, which Exasol rejects the same way it rejects `SIGNUM` and `STRPOS` (`function or script <NAME> not found`, SQL code 42000)
 * *AND* no Exasol-dialect fragment SHALL contain the checked-division function name, because Exasol has no such function and the name would fail at 42000 exactly as `SIGNUM` and `STRPOS` do
 
-### Scenario: Division of a wide integer or a scaled DECIMAL by an exact operand runs in Exasol
+### Scenario: A division of a wide integer or a scaled DECIMAL computes in DOUBLE in the scan
 
-* *GIVEN* a pushed `FLOAT_DIV` with no DOUBLE operand and an operand that the typed pass does not derive as an integer of at most 15 digits, such as `b / 2` over a BIGINT column `b` holding 9007199254740993, or `n / 2` over a `DECIMAL(22,2)` column `n` holding 90071992547409.93
+* *GIVEN* a pushed `FLOAT_DIV` with no DOUBLE operand and an operand that the typed pass does not derive as an integer of at most 15 digits, whose right operand is no literal of only factors 2 and 5, such as `b / c` over a BIGINT column `b` and an INT column `c`, or `n / 3` over a `DECIMAL(22,2)` column `n`
 * *WHEN* the adapter plans the request
-* *THEN* the scan SHALL NOT compute the division, and the path's fallback SHALL compute it in Exasol SQL as `(<left> / <right>)`
-* *AND* the query SHALL return native Exasol's values in the select list, `WHERE`, `GROUP BY`, and an aggregate argument, so `b / 2` is `4503599627370496.5` and `n / 2` is `45035996273704.965`
-* *AND* a division by zero SHALL fail the query with native Exasol's `data exception - division by zero`
+* *THEN* the scan SHALL compute the division as `vs_checked_float_div(<left>, <right>)`, so `SUM(b / c)` and `WHERE b / c > 50000` keep the aggregate and the filter in the scan
+* *AND* the typed pass SHALL type the quotient as a number of unproven type
+* *AND* the result MAY differ from native Exasol's in the last digits, as `docs/semantic-differences.md` lists: `n / 3` at 90071992547409.93 is `30023997515803.312`, where Exasol returns `30023997515803.305`
+* *AND* a division by zero SHALL fail the query with `data exception - division by zero`
 
-### Scenario: A division Exasol types as an exact DECIMAL runs in Exasol
+### Scenario: A division by a literal of only factors 2 and 5 multiplies by its exact reciprocal
 
-* *GIVEN* a pushed `FLOAT_DIV` with no DOUBLE left operand whose right operand is an integer literal with no prime factor other than 2 and 5, such as `i / 25`, `i / 2`, `(a - b) / 2`, or `LENGTH(s) / 2` over INT columns `i`, `a`, and `b`
+* *GIVEN* a pushed `FLOAT_DIV` with no DOUBLE left operand whose right operand is a literal with no prime factor other than 2 and 5, such as `i / 25`, `b / 2`, `n / 0.5`, `i / 0.001`, or `i / -4`
 * *AND* native Exasol types the quotient as an exact `DECIMAL`, so `(i / 25) * 25 = i` holds for `i = 7`, where the `Float64` quotient 0.28 times 25 is 7.000000000000001
+* *AND* the typed pass derives the left operand's `DECIMAL(p,s)` type, and the reciprocal `c × 10^-e`, with `c` not divisible by 10, keeps Exasol's quotient within 36 digits: `p` plus the digits of `c` plus `max(-e, 0)` is at most 36, and `s + max(e, 0)` is below 36
 * *WHEN* the adapter plans the request
-* *THEN* the scan SHALL NOT compute the division, and the path's fallback SHALL compute it in Exasol SQL as `(<left> / <right>)`
-* *AND* the query SHALL return native Exasol's values and rows in the select list, `WHERE`, `GROUP BY`, and an aggregate argument
-* *AND* `f / 25` over a DOUBLE `f`, and `i / 3` or `i / 12` over an INT `i`, SHALL keep running in the scan, because Exasol types those quotients `DOUBLE`
+* *THEN* the translator SHALL render `(<left> * <reciprocal>)`, with the reciprocal as an exact decimal literal: `0.04` for 25, `2` for 0.5, `1000` for 0.001, and `(-0.25)` for -4
+* *AND* the scan's exact multiplication SHALL return native Exasol's values and rows in the select list, `WHERE`, `GROUP BY`, and an aggregate argument, so `b / 2` at 9007199254740993 is `4503599627370496.5` and `n / 2` at 90071992547409.93 is `45035996273704.965`
+* *AND* the typed pass SHALL type the quotient as a number of unproven type, and the adapter SHALL cast a select-list item to Exasol's type from `selectListDataTypes`
+* *AND* a left operand whose `DECIMAL` type the typed pass does not derive, or a quotient past 36 digits, such as `d / 2` over a `DECIMAL(36,0)` `d`, which Exasol types `DOUBLE`, SHALL run in Exasol SQL
+* *AND* `f / 25` over a DOUBLE `f` SHALL keep the checked float division, because Exasol types that quotient `DOUBLE`

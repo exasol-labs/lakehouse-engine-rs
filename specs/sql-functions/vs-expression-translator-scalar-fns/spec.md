@@ -17,13 +17,15 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 * *GIVEN* a VS expression node of type `function_scalar_case` (the Exasol node type for both simple and searched CASE, including the expansion of `NULLIF(...)`) carrying `arguments` (the WHEN test conditions) and `results` (the THEN values, with the optional ELSE as the last element when `results` has one more entry than `arguments`)
 * *WHEN* `render_expression` processes the node
 * *THEN* the translator SHALL return a `CASE WHEN <cond1> THEN <res1> [WHEN <condN> THEN <resN>]... [ELSE <else>] END` expression with each condition and result rendered recursively
+* *AND* the scan SHALL render a simple CASE's basis and `WHEN` values that the typed pass derives as a DOUBLE or a number of unproven type as `(<value> + 0)`, which turns -0.0 into 0, because DataFusion's simple CASE compares -0.0 and 0 apart where Exasol matches them: `CASE ROUND(x) WHEN 0 THEN 1 ELSE 2 END` is 1 at `x = -0.4`
+* *AND* each operand SHALL render once, so the scan SQL of nested calls grows with their depth, not exponentially
 * *AND* a `function_scalar_case` node with no WHEN branch SHALL return an error
 
 ### Scenario: NULLIFZERO and ZEROIFNULL translate to NULLIF and COALESCE
 
 * *GIVEN* a VS expression node of type `function_scalar` named `NULLIFZERO` or `ZEROIFNULL` with a single argument
 * *WHEN* `render_expression` processes the node
-* *THEN* `NULLIFZERO` SHALL render as `nullif(<arg>, 0)`
+* *THEN* `NULLIFZERO` SHALL render as `nullif(<arg>, 0)`, with an argument that the typed pass derives as a DOUBLE or a number of unproven type rendered as `(<arg> + 0)`, for the -0.0 reason the CASE scenario above states: `NULLIFZERO(ROUND(x))` is NULL at `x = -0.4`
 * *AND* `ZEROIFNULL` SHALL render as `coalesce(<arg>, 0)`
 * *AND* `render_expression_exasol` SHALL render `NULLIFZERO(<arg>)` / `ZEROIFNULL(<arg>)` verbatim, because both are native Exasol functions and the rewrite exists only to reach a DataFusion equivalent
 
@@ -31,7 +33,7 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 
 * *GIVEN* a VS expression node of type `function_scalar` named `NULLIF` with two arguments, distinct from the `function_scalar_case` node type that carries Exasol's own expansion of `NULLIF(...)` and whose rendering the CASE scenario above specifies
 * *WHEN* `render_expression` processes the node
-* *THEN* the translator SHALL return `nullif(<a>, <b>)` over the recursively rendered arguments
+* *THEN* the translator SHALL return `nullif(<a>, <b>)` over the recursively rendered arguments, each rendered as `(<arg> + 0)` where the typed pass derives their common type as a DOUBLE or a number of unproven type, for the -0.0 reason the CASE scenario above states
 * *AND* `render_expression_exasol` SHALL return `NULLIF(<a>, <b>)` under the same verbatim rule as the other Exasol scalar functions, because `NULLIF` is a native Exasol function and the lower-cased call is a DataFusion form
 * *AND* an argument count other than two SHALL return an error in the DataFusion dialect
 * *AND* the Exasol dialect SHALL NOT impose that arity check, for the reason given in the math-function scenario above: Exasol's compiler emitted a call its own engine accepts

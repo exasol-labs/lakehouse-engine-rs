@@ -393,6 +393,7 @@ pub(crate) fn scalar(
         ScanForm::DayCount { .. } => format!("{ADD_DAYS_FN}({})", args.join(", ")),
         ScanForm::IntegerDiv => format!("{CHECKED_INT_DIV_FN}({})", args.join(", ")),
         ScanForm::FloatDiv => format!("{CHECKED_FLOAT_DIV_FN}({})", args.join(", ")),
+        ScanForm::ExactQuotient => format!("({} * {})", args[0], args[1]),
         ScanForm::Sign => cast(&format!("signum({})", args[0]), ExasolType::decimal(1, 0))?,
         ScanForm::Infix(operator) => infix_sql(operator, args),
         ScanForm::Negation => negation_sql(args),
@@ -452,6 +453,7 @@ fn scalar_rewrite(
                 args.join(", ")
             )
         }
+        ScanRewrite::NullIf => format!("nullif({}, {})", args[0], args[1]),
         ScanRewrite::NullIfZero => format!("nullif({}, 0)", args[0]),
         ScanRewrite::ZeroIfNull => format!("coalesce({}, 0)", args[0]),
         ScanRewrite::Second => {

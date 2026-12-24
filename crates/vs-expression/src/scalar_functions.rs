@@ -168,6 +168,9 @@ pub(crate) enum ScanForm {
     IntegerDiv,
     /// [`crate::CHECKED_FLOAT_DIV_FN`].
     FloatDiv,
+    /// `(<a> * <1/b>)` for a literal divisor `b` of only factors 2 and 5, whose reciprocal is an
+    /// exact decimal: the scan's exact multiplication keeps the DECIMAL quotient Exasol computes.
+    ExactQuotient,
     /// `signum(<a>)` cast to Exasol's `DECIMAL(1,0)`, because `signum` keeps a DOUBLE argument's
     /// type, and an integer beside a DOUBLE past 2^53 loses its last digit.
     Sign,
@@ -193,6 +196,8 @@ pub(crate) enum ScanRewrite {
     Substr,
     /// The named DataFusion function, guarded so that one NULL argument makes the result NULL.
     NullGuarded(&'static str),
+    /// `nullif(<a>, <b>)`, each operand that can hold -0.0 plus 0.
+    NullIf,
     /// `nullif(<a>, 0)`: DataFusion has no `NULLIFZERO`.
     NullIfZero,
     /// `coalesce(<a>, 0)`: DataFusion has no `ZEROIFNULL`.
@@ -681,11 +686,9 @@ const DIVISION: &[Overload] = &[
         ResultRule::Double,
         FLOAT_DIV,
     ),
-    Overload::exasol(
-        &[NUMBER, NUMBER],
-        ResultRule::Number,
-        "Exasol divides exact operands before it rounds, and Float64 holds neither an integer of more than 15 digits nor a DECIMAL fraction exactly",
-    ),
+    // Float64 holds neither an integer of more than 15 digits nor a DECIMAL fraction exactly, so
+    // the quotient can differ from Exasol's in its last digits and proves no DOUBLE.
+    Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, FLOAT_DIV),
 ];
 
 const TO_TIMESTAMP: &[Overload] = &[
@@ -914,7 +917,7 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("GREATEST", 1..=MANY, S::Rewrite(W::NullGuarded("greatest")))
             .typed(T::Never, R::Unified),
         F::call("LEAST", 1..=MANY, S::Rewrite(W::NullGuarded("least"))).typed(T::Never, R::Unified),
-        F::call("NULLIF", 2..=2, S::Call("nullif")).typed(T::Never, R::Unified),
+        F::call("NULLIF", 2..=2, S::Rewrite(W::NullIf)).typed(T::Never, R::Unified),
         F::call("NULLIFZERO", 1..=1, S::Rewrite(W::NullIfZero)).typed(T::Never, R::Argument(0)),
         F::call("ZEROIFNULL", 1..=1, S::Rewrite(W::ZeroIfNull)).typed(T::Never, R::Argument(0)),
         F::call("YEAR", 1..=1, S::DatePart("YEAR")).typed(T::Never, ExtractField::Year.result()),

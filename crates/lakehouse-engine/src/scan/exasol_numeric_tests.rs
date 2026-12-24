@@ -1,7 +1,9 @@
 use super::*;
 use crate::scan::raised_failure::session_raised_failure;
 use crate::scan::scan_session_context;
-use arrow::array::{Decimal128Array, Float64Array, Int64Array, RecordBatch};
+use arrow::array::{
+    Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Field, Schema};
 use arrow::util::display::array_value_to_string;
@@ -19,6 +21,8 @@ fn session() -> SessionContext {
         Field::new("n", DataType::Int64, true),
         Field::new("d", DataType::Float64, true),
         Field::new("dec36", DataType::Decimal128(36, 6), true),
+        Field::new("f", DataType::Float32, true),
+        Field::new("i", DataType::Int32, true),
     ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -34,6 +38,12 @@ fn session() -> SessionContext {
                     .with_precision_and_scale(36, 6)
                     .unwrap(),
             ),
+            Arc::new(Float32Array::from(vec![None, Some(0.5), Some(-2.5)])),
+            Arc::new(Int32Array::from(vec![
+                Some(1_741_606_366),
+                Some(1),
+                Some(2),
+            ])),
         ],
     )
     .unwrap();
@@ -95,7 +105,7 @@ async fn exact_results_take_exasols_type_and_do_not_wrap() {
     }
 }
 
-/// Scenario: DOUBLE combined with DECIMAL evaluates in DOUBLE
+/// Scenario: DOUBLE combined with an exact number evaluates in DOUBLE
 #[tokio::test]
 async fn double_meets_decimal_in_double() {
     let ctx = session();
@@ -112,6 +122,31 @@ async fn double_meets_decimal_in_double() {
             "SELECT arrow_typeof(greatest(dec36, d)) FROM t LIMIT 1",
             "Float64",
         ),
+    ] {
+        assert_eq!(rows(&ctx, sql).await, [expected], "{sql}");
+    }
+}
+
+/// Scenario: DOUBLE combined with an exact number evaluates in DOUBLE
+#[tokio::test]
+async fn a_32_bit_float_meets_an_integer_in_double() {
+    // Float32 holds no integer past 2^24 exactly, where Exasol's DOUBLE holds it.
+    let ctx = session();
+    for (sql, expected) in [
+        (
+            "SELECT arrow_typeof(coalesce(f, i)) FROM t LIMIT 1",
+            "Float64",
+        ),
+        (
+            "SELECT coalesce(f, i) * 2 + 1 FROM t LIMIT 1",
+            "3483212733.0",
+        ),
+        (
+            "SELECT arrow_typeof(CASE WHEN l > 3 THEN f ELSE i END) FROM t LIMIT 1",
+            "Float64",
+        ),
+        ("SELECT COUNT(*) FROM t WHERE i IN (f, 1741606366)", "1"),
+        ("SELECT COUNT(*) FROM t WHERE i > f", "2"),
     ] {
         assert_eq!(rows(&ctx, sql).await, [expected], "{sql}");
     }

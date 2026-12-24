@@ -3178,136 +3178,210 @@ fn a_call_that_matches_no_overload_declines() {
         assert_eq!(inferred(&expr), Inferred::Unknown, "{expr}");
     }
     // A call that matches an overload Exasol computes keeps that overload's type.
-    let wide = scalar_fn("FLOAT_DIV", [col("I18"), num_lit(2)]);
-    let err = render(&wide).unwrap_err().to_string();
-    assert!(err.contains("Float64 holds neither"), "{err}");
-    assert_eq!(inferred(&wide), Inferred::Kind(Kind::Number));
+    let in_exasol = scalar_fn("TO_TIMESTAMP", [col("D")]);
+    let err = render(&in_exasol).unwrap_err().to_string();
+    assert!(!err.contains("takes no arguments"), "{err}");
+    assert!(
+        inferred(&in_exasol).is_timestamp(),
+        "{:?}",
+        inferred(&in_exasol)
+    );
 }
 
-/// Scenario: A division of a wide integer or a scaled DECIMAL by an exact operand runs in Exasol
-/// Scenario: A division Exasol types as an exact DECIMAL runs in Exasol
+/// How the scan computes a division, if it does.
+#[derive(Debug, PartialEq)]
+enum Division {
+    /// `vs_checked_float_div`, typed DOUBLE where Float64 holds both operands.
+    Float {
+        double: bool,
+    },
+    /// The exact product of the dividend and the divisor's reciprocal, rendered as this text.
+    Exact(&'static str),
+    InExasol,
+}
+
+fn division(expr: &Json) -> Division {
+    match render(expr) {
+        Err(_) => Division::InExasol,
+        Ok(sql) if sql.starts_with(crate::CHECKED_FLOAT_DIV_FN) => Division::Float {
+            double: type_of(expr) == DOUBLE,
+        },
+        Ok(sql) => {
+            assert_eq!(type_of(expr), Inferred::Kind(Kind::Number), "{sql}");
+            let reciprocal = sql.rsplit(" * ").next().unwrap().strip_suffix(')').unwrap();
+            Division::Exact(reciprocal.to_string().leak())
+        }
+    }
+}
+
 /// Scenario: FLOAT_DIV renders true float division in the DataFusion dialect
+/// Scenario: A division by a literal of only factors 2 and 5 multiplies by its exact reciprocal
 #[test]
-fn float_div_runs_in_the_scan_only_where_float64_holds_its_operands() {
+fn a_division_runs_in_the_scan_as_float_or_exact_division() {
+    use Division::{Exact, Float, InExasol};
+    let div = |left: Json, right: Json| scalar_fn("FLOAT_DIV", [left, right]);
     let difference = scalar_fn("SUB", [col("I"), col("I")]);
-    for (label, expr, pushed) in [
+    let wide = scalar_fn("MULT", [col("I18"), col("I18")]);
+    let exact = |value: &str| lit("literal_exactnumeric", value);
+    for (label, expr, expected) in [
         (
             "two integers of at most 15 digits",
-            scalar_fn("FLOAT_DIV", [col("I"), num_lit(7)]),
-            true,
+            div(col("I"), num_lit(7)),
+            Float { double: true },
         ),
         (
-            "a computed integer of 10 digits",
-            scalar_fn("FLOAT_DIV", [difference.clone(), num_lit(3)]),
-            true,
+            "a computed integer by 3",
+            div(difference.clone(), num_lit(3)),
+            Float { double: true },
         ),
         (
             "an integer by a text length",
-            scalar_fn("FLOAT_DIV", [col("I"), scalar_fn("LENGTH", [col("S")])]),
-            true,
+            div(col("I"), scalar_fn("LENGTH", [col("S")])),
+            Float { double: true },
         ),
         (
             "an integer literal by an integer",
-            scalar_fn("FLOAT_DIV", [num_lit(7), col("I")]),
-            true,
+            div(num_lit(7), col("I")),
+            Float { double: true },
         ),
         (
-            "a DOUBLE by a literal of factors 2 and 5",
-            scalar_fn("FLOAT_DIV", [col("F"), num_lit(25)]),
-            true,
-        ),
-        (
-            "an integer by a literal of factors 2 and 5",
-            scalar_fn("FLOAT_DIV", [col("I"), num_lit(25)]),
-            false,
-        ),
-        (
-            "a computed integer by 2",
-            scalar_fn("FLOAT_DIV", [difference, num_lit(2)]),
-            false,
-        ),
-        (
-            "a text length by 2",
-            scalar_fn("FLOAT_DIV", [scalar_fn("LENGTH", [col("S")]), num_lit(2)]),
-            false,
-        ),
-        (
-            "an integer by 1",
-            scalar_fn("FLOAT_DIV", [col("I"), num_lit(1)]),
-            false,
+            "a DOUBLE by 25",
+            div(col("F"), num_lit(25)),
+            Float { double: true },
         ),
         (
             "a DOUBLE beside a wide integer",
-            scalar_fn("FLOAT_DIV", [col("F"), col("I18")]),
-            true,
+            div(col("F"), col("I18")),
+            Float { double: true },
         ),
         (
             "a wide integer beside a DOUBLE",
-            scalar_fn("FLOAT_DIV", [col("I18"), col("F")]),
-            true,
+            div(col("I18"), col("F")),
+            Float { double: true },
         ),
         (
-            "a NULL",
-            scalar_fn("FLOAT_DIV", [col("I"), null_lit()]),
-            true,
+            "a NULL divisor",
+            div(col("I"), null_lit()),
+            Float { double: true },
         ),
         (
-            "an integer of 18 digits",
-            scalar_fn("FLOAT_DIV", [col("I18"), num_lit(2)]),
-            false,
+            "a DOUBLE math result",
+            div(scalar_fn("SQRT", [col("I")]), num_lit(2)),
+            Float { double: true },
         ),
         (
-            "a scaled DECIMAL",
-            scalar_fn("FLOAT_DIV", [col("N"), num_lit(2)]),
-            false,
+            "a rounded DOUBLE",
+            div(scalar_fn("ROUND", [col("F"), num_lit(2)]), num_lit(2)),
+            Float { double: true },
         ),
         (
-            "a number of unknown scale",
-            scalar_fn(
-                "FLOAT_DIV",
-                [scalar_fn("NULLIFZERO", [col("N")]), num_lit(2)],
-            ),
-            false,
+            "an integer of 18 digits by 3",
+            div(col("I18"), num_lit(3)),
+            Float { double: false },
         ),
         (
-            "a math function result, which Exasol types DOUBLE",
-            scalar_fn("FLOAT_DIV", [scalar_fn("SQRT", [col("I")]), num_lit(2)]),
-            true,
+            "a scaled DECIMAL by a column",
+            div(col("N"), col("I")),
+            Float { double: false },
         ),
         (
-            "the absolute value of a DOUBLE",
-            scalar_fn("FLOAT_DIV", [scalar_fn("ABS", [col("F")]), num_lit(2)]),
-            true,
+            "an integer by 25",
+            div(col("I"), num_lit(25)),
+            Exact("0.04"),
         ),
         (
-            "a negated DOUBLE",
-            scalar_fn("FLOAT_DIV", [scalar_fn("NEG", [col("F")]), num_lit(2)]),
-            true,
+            "a computed integer by 2",
+            div(difference, num_lit(2)),
+            Exact("0.5"),
+        ),
+        ("an integer by 1", div(col("I"), num_lit(1)), Exact("1")),
+        (
+            "an integer of 18 digits by 2",
+            div(col("I18"), num_lit(2)),
+            Exact("0.5"),
         ),
         (
-            "a DOUBLE rounded to a digit count",
-            scalar_fn(
-                "FLOAT_DIV",
-                [scalar_fn("ROUND", [col("F"), num_lit(2)]), num_lit(2)],
-            ),
-            true,
+            "a scaled DECIMAL by 1024",
+            div(col("N"), num_lit(1024)),
+            Exact("0.0009765625"),
         ),
         (
-            "a logarithm by a logarithm",
-            scalar_fn(
-                "FLOAT_DIV",
-                [scalar_fn("LN", [col("F")]), scalar_fn("LN", [num_lit(2)])],
-            ),
-            true,
+            "an integer by -4",
+            div(col("I"), exact("-4")),
+            Exact("(-0.25)"),
+        ),
+        ("an integer by 0.5", div(col("I"), exact("0.5")), Exact("2")),
+        (
+            "an integer by 2.50",
+            div(col("I"), exact("2.50")),
+            Exact("0.4"),
+        ),
+        (
+            "an integer by 0.001",
+            div(col("I"), exact("0.001")),
+            Exact("1000"),
+        ),
+        (
+            "a scaled DECIMAL by 100",
+            div(col("N"), num_lit(100)),
+            Exact("0.01"),
+        ),
+        (
+            "a product past 36 digits by 2",
+            div(wide, num_lit(2)),
+            InExasol,
+        ),
+        (
+            "a number of unknown type by 2",
+            div(col("UNKNOWN"), num_lit(2)),
+            InExasol,
         ),
     ] {
-        assert_eq!(
-            render(&expr).is_ok(),
-            pushed,
-            "{label}: {:?}",
-            render(&expr)
+        assert_eq!(division(&expr), expected, "{label}: {:?}", render(&expr));
+    }
+}
+
+/// Scenario: NULLIFZERO and ZEROIFNULL translate to NULLIF and COALESCE
+/// Scenario: NULLIF translates to the DataFusion nullif call
+/// Scenario: CASE expression translates to SQL CASE WHEN
+#[test]
+fn a_double_compares_with_zero_through_plus_zero_once() {
+    let f = r#"CAST(CASE WHEN isnan("F") THEN NULL ELSE "F" END AS DOUBLE)"#;
+    for (expr, expected) in [
+        (
+            scalar_fn("NULLIFZERO", [col("F")]),
+            format!("nullif(({f} + 0), 0)"),
+        ),
+        (
+            scalar_fn("NULLIF", [col("F"), col("G")]),
+            format!(
+                r#"nullif(({f} + 0), (CAST(CASE WHEN isnan("G") THEN NULL ELSE "G" END AS DOUBLE) + 0))"#
+            ),
+        ),
+        (
+            case_of(col("F"), [num_lit(0)], [num_lit(1), num_lit(2)]),
+            r#"(CASE (CASE WHEN isnan("F") THEN NULL ELSE "F" END + 0) WHEN 0 THEN 1 ELSE 2 END)"#
+                .to_string(),
+        ),
+        (
+            scalar_fn("NULLIFZERO", [col("I")]),
+            r#"nullif(CAST("I" AS DECIMAL(9,0)), 0)"#.to_string(),
+        ),
+    ] {
+        assert_eq!(render(&expr).unwrap(), expected);
+    }
+    // Each level renders its input once, so the SQL grows with the depth, not exponentially.
+    let mut nested = col("F");
+    for _ in 0..8 {
+        nested = scalar_fn("NULLIFZERO", [nested]);
+        nested = case_of(
+            nested,
+            [num_lit(0), num_lit(1)],
+            [num_lit(2), num_lit(3), num_lit(4)],
         );
     }
+    let sql = render(&nested).unwrap();
+    assert_eq!(sql.matches(r#"isnan("F")"#).count(), 1, "{sql}");
 }
 
 /// Scenario: Math scalar functions translate to DataFusion math calls
@@ -3332,9 +3406,8 @@ fn sign_computes_exasol_decimal_1_0_over_every_number() {
 }
 
 /// Scenario: FLOAT_DIV renders true float division in the DataFusion dialect
-/// Scenario: A division Exasol types as an exact DECIMAL runs in Exasol
 #[test]
-fn a_quotient_exasol_types_double_divides_again_in_the_scan() {
+fn a_quotient_divides_again_in_the_scan() {
     let div = |left: Json, right: Json| scalar_fn("FLOAT_DIV", [left, right]);
     for (label, quotient, double) in [
         ("a DOUBLE by an integer", div(col("F"), num_lit(3)), true),
@@ -3348,9 +3421,8 @@ fn a_quotient_exasol_types_double_divides_again_in_the_scan() {
     ] {
         assert_eq!(type_of(&quotient) == DOUBLE, double, "{label}");
         let chained = div(quotient, num_lit(7));
-        assert_eq!(
+        assert!(
             render(&chained).is_ok(),
-            double,
             "{label}, divided by 7: {:?}",
             render(&chained)
         );

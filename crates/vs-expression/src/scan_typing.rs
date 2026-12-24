@@ -782,7 +782,13 @@ impl<'a> ScanTyping<'a> {
                         // Units that meet only through the unit rule turn it into a searched CASE.
                         match self.compared_each(&basis, &pairs)? {
                             Some(conditions) => (None, conditions),
-                            None => (Some(basis.sql), sqls(whens)),
+                            None => (
+                                Some(without_negative_zero(basis.sql, basis.ty)),
+                                whens
+                                    .into_iter()
+                                    .map(|when| without_negative_zero(when.sql, when.ty))
+                                    .collect(),
+                            ),
                         }
                     }
                     None => {
@@ -1355,7 +1361,13 @@ fn scan_scalar(
     })?;
     let mut arguments = sqls(arguments);
     if result == ResultRule::Unified {
-        let arguments = unify_branches(node, &call.arguments, arguments, &types, ty)?;
+        let mut arguments = unify_branches(node, &call.arguments, arguments, &types, ty)?;
+        if form == ScanForm::Rewrite(ScanRewrite::NullIf) {
+            arguments = arguments
+                .into_iter()
+                .map(|argument| without_negative_zero(argument, ty))
+                .collect();
+        }
         return scan_sql::scalar(call, form, &arguments);
     }
     if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = form {
@@ -1392,6 +1404,15 @@ fn scan_scalar(
         }
         ScanForm::DateAddition(_) => {
             arguments = date_addition(node, call.arguments.get(1), arguments, &types, counts)?;
+        }
+        ScanForm::Rewrite(ScanRewrite::NullIfZero) => {
+            arguments[0] = without_negative_zero(std::mem::take(&mut arguments[0]), types[0]);
+        }
+        ScanForm::ExactQuotient => {
+            let reciprocal = call.arguments.get(1).and_then(Reciprocal::of);
+            arguments[1] = reciprocal
+                .expect("an exact quotient has a literal divisor")
+                .sql();
         }
         ScanForm::Rounding(_) if !call.arguments.get(1).is_none_or(is_scan_digit_count) => {
             return Err(decline(format!(
@@ -1454,40 +1475,113 @@ fn at_exasol_type(operand: Operand) -> Result<Operand, UdfError> {
     }
 }
 
-/// The overload of `call` over `types`. Exasol divides an exact number by an integer literal
-/// whose only prime factors are 2 and 5 into an exact DECIMAL, which no overload's types tell.
+/// `sql` plus 0 where it can hold -0.0, which that turns into 0: DataFusion's `nullif` and simple
+/// CASE compare -0.0 and 0 apart, where Exasol matches them. Each operand still renders once.
+fn without_negative_zero(sql: String, ty: Inferred) -> String {
+    if ty == DOUBLE || ty == Inferred::Kind(Kind::Number) {
+        format!("({sql} + 0)")
+    } else {
+        sql
+    }
+}
+
+/// The overload of `call` over `types`. Exasol divides an exact number by a literal of only
+/// factors 2 and 5 into an exact DECIMAL, which no overload's types tell.
 fn resolve(call: &ScalarCall, types: &[Inferred]) -> Option<(ResultRule, Scan)> {
     let resolved = call.function.resolve(types)?;
-    let exact_quotient = resolved.1 == Scan::Form(ScanForm::FloatDiv)
-        && types[0] != DOUBLE
-        && call.arguments.get(1).is_some_and(is_exact_divisor);
-    Some(if exact_quotient {
-        (
+    if resolved.1 != Scan::Form(ScanForm::FloatDiv) || types[0] == DOUBLE {
+        return Some(resolved);
+    }
+    let Some(reciprocal) = call.arguments.get(1).and_then(Reciprocal::of) else {
+        return Some(resolved);
+    };
+    Some(match types[0] {
+        Inferred::Exact(ExasolType::Decimal(dividend)) if reciprocal.fits(dividend) => {
+            (ResultRule::Number, Scan::Form(ScanForm::ExactQuotient))
+        }
+        _ => (
             ResultRule::Number,
             Scan::Exasol(
-                "Exasol divides an exact number by an integer literal of only factors 2 and 5 into an exact DECIMAL",
+                "Exasol divides an exact number by a literal of only factors 2 and 5 into an exact DECIMAL, which needs the dividend's DECIMAL type and at most 36 digits",
             ),
-        )
-    } else {
-        resolved
+        ),
     })
 }
 
-/// An integer literal whose only prime factors are 2 and 5, by which Exasol divides an exact
-/// number exactly: `7 / 25` is `DECIMAL(10,2)` 0.28, where Float64 holds only an approximation.
-fn is_exact_divisor(expr: &Expr) -> bool {
-    let Some(Literal::ExactNumeric(value)) = expr.as_literal() else {
-        return false;
-    };
-    let Ok(mut n) = value.trim_start_matches('-').parse::<u128>() else {
-        return false;
-    };
-    for factor in [2, 5] {
-        while n != 0 && n % factor == 0 {
-            n /= factor;
+/// The exact reciprocal `±c × 10^-e` of a literal divisor of only factors 2 and 5: `1 / 25` is
+/// `4 × 10^-2`, `1 / 0.001` is `1 × 10^3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reciprocal {
+    negative: bool,
+    c: u128,
+    e: i32,
+}
+
+impl Reciprocal {
+    fn of(divisor: &Expr) -> Option<Self> {
+        let Some(Literal::ExactNumeric(value)) = divisor.as_literal() else {
+            return None;
+        };
+        let (negative, digits) = match value.strip_prefix('-') {
+            Some(digits) => (true, digits),
+            None => (false, value.as_str()),
+        };
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let mut m: u128 = format!("{whole}{fraction}").parse().ok()?;
+        let mut k = i32::try_from(fraction.len()).ok()?;
+        if m == 0 {
+            return None;
+        }
+        while m.is_multiple_of(10) {
+            m /= 10;
+            k -= 1;
+        }
+        let mut exponents = [0u32; 2];
+        for (exponent, factor) in exponents.iter_mut().zip([2, 5]) {
+            while m.is_multiple_of(factor) {
+                m /= factor;
+                *exponent += 1;
+            }
+        }
+        if m != 1 {
+            return None;
+        }
+        let [twos, fives] = exponents;
+        let shift = twos.max(fives);
+        let c = 2u128.checked_pow(shift - twos)? * 5u128.checked_pow(shift - fives)?;
+        Some(Self {
+            negative,
+            c,
+            e: i32::try_from(shift).ok()? - k,
+        })
+    }
+
+    /// Whether Exasol's quotient of a `dividend` by this divisor is a DECIMAL, past 36 digits a
+    /// DOUBLE: it has at most the product's digits and one integer digit beside its scale.
+    fn fits(self, dividend: Decimal) -> bool {
+        let max = i32::from(MAX_DECIMAL_PRECISION);
+        let c_digits = i32::try_from(self.c.to_string().len()).unwrap_or(i32::MAX);
+        i32::from(dividend.precision()) + c_digits + (-self.e).max(0) <= max
+            && i32::from(dividend.scale()) + self.e.max(0) < max
+    }
+
+    fn sql(self) -> String {
+        let digits = self.c.to_string();
+        let magnitude = match usize::try_from(self.e) {
+            Err(_) => format!("{digits}{}", "0".repeat(self.e.unsigned_abs() as usize)),
+            Ok(0) => digits,
+            Ok(e) if digits.len() > e => {
+                let (whole, fraction) = digits.split_at(digits.len() - e);
+                format!("{whole}.{fraction}")
+            }
+            Ok(e) => format!("0.{}{digits}", "0".repeat(e - digits.len())),
+        };
+        if self.negative {
+            format!("(-{magnitude})")
+        } else {
+            magnitude
         }
     }
-    n == 1
 }
 
 /// A count beyond the widest DECIMAL changes no DECIMAL, but over a DOUBLE the scan's power of ten

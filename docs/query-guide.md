@@ -39,7 +39,6 @@ release: when the engine learns to run more, a rule gets relaxed and this page i
 | `JOIN` on a unique key | `IN (SELECT ...)`, `EXISTS` | The engine can't run these. |
 | Filters on the lakehouse table's columns | Filters only on the Exasol table it joins | Exasol keeps the whole lakehouse table in memory before the join. |
 | `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` | `MEDIAN`, `LISTAGG`, `APPROXIMATE_COUNT_DISTINCT` | The engine runs the first ones; the others send every row to Exasol. |
-| `SUM(CAST(a AS DOUBLE) / b)` | `SUM(a / b)` over `BIGINT` columns | The engine divides only a `DOUBLE`, or integers of at most 15 digits by a column or by a literal such as 3. |
 | Only the columns you need | `SELECT *` | The engine reads every selected column, and Exasol keeps it in memory. |
 
 ## Check a query yourself
@@ -315,13 +314,6 @@ to a fixed type. See [Aggregation](capabilities.md#aggregation).
 or `ROUND(d)` over a `DATE` or `TIMESTAMP`, and `ROUND(n, i)` or `TRUNC(n, i)` with a digit count
 from a column. A query grouped by any of them sends every row to Exasol.
 `GROUP BY DATE_TRUNC('month', d)` runs in the engine.
-
-### Divide by a `DOUBLE` or a small integer
-
-The engine runs `/` only when an operand is a `DOUBLE`, or when both operands are integers of at
-most 15 digits and the divisor is not a literal such as 2, 10, or 25, which Exasol divides
-exactly. `SUM(a / b)` over `BIGINT` or `DECIMAL(9,2)` columns sends every row to Exasol.
-When double precision is enough, cast one operand: `SUM(CAST(a AS DOUBLE) / b)` runs in the engine.
 
 ### Aggregate over a join
 
