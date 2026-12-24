@@ -515,14 +515,16 @@ macro_rules! unary_arithmetic {
     };
 }
 
-/// An integer over integers, a number over numbers, where Exasol computes a DOUBLE beside any number in DOUBLE.
+/// An integer over integers, a number over numbers, where Exasol computes a DOUBLE beside any number
+/// in DOUBLE, then any `extra` overloads.
 macro_rules! binary_arithmetic {
-    ($digits:expr, $form:expr) => {
+    ($digits:expr, $form:expr $(, $extra:expr)* $(,)?) => {
         &[
             Overload::scan(&[INTEGER, INTEGER], exact_integer($digits), $form),
             Overload::scan(&[DOUBLE, NUMBER], ResultRule::Argument(0), $form),
             Overload::scan(&[NUMBER, DOUBLE], ResultRule::Argument(1), $form),
             Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, $form),
+            $($extra),*
         ]
     };
 }
@@ -620,23 +622,9 @@ const DATE_MINUS: ScanForm = ScanForm::DayCount {
 // Exasol reads a number beside a DATE or TIMESTAMP as a count of days. Over a TIMESTAMP only a
 // whole count matches: under `TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'`, which no pushdown request
 // states, Exasol adds its fraction of a day instead of rounding it.
-const ADD: &[Overload] = &[
-    Overload::scan(
-        &[INTEGER, INTEGER],
-        exact_integer(IntegerDigits::OneMoreThanWidest),
-        ScanForm::Infix("+"),
-    ),
-    Overload::scan(
-        &[DOUBLE, NUMBER],
-        ResultRule::Argument(0),
-        ScanForm::Infix("+"),
-    ),
-    Overload::scan(
-        &[NUMBER, DOUBLE],
-        ResultRule::Argument(1),
-        ScanForm::Infix("+"),
-    ),
-    Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, ScanForm::Infix("+")),
+const ADD: &[Overload] = binary_arithmetic!(
+    IntegerDigits::OneMoreThanWidest,
+    ScanForm::Infix("+"),
     Overload::scan(&[DATE, BOOLEAN], ResultRule::Argument(0), DATE_FIRST),
     Overload::scan(&[DATE, NUMBER], ResultRule::Argument(0), DATE_FIRST),
     Overload::scan(&[TIMESTAMP, BOOLEAN], ResultRule::Argument(0), DATE_FIRST),
@@ -645,30 +633,16 @@ const ADD: &[Overload] = &[
     Overload::scan(&[NUMBER, DATE], ResultRule::Argument(1), DATE_SECOND),
     Overload::scan(&[BOOLEAN, TIMESTAMP], ResultRule::Argument(1), DATE_SECOND),
     Overload::scan(&[INTEGER, TIMESTAMP], ResultRule::Argument(1), DATE_SECOND),
-];
-const SUB: &[Overload] = &[
-    Overload::scan(
-        &[INTEGER, INTEGER],
-        exact_integer(IntegerDigits::OneMoreThanWidest),
-        ScanForm::Infix("-"),
-    ),
-    Overload::scan(
-        &[DOUBLE, NUMBER],
-        ResultRule::Argument(0),
-        ScanForm::Infix("-"),
-    ),
-    Overload::scan(
-        &[NUMBER, DOUBLE],
-        ResultRule::Argument(1),
-        ScanForm::Infix("-"),
-    ),
-    Overload::scan(&[NUMBER, NUMBER], ResultRule::Number, ScanForm::Infix("-")),
+);
+const SUB: &[Overload] = binary_arithmetic!(
+    IntegerDigits::OneMoreThanWidest,
+    ScanForm::Infix("-"),
     Overload::scan(&[DATE, DATE], DAY_COUNT, ScanForm::Infix("-")),
     Overload::scan(&[DATE, BOOLEAN], ResultRule::Argument(0), DATE_MINUS),
     Overload::scan(&[DATE, NUMBER], ResultRule::Argument(0), DATE_MINUS),
     Overload::scan(&[TIMESTAMP, BOOLEAN], ResultRule::Argument(0), DATE_MINUS),
     Overload::scan(&[TIMESTAMP, INTEGER], ResultRule::Argument(0), DATE_MINUS),
-];
+);
 
 /// `DAYS_BETWEEN` and a DATE minus a DATE.
 const DAY_COUNT: ResultRule = ResultRule::FixedInteger(9);
