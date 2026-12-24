@@ -15,7 +15,9 @@ Extends the VS expression translator (`sql-comprehension/vs-expression-translato
 
 * *GIVEN* a pushed `ADD`, `SUB`, `MULT`, or `NEG` node over operands the adapter renders, such as `L_EXTENDEDPRICE * L_DISCOUNT`
 * *WHEN* the adapter renders it for the scan or for an Exasol wrapper
-* *THEN* it SHALL render `(<left> + <right>)`, `(<left> - <right>)`, `(<left> * <right>)`, or `(-<operand>)`, with the same text for the scan and for the wrapper, also over an operand whose type the typed pass does not derive
+* *THEN* it SHALL render `(<left> + <right>)`, `(<left> - <right>)`, `(<left> * <right>)`, or `(-<operand>)` for the wrapper, and the same shape for the scan with each operand cast to its Exasol type as `scan-types/scan-numeric-typing` states
+* *AND* the scan SHALL compute the node only over operands that the typed pass derives as numbers, or as a DATE or TIMESTAMP and a day count, or as a DATE minus a DATE, and an operand whose type the pass does not derive SHALL make Exasol compute it, as "A scalar call over argument types its function does not take runs in Exasol" in `sql-functions/vs-expression-translator-scalar-fns` states
+* *AND* the typed pass SHALL derive an `ADD`, `SUB`, `MULT`, or `NEG` over exact integer operands as the `DECIMAL(p,0)` native Exasol gives it, such as `DECIMAL(11,0)` for `a - b` over two INT columns, while `p` is at most 36, and as an integer of unknown precision beyond
 * *AND* an `ADD` or `SUB` with a DATE or TIMESTAMP operand SHALL render for the scan as `sql-date-functions/vs-expression-translator-date-arithmetic` states, and one with a BOOLEAN operand as "Addition and subtraction over a BOOLEAN run in Exasol" states
 * *AND* the scan SHALL render a `MULT` over a DOUBLE operand wrapped as `vs_checked_finite((<left> * <right>), 'MULT')`, per `pushdown-types/pushdown-planning-scan-double-nan`
 * *AND* unary negation SHALL compose inside an aggregate argument, such as `SUM(-<operand>)`

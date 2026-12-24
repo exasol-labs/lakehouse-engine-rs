@@ -1901,7 +1901,7 @@ fn an_unprojected_sized_varchar_key_travels_as_any_text() {
 #[test]
 fn unprojected_computed_group_key_without_a_cast_declines_the_split() {
     let (req, scan) = grouped_request(
-        &[("ID", ExasolType::decimal(18, 0))],
+        &[("ID", ExasolType::decimal(18, 2))],
         vec![mod_item("ID", 4)],
     )
     .count_star()
@@ -1909,7 +1909,25 @@ fn unprojected_computed_group_key_without_a_cast_declines_the_split() {
 
     assert!(
         detect_group_by_aggregates(&req, scan).is_none(),
-        "an unprojected MOD(ID, 4) key has no exact type to travel in (#476)"
+        "an unprojected MOD(ID, 4) key over a scaled DECIMAL has no exact type to travel in (#476)"
+    );
+}
+
+#[test]
+fn unprojected_integer_modulo_key_travels_in_its_exasol_type() {
+    let (req, scan) = grouped_request(
+        &[("ID", ExasolType::decimal(18, 0))],
+        vec![mod_item("ID", 4)],
+    )
+    .count_star()
+    .build_scanned();
+    let detection =
+        detect_group_by_aggregates(&req, scan).expect("an integer MOD key has Exasol's exact type");
+
+    assert_eq!(
+        detection.group_key_types,
+        vec![ExasolType::decimal(1, 0)],
+        "Exasol types MOD(DECIMAL(18,0), 4) as DECIMAL(1,0), the narrower operand's precision"
     );
 }
 

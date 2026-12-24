@@ -7,15 +7,16 @@ The scan evaluates pushed numeric expressions with Exasol's typing rules, so a p
 * Exasol combines DOUBLE with DECIMAL in DOUBLE. DataFusion combines them in DECIMAL, which overflows for large DOUBLE values and rounds small ones to zero.
 * Exasol computes exact arithmetic on 128-bit values. It limits a materialized value to 36 digits, and it limits the operand that `+` or `-` rescales to the larger scale to `DECIMAL(36, larger scale)`. The scan does not limit the rescaled operand. DataFusion's integer arithmetic and its `SUM` wrap around on overflow.
 * Exasol compares exact values exactly at any width, and it returns DOUBLE from a value combinator whose common DECIMAL type exceeds 36 digits. DataFusion clamps the common type of two exact operands to 38 digits, which fails the cast of a wider value.
+* Exasol declares a stored integer of 8 to 64 bits, signed or unsigned, as `DECIMAL(p,0)` and a 32-bit float as DOUBLE. DataFusion computes in the stored type.
 * One constructor builds every scan session. It installs a rewrite rule that runs before DataFusion's type coercion, and it registers the functions that the rule calls. Planning that derives the scan's result types uses the same constructor.
 
 ## Scenarios
 
-### Scenario: DOUBLE combined with DECIMAL evaluates in DOUBLE
+### Scenario: DOUBLE combined with an exact number evaluates in DOUBLE
 
-* *GIVEN* a pushed comparison, `IN` list, `BETWEEN`, `CASE`, `GREATEST`, `LEAST`, `COALESCE`, `NULLIF`, or `NVL` whose operands include both a DOUBLE and a DECIMAL value
+* *GIVEN* a pushed comparison, `IN` list, `BETWEEN`, `CASE`, `GREATEST`, `LEAST`, `COALESCE`, `NULLIF`, or `NVL` whose operands include both a DOUBLE and a DECIMAL or integer value
 * *WHEN* the scan evaluates it
-* *THEN* the scan SHALL convert the DECIMAL operands to DOUBLE before it compares or combines them
+* *THEN* the scan SHALL convert the DECIMAL and integer operands to DOUBLE before it compares or combines them, so a column stored as a 32-bit float beside an integer does not take DataFusion's 32-bit float: `COALESCE(f, i) * 2 + 1` with a NULL `f` and an `i` of 1741606366 is `3483212733`, as native Exasol returns
 * *AND* a `CASE` operand and its `WHEN` values SHALL be unified separately from the `THEN` and `ELSE` results
 * *AND* a comparison of a DECIMAL column with a DOUBLE literal SHALL convert the column, so that comparison prunes no Parquet file or row group
 
@@ -47,3 +48,13 @@ The scan evaluates pushed numeric expressions with Exasol's typing rules, so a p
 * *WHEN* the scan evaluates it in a projection, a filter, a broadcast join, or an aggregate
 * *THEN* the query SHALL fail with a message that starts with `data exception - numeric value out of range`, as native Exasol's message does
 * *AND* the overflow SHALL be recorded in the session's failure slot, so the message survives the Parquet row filter, which flattens errors to text
+
+### Scenario: A stored integer or 32-bit float computes in its Exasol type
+
+* *GIVEN* a column stored as a signed or unsigned integer of 8 to 64 bits, or as a 32-bit float, such as an `INT8` column `t` holding -128 or a `FLOAT` column `f` holding 0.12
+* *AND* a pushed scalar function or arithmetic operator that the scan computes over the column, such as `ABS(t)`, `-t`, `f + 1`, `f - 1`, `f * 3`, `SQRT(ABS(f))`, `EXP(f)`, `ROUND(f, 2)`, or `TRUNC(f, 2)`
+* *WHEN* the scan evaluates it in the select list, `WHERE`, `GROUP BY`, or an aggregate argument
+* *THEN* the scan SHALL cast each argument that is not a literal and that the typed pass derives as an exact integer type or as DOUBLE to that Exasol type before the call, so `ABS(t)` is `128`, `f + 1` is `1.119999997317791`, `f * 3` is `0.35999999195337296`, `ROUND(f, 2)` is `0.12`, and `TRUNC(f, 2)` is `0.11`, as native Exasol returns
+* *AND* a literal SHALL keep its rendering, and a bare column compared with a literal or another column SHALL stay uncast, so file and row-group pruning on it are unchanged
+* *AND* `WHERE f + 1 = CAST(f AS DOUBLE) + 1` SHALL return every non-NULL row, as native Exasol does
+* *AND* a DECIMAL or integer of more than 15 significant digits that the scan combines with a DOUBLE, as in `n + f` or `SQRT(ABS(n))`, MAY differ from native Exasol in the last digits, as `docs/semantic-differences.md` states

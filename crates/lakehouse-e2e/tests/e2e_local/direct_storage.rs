@@ -8,9 +8,9 @@ use crate::common::e2e_harness::{
     assert_query_fails, assert_refused_column, assert_text_columns, assert_type_matrix,
     case_failures, column_adapter_notes, create_native_copy, create_virtual_schema_with_password,
     declared_type, error_text, exa_conn, explain_virtual_sql, has_broadcast_join_block,
-    identifier_note, map_cases, native_copy_mismatch, note_of, nullable_text, parse_int,
-    parse_numeric, partition_positions, reads, refuses, skip_reason, skipped_entries, text_column,
-    try_create_virtual_schema_with_password, value_to_string,
+    identifier_note, isolated_pushdown_statement, map_cases, native_copy_mismatch, note_of,
+    nullable_text, parse_int, parse_numeric, partition_positions, reads, refuses, skip_reason,
+    skipped_entries, text_column, try_create_virtual_schema_with_password, value_to_string,
 };
 use crate::common::exasol_ws::ExaConn;
 use crate::common::raw_parquet::{
@@ -32,10 +32,10 @@ use crate::fixtures::{direct_storage_password, stack, vs_table};
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
-    DurationMicrosecondArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    IntervalDayTimeArray, ListBuilder, MapArray, StringArray, StringBuilder, StructArray,
-    Time32MillisecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    DurationMicrosecondArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, IntervalDayTimeArray, ListBuilder, MapArray, StringArray, StringBuilder,
+    StructArray, Time32MillisecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::cast;
@@ -1088,6 +1088,10 @@ fn write_all_fixtures() {
     write_parquet_fixture(
         &format!("{BASE_DIRECT}decimal_rounding/file1.parquet"),
         decimal_rounding_batch(),
+    );
+    write_parquet_fixture(
+        &format!("{BASE_DIRECT}stored_numerics/file1.parquet"),
+        stored_numerics_batch(),
     );
 
     for file in 0..STATS_FILES {
@@ -2275,7 +2279,7 @@ fn assert_same_as_native(conn: &mut ExaConn, template: &str, overflows: bool) {
     }
 }
 
-/// Scenario: DOUBLE combined with DECIMAL evaluates in DOUBLE
+/// Scenario: DOUBLE combined with an exact number evaluates in DOUBLE
 /// Scenario: Exact arithmetic and SUM do not wrap
 /// Scenario: Exact overflow raises Exasol's numeric value out of range
 /// Scenario: Wide exact operands compare exactly and combine in DOUBLE
@@ -4617,4 +4621,661 @@ fn direct_storage_declares_no_comment() {
     );
     assert_eq!(counts[1][0], serde_json::json!(0), "no table comment");
     assert_eq!(counts[2][0], serde_json::json!(0), "no column comment");
+}
+
+/// 2^53 + 1, the least positive integer `Float64` does not hold.
+const BEYOND_FLOAT64: i64 = 9_007_199_254_740_993;
+
+/// Each stored integer type at its minimum (`ID` 1) and maximum (`ID` 2), `INT64` at
+/// ±(2^53 + 1), a `DECIMAL(22,2)` past `Float64`'s exact digits, 32-bit and 64-bit floats holding
+/// 0.12, and a NULL row (`ID` 5).
+fn stored_numerics_batch() -> RecordBatch {
+    let decimal = |values: [Option<i128>; 6], precision, scale| -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values.to_vec())
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        )
+    };
+    let max_36 = 10i128.pow(36) - 1;
+    let d22 = i128::from(BEYOND_FLOAT64);
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        // Row 6 holds an INT past 2^24 beside a NULL 32-bit float, and -0.4, whose ROUND is -0.0.
+        ("ID", Arc::new(Int64Array::from_iter_values(1..=6))),
+        (
+            "I8",
+            Arc::new(Int8Array::from(vec![
+                Some(i8::MIN),
+                Some(i8::MAX),
+                Some(0),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "I16",
+            Arc::new(Int16Array::from(vec![
+                Some(i16::MIN),
+                Some(i16::MAX),
+                Some(0),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "I32",
+            Arc::new(Int32Array::from(vec![
+                Some(i32::MIN),
+                Some(i32::MAX),
+                Some(0),
+                Some(5),
+                None,
+                Some(1_741_606_366),
+            ])),
+        ),
+        (
+            "I64",
+            Arc::new(Int64Array::from(vec![
+                Some(-BEYOND_FLOAT64),
+                Some(BEYOND_FLOAT64),
+                Some(i64::MAX),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "U8",
+            Arc::new(UInt8Array::from(vec![
+                Some(0),
+                Some(u8::MAX),
+                Some(1),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "U16",
+            Arc::new(UInt16Array::from(vec![
+                Some(0),
+                Some(u16::MAX),
+                Some(1),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "U32",
+            Arc::new(UInt32Array::from(vec![
+                Some(0),
+                Some(u32::MAX),
+                Some(1),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "U64",
+            Arc::new(UInt64Array::from(vec![
+                Some(0),
+                Some(u64::MAX),
+                Some(BEYOND_FLOAT64 as u64),
+                Some(5),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "D9",
+            decimal(
+                [
+                    Some(-999_999_999),
+                    Some(999_999_999),
+                    Some(0),
+                    Some(5),
+                    None,
+                    None,
+                ],
+                9,
+                0,
+            ),
+        ),
+        (
+            "D36",
+            decimal(
+                [Some(-max_36), Some(max_36), Some(0), Some(5), None, None],
+                36,
+                0,
+            ),
+        ),
+        (
+            "D22",
+            decimal(
+                [Some(-d22), Some(d22), Some(0), Some(150), None, None],
+                22,
+                2,
+            ),
+        ),
+        (
+            "F32",
+            Arc::new(Float32Array::from(vec![
+                Some(0.12f32),
+                Some(-2.5),
+                Some(0.0),
+                Some(16_777_216.0),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "F64",
+            Arc::new(Float64Array::from(vec![
+                Some(0.12),
+                Some(-2.5),
+                Some(0.0),
+                Some(1234.5),
+                None,
+                Some(-0.4),
+            ])),
+        ),
+        (
+            "D",
+            Arc::new(Date32Array::from(vec![
+                Some(0),
+                Some(19_000),
+                Some(-1),
+                Some(11_016),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "TS",
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(0),
+                Some(1_700_000_000_123_000),
+                Some(-1_000),
+                Some(951_782_400_000_000),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "B",
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+                None,
+            ])),
+        ),
+        (
+            "S",
+            Arc::new(StringArray::from(vec![
+                Some("abc"),
+                Some("abcdefg"),
+                Some("x"),
+                Some("12345"),
+                None,
+                None,
+            ])),
+        ),
+    ];
+    RecordBatch::try_from_iter_with_nullable(
+        columns.into_iter().map(|(name, array)| (name, array, true)),
+    )
+    .unwrap()
+}
+
+/// The columns of [`stored_numerics_batch`] but `ID`.
+const STORED_NUMERICS_COLUMNS: &str =
+    "I8, I16, I32, I64, U8, U16, U32, U64, D9, D36, D22, F32, F64, D, TS, B, S";
+
+/// `STORED_NUMERICS` over the direct-storage virtual schema, with its native copy written.
+fn stored_numerics(conn: &mut ExaConn) -> String {
+    let table = vs_table(VS_DIRECT, "STORED_NUMERICS");
+    create_native_copy(conn, &table, STORED_NUMERICS_COLUMNS);
+    table
+}
+
+/// The expressions of the scalar function sweep: the spike's for #770, then one per migrated
+/// function it lacked.
+fn sweep_expressions() -> Vec<String> {
+    let mut expressions = Vec::new();
+    for column in [
+        "I8", "I16", "I32", "I64", "U8", "U32", "U64", "D9", "D22", "F32", "F64",
+    ] {
+        for form in [
+            "TRUNC({})",
+            "FLOOR({})",
+            "CEIL({})",
+            "ROUND({})",
+            "ROUND({}, -1)",
+            "TRUNC({}, -1)",
+            "ROUND({}, 1)",
+            "ABS({})",
+            "SQRT(ABS({}))",
+            "{} + 1",
+            "{} - 1",
+            "1 - {}",
+            "{} * 3",
+            "{} * 1.5",
+            "{} + F32",
+            "{} - I8",
+        ] {
+            expressions.push(form.replace("{}", column));
+        }
+    }
+    for expression in [
+        "ABS(D36)",
+        "TRUNC(D36)",
+        "ROUND(D36, -1)",
+        "D36 - 1",
+        "D36 * 2",
+        "TRUNC(I64 + 1)",
+        "ABS(I8 - 1)",
+        "TRUNC(SQRT(ABS(F32)), 1)",
+        "ABS(NULLIFZERO(I8))",
+        "ABS(ZEROIFNULL(F32)) + 1",
+        "ABS(GREATEST(F32, F32)) + 1",
+        "ABS(GREATEST(I8, I8))",
+        "ABS(CASE WHEN ID > 0 THEN I8 END)",
+        "ABS(CASE WHEN ID > 0 THEN F32 ELSE 0.5 END) + 1",
+        "ABS(LENGTH(CAST(I8 AS VARCHAR(10))))",
+        "ABS(DIV(I64, 2))",
+        "TRUNC(I64 / 2)",
+        "ABS(MOD(I8, 3))",
+        "ABS(-I8)",
+        "CAST(F32 AS DOUBLE) + 1",
+        "ABS(CAST(F32 AS DECIMAL(9,2)))",
+        "CAST(TRUNC(I64) AS VARCHAR(40))",
+        "TRUNC(I32) || 'x'",
+        "ABS(YEAR(D))",
+        "ABS(D - D)",
+        "D + 1",
+        "1 + D",
+        "D - 1",
+        "D + B",
+        "D + F64",
+        "D - D22 * 0",
+        "TS + 1",
+        "TS - I8",
+        "TS + B",
+        "I8 + TS",
+        "D - D",
+        "TS + 1.5",
+        "D + I8",
+        "D - U8",
+        "TRUNC(D)",
+        "TRUNC(TS)",
+        "TRUNC(D, 'MM')",
+        "ROUND(TS, 'HH')",
+        "ROUND(D22, I8)",
+        "TRUNC(F64, ID)",
+        "DATE_TRUNC('month', D)",
+        "B + 1",
+        "ABS(B)",
+        "MOD(I32, 7)",
+        "DIV(I32, 7)",
+        "EXP(F32)",
+        "LN(ABS(F32) + 1)",
+        "LOG(2, ABS(F64) + 1)",
+        "POWER(F32, 2)",
+        "SIN(F32)",
+        "ATAN2(F32, F64)",
+        "DEGREES(F32)",
+        "ADD_DAYS(D, I8)",
+        "(I32 - I16) / 2",
+        "(I32 - I16) / 3",
+        "LENGTH(S) / 2",
+        "I32 / LENGTH(S)",
+        "SQRT(ABS(I32)) / 2",
+        "ABS(F64) / 2",
+        "LN(ABS(F64) + 1) / LN(2)",
+        "(F64 / 3) / 7",
+        "(I32 / 3) / 7",
+        "ROUND(F32, 2)",
+        "TRUNC(F32, 2)",
+        "I64 + SIGN(F64)",
+        "SIGN(F64) / 3",
+        // ATAN2 over valid arguments; `ATAN2(F32, F64)` meets the documented (0, 0) pair.
+        "ATAN2(F32, F64 + 10)",
+        "I64 / 2",
+        "D22 / 2",
+        "I32 / 25",
+        "I64 / 1024",
+        "D22 / 0.5",
+        "I32 / 0.001",
+        "I32 / -4",
+        "D36 / 2",
+        "I64 / NULLIFZERO(I32)",
+        "D22 / 3",
+        "COALESCE(F32, I32) * 2",
+        "CASE WHEN ID > 5 THEN F32 ELSE I32 END",
+        "NULLIFZERO(ROUND(F64))",
+        "100 / NULLIFZERO(ROUND(F64))",
+        "NULLIF(ROUND(F64), 0)",
+        "CASE ROUND(F64) WHEN 0 THEN 1 ELSE 2 END",
+    ] {
+        expressions.push(expression.to_string());
+    }
+    expressions
+}
+
+/// Where the sweep places an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Position {
+    Select,
+    Where,
+    GroupBy,
+    Max,
+}
+
+const POSITIONS: [Position; 4] = [
+    Position::Select,
+    Position::Where,
+    Position::GroupBy,
+    Position::Max,
+];
+
+/// Sweep expressions whose result is a DATE or TIMESTAMP, so `WHERE` compares them with a date.
+const DATE_RESULTS: &[&str] = &[
+    "D + 1",
+    "1 + D",
+    "D - 1",
+    "D + B",
+    "D + F64",
+    "D - D22 * 0",
+    "TS + 1",
+    "TS - I8",
+    "TS + B",
+    "I8 + TS",
+    "TS + 1.5",
+    "D + I8",
+    "D - U8",
+    "TRUNC(D)",
+    "TRUNC(TS)",
+    "TRUNC(D, 'MM')",
+    "ROUND(TS, 'HH')",
+    "DATE_TRUNC('month', D)",
+    "ADD_DAYS(D, I8)",
+];
+
+/// `expression` at `position` in a query over `{T}`.
+fn sweep_query(expression: &str, position: Position) -> String {
+    let bound = if DATE_RESULTS.contains(&expression) {
+        "DATE '2000-01-01'"
+    } else {
+        "1"
+    };
+    match position {
+        Position::Select => format!("SELECT ID, {expression} FROM {{T}}"),
+        Position::Where => format!("SELECT ID FROM {{T}} WHERE {expression} > {bound}"),
+        Position::GroupBy => {
+            format!("SELECT {expression}, COUNT(*) FROM {{T}} GROUP BY {expression}")
+        }
+        Position::Max => format!("SELECT MAX({expression}) FROM {{T}}"),
+    }
+}
+
+/// The pushdown text that shows the scan computes the expression at `position`.
+fn scan_marker(position: Position) -> &'static str {
+    match position {
+        Position::Select => r#"{"expr":"#,
+        Position::Where => r#""filter":"#,
+        Position::GroupBy => r#""group_keys":"#,
+        Position::Max => r#""arg_expr":"#,
+    }
+}
+
+/// What a sweep case shows where it is not the default: computed in the scan, with native rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Exasol computes it, with native rows.
+    InExasol,
+    /// Native Exasol fails it, and the scan fails with the same error.
+    NativeError,
+    /// Both fail, each error holding its text, with different messages, which is no deviation
+    /// (mission, Core Capability 12). The text keeps an unrelated failure, such as a VM crash, out.
+    BothFail {
+        scan: &'static str,
+        native: &'static str,
+    },
+    /// A value difference `docs/semantic-differences.md` lists.
+    Documented,
+}
+
+const OUT_OF_RANGE_TEXT: &str = "numeric value out of range";
+
+const OUT_OF_RANGE: Outcome = Outcome::BothFail {
+    scan: OUT_OF_RANGE_TEXT,
+    native: OUT_OF_RANGE_TEXT,
+};
+
+const VALUE_POSITIONS: &[Position] = &[Position::Select, Position::GroupBy, Position::Max];
+
+/// Each sweep expression whose outcome at some positions is not the default. `ABS(B)` ran in the
+/// scan on `main` and moved by intent: a BOOLEAN `ABS` does not take.
+const SWEEP_EXCEPTIONS: &[(&str, &[Position], Outcome)] = &[
+    ("TS + 1.5", &POSITIONS, Outcome::InExasol),
+    ("TRUNC(D)", &POSITIONS, Outcome::InExasol),
+    ("TRUNC(TS)", &POSITIONS, Outcome::InExasol),
+    ("TRUNC(D, 'MM')", &POSITIONS, Outcome::InExasol),
+    ("ROUND(TS, 'HH')", &POSITIONS, Outcome::InExasol),
+    ("ROUND(D22, I8)", &POSITIONS, Outcome::InExasol),
+    ("TRUNC(F64, ID)", &POSITIONS, Outcome::InExasol),
+    ("B + 1", &POSITIONS, Outcome::InExasol),
+    ("ABS(B)", &POSITIONS, Outcome::InExasol),
+    // Exasol's quotient is a DOUBLE past 36 digits, which an exact product does not reproduce.
+    ("D36 / 2", &POSITIONS, Outcome::InExasol),
+    // Text compared with a number converts by the session's NLS settings.
+    (
+        "CAST(TRUNC(I64) AS VARCHAR(40))",
+        &[Position::Where],
+        Outcome::InExasol,
+    ),
+    (
+        "TRUNC(I32) || 'x'",
+        &[Position::Where],
+        Outcome::NativeError,
+    ),
+    ("EXP(F32)", VALUE_POSITIONS, Outcome::NativeError),
+    // Past 36 digits, and 16777216 cast to DECIMAL(9,2).
+    ("ROUND(D36, -1)", VALUE_POSITIONS, OUT_OF_RANGE),
+    (
+        "D36 - 1",
+        &[Position::Select, Position::GroupBy],
+        OUT_OF_RANGE,
+    ),
+    ("D36 * 2", VALUE_POSITIONS, OUT_OF_RANGE),
+    (
+        "ABS(CAST(F32 AS DECIMAL(9,2)))",
+        &POSITIONS,
+        Outcome::BothFail {
+            scan: "Failed to cast",
+            native: OUT_OF_RANGE_TEXT,
+        },
+    ),
+    ("D22 + F32", VALUE_POSITIONS, Outcome::Documented),
+    ("SQRT(ABS(D22))", VALUE_POSITIONS, Outcome::Documented),
+    ("D22 / 3", VALUE_POSITIONS, Outcome::Documented),
+    ("ATAN2(F32, F64)", &POSITIONS, Outcome::Documented),
+];
+
+fn sweep_outcome(expression: &str, position: Position) -> Option<Outcome> {
+    SWEEP_EXCEPTIONS
+        .iter()
+        .find(|(e, positions, _)| *e == expression && positions.contains(&position))
+        .map(|(_, _, outcome)| *outcome)
+}
+
+/// Scenario: A stored integer or 32-bit float computes in its Exasol type
+/// Scenario: A scalar call over argument types its function does not take runs in Exasol
+#[test]
+fn scalar_function_sweep_matches_native() {
+    setup();
+    let mut conn = exa_conn();
+    let table = stored_numerics(&mut conn);
+    let cases: Vec<(String, Position)> = sweep_expressions()
+        .into_iter()
+        .flat_map(|e| POSITIONS.map(|p| (e.clone(), p)))
+        .collect();
+    let failures = map_cases(&cases, exa_conn, |conn, (expression, position)| {
+        let query = sweep_query(expression, *position);
+        let marker = scan_marker(*position);
+        let compare = |conn: &mut ExaConn, path, expect| {
+            native_copy_mismatch(conn, &table, NATIVE_COPY, &query, path, expect)
+        };
+        match sweep_outcome(expression, *position) {
+            None => compare(conn, PathCheck::Has(marker), Expect::Rows),
+            Some(Outcome::InExasol) => compare(conn, PathCheck::Lacks(marker), Expect::Rows),
+            Some(Outcome::NativeError) => compare(conn, PathCheck::Unchecked, Expect::Error),
+            Some(Outcome::BothFail { scan, native }) => {
+                let error = |conn: &mut ExaConn, t: &str| {
+                    let resp = conn.try_execute(&query.replace("{T}", t));
+                    (resp["status"] == "error").then(|| resp["exception"]["text"].to_string())
+                };
+                let got = (error(conn, &table), error(conn, NATIVE_COPY));
+                let holds = |e: &Option<String>, text| e.as_ref().is_some_and(|e| e.contains(text));
+                (!(holds(&got.0, scan) && holds(&got.1, native))).then(|| {
+                    format!("`{query}` must fail with `{scan}` and natively `{native}`: {got:?}")
+                })
+            }
+            Some(Outcome::Documented) => None,
+        }
+    });
+    let failures: Vec<String> = failures.into_iter().flatten().collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Scenario: A stored integer or 32-bit float computes in its Exasol type
+#[test]
+fn stored_numeric_types_compute_in_exasol_types() {
+    setup();
+    let mut conn = exa_conn();
+    let table = stored_numerics(&mut conn);
+    // A 32-bit 0.12 computes as the DOUBLE 0.11999999731779099 on both sides, so every row holds.
+    // SIGN is DECIMAL(1,0), so 2^53 + 1 plus SIGN(-2.5) is exactly 2^53, not 2^53 - 1.
+    let cases = [
+        "SELECT ID FROM {T} WHERE F32 + 1 = CAST(F32 AS DOUBLE) + 1",
+        "SELECT ID FROM {T} WHERE I64 + SIGN(F64) = 9007199254740992",
+    ];
+    let failures = map_cases(&cases, exa_conn, |conn, query| {
+        native_copy_mismatch(
+            conn,
+            &table,
+            NATIVE_COPY,
+            query,
+            PathCheck::Has(r#""filter":"#),
+            Expect::Rows,
+        )
+    });
+    let failures: Vec<String> = failures.into_iter().flatten().collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Scenario: A scalar call over argument types its function does not take runs in Exasol
+#[test]
+fn calls_over_untaken_argument_types_run_in_exasol() {
+    setup();
+    let mut conn = exa_conn();
+    let table = stored_numerics(&mut conn);
+    // Exasol rejects a DATE argument of SQRT before it pushes anything down. The sweep covers
+    // `ABS(B)` in every position.
+    let found = native_copy_mismatch(
+        &mut conn,
+        &table,
+        NATIVE_COPY,
+        "SELECT ID, SQRT(D) FROM {T}",
+        PathCheck::Unchecked,
+        Expect::Error,
+    );
+    assert!(found.is_none(), "{found:?}");
+}
+
+/// Scenario: A division of a wide integer or a scaled DECIMAL computes in DOUBLE in the scan
+/// Scenario: A division by a literal of only factors 2 and 5 multiplies by its exact reciprocal
+/// Scenario: FLOAT_DIV renders true float division in the DataFusion dialect
+#[test]
+fn dividing_wide_integers_and_scaled_decimals_stays_in_the_scan() {
+    setup();
+    let mut conn = exa_conn();
+    let table = stored_numerics(&mut conn);
+    // 4 / 4 keeps the DOUBLE quotient exact, so a native comparison holds.
+    let cases: Vec<(String, &[PathCheck])> = vec![
+        (
+            "SELECT SUM(I64 / NULLIFZERO(I32)) FROM {T} WHERE ID = 4".to_string(),
+            &[PathCheck::Has(r#""arg_expr":"#)],
+        ),
+        (
+            "SELECT ID FROM {T} WHERE I64 / NULLIFZERO(I32) > 50000".to_string(),
+            &[PathCheck::Has(r#""filter":"#)],
+        ),
+        (
+            "SELECT SUM(I32) FROM {T} WHERE I64 / 100 > 5".to_string(),
+            &[PathCheck::Has(r#""filter":"#), PathCheck::Split],
+        ),
+        (
+            "SELECT MAX(COALESCE(F32, I32) * 2) + 1 FROM {T}".to_string(),
+            &[PathCheck::Split],
+        ),
+        (
+            "SELECT MAX(100 / NULLIFZERO(ROUND(F64)) * 2) + 1 FROM {T}".to_string(),
+            &[PathCheck::Split],
+        ),
+        (
+            "SELECT COUNT(*) FROM {T} GROUP BY NULLIFZERO(ROUND(F64)) ORDER BY 1".to_string(),
+            &[PathCheck::Split],
+        ),
+        // Exasol folds 5 * 5 before the adapter sees it, so the reciprocal rewrite still applies.
+        // A DOUBLE quotient returns the same rows here, so the plan pins the exact product.
+        (
+            "SELECT ID FROM {T} WHERE (I32 / (5 * 5)) * (5 * 5) = I32".to_string(),
+            &[PathCheck::Has(r#""filter":"#), PathCheck::Has("* 0.04)")],
+        ),
+    ];
+    let failures = map_cases(&cases, exa_conn, |conn, (query, paths)| {
+        native_copy_mismatch(
+            conn,
+            &table,
+            NATIVE_COPY,
+            query,
+            PathCheck::Unchecked,
+            Expect::Rows,
+        )
+        .or_else(|| {
+            // One pushdown statement serves every path check of the case.
+            let plan = isolated_pushdown_statement(conn, &query.replace("{T}", &table));
+            let path = paths.iter().find(|path| !path.holds(query, &plan))?;
+            Some(format!("`{query}` must take {path:?}: {plan}"))
+        })
+    });
+    let failures: Vec<String> = failures.into_iter().flatten().collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Scenario: A division of a wide integer or a scaled DECIMAL computes in DOUBLE in the scan
+#[test]
+fn a_scaled_decimal_quotient_differs_from_native_in_its_last_digits() {
+    setup();
+    let mut conn = exa_conn();
+    let table = stored_numerics(&mut conn);
+    let query = "SELECT D22 / 3 FROM {T} WHERE ID = 2";
+    let plan = explain_virtual_sql(&mut conn, &query.replace("{T}", &table));
+    assert!(plan.contains("vs_checked_float_div"), "{plan}");
+    let quotient = |conn: &mut ExaConn, from: &str| {
+        let resp = conn.execute(&query.replace("{T}", from));
+        let result_set = &resp["responseData"]["results"][0]["resultSet"];
+        parse_numeric(&conn.fetch_result_columns(result_set)[0][0])
+    };
+    // docs/semantic-differences.md: Float64 rounds the 16-digit dividend before it divides.
+    assert_eq!(quotient(&mut conn, &table), 30_023_997_515_803.312);
+    assert_eq!(quotient(&mut conn, NATIVE_COPY), 30_023_997_515_803.305);
 }

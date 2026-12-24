@@ -9,15 +9,15 @@ use crate::exasol_type::{Decimal, ExasolType, MAX_DECIMAL_PRECISION, MAX_FRACTIO
 use crate::expr::{Column, CompareOp, Expr, JsonValueCall, Literal, ScalarCall};
 use crate::json_value::{ScanJsonValue, returning_type};
 use crate::scalar_functions::{
-    AggregateFunction, DateResult, ExtractField, IntegerArg, ResultRule, ScalarFunction, ScanForm,
-    ScanRewrite, TextArgs,
+    AggregateFunction, ArgType, ExtractField, IntegerArg, ResultRule, ScalarFunction, Scan,
+    ScanForm, ScanRewrite, TextArgs, Typing,
 };
 use crate::scan_sql;
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::version::ExasolVersion;
 use crate::{
-    ADD_DAYS_FN, DATE_TRUNC_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql,
-    in_list_sql, is_null_literal, junction_sql, short,
+    DATE_TRUNC_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql,
+    is_null_literal, junction_sql, short,
 };
 
 /// The Exasol type of a `column` node, keyed however the caller binds columns.
@@ -38,7 +38,7 @@ pub(crate) enum Inferred {
     /// Exasol.
     Exact(ExasolType),
     /// The kind is proven, its parameters are not.
-    Partial(Partial),
+    Kind(Kind),
     /// A NULL literal, NULL in every type.
     Null,
     Unknown,
@@ -52,7 +52,7 @@ pub(crate) enum Inferred {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Partial {
+pub(crate) enum Kind {
     /// CHAR or VARCHAR.
     Text,
     /// DECIMAL(p,0).
@@ -95,7 +95,7 @@ impl Inferred {
     pub(crate) fn is_text(self) -> bool {
         match self {
             Self::Exact(ty) => ty.is_character(),
-            other => other == Self::Partial(Partial::Text),
+            other => other == Self::Kind(Kind::Text),
         }
     }
 
@@ -103,19 +103,19 @@ impl Inferred {
     fn is_integer(self) -> bool {
         match self {
             Self::Exact(ExasolType::Decimal(d)) => d.scale() == 0,
-            other => matches!(other, Self::Partial(Partial::Integer) | Self::Null),
+            other => matches!(other, Self::Kind(Kind::Integer) | Self::Null),
         }
     }
 
     pub(crate) fn is_numeric(self) -> bool {
         match self {
             Self::Exact(ty) => matches!(ty, ExasolType::Decimal(_) | ExasolType::DoublePrecision),
-            other => other.is_integer() || other == Self::Partial(Partial::Number),
+            other => other.is_integer() || other == Self::Kind(Kind::Number),
         }
     }
 
     fn is_timestamp(self) -> bool {
-        self == Self::Partial(Partial::Timestamp) || self.timestamp_precision().is_some()
+        self == Self::Kind(Kind::Timestamp) || self.timestamp_precision().is_some()
     }
 
     pub(crate) fn is_datetime(self) -> bool {
@@ -167,12 +167,10 @@ impl Inferred {
         };
         match exact {
             Some(ty) => Self::Exact(ty),
-            None if self.is_text() && other.is_text() => Self::Partial(Partial::Text),
-            None if self.is_integer() && other.is_integer() => Self::Partial(Partial::Integer),
-            None if self.is_numeric() && other.is_numeric() => Self::Partial(Partial::Number),
-            None if self.is_timestamp() && other.is_timestamp() => {
-                Self::Partial(Partial::Timestamp)
-            }
+            None if self.is_text() && other.is_text() => Self::Kind(Kind::Text),
+            None if self.is_integer() && other.is_integer() => Self::Kind(Kind::Integer),
+            None if self.is_numeric() && other.is_numeric() => Self::Kind(Kind::Number),
+            None if self.is_timestamp() && other.is_timestamp() => Self::Kind(Kind::Timestamp),
             None => Self::Unknown,
         }
     }
@@ -216,7 +214,7 @@ fn derived_timestamp(precision: u8, version: ExasolVersion) -> Inferred {
         ExasolVersion::Unknown if exasol_2025 == ExasolType::BARE_TIMESTAMP => {
             Inferred::Exact(exasol_2025)
         }
-        ExasolVersion::Unknown => Inferred::Partial(Partial::Timestamp),
+        ExasolVersion::Unknown => Inferred::Kind(Kind::Timestamp),
     }
 }
 
@@ -243,7 +241,7 @@ impl Seconds {
     /// Without a fraction they are no integer for the text rule: their text differs by version.
     fn inferred(self) -> Inferred {
         self.fraction()
-            .map_or(Inferred::Partial(Partial::Number), |fraction| {
+            .map_or(Inferred::Kind(Kind::Number), |fraction| {
                 Inferred::Exact(seconds_type(fraction))
             })
     }
@@ -268,7 +266,12 @@ fn second_argument(node: &Expr) -> Option<(&Expr, bool)> {
             field: ExtractField::Second,
             argument,
         } => Some((argument, true)),
-        Expr::Scalar(call) if call.function.scan == ScanForm::Rewrite(ScanRewrite::Second) => {
+        Expr::Scalar(call)
+            if matches!(
+                call.function.typing,
+                Typing::Single(_, ScanForm::Rewrite(ScanRewrite::Second))
+            ) =>
+        {
             match call.arguments.as_slice() {
                 [argument] => Some((argument, false)),
                 _ => None,
@@ -355,7 +358,41 @@ fn to_integer_argument<'e>(
     Ok(operand.with_sql(sql))
 }
 
+impl ArgType {
+    fn matches(self, ty: Inferred) -> bool {
+        match self {
+            Self::Exact(exact) => ty == Inferred::Exact(exact),
+            Self::Kind(Kind::Text) => ty.is_text(),
+            Self::Kind(Kind::Integer) => ty.is_integer(),
+            Self::Kind(Kind::Number) => ty.is_numeric(),
+            Self::Kind(Kind::Timestamp) => ty.is_timestamp(),
+            Self::IntegerUpTo(digits) => {
+                ty == Inferred::Null || ty.integer_precision().is_some_and(|p| p <= digits)
+            }
+        }
+    }
+}
+
 impl ScalarFunction {
+    /// The result rule and the scan of a call over arguments of these types: of the first overload
+    /// that takes them, `None` when none does.
+    pub(crate) fn resolve(&self, types: &[Inferred]) -> Option<(ResultRule, Scan)> {
+        match self.typing {
+            Typing::Single(result, form) => Some((result, Scan::Form(form))),
+            Typing::Overloads(overloads) => overloads
+                .iter()
+                .find(|overload| {
+                    overload.args.len() == types.len()
+                        && overload
+                            .args
+                            .iter()
+                            .zip(types)
+                            .all(|(a, ty)| a.matches(*ty))
+                })
+                .map(|overload| (overload.result, overload.scan)),
+        }
+    }
+
     /// Whether Exasol converts the argument at `position` to text.
     fn takes_text(self, position: usize) -> bool {
         match self.text_args {
@@ -377,56 +414,38 @@ impl ScalarFunction {
 
 impl ResultRule {
     fn result_type(self, args: &[Inferred], version: ExasolVersion) -> Inferred {
-        let partial = Inferred::Partial;
+        let kind = Inferred::Kind;
         match self {
-            ResultRule::Text => partial(Partial::Text),
-            ResultRule::Integer => partial(Partial::Integer),
+            ResultRule::Text => kind(Kind::Text),
+            ResultRule::Integer => kind(Kind::Integer),
             ResultRule::FixedInteger(precision) => {
                 Inferred::Exact(ExasolType::decimal(precision, 0))
             }
-            ResultRule::Number => partial(Partial::Number),
-            ResultRule::DayArithmetic => match day_operands(args) {
-                Some(DayOperands { date, .. }) => args[date],
-                None if args == [DATE, DATE] => partial(Partial::Integer),
-                None => ResultRule::Arithmetic.result_type(args, version),
-            },
-            ResultRule::Arithmetic if args.iter().all(|ty| ty.is_integer()) => {
-                partial(Partial::Integer)
+            ResultRule::ExactInteger(digits) => args
+                .iter()
+                .map(|ty| ty.integer_precision())
+                .collect::<Option<Vec<u8>>>()
+                .and_then(|precisions| digits.of(&precisions))
+                .and_then(|precision| Decimal::new(precision, 0))
+                .map_or(kind(Kind::Integer), |d| {
+                    Inferred::Exact(ExasolType::Decimal(d))
+                }),
+            ResultRule::Number => kind(Kind::Number),
+            ResultRule::Double => DOUBLE,
+            ResultRule::Argument(position) => {
+                args.get(position).copied().unwrap_or(Inferred::Unknown)
             }
-            ResultRule::Arithmetic | ResultRule::NumberOverNumbers
-                if args.iter().all(|ty| ty.is_numeric()) =>
-            {
-                partial(Partial::Number)
-            }
-            ResultRule::FirstArgument => args.first().copied().unwrap_or(Inferred::Unknown),
             ResultRule::Unified => union_of(args, version),
-            ResultRule::DateAddition(date_result) => match args.first() {
-                Some(&DATE) => match date_result {
-                    DateResult::Date => DATE,
-                    DateResult::Timestamp => derived_timestamp(0, version),
-                },
-                Some(&first) if first.is_timestamp() => first,
-                _ => Inferred::Unknown,
-            },
-            ResultRule::Truncated => match args.get(1) {
-                Some(&source) if source == DATE || source.is_timestamp() => source,
-                _ => Inferred::Unknown,
-            },
             ResultRule::Date => DATE,
-            ResultRule::Timestamp => match args.first().copied() {
-                Some(DATE) => derived_timestamp(0, version),
-                Some(source) => match source.timestamp_precision() {
+            ResultRule::Timestamp => kind(Kind::Timestamp),
+            ResultRule::DerivedTimestamp(precision) => derived_timestamp(precision, version),
+            ResultRule::DerivedTimestampOf(position) => {
+                match args.get(position).and_then(|ty| ty.timestamp_precision()) {
                     Some(precision) => derived_timestamp(precision, version),
-                    None if source.is_text() => {
-                        derived_timestamp(TimestampUnit::Nanosecond.digits(), version)
-                    }
-                    None => partial(Partial::Timestamp),
-                },
-                None => partial(Partial::Timestamp),
-            },
-            ResultRule::Arithmetic | ResultRule::NumberOverNumbers | ResultRule::Other => {
-                Inferred::Unknown
+                    None => kind(Kind::Timestamp),
+                }
             }
+            ResultRule::Other => Inferred::Unknown,
         }
     }
 }
@@ -517,13 +536,25 @@ impl<'a> ScanTyping<'a> {
         let Expr::Scalar(call) = node else {
             return false;
         };
+        let types: Vec<Inferred> = call
+            .arguments
+            .iter()
+            .map(|argument| self.infer_type(argument))
+            .collect();
         let computes_a_date = matches!(
-            call.function.scan,
-            ScanForm::DateAddition(_) | ScanForm::Rewrite(ScanRewrite::ToTimestamp)
-        ) || call.function.result == ResultRule::DayArithmetic;
+            resolve(call, &types),
+            Some((
+                _,
+                Scan::Form(
+                    ScanForm::DateAddition(_)
+                        | ScanForm::DayCount { .. }
+                        | ScanForm::Rewrite(ScanRewrite::ToTimestamp)
+                )
+            ))
+        );
         computes_a_date
             && self
-                .infer_type(node)
+                .scalar_type(call, &types)
                 .value_digits()
                 .is_some_and(|digits| digits > TimestampUnit::Microsecond.digits())
     }
@@ -751,7 +782,13 @@ impl<'a> ScanTyping<'a> {
                         // Units that meet only through the unit rule turn it into a searched CASE.
                         match self.compared_each(&basis, &pairs)? {
                             Some(conditions) => (None, conditions),
-                            None => (Some(basis.sql), sqls(whens)),
+                            None => (
+                                Some(without_negative_zero(basis.sql, basis.ty)),
+                                whens
+                                    .into_iter()
+                                    .map(|when| without_negative_zero(when.sql, when.ty))
+                                    .collect(),
+                            ),
                         }
                     }
                     None => {
@@ -779,7 +816,8 @@ impl<'a> ScanTyping<'a> {
             }
             Expr::Scalar(call) => {
                 let arguments = operands(&call.arguments)?;
-                let ty = self.scalar_type(call, &types(&arguments));
+                let resolved = resolve(call, &types(&arguments));
+                let ty = self.resolved_type(call, &types(&arguments), resolved);
                 // Exasol 8 declares a nanosecond column TIMESTAMP(3), but the scan reads nanoseconds.
                 let source_digits = call
                     .arguments
@@ -787,7 +825,15 @@ impl<'a> ScanTyping<'a> {
                     .and_then(Expr::as_column)
                     .and_then(|column| self.columns.source_digits(column));
                 (
-                    scan_scalar(node, call, arguments, ty, source_digits, self.counts)?,
+                    scan_scalar(
+                        node,
+                        call,
+                        resolved,
+                        arguments,
+                        ty,
+                        source_digits,
+                        self.counts,
+                    )?,
                     ty,
                 )
             }
@@ -821,7 +867,7 @@ impl<'a> ScanTyping<'a> {
                 false => Temporal::Unplaced,
             });
         }
-        if operand.ty == Inferred::Partial(Partial::Timestamp) {
+        if operand.ty == Inferred::Kind(Kind::Timestamp) {
             return Some(Temporal::Unplaced);
         }
         let source = operand
@@ -868,7 +914,7 @@ impl<'a> ScanTyping<'a> {
             .into_iter()
             .any(|(temporal, operand)| {
                 matches!(temporal, Temporal::Unplaced)
-                    || operand.ty == Inferred::Partial(Partial::Timestamp)
+                    || operand.ty == Inferred::Kind(Kind::Timestamp)
                     || matches!(temporal, Temporal::Literal(literal) if !literal.is_representable())
             });
         if unplaced {
@@ -986,7 +1032,7 @@ impl<'a> ScanTyping<'a> {
         match literal {
             Literal::Null => Inferred::Null,
             Literal::Bool(_) => BOOLEAN,
-            Literal::String(_) => Inferred::Partial(Partial::Text),
+            Literal::String(_) => Inferred::Kind(Kind::Text),
             Literal::Double(_) => DOUBLE,
             Literal::ExactNumeric(value) => exact_numeric_type(value),
             Literal::Date(_) => DATE,
@@ -1004,13 +1050,26 @@ impl<'a> ScanTyping<'a> {
 
     /// Exasol's type of a scalar call over arguments of these types, a one-argument `SECOND` aside.
     fn scalar_type(self, call: &ScalarCall, arguments: &[Inferred]) -> Inferred {
-        let ty = call.function.result.result_type(arguments, self.version);
-        let truncates_nanoseconds = call.function.scan == ScanForm::DateTrunc
+        self.resolved_type(call, arguments, resolve(call, arguments))
+    }
+
+    /// [`Self::scalar_type`] of a call already resolved to `resolved`.
+    fn resolved_type(
+        self,
+        call: &ScalarCall,
+        arguments: &[Inferred],
+        resolved: Option<(ResultRule, Scan)>,
+    ) -> Inferred {
+        let Some((result, scan)) = resolved else {
+            return Inferred::Unknown;
+        };
+        let ty = result.result_type(arguments, self.version);
+        let truncates_nanoseconds = scan == Scan::Form(ScanForm::DateTrunc)
             && arguments
                 .get(1)
                 .and_then(|source| source.value_digits())
                 .is_some_and(|digits| digits > TimestampUnit::Microsecond.digits());
-        match format_digits(call) {
+        match format_digits(call, scan) {
             Some(digits) => ty.holding(digits),
             None if truncates_nanoseconds => ty.holding(TimestampUnit::Microsecond.digits()),
             None => ty,
@@ -1217,8 +1276,8 @@ impl BareForm {
 }
 
 /// The `n` of a `TO_TIMESTAMP` format's `FFn`, or 0, when the format is a literal it translates.
-fn format_digits(call: &ScalarCall) -> Option<u8> {
-    if call.function.result != ResultRule::Timestamp {
+fn format_digits(call: &ScalarCall, scan: Scan) -> Option<u8> {
+    if scan != Scan::Form(ScanForm::Rewrite(ScanRewrite::ToTimestamp)) {
         return None;
     }
     call.arguments
@@ -1232,7 +1291,7 @@ fn format_digits(call: &ScalarCall) -> Option<u8> {
 fn exact_numeric_type(value: &str) -> Inferred {
     integer_digits(value)
         .and_then(|digits| Decimal::new(digits, 0))
-        .map_or(Inferred::Partial(Partial::Number), |d| {
+        .map_or(Inferred::Kind(Kind::Number), |d| {
             Inferred::Exact(ExasolType::Decimal(d))
         })
 }
@@ -1246,7 +1305,7 @@ fn timestamp_literal_type(value: &str, version: ExasolVersion) -> Inferred {
             let digits = u8::try_from(literal.significant_digits()).unwrap_or(p);
             derived_timestamp(p, version).holding(digits)
         }
-        _ => Inferred::Partial(Partial::Timestamp),
+        _ => Inferred::Kind(Kind::Timestamp),
     }
 }
 
@@ -1268,6 +1327,7 @@ fn convert_arguments<'e>(
 fn scan_scalar(
     node: &Expr,
     call: &ScalarCall,
+    resolved: Option<(ResultRule, Scan)>,
     arguments: Vec<Operand>,
     ty: Inferred,
     source_digits: Option<u8>,
@@ -1275,34 +1335,45 @@ fn scan_scalar(
 ) -> Result<String, UdfError> {
     let function = call.function;
     let types = types(&arguments);
+    let (result, form) = match resolved {
+        Some((result, Scan::Form(form))) => (result, form),
+        Some((_, Scan::Exasol(reason))) => {
+            return Err(decline(format!("{reason}: {}", short(node))));
+        }
+        None => {
+            return Err(decline(format!(
+                "{} takes no arguments of these types in the scan: {}",
+                function.name,
+                short(node)
+            )));
+        }
+    };
     let arguments = convert_arguments(arguments, |i, argument| {
         if function.takes_text(i) {
             to_text(argument)
-        } else {
+        } else if let Some(arg) = function.integer_arg(i) {
+            to_integer_argument(argument, arg, function.name)
+        } else if function.parameters.contains(&i) {
             Ok(argument)
+        } else {
+            at_exasol_type(argument)
         }
     })?;
-    let arguments = convert_arguments(arguments, |i, argument| match function.integer_arg(i) {
-        Some(arg) => to_integer_argument(argument, arg, function.name),
-        None => Ok(argument),
-    })?;
-    let arguments = sqls(arguments);
-    if function.result == ResultRule::Unified {
-        let arguments = unify_branches(node, &call.arguments, arguments, &types, ty)?;
-        return scan_sql::scalar(call, &arguments);
+    let mut arguments = sqls(arguments);
+    if result == ResultRule::Unified {
+        let mut arguments = unify_branches(node, &call.arguments, arguments, &types, ty)?;
+        if form == ScanForm::Rewrite(ScanRewrite::NullIf) {
+            arguments = arguments
+                .into_iter()
+                .map(|argument| without_negative_zero(argument, ty))
+                .collect();
+        }
+        return scan_sql::scalar(call, form, &arguments);
     }
-    if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = function.scan {
+    if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = form {
         return time_difference(node, unit_seconds, &call.arguments, arguments, &types);
     }
-    if function.result == ResultRule::DayArithmetic {
-        if let Some(operands) = day_operands(&types) {
-            return day_arithmetic(node, call, arguments, &types, operands, counts);
-        }
-        refuse_unmatched_day_arithmetic(node, function, &types)?;
-    }
-    let mut arguments = if let ScanForm::DateAddition(_) = function.scan {
-        date_addition(node, call.arguments.get(1), arguments, &types, counts)?
-    } else {
+    if !matches!(form, ScanForm::DayCount { .. } | ScanForm::DateAddition(_)) {
         let converted: Vec<Inferred> = types
             .iter()
             .enumerate()
@@ -1314,39 +1385,55 @@ fn scan_scalar(
             .map(|(_, ty)| *ty)
             .collect();
         refuse_implicit_text(node, &converted)?;
-        arguments
-    };
-    match function.scan {
-        // DataFusion has no DATE or TIMESTAMP form of TRUNC or ROUND, and takes no DECIMAL digit count.
-        ScanForm::Call("trunc" | "round")
-            if !types.iter().all(|ty| ty.is_numeric())
-                || !call.arguments.get(1).is_none_or(is_scan_digit_count) =>
-        {
-            return Err(decline(format!(
-                "{} computes over numbers only, with a whole-number literal digit count from -36 to 36: {}",
-                function.name,
-                short(node)
-            )));
-        }
-        // DataFusion takes an integer through Float64, exact only to 2^53, and its `round` keeps the
-        // integer width, which a carry can leave.
-        ScanForm::Call("trunc" | "round" | "floor" | "ceil") if types[0].is_integer() => {
-            let precision = types[0]
-                .integer_precision()
-                .unwrap_or(crate::exasol_type::MAX_DECIMAL_PRECISION);
-            arguments[0] = scan_sql::cast(&arguments[0], ExasolType::decimal(precision, 0))?;
-        }
+    }
+    match form {
         ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types, source_digits),
-        ScanForm::IntegerDiv if !types.iter().all(|ty| ty.is_integer()) => {
+        ScanForm::DayCount { date, subtracts } => {
+            let count = 1 - date;
+            arguments = date_addition(
+                node,
+                call.arguments.get(count),
+                vec![arguments[date].clone(), arguments[count].clone()],
+                &[types[date], types[count]],
+                counts,
+            )?;
+            if subtracts {
+                // DataFusion negates no unsigned integer, which a Parquet column can hold.
+                arguments[1] = format!("(0 - ({}))", arguments[1]);
+            }
+        }
+        ScanForm::DateAddition(_) => {
+            arguments = date_addition(node, call.arguments.get(1), arguments, &types, counts)?;
+        }
+        ScanForm::Rewrite(ScanRewrite::NullIfZero) => {
+            arguments[0] = without_negative_zero(std::mem::take(&mut arguments[0]), types[0]);
+        }
+        ScanForm::ExactQuotient => {
+            let reciprocal = call.arguments.get(1).and_then(Reciprocal::of);
+            arguments[1] = reciprocal
+                .expect("an exact quotient has a literal divisor")
+                .sql();
+        }
+        ScanForm::Rounding(_) if !call.arguments.get(1).is_none_or(is_scan_digit_count) => {
             return Err(decline(format!(
-                "{} computes over integer operands only: {}",
+                "{} rounds to a whole-number literal digit count from -36 to 36 only: {}",
                 function.name,
                 short(node)
             )));
+        }
+        // An integer of unknown precision has no Exasol type to cast to, and DataFusion takes an
+        // integer through Float64, exact only to 2^53, unless it is a DECIMAL.
+        ScanForm::Rounding(_)
+            if types[0].is_integer() && types[0].integer_precision().is_none() =>
+        {
+            arguments[0] =
+                scan_sql::cast(&arguments[0], ExasolType::decimal(MAX_DECIMAL_PRECISION, 0))?;
         }
         // An unknown version proves no digits, so the format's own `FFn` gives them.
         ScanForm::Rewrite(ScanRewrite::ToTimestamp) => {
-            let digits = ty.value_digits().or_else(|| format_digits(call));
+            let digits = ty
+                .value_digits()
+                .or_else(|| format_digits(call, Scan::Form(form)));
             if let Some(digits @ 7..) = digits
                 && !counts
             {
@@ -1356,16 +1443,144 @@ fn scan_scalar(
         }
         _ => {}
     }
-    let scalar = scan_sql::scalar(call, &arguments)?;
+    let scalar = scan_sql::scalar(call, form, &arguments)?;
     if counts {
         return Ok(scan_sql::nanosecond_count_call(&scalar));
     }
-    match function.scan {
-        _ if function.result == ResultRule::Text => Ok(scan_sql::empty_as_null(&scalar)),
-        _ if may_compute_non_finite(function, &types) => {
-            Ok(scan_sql::checked_finite(&scalar, function.name))
+    if result == ResultRule::Text {
+        Ok(scan_sql::empty_as_null(&scalar))
+    } else if may_compute_non_finite(function, form, &types) {
+        Ok(scan_sql::checked_finite(&scalar, function.name))
+    } else {
+        Ok(scalar)
+    }
+}
+
+/// `operand` in the Exasol type of its value, so the stored Arrow type (`INT8`, a 32-bit `FLOAT`)
+/// never reaches a calculation. A literal or a CAST already renders in its own type.
+fn at_exasol_type(operand: Operand) -> Result<Operand, UdfError> {
+    if operand.node.as_literal().is_some() || matches!(operand.node, Expr::Cast { .. }) {
+        return Ok(operand);
+    }
+    match operand.ty {
+        Inferred::Exact(ty @ ExasolType::Decimal(d)) if d.scale() == 0 => {
+            let sql = scan_sql::cast(&operand.sql, ty)?;
+            Ok(operand.with_sql(sql))
         }
-        _ => Ok(scalar),
+        Inferred::Exact(ty @ ExasolType::DoublePrecision) => {
+            let sql = scan_sql::cast(&operand.sql, ty)?;
+            Ok(operand.with_sql(sql))
+        }
+        _ => Ok(operand),
+    }
+}
+
+/// `sql` plus 0 where it can hold -0.0, which that turns into 0: DataFusion's `nullif` and simple
+/// CASE compare -0.0 and 0 apart, where Exasol matches them. Each operand still renders once.
+fn without_negative_zero(sql: String, ty: Inferred) -> String {
+    if ty == DOUBLE || ty == Inferred::Kind(Kind::Number) {
+        format!("({sql} + 0)")
+    } else {
+        sql
+    }
+}
+
+/// The overload of `call` over `types`. Exasol divides an exact number by a literal of only
+/// factors 2 and 5 into an exact DECIMAL, which no overload's types tell.
+fn resolve(call: &ScalarCall, types: &[Inferred]) -> Option<(ResultRule, Scan)> {
+    let resolved = call.function.resolve(types)?;
+    if resolved.1 != Scan::Form(ScanForm::FloatDiv) || types[0] == DOUBLE {
+        return Some(resolved);
+    }
+    let Some(reciprocal) = call.arguments.get(1).and_then(Reciprocal::of) else {
+        return Some(resolved);
+    };
+    Some(match types[0] {
+        Inferred::Exact(ExasolType::Decimal(dividend)) if reciprocal.fits(dividend) => {
+            (ResultRule::Number, Scan::Form(ScanForm::ExactQuotient))
+        }
+        _ => (
+            ResultRule::Number,
+            Scan::Exasol(
+                "Exasol divides an exact number by a literal of only factors 2 and 5 into an exact DECIMAL, which needs the dividend's DECIMAL type and at most 36 digits",
+            ),
+        ),
+    })
+}
+
+/// The exact reciprocal `±c × 10^-e` of a literal divisor of only factors 2 and 5: `1 / 25` is
+/// `4 × 10^-2`, `1 / 0.001` is `1 × 10^3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reciprocal {
+    negative: bool,
+    c: u128,
+    e: i32,
+}
+
+impl Reciprocal {
+    fn of(divisor: &Expr) -> Option<Self> {
+        let Some(Literal::ExactNumeric(value)) = divisor.as_literal() else {
+            return None;
+        };
+        let (negative, digits) = match value.strip_prefix('-') {
+            Some(digits) => (true, digits),
+            None => (false, value.as_str()),
+        };
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let mut m: u128 = format!("{whole}{fraction}").parse().ok()?;
+        let mut k = i32::try_from(fraction.len()).ok()?;
+        if m == 0 {
+            return None;
+        }
+        while m.is_multiple_of(10) {
+            m /= 10;
+            k -= 1;
+        }
+        let mut exponents = [0u32; 2];
+        for (exponent, factor) in exponents.iter_mut().zip([2, 5]) {
+            while m.is_multiple_of(factor) {
+                m /= factor;
+                *exponent += 1;
+            }
+        }
+        if m != 1 {
+            return None;
+        }
+        let [twos, fives] = exponents;
+        let shift = twos.max(fives);
+        let c = 2u128.checked_pow(shift - twos)? * 5u128.checked_pow(shift - fives)?;
+        Some(Self {
+            negative,
+            c,
+            e: i32::try_from(shift).ok()? - k,
+        })
+    }
+
+    /// Whether Exasol's quotient of a `dividend` by this divisor is a DECIMAL, past 36 digits a
+    /// DOUBLE: it has at most the product's digits and one integer digit beside its scale.
+    fn fits(self, dividend: Decimal) -> bool {
+        let max = i32::from(MAX_DECIMAL_PRECISION);
+        let c_digits = i32::try_from(self.c.to_string().len()).unwrap_or(i32::MAX);
+        i32::from(dividend.precision()) + c_digits + (-self.e).max(0) <= max
+            && i32::from(dividend.scale()) + self.e.max(0) < max
+    }
+
+    fn sql(self) -> String {
+        let digits = self.c.to_string();
+        let magnitude = match usize::try_from(self.e) {
+            Err(_) => format!("{digits}{}", "0".repeat(self.e.unsigned_abs() as usize)),
+            Ok(0) => digits,
+            Ok(e) if digits.len() > e => {
+                let (whole, fraction) = digits.split_at(digits.len() - e);
+                format!("{whole}.{fraction}")
+            }
+            Ok(e) => format!("0.{}{digits}", "0".repeat(e - digits.len())),
+        };
+        if self.negative {
+            format!("(-{magnitude})")
+        } else {
+            magnitude
+        }
     }
 }
 
@@ -1429,101 +1644,19 @@ fn date_trunc(
             Ok(format!("{DATE_TRUNC_FN}('{calendar}', {source})"))
         }
         (Some(calendar), Some(_)) => Ok(format!("{DATE_TRUNC_FN}('{calendar}', {source})")),
-        (None, Some(_)) => scan_sql::scalar(call, &arguments),
+        (None, Some(_)) => scan_sql::scalar(call, ScanForm::DateTrunc, &arguments),
         (_, None) => refuse("over a source that is no proven DATE or TIMESTAMP"),
     }
 }
 
 /// Whether DataFusion may return a non-finite value for `function` over arguments of these types:
-/// arithmetic over exact numbers raises on overflow itself.
-fn may_compute_non_finite(function: &ScalarFunction, types: &[Inferred]) -> bool {
+/// an operator over exact numbers raises on overflow itself.
+fn may_compute_non_finite(function: &ScalarFunction, form: ScanForm, types: &[Inferred]) -> bool {
     function.checks_finite
-        && (function.result != ResultRule::Arithmetic
-            || types.iter().all(|ty| ty.is_numeric())
-                && types
-                    .iter()
-                    .any(|&ty| ty == DOUBLE || ty == Inferred::Partial(Partial::Number)))
-}
-
-/// Where a `+` or `-` that moves a date by a count of days holds each of the two.
-struct DayOperands {
-    date: usize,
-    count: usize,
-}
-
-/// Over a TIMESTAMP the count must be whole by type: under `TIMESTAMP_ARITHMETIC_BEHAVIOR = 'DOUBLE'`,
-/// which no pushdown request states, Exasol adds its fraction of a day instead of rounding it.
-fn day_operands(types: &[Inferred]) -> Option<DayOperands> {
-    let moves = |date: Inferred, count: Inferred| {
-        let is_whole = count == BOOLEAN || count.is_integer();
-        date == DATE && (is_whole || count.is_numeric())
-            || date.timestamp_precision().is_some() && is_whole
-    };
-    match *types {
-        [first, second] if moves(first, second) => Some(DayOperands { date: 0, count: 1 }),
-        [first, second] if moves(second, first) => Some(DayOperands { date: 1, count: 0 }),
-        _ => None,
-    }
-}
-
-/// `x + n`, `n + x`, or `x - n` as the `ADD_DAYS` Exasol reads it as: DataFusion adds no number to
-/// a timestamp and no fraction to a date.
-fn day_arithmetic(
-    node: &Expr,
-    call: &ScalarCall,
-    arguments: Vec<String>,
-    types: &[Inferred],
-    DayOperands { date, count }: DayOperands,
-    counts: bool,
-) -> Result<String, UdfError> {
-    let subtracts = is_subtraction(call.function);
-    if subtracts && date != 0 {
-        return Err(decline(format!(
-            "a date subtracted from a number: {}",
-            short(node)
-        )));
-    }
-    let mut arguments = date_addition(
-        node,
-        call.arguments.get(count),
-        vec![arguments[date].clone(), arguments[count].clone()],
-        &[types[date], types[count]],
-        counts,
-    )?;
-    if subtracts {
-        // DataFusion negates no unsigned integer, which a Parquet column can hold.
-        arguments[1] = format!("(0 - ({}))", arguments[1]);
-    }
-    let call = format!("{ADD_DAYS_FN}({})", arguments.join(", "));
-    Ok(match counts {
-        true => scan_sql::nanosecond_count_call(&call),
-        false => call,
-    })
-}
-
-/// Of `+` and `-` that move no date, DataFusion matches Exasol over numbers and over a DATE minus
-/// a DATE. An operand of unknown type passes only where no other operand needs a conversion.
-fn refuse_unmatched_day_arithmetic(
-    node: &Expr,
-    function: &ScalarFunction,
-    types: &[Inferred],
-) -> Result<(), UdfError> {
-    let over_numbers = types
-        .iter()
-        .all(|ty| ty.is_numeric() || *ty == Inferred::Unknown);
-    if over_numbers || is_subtraction(function) && types == [DATE, DATE] {
-        return Ok(());
-    }
-    refuse_implicit_text(node, types)?;
-    Err(decline(format!(
-        "{} over operands that are neither numbers nor a date and a day count the scan can add: {}",
-        function.name,
-        short(node)
-    )))
-}
-
-fn is_subtraction(function: &ScalarFunction) -> bool {
-    function.scan == ScanForm::Infix("-")
+        && (!matches!(form, ScanForm::Infix(_))
+            || types
+                .iter()
+                .any(|&ty| ty == DOUBLE || ty == Inferred::Kind(Kind::Number)))
 }
 
 /// The arguments of an `ADD_DAYS`, `ADD_WEEKS`, `ADD_HOURS`, or `ADD_MINUTES`, which the scan
@@ -1673,8 +1806,8 @@ fn aggregate_type(function: AggregateFunction, args: &[Inferred]) -> Inferred {
             [Inferred::Exact(ExasolType::DoublePrecision)] => {
                 Inferred::Exact(ExasolType::DoublePrecision)
             }
-            _ if args.iter().all(|ty| ty.is_integer()) => Inferred::Partial(Partial::Integer),
-            _ if args.iter().all(|ty| ty.is_numeric()) => Inferred::Partial(Partial::Number),
+            _ if args.iter().all(|ty| ty.is_integer()) => Inferred::Kind(Kind::Integer),
+            _ if args.iter().all(|ty| ty.is_numeric()) => Inferred::Kind(Kind::Number),
             _ => Inferred::Unknown,
         },
         A::Avg
@@ -2001,7 +2134,7 @@ fn unify_branches(
         (ExasolType::Date, Inferred::is_timestamp)
     } else {
         let dated = types.iter().filter(|ty| **ty == DATE || ty.is_timestamp());
-        if dated.count() > 1 && types.contains(&Inferred::Partial(Partial::Timestamp)) {
+        if dated.count() > 1 && types.contains(&Inferred::Kind(Kind::Timestamp)) {
             return refuse("a branch form over a TIMESTAMP whose digits the scan does not know");
         }
         let unrepresentable = nodes.iter().any(|branch| {

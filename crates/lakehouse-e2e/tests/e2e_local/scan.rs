@@ -3555,9 +3555,16 @@ fn e2e_float_div_int_over_int_matches_native_oracle() {
         "native oracle 7/2 must be 3.5, got {oracle_value}"
     );
 
+    // BIGINT operands divide in Exasol; 9-digit ones keep the int/int division in the scan.
     let vs_sql = format!(
-        "SELECT L_ORDERKEY / L_LINENUMBER FROM {} WHERE L_ORDERKEY = 7 AND L_LINENUMBER = 2",
+        "SELECT CAST(L_ORDERKEY AS DECIMAL(9,0)) / CAST(L_LINENUMBER AS DECIMAL(9,0)) FROM {} \
+         WHERE L_ORDERKEY = 7 AND L_LINENUMBER = 2",
         vs_lineitem_table()
+    );
+    let pushed = explain_virtual_pushdown_sql(&mut conn, &vs_sql);
+    assert!(
+        pushed.contains(CHECKED_FLOAT_DIV_FN),
+        "the int/int division must run in the scan:\n{pushed}"
     );
     let vs_cols = conn.query_columns(&vs_sql);
     let vs_value = parse_numeric(&vs_cols[0][0]);
@@ -3639,13 +3646,13 @@ fn e2e_float_div_pushes_checked_division_call_projection() {
     let mut conn = exa_conn();
 
     let sql = format!(
-        "SELECT L_ORDERKEY / L_LINENUMBER FROM {}",
+        "SELECT CAST(L_ORDERKEY AS DOUBLE) / L_LINENUMBER FROM {}",
         vs_lineitem_table()
     );
     let pushed = explain_virtual_pushdown_sql(&mut conn, &sql);
 
     let expected_projection = format!(
-        r#""projection":[{{"expr":"{}(\"L_ORDERKEY\", \"L_LINENUMBER\")"}}]"#,
+        r#""projection":[{{"expr":"{}(CAST(\"L_ORDERKEY\" AS DOUBLE), CAST(\"L_LINENUMBER\" AS DECIMAL(20,0)))"}}]"#,
         CHECKED_FLOAT_DIV_FN
     );
     assert!(
@@ -3690,7 +3697,8 @@ fn e2e_float_div_by_zero_projected_fails_with_division_by_zero() {
     let mut conn = exa_conn();
 
     let sql = format!(
-        "SELECT L_ORDERKEY / (L_LINENUMBER - L_LINENUMBER) FROM {} WHERE L_ORDERKEY = 7",
+        "SELECT CAST(L_ORDERKEY AS DOUBLE) / (L_LINENUMBER - L_LINENUMBER) FROM {} \
+         WHERE L_ORDERKEY = 7",
         vs_lineitem_table()
     );
 
@@ -3822,8 +3830,9 @@ fn e2e_float_div_by_zero_in_filter_fails_like_native_exasol() {
     lakehouse_vs();
     let mut conn = exa_conn();
 
-    let x_over_zero = "L_ORDERKEY / (L_LINENUMBER - L_LINENUMBER)";
-    let zero_over_zero = "(L_LINENUMBER - L_LINENUMBER) / (L_LINENUMBER - L_LINENUMBER)";
+    let x_over_zero = "CAST(L_ORDERKEY AS DOUBLE) / (L_LINENUMBER - L_LINENUMBER)";
+    let zero_over_zero =
+        "CAST(L_LINENUMBER - L_LINENUMBER AS DOUBLE) / (L_LINENUMBER - L_LINENUMBER)";
 
     for divisor_shape in [x_over_zero, zero_over_zero] {
         for comparison in ["<", ">"] {
@@ -3852,7 +3861,7 @@ fn e2e_float_div_null_divisor_in_filter_returns_no_rows() {
 
     let sql = format!(
         "SELECT L_ORDERKEY FROM {} \
-         WHERE 0 < L_ORDERKEY / NULLIF(L_LINENUMBER - L_LINENUMBER, 0)",
+         WHERE 0 < CAST(L_ORDERKEY AS DOUBLE) / NULLIF(L_LINENUMBER - L_LINENUMBER, 0)",
         vs_lineitem_table()
     );
 
@@ -3872,7 +3881,7 @@ fn e2e_float_div_guarded_by_a_non_zero_conjunct_matches_native_exasol() {
     let mut conn = exa_conn();
 
     let guard = "(L_LINENUMBER - 1) <> 0";
-    let division = "0 < L_ORDERKEY / (L_LINENUMBER - 1)";
+    let division = "0 < CAST(L_ORDERKEY AS DOUBLE) / (L_LINENUMBER - 1)";
     let oracle = native_lineitem_oracle();
 
     let unguarded_oracle =
@@ -3912,7 +3921,7 @@ fn e2e_float_div_by_zero_in_aggregate_argument_fails() {
     let mut conn = exa_conn();
 
     let sql = format!(
-        "SELECT SUM(L_ORDERKEY / (L_LINENUMBER - L_LINENUMBER)) FROM {}",
+        "SELECT SUM(CAST(L_ORDERKEY AS DOUBLE) / (L_LINENUMBER - L_LINENUMBER)) FROM {}",
         vs_lineitem_table()
     );
 

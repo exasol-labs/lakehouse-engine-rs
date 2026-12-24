@@ -82,31 +82,40 @@ or return the date as a day count, which has no range limit:
 SELECT ID, DAYS_BETWEEN(STORED_DATE, DATE '1970-01-01') AS STORED_DAYS FROM t;
 ```
 
-## Precision of STDDEV and VARIANCE
+## Results computed in DOUBLE
 
-For DECIMAL and integer columns, native Exasol computes `STDDEV`, `VARIANCE`, `VAR_POP`,
-`VAR_SAMP`, `STDDEV_POP`, and `STDDEV_SAMP` exactly. The virtual schema computes them in double
-precision, so its results can be less precise. The difference grows when the values are large
-and close to each other.
+The scan and native Exasol can round a `DOUBLE` calculation differently, so the last digits of
+its result can differ. This applies where the scan computes in double precision:
 
-## ROUND and TRUNC of a DOUBLE to a number of digits
+- A division (`/`). A division of an integer or `DECIMAL` by a literal with no prime factor
+  other than 2 and 5, such as `n / 4` or `n / 100`, is exact instead, where the scan knows the
+  dividend's `DECIMAL` type and the quotient fits in 36 digits. Otherwise Exasol computes it.
+- A `DECIMAL` or integer of more than 15 significant digits combined with a `DOUBLE`, as in
+  `n + f` or `SQRT(ABS(n))`. The two convert it to a double by different routes.
+- `STDDEV`, `VARIANCE`, `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, and `STDDEV_SAMP` over `DECIMAL`
+  and integer columns, which native Exasol computes exactly. The difference grows when the
+  values are large and close to each other.
 
-`ROUND` and `TRUNC` with a whole-number literal digit count run in the scan. Over a `DOUBLE`, a
-digit count other than 0 can return a different value than native Exasol:
+Because of this, an exact comparison, a `GROUP BY`, or a `ROUND` or `TRUNC` on such a value can
+also return different rows or values:
 
 | Expression | Virtual schema | Native Exasol |
 |---|---|---|
+| `n / 3`, where the `DECIMAL(22,2)` `n` is 90071992547409.93 | `30023997515803.312` | `30023997515803.305` |
 | `ROUND(x, 2)`, where the `DOUBLE` `x` is 1.005 | `1.0` | `1.01` |
-| `ROUND(f, 2)`, where the 32-bit `f` is 0.12 | `0.11999999731779099` | `0.12` |
-| `TRUNC(f, 2)`, where the 32-bit `f` is 0.12 | `0.11999999731779099` | `0.11` |
 
-- `ROUND` can differ in the last kept digit when the value is halfway between two results.
-- A source column stored as a 32-bit `float` appears as `DOUBLE` in Exasol, but the scan rounds it in
-  32-bit arithmetic.
+A `DECIMAL` result is not affected: integer and `DECIMAL` arithmetic and the division by a
+literal of only the factors 2 and 5 above are exact. An integer of at most 15 digits converts to
+a double without loss. A `DECIMAL` of at most 15 significant digits, such as 0.1, may not, but
+the scan and Exasol round it to the same double.
 
-`DECIMAL` values are not affected.
+**Workaround:** set `EXCLUDED_CAPABILITIES = 'FN_FLOAT_DIV'` on the virtual schema, so Exasol
+computes every division itself.
 
-**Workaround:** for a 32-bit column, convert first: `ROUND(CAST(f AS DOUBLE), 2)`.
+## ATAN2 of two zeros
+
+`ATAN2(0, 0)` returns 0. Native Exasol fails the query with `invalid parameter value`. Any other
+pair of arguments returns native Exasol's value.
 
 ## TO_DATE with a format
 

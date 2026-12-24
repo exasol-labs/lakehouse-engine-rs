@@ -304,9 +304,10 @@ date keys run in the engine selected or not: a `DATE` plus or minus a number, su
 `GROUP BY d + 1`, and a `TIMESTAMP` plus or minus a value of an integer type, such as
 `GROUP BY ts + 1`. Over a `TIMESTAMP(9)` column, `GROUP BY ts_ns + 1` sends every row to Exasol,
 see [`TIMESTAMP(9)` columns](#timestamp9-columns). `GROUP BY ts + n` over a `DOUBLE` or
-`DECIMAL(9,1)` `n` sends every row to Exasol, even when each `n` is whole. Other calculated
-keys, such as `GROUP BY qty * 2`, need a `CAST` to a fixed type. See
-[Aggregation](capabilities.md#aggregation).
+`DECIMAL(9,1)` `n` sends every row to Exasol, even when each `n` is whole. Integer arithmetic
+over integer columns, such as `GROUP BY qty * 2` over an `INT` `qty`, runs in the engine too.
+Other calculated keys, such as `GROUP BY price * 2` over a `DECIMAL(9,2)` `price`, need a `CAST`
+to a fixed type. See [Aggregation](capabilities.md#aggregation).
 
 `DATE_TRUNC('week', d)` runs in Exasol, because the engine can't see the session's
 `NLS_FIRST_DAY_OF_WEEK`. So do `DATE_TRUNC` to `decade`, `century`, or `millennium`, and `TRUNC(d)`

@@ -227,7 +227,7 @@ fn e2e_broadcast_join_float_div_by_zero_in_fact_leg_filter_fails() {
     let mut conn = exa_conn();
 
     let query = format!(
-        "{} AND 0 < o.O_ORDERKEY / (o.O_CUSTKEY - o.O_CUSTKEY)",
+        "{} AND 0 < CAST(o.O_ORDERKEY AS DOUBLE) / (o.O_CUSTKEY - o.O_CUSTKEY)",
         join_query(VS_NAME)
     );
 
