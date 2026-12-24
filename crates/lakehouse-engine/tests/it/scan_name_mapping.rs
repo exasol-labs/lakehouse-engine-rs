@@ -1,7 +1,10 @@
 //! `schema.name-mapping.default` field-id resolution for Parquet columns without field-ids.
 
-use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{file_size, write_parquet};
+use crate::scan_fixture::{
+    block_on, inline_storage, logical_field, run_scan_with_store, small_batches,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,27 +12,11 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use exasol_udf_sdk::test_support::TestContext;
 use exasol_udf_sdk::value::ExaType;
-use lakehouse_engine::scan::diagnostics::PhaseTimers;
 use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, LogicalField, NameMappingEntry, ScanSpec, ScanStorage, ScanTuning,
-    StorageBackend, StorageProps,
+    CommonScanSpec, FileEntry, LogicalField, NameMappingEntry, ScanSpec,
 };
-use lakehouse_engine::scan::{run_raw_scan_with_session, session_config_for_spec};
 use object_store::local::LocalFileSystem;
-use parquet::arrow::ArrowWriter;
-
-fn dummy_storage() -> StorageBackend {
-    StorageBackend::S3(StorageProps {
-        endpoint: "http://localhost:9000".into(),
-        region: "us-east-1".into(),
-        access_key: "k".into(),
-        secret_key: "s".into(),
-        allow_http: true,
-        ..Default::default()
-    })
-}
 
 /// Neither column carries `PARQUET:field_id`. `id` holds `0..rows`, the other `10 * id`.
 fn write_local_parquet_two_int_cols(
@@ -43,12 +30,6 @@ fn write_local_parquet_two_int_cols(
         Field::new(id_col_name, DataType::Int64, false),
         Field::new(other_col_name, DataType::Int64, true),
     ]));
-    let path = dir.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
-    }
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let ids: Vec<i64> = (0..rows).collect();
     let others: Vec<i64> = (0..rows).map(|i| i * 10).collect();
     let batch = RecordBatch::try_new(
@@ -59,11 +40,7 @@ fn write_local_parquet_two_int_cols(
         ],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
+    write_parquet(dir, relative, &batch, None)
 }
 
 fn name_mapping_spec(
@@ -76,11 +53,8 @@ fn name_mapping_spec(
         projection: vec!["ID".into(), "NEW_COL".into()],
         logical_schema,
         name_mapping,
-        storage: ScanStorage::Inline(dummy_storage()),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
     .with_files(vec![FileEntry::new(file_url, file_size)])
@@ -89,58 +63,9 @@ fn name_mapping_spec(
 /// `new_col` is nullable so an unresolved binding NULL-fills silently, making "never NULL" the proof.
 fn logical_schema() -> Vec<LogicalField> {
     vec![
-        LogicalField {
-            field_id: Some(1),
-            name: "id".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: false,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
-        LogicalField {
-            field_id: Some(2),
-            name: "new_col".to_string(),
-            arrow_type: "int64".to_string(),
-            nullable: true,
-            initial_default: None,
-            nested: None,
-            physical_name: None,
-        },
+        logical_field(Some(1), "id", "int64", false),
+        logical_field(Some(2), "new_col", "int64", true),
     ]
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-async fn run_scan(spec: &ScanSpec, register_url: &str) -> Result<Vec<RecordBatch>, String> {
-    let session = datafusion::execution::context::SessionContext::new_with_config(
-        session_config_for_spec(spec),
-    );
-    session.runtime_env().register_object_store(
-        &url::Url::parse(register_url).expect("register url"),
-        Arc::new(LocalFileSystem::new()),
-    );
-    let mut ctx = scan_fixture::BatchCapturingCtx::declaring(
-        TestContext::scalar(vec![]),
-        &[ExaType::Int64, ExaType::Int64],
-    );
-    let mut timers = PhaseTimers::start();
-    run_raw_scan_with_session(
-        &mut ctx,
-        &session,
-        spec,
-        &scan_fixture::resolved_storage(spec),
-        &mut timers,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(ctx.into_batches())
 }
 
 fn mapping_entry(name: &str, field_id: i32) -> NameMappingEntry {
@@ -187,9 +112,7 @@ fn name_mapping_resolves_no_field_id_column() {
     let dir = tmp.path();
     let rows = 30;
     let file_url = write_local_parquet_two_int_cols(dir, "renamed.parquet", "id", "old_col", rows);
-    let file_size = std::fs::metadata(file_url.strip_prefix("file://").unwrap())
-        .expect("stat parquet")
-        .len();
+    let file_size = file_size(&file_url);
 
     let spec = name_mapping_spec(
         file_url.clone(),
@@ -198,7 +121,13 @@ fn name_mapping_resolves_no_field_id_column() {
         vec![mapping_entry("id", 1), mapping_entry("old_col", 2)],
     );
 
-    let batches = block_on(run_scan(&spec, &file_url)).expect("raw scan must succeed");
+    let batches = block_on(run_scan_with_store(
+        &spec,
+        &file_url,
+        Arc::new(LocalFileSystem::new()),
+        &[ExaType::Int64, ExaType::Int64],
+    ))
+    .expect("raw scan must succeed");
     let by_id = id_to_new_col(&batches);
     assert_eq!(by_id.len(), rows as usize, "row count");
 
@@ -218,9 +147,7 @@ fn a_same_named_column_the_mapping_omits_reads_null() {
     let dir = tmp.path();
     let rows = 30;
     let file_url = write_local_parquet_two_int_cols(dir, "omitted.parquet", "id", "new_col", rows);
-    let file_size = std::fs::metadata(file_url.strip_prefix("file://").unwrap())
-        .expect("stat parquet")
-        .len();
+    let file_size = file_size(&file_url);
 
     let spec = name_mapping_spec(
         file_url.clone(),
@@ -229,7 +156,13 @@ fn a_same_named_column_the_mapping_omits_reads_null() {
         vec![mapping_entry("id", 1)],
     );
 
-    let batches = block_on(run_scan(&spec, &file_url)).expect("raw scan must succeed");
+    let batches = block_on(run_scan_with_store(
+        &spec,
+        &file_url,
+        Arc::new(LocalFileSystem::new()),
+        &[ExaType::Int64, ExaType::Int64],
+    ))
+    .expect("raw scan must succeed");
     let by_id = id_to_new_col(&batches);
     assert_eq!(by_id.len(), rows as usize, "row count");
     assert!(
@@ -244,13 +177,17 @@ fn a_file_without_field_ids_or_a_mapping_fails_a_required_column() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let file_url = write_local_parquet_two_int_cols(dir, "unmapped.parquet", "id", "new_col", 3);
-    let file_size = std::fs::metadata(file_url.strip_prefix("file://").unwrap())
-        .expect("stat parquet")
-        .len();
+    let file_size = file_size(&file_url);
 
     let spec = name_mapping_spec(file_url.clone(), file_size, logical_schema(), vec![]);
 
-    let error = block_on(run_scan(&spec, &file_url))
-        .expect_err("the required `id` must not bind the file's same-named column");
+    let error = block_on(run_scan_with_store(
+        &spec,
+        &file_url,
+        Arc::new(LocalFileSystem::new()),
+        &[ExaType::Int64, ExaType::Int64],
+    ))
+    .expect_err("the required `id` must not bind the file's same-named column")
+    .to_string();
     assert!(error.contains("'id'"), "{error}");
 }

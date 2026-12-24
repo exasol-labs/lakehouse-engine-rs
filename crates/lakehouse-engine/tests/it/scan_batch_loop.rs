@@ -4,13 +4,15 @@
 
 use crate::scan_fixture;
 use crate::scan_fixture::WithFiles;
+use crate::scan_fixture::local_files::{local_file, write_id_name_parquet, write_parquet};
+use crate::scan_fixture::{
+    block_on, ids_of, inline_storage, logical_field, small_batches, total_rows,
+};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{
-    Array, Decimal128Array, Int64Array, ListBuilder, StringArray, StringBuilder, StringViewArray,
-};
+use arrow::array::{Array, Int64Array, ListBuilder, StringArray, StringBuilder, StringViewArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::context::SessionContext;
@@ -18,74 +20,24 @@ use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::test_support::{NextPolicy, TestContext};
 use exasol_udf_sdk::value::{ExaType, Value};
 use lakehouse_engine::scan::diagnostics::PhaseTimers;
-use lakehouse_engine::scan::spec::{
-    CommonScanSpec, FileEntry, LogicalField, NestedMembers, ScanSpec, ScanStorage, ScanTuning,
-    StorageBackend, StorageProps,
-};
+use lakehouse_engine::scan::spec::{CommonScanSpec, LogicalField, NestedMembers, ScanSpec};
 use lakehouse_engine::scan::{
     CountArithmetic, ResolvedScanStorage, build_scan_runtime, read_scan_spec,
     run_raw_scan_with_session, run_scan_one, session_config_for_spec,
 };
-use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
-
-fn write_parquet_ids(dir: &std::path::Path, name: &str, start: i64, count: i64) -> String {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let path = dir.join(name);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(8))
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    let ids: Vec<i64> = (start..start + count).collect();
-    let names: Vec<String> = ids.iter().map(|i| format!("row-{i}")).collect();
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
-}
-
-fn file_size(file_url: &str) -> u64 {
-    std::fs::metadata(file_url.strip_prefix("file://").unwrap_or(file_url))
-        .map(|m| m.len())
-        .unwrap_or(0)
-}
 
 fn id_name_emits() -> Vec<ExaType> {
     vec![scan_fixture::decimal(20, 0), scan_fixture::varchar()]
 }
 
 fn spec_for_file(file_url: String) -> ScanSpec {
-    let size = file_size(&file_url);
     CommonScanSpec {
         projection: vec!["ID".into(), "NAME".into()],
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 fn write_parquet_categories(dir: &std::path::Path, name: &str, values: &[&str]) -> String {
@@ -94,16 +46,9 @@ fn write_parquet_categories(dir: &std::path::Path, name: &str, values: &[&str]) 
         DataType::Utf8,
         false,
     )]));
-    let path = dir.join(name);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values.to_vec()))])
         .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
+    write_parquet(dir, name, &batch, None)
 }
 
 fn write_parquet_tags(dir: &std::path::Path, name: &str) -> String {
@@ -117,35 +62,19 @@ fn write_parquet_tags(dir: &std::path::Path, name: &str) -> String {
         Field::new("id", DataType::Int64, false),
         Field::new("tags", tags.data_type().clone(), true),
     ]));
-    let path = dir.join(name);
-    let file = std::fs::File::create(&path).expect("create parquet file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), None).expect("arrow writer");
     let batch = RecordBatch::try_new(
         schema,
         vec![Arc::new(Int64Array::from(vec![0i64])), Arc::new(tags)],
     )
     .expect("record batch");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-    url::Url::from_file_path(&path)
-        .expect("absolute path")
-        .to_string()
+    write_parquet(dir, name, &batch, None)
 }
 
 fn nested_spec_for_file(file_url: String) -> ScanSpec {
-    let size = file_size(&file_url);
     CommonScanSpec {
         projection: vec!["ID".into(), "TAGS".into()],
         logical_schema: vec![
-            LogicalField {
-                field_id: None,
-                name: "id".to_string(),
-                arrow_type: "int64".to_string(),
-                nullable: false,
-                initial_default: None,
-                nested: None,
-                physical_name: None,
-            },
+            logical_field(None, "id", "int64", false),
             LogicalField {
                 field_id: None,
                 name: "tags".to_string(),
@@ -156,44 +85,23 @@ fn nested_spec_for_file(file_url: String) -> ScanSpec {
                 physical_name: None,
             },
         ],
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 /// The `COUNT(DISTINCT col)` fan-out shape, minus the NULL filter (the fixture has no NULLs).
 fn distinct_spec_for_file(file_url: String) -> ScanSpec {
-    let size = file_size(&file_url);
     CommonScanSpec {
         projection: vec!["CATEGORY".into()],
         distinct: true,
-        storage: ScanStorage::Inline(StorageBackend::S3(StorageProps {
-            endpoint: "http://localhost:9000".into(),
-            region: "us-east-1".into(),
-            access_key: "k".into(),
-            secret_key: "s".into(),
-            allow_http: true,
-            ..Default::default()
-        })),
-        tuning: ScanTuning {
-            df_batch_size: 64,
-            ..Default::default()
-        },
+        storage: inline_storage(),
+        tuning: small_batches(),
         ..Default::default()
     }
-    .with_files(vec![FileEntry::new(file_url, size)])
+    .with_files(vec![local_file(&file_url)])
 }
 
 fn row_for_spec(spec: &ScanSpec) -> Vec<Value> {
@@ -212,38 +120,6 @@ fn local_session(
     Ok(SessionContext::new_with_config(session_config_for_spec(
         spec,
     )))
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-        .block_on(future)
-}
-
-fn total_rows(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(|b| b.num_rows()).sum()
-}
-
-fn ids_of(batches: &[RecordBatch]) -> Vec<i64> {
-    let mut out = Vec::new();
-    for b in batches {
-        let col = b.column(0);
-        if let Some(dec) = col.as_any().downcast_ref::<Decimal128Array>() {
-            for i in 0..b.num_rows() {
-                out.push(dec.value(i) as i64);
-            }
-        } else if let Some(ints) = col.as_any().downcast_ref::<Int64Array>() {
-            for i in 0..b.num_rows() {
-                out.push(ints.value(i));
-            }
-        } else {
-            panic!("unexpected id column type: {:?}", col.data_type());
-        }
-    }
-    out.sort_unstable();
-    out
 }
 
 fn categories_of(batches: &[RecordBatch]) -> Vec<String> {
@@ -308,9 +184,9 @@ fn per_row_calls_emit_union_of_all_shards() {
     let dir = tmp.path();
 
     let specs = vec![
-        spec_for_file(write_parquet_ids(dir, "f0.parquet", 0, 10)),
-        spec_for_file(write_parquet_ids(dir, "f1.parquet", 100, 10)),
-        spec_for_file(write_parquet_ids(dir, "f2.parquet", 200, 10)),
+        spec_for_file(write_id_name_parquet(dir, "f0.parquet", 0..10, 8)),
+        spec_for_file(write_id_name_parquet(dir, "f1.parquet", 100..110, 8)),
+        spec_for_file(write_id_name_parquet(dir, "f2.parquet", 200..210, 8)),
     ];
 
     let built = AtomicUsize::new(0);
@@ -337,9 +213,9 @@ fn run_scan_one_builds_and_tears_down_runtime_per_call() {
     let dir = tmp.path();
 
     let specs = vec![
-        spec_for_file(write_parquet_ids(dir, "r0.parquet", 0, 10)),
-        spec_for_file(write_parquet_ids(dir, "r1.parquet", 50, 10)),
-        spec_for_file(write_parquet_ids(dir, "r2.parquet", 100, 10)),
+        spec_for_file(write_id_name_parquet(dir, "r0.parquet", 0..10, 8)),
+        spec_for_file(write_id_name_parquet(dir, "r1.parquet", 50..60, 8)),
+        spec_for_file(write_id_name_parquet(dir, "r2.parquet", 100..110, 8)),
     ];
 
     let built = AtomicUsize::new(0);
@@ -363,7 +239,7 @@ fn run_scan_one_builds_and_tears_down_runtime_per_call() {
 fn single_row_call_is_byte_identical_to_direct_raw_scan() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let spec = spec_for_file(write_parquet_ids(dir, "only.parquet", 0, 200));
+    let spec = spec_for_file(write_id_name_parquet(dir, "only.parquet", 0..200, 8));
 
     let built = AtomicUsize::new(0);
     let per_row = run_one_row(&spec, &id_name_emits(), &built);
@@ -435,7 +311,7 @@ fn raw_scan_coerces_every_column_to_its_declared_output_type() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
-    let spec = spec_for_file(write_parquet_ids(dir, "coerce.parquet", 0, 10));
+    let spec = spec_for_file(write_id_name_parquet(dir, "coerce.parquet", 0..10, 8));
     let built = AtomicUsize::new(0);
     let emitted = run_one_row(&spec, &id_name_emits(), &built);
 

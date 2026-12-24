@@ -303,8 +303,8 @@ pub(crate) fn column_source_type_to_exasol(
 ) -> ExasolType {
     match source_type {
         ColumnSourceType::Iceberg(field) => iceberg_type_to_exasol(&field.field_type, engine),
-        ColumnSourceType::Unity { type_json } => spark_type_to_exasol(
-            unity_spark_field(type_json.as_deref()).map(|field| field.data_type),
+        ColumnSourceType::Spark { type_json } => spark_type_to_exasol(
+            parse_spark_field(type_json.as_deref()).map(|field| field.data_type),
             engine,
         ),
         ColumnSourceType::Parquet(tag) => match arrow_type_from_tag(tag) {
@@ -317,9 +317,9 @@ pub(crate) fn column_source_type_to_exasol(
     }
 }
 
-pub(crate) fn unity_spark_field(type_json: Option<&str>) -> Result<StructField, String> {
+pub(crate) fn parse_spark_field(type_json: Option<&str>) -> Result<StructField, String> {
     let type_json = type_json.ok_or(
-        "Unity Catalog reports no type_json descriptor for it, so its Spark type is unknown",
+        "its catalog reports no type_json descriptor for it, so its Spark type is unknown",
     )?;
     serde_json::from_str(type_json).map_err(|error| {
         format!("its type_json descriptor does not parse as a Spark StructField ({error})")

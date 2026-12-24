@@ -13,6 +13,7 @@ pub mod adapter;
 mod connection;
 mod exasol;
 pub mod export;
+mod permission;
 pub mod scan;
 #[cfg(test)]
 #[path = "lib_tests.rs"]

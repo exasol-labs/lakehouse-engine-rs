@@ -70,7 +70,7 @@ fn both_kinds_share_one_listing_pipeline() {
     );
     let unity_listing = one_table_listing(
         TableFormat::Delta,
-        ColumnSourceType::Unity {
+        ColumnSourceType::Spark {
             type_json: Some(r#"{"name":"id","type":"long","nullable":true,"metadata":{}}"#.into()),
         },
     );

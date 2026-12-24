@@ -489,6 +489,7 @@ fn create_legacy_virtual_schema(conn: &mut ExaConn) {
 }
 
 /// Scenario: Refresh rebuilds every identifier note and preserves other adapter notes
+/// Scenario: A table that cannot be read fails the request under every catalog kind
 /// Scenario: A partial refresh returns only the requested tables and keeps the others
 /// Scenario: A partial refresh drops a requested virtual table the source no longer serves
 /// Scenario: A partial refresh loads the metadata of the requested tables only
@@ -587,7 +588,12 @@ fn refresh_tables_heals_and_refreshes_only_the_requested_tables() {
     assert_query_fails(
         &mut conn,
         &format!("ALTER VIRTUAL SCHEMA {PARTIAL_VS} REFRESH"),
-        &[&format!("{NS_PARTIAL}.table_three"), "403"],
+        &[
+            "table 'TABLE_THREE' cannot be read",
+            &format!("{NS_PARTIAL}.table_three"),
+            "403",
+            "TABLE_EXCLUDE",
+        ],
     );
     conn.execute(&format!(
         "ALTER VIRTUAL SCHEMA {PARTIAL_VS} REFRESH TABLES TABLE_ONE"
@@ -613,6 +619,15 @@ fn refresh_tables_heals_and_refreshes_only_the_requested_tables() {
         declared_types(&mut conn, PARTIAL_VS, "TABLE_THREE"),
         three_declaration,
         "TABLE_THREE must stay declared"
+    );
+
+    conn.execute(&format!(
+        "ALTER VIRTUAL SCHEMA {PARTIAL_VS} SET TABLE_EXCLUDE = 'TABLE_THREE'"
+    ));
+    assert_eq!(
+        enumerated_table_names(&mut conn, PARTIAL_VS),
+        ["TABLE_ONE"],
+        "excluding the refused table must let the statement succeed"
     );
 }
 

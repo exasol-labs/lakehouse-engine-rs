@@ -7,12 +7,13 @@ use std::future::Future;
 use std::pin::Pin;
 
 use exasol_udf_sdk::error::UdfError;
+use iceberg::io::StorageCredential;
 use iceberg::spec::TableMetadata;
-use iceberg_catalog_rest::{LoadTableResult, StorageCredential};
+use iceberg_catalog_rest::LoadTableResult;
 use lakehouse_catalog::{
     AdlsCred, CatalogClient, CatalogColumn, CatalogListing, CatalogPartition, CatalogProps,
-    CatalogSession, CatalogTable, CatalogTableIdent, CatalogTableType, ColumnSourceType,
-    ConnectionCreds, GlueCatalogSession, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient,
+    CatalogSession, CatalogTable, CatalogTableIdent, ColumnSourceType, ConnectionCreds,
+    GlueCatalogSession, HIVE_DEFAULT_PARTITION, IcebergRestCatalogClient, ListingError,
     PartitionFormat, ResolvedIdentity, SkipReason, SkippedTable, StaticStoreAddress,
     StorageBackend, StorageCreds, StorageProps, TableAdmission, TableFormat,
     TemporaryTableCredentials, UnityCatalogSession, catalog_identifier_string, load_table_any_auth,
@@ -132,7 +133,7 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
         namespace: vec!["ns".into()],
         name: "t".into(),
     };
-    let unity_source = ColumnSourceType::Unity {
+    let unity_source = ColumnSourceType::Spark {
         type_json: Some("{\"type\":\"integer\"}".into()),
     };
     let column = CatalogColumn {
@@ -165,7 +166,6 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
     let table = CatalogTable {
         comment: None,
         ident: ident.clone(),
-        table_type: CatalogTableType::Table,
         storage_location: None,
         format: TableFormat::Delta,
         vended_credential_key: Some("opaque-vending-key".into()),
@@ -197,7 +197,7 @@ fn catalog_client_trait_and_neutral_types_are_reachable() {
     let _idents: Pin<
         Box<dyn Future<Output = Result<Vec<CatalogTableIdent>, UdfError>> + Send + '_>,
     > = unity.list_table_idents(&ident.namespace);
-    let _loaded: Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> =
+    let _loaded: Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> =
         unity.load_listed_tables(std::slice::from_ref(&ident));
 
     let listing = CatalogListing {
@@ -264,7 +264,6 @@ fn added_neutral_variants_are_reachable_from_outside_the_crate() {
         tables: vec![CatalogTable {
             comment: None,
             ident: ident.clone(),
-            table_type: CatalogTableType::Table,
             storage_location: None,
             format: TableFormat::Parquet,
             vended_credential_key: None,
@@ -410,7 +409,6 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
     let table = CatalogTable {
         comment: None,
         ident: ident.clone(),
-        table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/orders".into()),
         format: TableFormat::Iceberg,
         vended_credential_key: None,
@@ -451,7 +449,7 @@ fn glue_additions_are_reachable_through_neutral_types_only() {
         let _: Result<Vec<CatalogPartition>, UdfError> = session.partitions(&table).await;
     };
     let listing = async {
-        let _: Result<CatalogListing, UdfError> =
+        let _: Result<CatalogListing, ListingError> =
             session.list_tables(&ident.namespace, &|_| true).await;
     };
     drop((load, partitions, listing));
@@ -484,6 +482,7 @@ fn minimal_load_table_result(config: Vec<(&str, &str)>) -> LoadTableResult {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         storage_credentials: None,
+        labels: None,
     }
 }
 

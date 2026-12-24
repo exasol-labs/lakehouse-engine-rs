@@ -9,8 +9,8 @@ use crate::storage::StaticStoreAddress;
 use crate::vended::resolve_vended_storage_in;
 use crate::{CatalogSession, CatalogTableIdent, ConnectionCreds, StorageBackend};
 use exasol_udf_sdk::error::UdfError;
-use iceberg::NamespaceIdent;
-use iceberg_catalog_rest::StorageCredential;
+use iceberg::io::StorageCredential;
+use iceberg::{NamespaceIdent, TableIdent};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -47,6 +47,38 @@ impl TableIdentifier {
 pub struct TableReadDecision {
     pub table: String,
     pub allowed: bool,
+}
+
+/// The one right an export's target needs, as the Lakekeeper action that grants it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportRight<'a> {
+    /// `commit` on an existing table.
+    Commit(&'a TableIdent),
+    /// `create_table` on an existing namespace.
+    CreateTable(&'a NamespaceIdent),
+    /// `create_namespace` on an existing namespace, or on the warehouse.
+    CreateNamespace(Option<&'a NamespaceIdent>),
+}
+
+impl ExportRight<'_> {
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::Commit(_) => "commit",
+            Self::CreateTable(_) => "create_table",
+            Self::CreateNamespace(_) => "create_namespace",
+        }
+    }
+
+    /// The object the right is on, for an error; `warehouse` is the CONNECTION's warehouse name.
+    pub fn object(&self, warehouse: &str) -> String {
+        match self {
+            Self::Commit(table) => format!("table '{table}'"),
+            Self::CreateTable(namespace) | Self::CreateNamespace(Some(namespace)) => {
+                format!("namespace '{}'", namespace.join("."))
+            }
+            Self::CreateNamespace(None) => format!("warehouse '{warehouse}'"),
+        }
+    }
 }
 
 /// Swaps `/catalog` for `/management` under one base, so a bearer token goes only to the catalog's
@@ -97,13 +129,51 @@ pub async fn lakekeeper_batch_check(
     if distinct.is_empty() {
         return Ok(Vec::new());
     }
+    let request = build_batch_check(principal, &distinct, session.prefix())?;
+    let allowed = answers(
+        session,
+        &request,
+        creds,
+        "the checked tables, such as manage_grants on the warehouse or the namespace",
+    )
+    .await?;
+    Ok(distinct
+        .iter()
+        .zip(allowed)
+        .map(|(table, allowed)| TableReadDecision {
+            table: table.name.clone(),
+            allowed,
+        })
+        .collect())
+}
+
+/// Whether `principal` holds `right`. A missing object is `false` too, and a timeout or unreadable
+/// answer is an error naming the URL, never an allow.
+pub async fn lakekeeper_allows_export(
+    session: &CatalogSession,
+    principal: &str,
+    right: ExportRight<'_>,
+    creds: &ConnectionCreds,
+) -> Result<bool, UdfError> {
+    let request = build_export_check(principal, right, session.prefix());
+    let inspected = format!("{}, such as manage_grants", right.object(&creds.warehouse));
+    let allowed = answers(session, &request, creds, &inspected).await?;
+    Ok(allowed == [true])
+}
+
+/// Lakekeeper's answer to each check of `request`, in request order. `inspected` completes the
+/// advice for a caller that may not inspect grants on a checked object.
+async fn answers(
+    session: &CatalogSession,
+    request: &BatchCheckRequest<'_>,
+    creds: &ConnectionCreds,
+    inspected: &str,
+) -> Result<Vec<bool>, UdfError> {
     let url = format!(
         "{}{BATCH_CHECK_PATH}",
         lakekeeper_management_url(session.catalog_uri())?
     );
-    let request = build_batch_check(principal, &distinct, session.prefix())?;
-
-    let answer = authed_post_json(session.http(), &url, &request, session.auth(), creds)
+    let answer = authed_post_json(session.http(), &url, request, session.auth(), creds)
         .await
         .map_err(|error| {
             UdfError::User(format!(
@@ -117,15 +187,15 @@ pub async fn lakekeeper_batch_check(
             status,
             body,
             bearer,
-        } => read_decisions(&distinct, &body).ok_or_else(|| {
+        } => read_answers(request, &body).ok_or_else(|| {
             let shown = quote_catalog_body(&body, creds, bearer.as_deref());
             UdfError::User(format!(
                 "the Lakekeeper batch-check at {url} answered HTTP {status} with a body that \
                      is not a batch-check answer for its {} checks: {shown}. {NEEDS_LAKEKEEPER}",
-                distinct.len()
+                request.checks.len()
             ))
         }),
-        PostAnswer::Refused { status, body } => Err(refusal(&url, status, &body)),
+        PostAnswer::Refused { status, body } => Err(refusal(&url, status, &body, inspected)),
     }
 }
 
@@ -138,15 +208,16 @@ fn distinct_in_first_seen_order<'a>(tables: &[&'a TableIdentifier]) -> Vec<&'a T
         .collect()
 }
 
-fn refusal(url: &str, status: u16, redacted_body: &str) -> UdfError {
+fn refusal(url: &str, status: u16, redacted_body: &str, inspected: &str) -> UdfError {
     let advice = if status == reqwest::StatusCode::FORBIDDEN.as_u16()
         && names_cannot_inspect(redacted_body)
     {
-        "The CONNECTION's identity needs a Lakekeeper grant that includes \
-         can_read_assignments on the checked tables, such as manage_grants on the warehouse or \
-         the namespace."
+        format!(
+            "The CONNECTION's identity needs a Lakekeeper grant that includes \
+             can_read_assignments on {inspected}."
+        )
     } else {
-        NEEDS_LAKEKEEPER
+        NEEDS_LAKEKEEPER.to_string()
     };
     UdfError::User(format!(
         "the Lakekeeper batch-check at {url} answered HTTP {status}: {redacted_body}. {advice}"
@@ -170,13 +241,13 @@ fn check_id(index: usize) -> String {
 
 #[derive(Serialize)]
 struct BatchCheckRequest<'a> {
-    checks: Vec<TableCheck<'a>>,
+    checks: Vec<Check<'a>>,
     #[serde(rename = "error-on-not-found")]
     error_on_not_found: bool,
 }
 
 #[derive(Serialize)]
-struct TableCheck<'a> {
+struct Check<'a> {
     id: String,
     identity: Identity<'a>,
     operation: Operation<'a>,
@@ -193,6 +264,8 @@ struct Identity<'a> {
 enum Operation<'a> {
     Table(TableOperation<'a>),
     GenericTable(TableOperation<'a>),
+    Namespace(NamespaceOperation<'a>),
+    Warehouse(WarehouseOperation<'a>),
 }
 
 #[derive(Serialize)]
@@ -201,6 +274,21 @@ struct TableOperation<'a> {
     warehouse_id: &'a str,
     namespace: Vec<String>,
     table: String,
+    action: Action,
+}
+
+#[derive(Serialize)]
+struct NamespaceOperation<'a> {
+    #[serde(rename = "warehouse-id")]
+    warehouse_id: &'a str,
+    namespace: &'a NamespaceIdent,
+    action: Action,
+}
+
+#[derive(Serialize)]
+struct WarehouseOperation<'a> {
+    #[serde(rename = "warehouse-id")]
+    warehouse_id: &'a str,
     action: Action,
 }
 
@@ -238,7 +326,7 @@ fn build_batch_check<'a>(
                     action: "read_data",
                 },
             };
-            Ok(TableCheck {
+            Ok(Check {
                 id: check_id(index),
                 identity: Identity { user: principal },
                 operation: if checked.generic {
@@ -255,9 +343,46 @@ fn build_batch_check<'a>(
     })
 }
 
+fn build_export_check<'a>(
+    principal: &'a str,
+    right: ExportRight<'a>,
+    warehouse_id: &'a str,
+) -> BatchCheckRequest<'a> {
+    let action = Action {
+        action: right.action(),
+    };
+    let operation = match right {
+        ExportRight::Commit(table) => Operation::Table(TableOperation {
+            warehouse_id,
+            namespace: table.namespace.clone().inner(),
+            table: table.name.clone(),
+            action,
+        }),
+        ExportRight::CreateTable(namespace) | ExportRight::CreateNamespace(Some(namespace)) => {
+            Operation::Namespace(NamespaceOperation {
+                warehouse_id,
+                namespace,
+                action,
+            })
+        }
+        ExportRight::CreateNamespace(None) => Operation::Warehouse(WarehouseOperation {
+            warehouse_id,
+            action,
+        }),
+    };
+    BatchCheckRequest {
+        checks: vec![Check {
+            id: right.action().to_string(),
+            identity: Identity { user: principal },
+            operation,
+        }],
+        error_on_not_found: false,
+    }
+}
+
 /// A body is a batch-check answer only when its `results` hold exactly one boolean `allowed`
 /// for each check id. Anything else is `None`, never a partial answer.
-fn read_decisions(distinct: &[&TableIdentifier], body: &str) -> Option<Vec<TableReadDecision>> {
+fn read_answers(request: &BatchCheckRequest<'_>, body: &str) -> Option<Vec<bool>> {
     let answer: BatchCheckAnswer = serde_json::from_str(body).ok()?;
     let mut allowed_by_id = HashMap::with_capacity(answer.results.len());
     for result in answer.results {
@@ -265,18 +390,13 @@ fn read_decisions(distinct: &[&TableIdentifier], body: &str) -> Option<Vec<Table
             return None;
         }
     }
-    if allowed_by_id.len() != distinct.len() {
+    if allowed_by_id.len() != request.checks.len() {
         return None;
     }
-    distinct
+    request
+        .checks
         .iter()
-        .enumerate()
-        .map(|(index, table)| {
-            Some(TableReadDecision {
-                table: table.name.clone(),
-                allowed: *allowed_by_id.get(&check_id(index))?,
-            })
-        })
+        .map(|check| allowed_by_id.get(&check.id).copied())
         .collect()
 }
 
@@ -399,8 +519,8 @@ async fn list_generic_tables(
     })
 }
 
-/// Why one generic table alone cannot be read, which a listing skips. A refresh drops either from
-/// the virtual schema, so only a stale one is worth a refresh.
+/// Why one generic table alone cannot be read. A refresh drops a stale one from the virtual
+/// schema and fails on a refused one, so only a stale one is worth a refresh.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GenericTableFault {
     /// The table is gone or has a format the adapter cannot read.

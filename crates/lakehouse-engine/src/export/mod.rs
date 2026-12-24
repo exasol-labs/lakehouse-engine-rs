@@ -2,6 +2,7 @@
 //! calls the same script as the writer. No log event, script output, or CONNECTION value.
 
 mod batch;
+mod check;
 mod fanout;
 mod iceberg_rest;
 mod iceberg_sink;
@@ -9,6 +10,7 @@ mod options;
 mod partition_by;
 mod target;
 
+use crate::connection::CHECK_FIELD;
 use crate::exasol::{group_count, quote_ident, sql_string_literal};
 use arrow::datatypes::Schema;
 use batch::{BatchBuilder, SourceColumns, arrow_schema};
@@ -29,7 +31,8 @@ use tokio::runtime::Runtime;
 pub const EXPORT_SCRIPT_NAME: &str = "LAKEHOUSE_EXPORT";
 
 /// Answers `generate_sql_for_export_spec` with the writer SELECT, which holds no CONNECTION value.
-/// Before any row is read, it checks the statement and CONNECTION, and whether the table exists.
+/// Before any row is read, it checks the statement and CONNECTION, whether the table exists, and,
+/// while the CONNECTION's permission check is on, whether the user may write into it.
 pub fn generate_export_sql(ctx: &mut dyn UdfContext, json: &str) -> Result<String, UdfError> {
     let plan = plan_export(ctx, json)?;
     let target = target::of(plan.connection.clone(), &plan.table)?;
@@ -124,7 +127,7 @@ fn plan_export(ctx: &mut dyn UdfContext, json: &str) -> Result<ExportPlan, UdfEr
         connection,
         connection_name: options.connection_name,
         table: options.table_name,
-        export_id: new_export_id(),
+        export_id: new_export_id(ctx),
         columns,
         allow_http: options.allow_http,
         partition_by,
@@ -145,6 +148,9 @@ struct WriterPlan {
 fn plan_writer(ctx: &dyn UdfContext) -> Result<WriterPlan, UdfError> {
     let spec = WriterSpec::read(ctx)?;
     let connection = read_connection(ctx, &spec.connection, spec.allow_http)?;
+    if connection.check.is_some() {
+        spec.require_running_statement(ctx)?;
+    }
     let source = SourceColumns {
         names: spec.columns.clone(),
         columns: source_columns(ctx, spec.columns.len())?,
@@ -209,6 +215,19 @@ impl WriterSpec {
         .to_string()
     }
 
+    /// Refuses to create the table for another statement. A creating writer takes a table that
+    /// carries its export ID without asking for `commit`, so a copied ID would append to it.
+    fn require_running_statement(&self, ctx: &dyn UdfContext) -> Result<(), UdfError> {
+        if self.mode == WriterMode::Append || self.export_id.starts_with(&statement_prefix(ctx)) {
+            return Ok(());
+        }
+        Err(refusal(format_args!(
+            "CONNECTION '{}' sets {CHECK_FIELD}, so a writer creates a table only for the EXPORT \
+             statement that runs it, and this writer spec belongs to another statement",
+            self.connection
+        )))
+    }
+
     fn read(ctx: &dyn UdfContext) -> Result<Self, UdfError> {
         let text = ctx
             .get_string(0)
@@ -220,9 +239,15 @@ impl WriterSpec {
     }
 }
 
-/// 16 random bytes in hex, drawn once per statement.
-fn new_export_id() -> String {
-    random_hex::<16>()
+/// The statement's prefix and 16 random bytes in hex, drawn once per statement.
+fn new_export_id(ctx: &dyn UdfContext) -> String {
+    statement_prefix(ctx) + &random_hex::<16>()
+}
+
+/// What only the export IDs of the running statement start with. Exasol reports the same session
+/// and statement ID to the hook and to every writer of one export.
+fn statement_prefix(ctx: &dyn UdfContext) -> String {
+    format!("{:016x}{:08x}", ctx.session_id(), ctx.statement_id())
 }
 
 /// 8 random bytes in hex, drawn once per writer invocation.

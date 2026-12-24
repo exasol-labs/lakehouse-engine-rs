@@ -13,7 +13,6 @@ impl FixedCatalogClient {
                 namespace,
                 name: "orders".to_string(),
             },
-            table_type: CatalogTableType::Table,
             storage_location: Some("s3://warehouse/orders".to_string()),
             format: TableFormat::Iceberg,
             vended_credential_key: None,
@@ -37,7 +36,6 @@ impl FixedCatalogClient {
                 namespace,
                 name: "payments".to_string(),
             },
-            table_type: CatalogTableType::Table,
             storage_location: Some("s3://warehouse/payments".to_string()),
             format: TableFormat::Delta,
             vended_credential_key: Some("payments-uuid".to_string()),
@@ -45,7 +43,7 @@ impl FixedCatalogClient {
             metadata_location: None,
             columns: vec![CatalogColumn::new(
                 "total",
-                ColumnSourceType::Unity { type_json: None },
+                ColumnSourceType::Spark { type_json: None },
             )],
             properties: Default::default(),
         }
@@ -98,7 +96,7 @@ impl CatalogClient for FixedCatalogClient {
     fn load_listed_tables(
         &self,
         idents: &[CatalogTableIdent],
-    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, UdfError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CatalogListing, ListingError>> + Send + '_>> {
         let idents = idents.to_vec();
         Box::pin(async move {
             Ok(idents
@@ -507,7 +505,6 @@ async fn rest_listing_projects_the_loaded_metadata_into_the_neutral_table() {
     let expected = CatalogTable {
         comment: None,
         ident,
-        table_type: CatalogTableType::Table,
         storage_location: Some("s3://bucket/orders".to_string()),
         format: TableFormat::Iceberg,
         vended_credential_key: None,
@@ -586,7 +583,6 @@ async fn unloadable_table_is_reported_skipped_not_failed() {
     );
 }
 
-/// Scenario: Any other per-table load failure aborts createVirtualSchema
 #[tokio::test]
 async fn non_404_load_failure_aborts_the_batch() {
     let (uri, _log) =
@@ -595,12 +591,13 @@ async fn non_404_load_failure_aborts_the_batch() {
 
     let result = client.list_tables(&["prod".to_string()], &|_| true).await;
 
-    let Err(error) = result else {
+    let Err(ListingError { table, error }) = result else {
         panic!(
             "a 500 on loadTable is a catalog fault and must abort enumeration, \
              not be routed into a skipped entry"
         );
     };
+    assert_eq!(table.expect("the failed table").name, "hive_events");
     let message = error.to_string();
     assert!(message.contains("prod.hive_events"), "{message}");
     assert!(message.contains("HTTP 500"), "{message}");

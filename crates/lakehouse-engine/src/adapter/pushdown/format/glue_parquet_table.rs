@@ -13,10 +13,9 @@ use vs_expression::Expr;
 
 use super::parquet_directory_table::file_entry;
 use super::partition_predicate::PartitionPredicate;
-use super::unity_table_storage::{PropertyDistinctCounts, UnityTableStorage};
 use super::{
-    LoadedTable, ParquetDirectoryTable, PlannedFiles, UdfFuture, checked_storage_location,
-    column_types, hex_binary_partition_values, redacted,
+    LoadedTable, PlannedFiles, UdfFuture, checked_storage_location, column_types,
+    hex_binary_partition_values, redacted,
 };
 use crate::adapter::column_notes::DeclaredSchema;
 use crate::adapter::parquet_directory::{FilePattern, PartitionKeepPredicate, list_location_files};
@@ -24,50 +23,25 @@ use crate::scan::spec::{DEFAULT_S3_MAX_CONNECTIONS, FileEntry, LogicalField};
 use crate::scan::{ObjectLocation, build_table_root_store};
 
 #[cfg(test)]
-#[path = "catalog_parquet_table_tests.rs"]
+#[path = "glue_parquet_table_tests.rs"]
 mod tests;
 
-/// The catalog is the schema authority, declared in the column notes at CREATE; files supply only
-/// the listing and partition values (`glue/glue-table-planning`).
-pub(in crate::adapter::pushdown) struct CatalogParquetTable {
-    files: ParquetFileSource,
+/// Glue is the schema authority, declared in the column notes at CREATE; files supply only the
+/// listing (`glue/glue-table-planning`). Each registered partition's location is valued by the
+/// partition's Glue values and read through the CONNECTION's static storage. A partition's files
+/// are listed per reference, because each reference's filter keeps its own partitions, and so are
+/// the distinct counts, because each reference asks for its own columns.
+pub(in crate::adapter::pushdown) struct GlueParquetTable {
+    partitions: Vec<CatalogPartition>,
+    store: Arc<dyn ObjectStore>,
+    table_root: ObjectLocation,
+    storage: StorageBackend,
+    session: GlueCatalogSession,
+    ident: CatalogTableIdent,
 }
 
-/// Where a catalog-declared Parquet table's data files and partition values come from.
-enum ParquetFileSource {
-    /// Unity Catalog: every `.parquet` object below the table directory, valued by its
-    /// `key=value` path segments.
-    TableDirectory(ParquetDirectoryTable, PropertyDistinctCounts),
-    /// Glue: each registered partition's location, valued by the partition's Glue values and
-    /// read through the CONNECTION's static storage. A partition's files are listed per
-    /// reference, because each reference's filter keeps its own partitions, and so are the
-    /// distinct counts, because each reference asks for its own columns.
-    GluePartitions {
-        partitions: Vec<CatalogPartition>,
-        store: Arc<dyn ObjectStore>,
-        table_root: ObjectLocation,
-        storage: StorageBackend,
-        session: Box<GlueCatalogSession>,
-        ident: CatalogTableIdent,
-    },
-}
-
-impl CatalogParquetTable {
-    pub(in crate::adapter::pushdown) async fn from_unity(
-        storage: UnityTableStorage<'_>,
-    ) -> Result<Self, UdfError> {
-        let distinct_counts = storage.distinct_counts();
-        let (table_root, effective_storage, store) = storage.open_store().await?;
-        // A Unity storage location is a URL, as the Delta kernel reads it, so its path decodes once.
-        let table_root = ObjectLocation::from_url(table_root)?;
-        let directory =
-            ParquetDirectoryTable::open(&store, &table_root, &effective_storage).await?;
-        Ok(Self {
-            files: ParquetFileSource::TableDirectory(directory, distinct_counts),
-        })
-    }
-
-    pub(in crate::adapter::pushdown) async fn from_glue(
+impl GlueParquetTable {
+    pub(in crate::adapter::pushdown) async fn open(
         session: &GlueCatalogSession,
         table: &CatalogTable,
         storage: &StorageBackend,
@@ -83,47 +57,16 @@ impl CatalogParquetTable {
                 DEFAULT_S3_MAX_CONNECTIONS,
                 &secrets,
             )?;
-            Ok(ParquetFileSource::GluePartitions {
+            Ok(Self {
                 partitions,
                 store,
                 table_root,
                 storage: storage.clone(),
-                session: Box::new(session.clone()),
+                session: session.clone(),
                 ident: table.ident.clone(),
             })
         };
-        let files = loaded.await.map_err(|error| redacted(error, &secrets))?;
-        Ok(Self { files })
-    }
-}
-
-impl ParquetFileSource {
-    async fn plan(
-        &self,
-        partition_columns: &[String],
-        keep: &PartitionKeepPredicate,
-    ) -> Result<PlannedFiles, UdfError> {
-        match self {
-            Self::TableDirectory(directory, _) => directory.plan(partition_columns, keep),
-            Self::GluePartitions {
-                partitions,
-                store,
-                table_root,
-                storage,
-                ..
-            } => {
-                let files = plan_glue_partitions(store, table_root, partitions, keep)
-                    .await
-                    .map_err(|error| redacted(error, &storage.secret_values()))?;
-                Ok(PlannedFiles {
-                    table_root: table_root.to_wire(),
-                    effective_storage: storage.clone(),
-                    files,
-                    name_mapping: Vec::new(),
-                    row_source: crate::scan::spec::RowSource::FileContents,
-                })
-            }
-        }
+        loaded.await.map_err(|error| redacted(error, &secrets))
     }
 }
 
@@ -217,7 +160,7 @@ fn readable_partition_prefix(
     Ok(location.key().clone())
 }
 
-impl LoadedTable for CatalogParquetTable {
+impl LoadedTable for GlueParquetTable {
     /// Prunes on every partition column under its declared type; every predicate still applies
     /// above the scan.
     fn prune<'a>(
@@ -226,18 +169,21 @@ impl LoadedTable for CatalogParquetTable {
         filter: Option<&'a Expr>,
     ) -> UdfFuture<'a, PlannedFiles> {
         Box::pin(async move {
-            let partition_columns = &declared.partition_columns;
-            let predicate = PartitionPredicate::from_filter(
-                filter,
-                &column_types(
-                    (declared.logical_schema.iter())
-                        .filter(|field| partition_columns.contains(&field.name)),
-                ),
-            );
+            let types = column_types(&declared.logical_schema);
+            let predicate = PartitionPredicate::from_filter(filter, &types);
             let keep = move |values: &_| predicate.keeps(values);
-            let mut planned = self.files.plan(partition_columns, &keep).await?;
-            hex_binary_partition_values(&mut planned.files, &declared.logical_schema);
-            Ok(planned)
+            let mut files =
+                plan_glue_partitions(&self.store, &self.table_root, &self.partitions, &keep)
+                    .await
+                    .map_err(|error| redacted(error, &self.storage.secret_values()))?;
+            hex_binary_partition_values(&mut files, &declared.logical_schema);
+            Ok(PlannedFiles {
+                files,
+                effective_storage: self.storage.clone(),
+                table_root: self.table_root.to_wire(),
+                name_mapping: Vec::new(),
+                row_source: crate::scan::spec::RowSource::FileContents,
+            })
         })
     }
 
@@ -246,14 +192,10 @@ impl LoadedTable for CatalogParquetTable {
         columns: &'a [&'a LogicalField],
     ) -> UdfFuture<'a, Vec<Option<u64>>> {
         Box::pin(async move {
-            match &self.files {
-                ParquetFileSource::TableDirectory(_, counts) => Ok(counts.answer(columns)),
-                ParquetFileSource::GluePartitions { session, ident, .. } => {
-                    let names: Vec<&str> =
-                        columns.iter().map(|field| field.name.as_str()).collect();
-                    session.column_distinct_counts(ident, &names).await
-                }
-            }
+            let names: Vec<&str> = columns.iter().map(|field| field.name.as_str()).collect();
+            self.session
+                .column_distinct_counts(&self.ident, &names)
+                .await
         })
     }
 }

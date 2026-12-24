@@ -1,0 +1,38 @@
+{
+  "caller": "lakehouse",
+  "case": "commit",
+  "request": {
+    "checks": [
+      {
+        "id": "commit",
+        "identity": {
+          "user": "<principal:lakehouse-reader-a>"
+        },
+        "operation": {
+          "table": {
+            "action": {
+              "action": "commit"
+            },
+            "namespace": [
+              "authz"
+            ],
+            "table": "authz_alpha",
+            "warehouse-id": "<warehouse-id>"
+          }
+        }
+      }
+    ],
+    "error-on-not-found": false
+  },
+  "response": {
+    "body": {
+      "results": [
+        {
+          "allowed": false,
+          "id": "commit"
+        }
+      ]
+    },
+    "status": 200
+  }
+}
