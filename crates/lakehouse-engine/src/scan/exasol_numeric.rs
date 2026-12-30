@@ -50,6 +50,7 @@ pub(crate) struct ExasolNumericTyping {
     sub: Arc<ScalarUDF>,
     mul: Arc<ScalarUDF>,
     div: Arc<ScalarUDF>,
+    raised: Arc<RaisedFailure>,
 }
 
 impl ExasolNumericTyping {
@@ -67,6 +68,7 @@ impl ExasolNumericTyping {
             sub: udf(ExactOp::Sub),
             mul: udf(ExactOp::Mul),
             div: udf(ExactOp::Div),
+            raised,
         }
     }
 
@@ -185,16 +187,39 @@ impl ExasolNumericTyping {
                 Ok(rebuild(Box::new(left), Box::new(right)))
             });
         }
-        let udf = match op {
-            Operator::Plus => &self.add,
-            Operator::Minus => &self.sub,
-            Operator::Multiply => &self.mul,
+        let (udf, step) = match op {
+            Operator::Plus => (&self.add, ExactOp::Add),
+            Operator::Minus => (&self.sub, ExactOp::Sub),
+            Operator::Multiply => (&self.mul, ExactOp::Mul),
             _ => return Ok(Transformed::no(rebuild(left, right))),
         };
-        if is_exact(&left.get_type(schema)?) && is_exact(&right.get_type(schema)?) {
-            return Ok(Transformed::yes(self.call(udf, vec![*left, *right])));
+        if !is_exact(&right.get_type(schema)?) {
+            return Ok(Transformed::no(rebuild(left, right)));
         }
-        Ok(Transformed::no(rebuild(left, right)))
+        // A chain's left operand is exact by construction; typing it would walk every operand.
+        let left = match chain_operands(*left, step) {
+            Ok((ops, args)) => return Ok(Transformed::yes(self.chain(ops, args, *right))),
+            Err(left) => left,
+        };
+        if is_exact(&left.get_type(schema)?) {
+            return Ok(Transformed::yes(self.call(udf, vec![left, *right])));
+        }
+        Ok(Transformed::no(rebuild(Box::new(left), right)))
+    }
+
+    /// `args` combined left to right by `ops`, the last of which takes `right`, as one call: DataFusion
+    /// types a call by naming every argument, so one call per operator plans in cubic time.
+    fn chain(&self, ops: Vec<ExactOp>, mut args: Vec<Expr>, right: Expr) -> Expr {
+        args.push(tighten_literal(right));
+        let udf = ExactChainUdf {
+            ops,
+            signature: Signature::variadic_any(Volatility::Immutable),
+            raised: Arc::clone(&self.raised),
+        };
+        Expr::ScalarFunction(ScalarFunction::new_udf(
+            Arc::new(ScalarUDF::new_from_impl(udf)),
+            args,
+        ))
     }
 }
 
@@ -207,6 +232,32 @@ impl AnalyzerRule for ExasolNumericTyping {
         Ok(plan
             .transform_up_with_subqueries(|p| self.rewrite_plan(p))?
             .data)
+    }
+}
+
+/// The operators of `left`, an exact `+`, `-`, or `*`, followed by `step`, and its operands; `left`
+/// itself when it is no such operation. Only the left operand folds, so each step keeps its order.
+fn chain_operands(left: Expr, step: ExactOp) -> Result<(Vec<ExactOp>, Vec<Expr>), Expr> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = left else {
+        return Err(left);
+    };
+    let inner = func.inner();
+    let ops = match inner.downcast_ref::<ExactChainUdf>() {
+        Some(chain) => Some(chain.ops.clone()),
+        None => inner
+            .downcast_ref::<ExactArithmeticUdf>()
+            .map(|udf| vec![udf.op]),
+    };
+    match ops {
+        Some(mut ops)
+            if ops
+                .iter()
+                .all(|op| matches!(op, ExactOp::Add | ExactOp::Sub | ExactOp::Mul)) =>
+        {
+            ops.push(step);
+            Ok((ops, args))
+        }
+        _ => Err(Expr::ScalarFunction(ScalarFunction { func, args })),
     }
 }
 
@@ -445,54 +496,151 @@ impl ExactArithmeticUdf {
         let [left, right] = args.args.as_slice() else {
             return exec_err!("{} takes two arguments", self.op.name());
         };
-        let a = exact_ps(args.arg_fields[0].data_type())?;
-        let b = exact_ps(args.arg_fields[1].data_type())?;
-        let (fa, fb) = match self.op {
-            ExactOp::Add | ExactOp::Sub => {
-                let s = a.1.max(b.1);
-                (10i128.pow((s - a.1) as u32), 10i128.pow((s - b.1) as u32))
-            }
-            _ => (1, 1),
-        };
-        let op = self.op;
         let rows = args.number_rows;
-        let (left, right) = (Operand::of(left, rows)?, Operand::of(right, rows)?);
-        if op.wraps_safely(a, b) {
-            let f = move |x: i128, y: i128| op.apply_wrapping(x, y, fa, fb);
-            return Ok(match (left, right) {
-                (Operand::Int64(x), Operand::Int64(y)) => {
-                    binary(&x, &y, |x, y| f(x.into(), y.into()))?
-                }
-                (Operand::Int64(x), Operand::Scalar(c)) => unary(&x, |x| f(x.into(), c)),
-                (Operand::Scalar(c), Operand::Int64(y)) => unary(&y, |y| f(c, y.into())),
-                (Operand::Wide(x), Operand::Scalar(c)) => unary(&x, |x| f(x, c)),
-                (Operand::Scalar(c), Operand::Wide(y)) => unary(&y, |y| f(c, y)),
-                (left, right) => binary(&left.into_wide(rows), &right.into_wide(rows), f)?,
-            });
+        combine(
+            self.op,
+            (
+                Operand::of(left, rows)?,
+                exact_ps(args.arg_fields[0].data_type())?,
+            ),
+            (
+                Operand::of(right, rows)?,
+                exact_ps(args.arg_fields[1].data_type())?,
+            ),
+            rows,
+            &self.raised,
+        )
+    }
+}
+
+/// `op` over two exact operands, each with its `(precision, scale)`, as unscaled `i128` values at
+/// the result's scale; an overflow past 128 bits raises and is recorded on `raised`.
+fn combine(
+    op: ExactOp,
+    (left, a): (Operand, (u8, i8)),
+    (right, b): (Operand, (u8, i8)),
+    rows: usize,
+    raised: &RaisedFailure,
+) -> Result<Decimal128Array> {
+    let (fa, fb) = match op {
+        ExactOp::Add | ExactOp::Sub => {
+            let s = a.1.max(b.1);
+            (10i128.pow((s - a.1) as u32), 10i128.pow((s - b.1) as u32))
         }
-        // `try_binary` skips NULL slots, so a NULL over a zero divisor yields NULL.
-        try_binary(&left.into_wide(rows), &right.into_wide(rows), |x, y| {
-            if op == ExactOp::Div && y == 0 {
-                return Err(ArrowError::DivideByZero);
+        _ => (1, 1),
+    };
+    if op.wraps_safely(a, b) {
+        let f = move |x: i128, y: i128| op.apply_wrapping(x, y, fa, fb);
+        return Ok(match (left, right) {
+            (Operand::Int64(x), Operand::Int64(y)) => binary(&x, &y, |x, y| f(x.into(), y.into()))?,
+            (Operand::Int64(x), Operand::Scalar(c)) => unary(&x, |x| f(x.into(), c)),
+            (Operand::Scalar(c), Operand::Int64(y)) => unary(&y, |y| f(c, y.into())),
+            (Operand::Wide(x), Operand::Scalar(c)) => unary(&x, |x| f(x, c)),
+            (Operand::Scalar(c), Operand::Wide(y)) => unary(&y, |y| f(c, y)),
+            (left, right) => binary(&left.into_wide(rows), &right.into_wide(rows), f)?,
+        });
+    }
+    // `try_binary` skips NULL slots, so a NULL over a zero divisor yields NULL.
+    try_binary(&left.into_wide(rows), &right.into_wide(rows), |x, y| {
+        if op == ExactOp::Div && y == 0 {
+            return Err(ArrowError::DivideByZero);
+        }
+        op.apply_checked(x, y, fa, fb).ok_or_else(|| {
+            ArrowError::ArithmeticOverflow(format!(
+                "{} exceeds the 128-bit internal number representation",
+                op.name()
+            ))
+        })
+    })
+    .map_err(|e| {
+        let failure = match e {
+            ArrowError::ArithmeticOverflow(detail) => numeric_overflow(detail),
+            ArrowError::DivideByZero => {
+                format!("data exception - division by zero in {}", op.name())
             }
-            op.apply_checked(x, y, fa, fb).ok_or_else(|| {
-                ArrowError::ArithmeticOverflow(format!(
-                    "{} exceeds the 128-bit internal number representation",
-                    op.name()
-                ))
-            })
-        })
-        .map_err(|e| {
-            let failure = match e {
-                ArrowError::ArithmeticOverflow(detail) => numeric_overflow(detail),
-                ArrowError::DivideByZero => {
-                    format!("data exception - division by zero in {}", op.name())
-                }
-                other => return other.into(),
-            };
-            self.raised.record(failure.clone());
-            DataFusionError::Execution(failure)
-        })
+            other => return other.into(),
+        };
+        raised.record(failure.clone());
+        DataFusionError::Execution(failure)
+    })
+}
+
+/// The `Decimal128` type `op` returns over operands of types `a` and `b`.
+fn step_type(op: ExactOp, a: (u8, i8), b: (u8, i8)) -> Result<(u8, i8)> {
+    let (p, s) = op.result_type(a, b);
+    if s > EXASOL_MAX_SCALE {
+        return plan_err!("data exception - An exact numeric operation needs a too big scale");
+    }
+    Ok((p.min(DECIMAL128_MAX_PRECISION.into()) as u8, s))
+}
+
+/// A left-deep chain of exact operations, `((a op1 b) op2 c) ...`, as one call that
+/// applies each operation, with its own result type and overflow check, as nested calls would.
+#[derive(Debug)]
+struct ExactChainUdf {
+    ops: Vec<ExactOp>,
+    signature: Signature,
+    raised: Arc<RaisedFailure>,
+}
+
+impl PartialEq for ExactChainUdf {
+    fn eq(&self, other: &Self) -> bool {
+        self.ops == other.ops
+    }
+}
+
+impl Eq for ExactChainUdf {}
+
+impl Hash for ExactChainUdf {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.ops.hash(state);
+    }
+}
+
+impl ScalarUDFImpl for ExactChainUdf {
+    fn name(&self) -> &str {
+        "exa_chain"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        if args.len() != self.ops.len() + 1 {
+            return plan_err!(
+                "exa_chain of {} operations takes {} arguments",
+                self.ops.len(),
+                self.ops.len() + 1
+            );
+        }
+        let mut acc = exact_ps(&args[0])?;
+        for (op, arg) in self.ops.iter().zip(&args[1..]) {
+            acc = step_type(*op, acc, exact_ps(arg)?)?;
+        }
+        Ok(DataType::Decimal128(acc.0, acc.1))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows;
+        let mut acc = (
+            Operand::of(&args.args[0], rows)?,
+            exact_ps(args.arg_fields[0].data_type())?,
+        );
+        for (i, op) in self.ops.iter().enumerate() {
+            let b = exact_ps(args.arg_fields[i + 1].data_type())?;
+            let (p, s) = step_type(*op, acc.1, b)?;
+            let right = (Operand::of(&args.args[i + 1], rows)?, b);
+            let values = combine(*op, acc, right, rows, &self.raised)?;
+            acc = (
+                Operand::Wide(values.with_precision_and_scale(p, s)?),
+                (p, s),
+            );
+        }
+        let (Operand::Wide(values), _) = acc else {
+            return exec_err!("exa_chain applies at least one operation");
+        };
+        Ok(ColumnarValue::Array(Arc::new(values)))
     }
 }
 
@@ -517,14 +665,8 @@ impl ScalarUDFImpl for ExactArithmeticUdf {
             Some(t) => exact_ps(t)?,
             None => a,
         };
-        let (p, s) = self.op.result_type(a, b);
-        if s > EXASOL_MAX_SCALE {
-            return plan_err!("data exception - An exact numeric operation needs a too big scale");
-        }
-        Ok(DataType::Decimal128(
-            p.min(DECIMAL128_MAX_PRECISION.into()) as u8,
-            s,
-        ))
+        let (p, s) = step_type(self.op, a, b)?;
+        Ok(DataType::Decimal128(p, s))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
