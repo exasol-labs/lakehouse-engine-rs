@@ -62,11 +62,60 @@ use vs_expression::ExasolVersion;
 
 const NOTE_CATALOG_PREFIX: &str = "CATALOG_PREFIX";
 
+/// The deepest JSON request the adapter reads: a pushed expression about 2,000 operators long.
+const REQUEST_DEPTH_LIMIT: usize = 4_096;
+
+/// Room for every recursive walk of a request at [`REQUEST_DEPTH_LIMIT`].
+const ADAPTER_STACK_BYTES: usize = 64 << 20;
+
 pub fn adapter_call(ctx: &mut dyn UdfContext, json_arg: &str) -> Result<String, UdfError> {
-    let request: Json = serde_json::from_str(json_arg)
-        .map_err(|e| UdfError::User(format!("VS request is not valid JSON: {e}")))?;
-    let response = dispatch(ctx, &request)?;
-    Ok(response.to_string())
+    // The parse, every walk of the expression trees, and their drop recurse once per level.
+    stacker::grow(ADAPTER_STACK_BYTES, || {
+        let request = parse_request(json_arg)?;
+        let response = dispatch(ctx, &request)?;
+        Ok(response.to_string())
+    })
+}
+
+fn parse_request(json_arg: &str) -> Result<Json, UdfError> {
+    let depth = json_depth(json_arg);
+    if depth > REQUEST_DEPTH_LIMIT {
+        return Err(UdfError::User(format!(
+            "VS request nests {depth} levels, past the adapter's limit of {REQUEST_DEPTH_LIMIT}"
+        )));
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(json_arg);
+    deserializer.disable_recursion_limit();
+    serde::Deserialize::deserialize(&mut deserializer)
+        .and_then(|request| deserializer.end().map(|()| request))
+        .map_err(|e| UdfError::User(format!("VS request is not valid JSON: {e}")))
+}
+
+/// The deepest nesting of arrays and objects in `text`, skipping string contents.
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 fn dispatch(ctx: &mut dyn UdfContext, request: &Json) -> Result<Json, UdfError> {

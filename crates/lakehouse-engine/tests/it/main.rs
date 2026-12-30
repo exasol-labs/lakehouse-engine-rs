@@ -14,6 +14,7 @@ mod scan_column_binding;
 mod scan_deletion_vectors;
 mod scan_join_test;
 mod scan_name_mapping;
+mod scan_nesting_limit;
 mod scan_no_head_test;
 mod scan_parquet_pruning;
 mod scan_partition_values;

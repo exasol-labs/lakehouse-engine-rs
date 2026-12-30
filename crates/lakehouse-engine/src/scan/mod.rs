@@ -102,14 +102,21 @@ const RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_se
 /// The future MUST resolve to a value owning no async resources (no `SessionContext`, stream, or
 /// object-store handle), so the runtime can be shut down via `shutdown_timeout` rather than an
 /// implicit `Drop` racing hyper's detached tasks.
-fn run_on_runtime<T>(
+pub fn run_on_runtime<T>(
     rt: tokio::runtime::Runtime,
     future: impl std::future::Future<Output = T>,
 ) -> T {
-    let result = rt.block_on(future);
+    // Planning and the root stream's polls recurse over the expression tree on this thread.
+    let result = stacker::grow(SCAN_STACK_BYTES, || rt.block_on(future));
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
     result
 }
+
+/// Room for the deepest expression the adapter admits (about 4,096 levels) on the scan's own thread.
+const SCAN_STACK_BYTES: usize = 64 << 20;
+
+/// Room for evaluating that expression on a worker, which polls one partition's stream.
+const WORKER_STACK_BYTES: usize = 8 << 20;
 
 /// `threads == 1` yields a current-thread runtime, which avoids a worker pool on one-core nodes.
 pub fn build_scan_runtime(threads: usize) -> Result<tokio::runtime::Runtime, String> {
@@ -121,6 +128,7 @@ pub fn build_scan_runtime(threads: usize) -> Result<tokio::runtime::Runtime, Str
     } else {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
+            .thread_stack_size(WORKER_STACK_BYTES)
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build multi-thread tokio runtime: {e}"))
@@ -174,6 +182,10 @@ pub fn session_config_for_spec(spec: &ScanSpec) -> SessionConfig {
         .with_batch_size(spec.common.tuning.df_batch_size.max(1))
         .with_parquet_pruning(true)
         .with_parquet_page_index_pruning(true)
+        .set_usize(
+            "datafusion.sql_parser.recursion_limit",
+            vs_expression::SCAN_SQL_PARSER_LIMIT,
+        )
         .set_bool(
             "datafusion.execution.parquet.pushdown_filters",
             !raw_scan::scan_renders_nested_json(spec),

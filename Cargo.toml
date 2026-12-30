@@ -22,11 +22,12 @@ license = "MIT"
 arrow   = { version = "60.2.0", default-features = false }
 parquet = { version = "60.2.0", features = ["async"] }
 
-datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "sql"] }
+# `recursive_protection` grows the stack of a deep planning walk, which a long pushed chain needs.
+datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "sql", "recursive_protection"] }
 datafusion-datasource = { version = "56.0.0", default-features = false }
 # The version datafusion resolves, so the `.so` links one copy. Only vs-expression uses it, to parse
 # Trino row filters.
-sqlparser = { version = "0.63.0", default-features = false, features = ["std"] }
+sqlparser = { version = "0.63.0", default-features = false, features = ["std", "recursive-protection"] }
 
 object_store = { version = "0.14.2", features = ["aws"] }
 
@@ -58,7 +59,9 @@ exasol-udf-sdk    = { version = "0.36.1", features = ["emit-arrow"] }
 exasol-udf-macros = { version = "0.36.1" }
 
 serde      = { version = "1", features = ["derive"] }
-serde_json = { version = "1" }
+# `unbounded_depth`: the adapter bounds a pushdown request's nesting itself.
+serde_json = { version = "1", features = ["unbounded_depth"] }
+stacker = { version = "0.1" }
 jiter      = { version = "0.17", default-features = false }
 thiserror  = { version = "2" }
 anyhow     = { version = "1" }

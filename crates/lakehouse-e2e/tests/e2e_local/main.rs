@@ -27,6 +27,7 @@ mod join;
 mod join_statistics;
 mod left_join;
 mod name_mapping;
+mod nesting_depth;
 mod non_ascii_identifier;
 mod order_by_constant;
 mod positional_deletes;

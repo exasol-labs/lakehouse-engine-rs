@@ -312,3 +312,80 @@ async fn div_refuses_a_non_integer_operand_at_planning() {
         assert!(error.contains("divides integers only"), "{sql}: {error}");
     }
 }
+
+/// The deepest nesting of scalar function calls in `expr`.
+fn call_depth(expr: &Expr) -> usize {
+    let below = |args: &[Expr]| args.iter().map(call_depth).max().unwrap_or(0);
+    match expr {
+        Expr::ScalarFunction(call) => 1 + below(&call.args),
+        Expr::Alias(alias) => call_depth(&alias.expr),
+        Expr::Cast(cast) => call_depth(&cast.expr),
+        _ => 0,
+    }
+}
+
+/// Scenario: A long operator chain computes in the scan
+#[test]
+fn an_exact_operator_chain_plans_as_one_call() {
+    // The scan plans on a stack it grows; a 1,000-deep expression outgrows a test thread's.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(plans_an_exact_chain_as_one_call());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn plans_an_exact_chain_as_one_call() {
+    let ctx = session();
+    let sum = format!("{} - i", vec!["i"; 1_000].join(" + "));
+    let product = ["i"; 4].join(" * ");
+    for (chain, expected) in [
+        (&sum, ["1739864759634", "999", "1998"]),
+        (
+            &product,
+            ["9200258162146839762525221059004113936", "1", "16"],
+        ),
+    ] {
+        let sql = format!("SELECT CAST({chain} AS VARCHAR) FROM t");
+        let df = ctx.sql(&sql).await.unwrap();
+        let plan = ctx.state().optimize(df.logical_plan()).unwrap();
+        let depth = plan.expressions().iter().map(call_depth).max().unwrap_or(0);
+        assert_eq!(depth, 1, "{chain}: one call, not one per operator");
+        assert_eq!(rows(&ctx, &sql).await, expected, "{chain}");
+    }
+}
+
+/// Scenario: A long operator chain computes in the scan
+#[tokio::test]
+async fn a_chain_rescales_and_checks_its_scale_at_each_step() {
+    let ctx = session();
+    assert_eq!(
+        rows(&ctx, "SELECT arrow_typeof(l + l + dec36) FROM t LIMIT 1").await,
+        ["Decimal128(37, 6)"],
+        "(19,0) + (19,0) is (20,0), and (20,0) + (36,6) is (37,6)"
+    );
+    assert_eq!(
+        rows(&ctx, "SELECT CAST(l + l + dec36 AS VARCHAR) FROM t").await,
+        ["100000000008000000000000000000.000000", "6.100000", ""]
+    );
+    let error = ctx
+        .sql(
+            "SELECT dec36 * dec36 * dec36 * dec36 * dec36 * dec36 * CAST(0.1 AS DECIMAL(2, 1)) \
+             FROM t",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .expect_err("the seventh factor takes the scale to 37, past Exasol's 36");
+    assert!(
+        error.to_string().contains("needs a too big scale"),
+        "{error}"
+    );
+}

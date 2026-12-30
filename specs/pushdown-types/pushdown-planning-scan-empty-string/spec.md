@@ -16,7 +16,7 @@ The scan reads an empty string as NULL wherever it computes with it, so a pushed
 
 * *GIVEN* a virtual table with a string column `s` that holds `event-01` in the row with `id` 1
 * *WHEN* a query computes a text function in the scan whose result is empty, such as `RTRIM(s, s)`
-* *THEN* the pushed scan SQL SHALL wrap the function call as `nullif(<call>, '')`
+* *THEN* the pushed scan SQL SHALL wrap the function call as `nullif(<call>, '')`, except a call that "A function that keeps its argument non-empty adds no empty-string wrapper" exempts
 * *AND* `SELECT COUNT(*) FROM t WHERE RTRIM(s, s) IS NULL` SHALL count every row of `t`, and the same filter with `LTRIM` SHALL too
 * *AND* `SELECT COUNT(*) FROM t WHERE LENGTH(RTRIM(s, s)) = 0` SHALL return 0
 * *AND* `SELECT LENGTH(RTRIM(s, s)) FROM t WHERE id = 1` SHALL return NULL
@@ -72,3 +72,12 @@ The scan reads an empty string as NULL wherever it computes with it, so a pushed
 * *WHEN* a pushed-down query calls `TRIM`, `LTRIM`, `RTRIM`, `TRANSLATE`, `LPAD`, `RPAD`, `INSTR`, `LOCATE`, `SUBSTR`, `LEFT`, `RIGHT`, `REPEAT`, `REVERSE`, `UPPER`, `LOWER`, `INITCAP`, or `LENGTH` with a NULL in any one argument, as a literal or as a column value
 * *THEN* the query SHALL return the native table's result for every row
 * *AND* a call the scan cannot compute with that result SHALL run in Exasol through the path's fallback of `pushdown-types/pushdown-planning-scan-text-conversion`
+
+### Scenario: A function that keeps its argument non-empty adds no empty-string wrapper
+
+* *GIVEN* a virtual table and a native table holding the same rows, with a string column `s` that stores `''` in some rows, NULL in others, and non-empty text in the rest
+* *WHEN* a query computes `UPPER`, `LOWER`, `INITCAP`, or `REVERSE` in the scan over an argument that already reads an empty string as NULL, such as the column `s`, a wrapped text function, a non-empty string literal, a value of another type converted to text, or another of these four functions over such an argument
+* *THEN* the pushed scan SQL SHALL NOT wrap that call in `nullif(<call>, '')`, because each of the four returns a non-empty string for a non-empty argument and NULL for NULL
+* *AND* `LOWER(LOWER(LOWER(s)))` SHALL render as `lower(lower(lower(nullif("S", ''))))`
+* *AND* a call of one of the four over any other argument SHALL keep the wrapper
+* *AND* `SELECT LOWER(UPPER(s)), COUNT(*) FROM t GROUP BY LOWER(UPPER(s))`, `SELECT COUNT(*) FROM t WHERE REVERSE(INITCAP(s)) IS NULL`, and `SELECT LENGTH(UPPER(s)) FROM t` SHALL return the native table's result for every row

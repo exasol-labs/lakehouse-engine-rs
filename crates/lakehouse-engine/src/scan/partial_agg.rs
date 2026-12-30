@@ -4,6 +4,8 @@ use datafusion::execution::context::SessionContext;
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
 use exasol_udf_sdk::value::{ColumnInfo, Decimal, Value};
+
+use super::raw_scan::plan_sql;
 use futures::StreamExt;
 
 use crate::scan::convert::arrow_value_at;
@@ -46,10 +48,7 @@ pub(super) async fn run_partial_aggregate(
         spec.common.filter.as_deref(),
     );
 
-    let df = session_ctx
-        .sql(&sql)
-        .await
-        .map_err(|e| UdfError::User(format!("partial aggregate SQL error: {e}")))?;
+    let df = plan_sql(session_ctx, &sql, "partial aggregate SQL error").await?;
 
     let batches = df
         .collect()
@@ -100,10 +99,7 @@ async fn run_grouped_partial_aggregate(
         spec.common.filter.as_deref(),
     );
 
-    let df = session_ctx
-        .sql(&sql)
-        .await
-        .map_err(|e| UdfError::User(format!("grouped partial aggregate SQL error: {e}")))?;
+    let df = plan_sql(session_ctx, &sql, "grouped partial aggregate SQL error").await?;
 
     let mut stream = df
         .execute_stream()

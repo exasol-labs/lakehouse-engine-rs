@@ -12,12 +12,12 @@ use crate::scalar_functions::{
     AggregateFunction, ArgType, ExtractField, IntegerArg, ResultRule, ScalarFunction, Scan,
     ScanForm, ScanRewrite, TextArgs, Typing,
 };
-use crate::scan_sql;
+use crate::scan_sql::{self, MAX_OPERAND_COPIES, SCAN_SQL_SIZE_BUDGET};
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::version::ExasolVersion;
 use crate::{
     DATE_TRUNC_FN, aggregate_sql, between_sql, case_sql, column_sql, compare_sql, in_list_sql,
-    is_null_literal, junction_sql, short,
+    infix_body, is_compare_sql, is_null_literal, junction_sql, short,
 };
 
 /// The Exasol type of a `column` node, keyed however the caller binds columns.
@@ -292,6 +292,46 @@ struct Operand<'e> {
     ty: Inferred,
     /// The SQL is the exact DECIMAL count of nanoseconds from 1970-01-01, not the value.
     counted: bool,
+    /// The operand's `+`/`-` or `*` operation without its parentheses or finiteness check, for an
+    /// enclosing operation of the same precedence to continue flat.
+    chain: Option<Chain>,
+    /// The SQL never yields `''`: a text column or text function result read as NULL when empty,
+    /// a string literal, or a value of another type converted to text.
+    empty_free: bool,
+}
+
+/// A rendered `ADD`/`SUB` or `MULT` without its parentheses and check.
+struct Chain {
+    group: ChainGroup,
+    body: String,
+    /// Its SQL wraps the parenthesized body in a finiteness check.
+    checked: bool,
+}
+
+/// Operators that DataFusion's precedence and left associativity chain without parentheses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainGroup {
+    Additive,
+    Multiplicative,
+}
+
+impl ChainGroup {
+    fn of(call: &ScalarCall) -> Option<Self> {
+        match call.name() {
+            "ADD" | "SUB" => Some(Self::Additive),
+            "MULT" => Some(Self::Multiplicative),
+            _ => None,
+        }
+    }
+}
+
+/// The DataFusion SQL of a node, its type, its chain body when it is one, and whether it never
+/// yields `''`.
+struct Rendered {
+    sql: String,
+    ty: Inferred,
+    chain: Option<Chain>,
+    empty_free: bool,
 }
 
 impl Operand<'_> {
@@ -306,6 +346,73 @@ fn types(operands: &[Operand]) -> Vec<Inferred> {
 
 fn sqls(operands: Vec<Operand>) -> Vec<String> {
     operands.into_iter().map(|operand| operand.sql).collect()
+}
+
+/// The bytes of scan SQL one node would assemble, charged before each operand or comparison is
+/// copied in, so no rendering allocates past [`SCAN_SQL_SIZE_BUDGET`].
+struct NodeSize<'e> {
+    node: &'e Expr,
+    bytes: std::cell::Cell<usize>,
+}
+
+impl<'e> NodeSize<'e> {
+    /// The node's own text besides its operands: keywords, function names, and casts.
+    const OWN_TEXT: usize = 1024;
+
+    fn new(node: &'e Expr) -> Self {
+        Self {
+            node,
+            bytes: std::cell::Cell::new(Self::OWN_TEXT),
+        }
+    }
+
+    fn charge(&self, bytes: usize) -> Result<(), UdfError> {
+        let total = self.bytes.get().saturating_add(bytes);
+        self.bytes.set(total);
+        within_size_budget(total, self.node)
+    }
+
+    /// An operand that a fixed-arity rendering may write up to [`MAX_OPERAND_COPIES`] times.
+    fn charge_operand(&self, sql: &str) -> Result<(), UdfError> {
+        self.charge(sql.len().saturating_mul(MAX_OPERAND_COPIES))
+    }
+}
+
+const SIZE_BUDGET_DECLINE: &str = "passes the scan SQL size budget";
+
+fn within_size_budget(bytes: usize, node: &Expr) -> Result<(), UdfError> {
+    if bytes > SCAN_SQL_SIZE_BUDGET {
+        return Err(decline(format!(
+            "its scan SQL {SIZE_BUDGET_DECLINE} of {SCAN_SQL_SIZE_BUDGET} bytes: {}",
+            short(node)
+        )));
+    }
+    Ok(())
+}
+
+/// The arguments of `call`, with each argument that is itself a `CONCAT` of a `CONCAT` spliced in
+/// as its own arguments: an inner level that collapses to NULL adds nothing to the outer one, so
+/// `a || b || c` renders as one flat `concat` call.
+fn concat_leaves(call: &ScalarCall) -> Vec<&Expr> {
+    if call.name() != "CONCAT" {
+        return call.arguments.iter().collect();
+    }
+    let mut leaves = Vec::new();
+    let mut pending: Vec<&Expr> = call.arguments.iter().rev().collect();
+    while let Some(argument) = pending.pop() {
+        match argument {
+            Expr::Scalar(inner) if inner.name() == "CONCAT" => {
+                pending.extend(inner.arguments.iter().rev());
+            }
+            leaf => leaves.push(leaf),
+        }
+    }
+    leaves
+}
+
+fn within_cap(typed: Typed) -> Result<Typed, UdfError> {
+    scan_sql::within_nesting_cap(&typed.0)?;
+    Ok(typed)
 }
 
 pub(crate) fn decline(reason: String) -> UdfError {
@@ -328,7 +435,10 @@ fn to_text(operand: Operand) -> Result<Operand, UdfError> {
             short(operand.node)
         )));
     };
-    Ok(operand.with_sql(sql))
+    Ok(Operand {
+        empty_free: true,
+        ..operand.with_sql(sql)
+    })
 }
 
 /// `operand` at an [`IntegerArg`] position. A non-negative integer literal is already `Int64`.
@@ -566,9 +676,34 @@ impl<'a> ScanTyping<'a> {
 
     /// An operand of a top-level `AND`, rendered alone only where it renders inside the `AND`,
     /// which refuses a text operand that Exasol rejects and DataFusion cannot combine.
-    pub fn render_conjunct(self, conjunct: &Expr) -> Result<String, UdfError> {
+    fn render_conjunct(self, conjunct: &Expr) -> Result<String, UdfError> {
         refuse_implicit_text(conjunct, &[self.infer_type(conjunct)])?;
         self.render_filter_root(conjunct)
+    }
+
+    /// Each conjunct of a filter rendered on its own, `None` where the scan declines it. The
+    /// whole result is `None` when a conjunct passes the size budget or the rendered ones would
+    /// once joined by `AND`: the filter then runs whole in Exasol, so a conjunct such as a
+    /// division stays beside the conjunct that guards it.
+    pub fn render_conjuncts(self, conjuncts: &[Expr]) -> Option<Vec<Option<String>>> {
+        let mut bytes = 0usize;
+        let mut rendered = Vec::with_capacity(conjuncts.len());
+        for conjunct in conjuncts {
+            match self.render_conjunct(conjunct) {
+                Ok(sql) => {
+                    // Joining adds at most one ` AND ` and one pair of grouping parentheses per
+                    // conjunct, since the groups are fewer than the conjuncts.
+                    bytes = bytes.saturating_add(sql.len() + " AND ".len() + 2);
+                    if bytes > SCAN_SQL_SIZE_BUDGET {
+                        return None;
+                    }
+                    rendered.push(Some(sql));
+                }
+                Err(error) if error.to_string().contains(SIZE_BUDGET_DECLINE) => return None,
+                Err(_) => rendered.push(None),
+            }
+        }
+        Some(rendered)
     }
 
     /// Exasol's type of `node`, whether or not the scan computes it.
@@ -605,17 +740,29 @@ impl<'a> ScanTyping<'a> {
     /// The DataFusion SQL of `node` and its type, post-order. Text passes only where Exasol takes
     /// text; elsewhere Exasol converts it by the session's NLS settings.
     pub(crate) fn type_scan_tree(self, node: &Expr) -> Result<Typed, UdfError> {
-        refuse_nanosecond_overflow(node, self.type_at(node, Position::Value)?)
+        within_cap(refuse_nanosecond_overflow(
+            node,
+            self.type_at(node, Position::Value)?,
+        )?)
     }
 
     /// [`Self::type_scan_tree`] for the root of a filter or of a join condition.
     pub(crate) fn type_scan_filter(self, node: &Expr) -> Result<Typed, UdfError> {
-        refuse_nanosecond_overflow(node, self.type_at(node, Position::Filter)?)
+        within_cap(refuse_nanosecond_overflow(
+            node,
+            self.type_at(node, Position::Filter)?,
+        )?)
     }
 
     /// Types the children of `node`, declines what the scan cannot compute as Exasol does, and
     /// writes the node for DataFusion.
-    fn type_at<'e>(self, node: &'e Expr, position: Position) -> Result<Typed, UdfError> {
+    fn type_at(self, node: &Expr, position: Position) -> Result<Typed, UdfError> {
+        let rendered = self.render_at(node, position)?;
+        Ok((rendered.sql, rendered.ty))
+    }
+
+    /// [`Self::type_at`] with the node's chain body.
+    fn render_at<'e>(self, node: &'e Expr, position: Position) -> Result<Rendered, UdfError> {
         let bare = self.bare_form(node, position);
         // A bare form reads the null-like values of its columns as NULL itself.
         let wraps_columns = bare.is_none();
@@ -623,18 +770,25 @@ impl<'a> ScanTyping<'a> {
             counts: false,
             ..self
         };
+        let size = NodeSize::new(node);
         let operand = |child: &'e Expr| -> Result<Operand<'e>, UdfError> {
-            let (sql, ty) = children.type_at(child, Position::Value)?;
+            let rendered = children.render_at(child, Position::Value)?;
+            let (sql, ty) = (rendered.sql, rendered.ty);
+            let wrapped_text_column =
+                wraps_columns && matches!(child, Expr::Column(_)) && ty.is_text();
             let sql = if wraps_columns {
                 null_like_as_null(child, sql, ty)
             } else {
                 sql
             };
+            size.charge_operand(&sql)?;
             Ok(Operand {
                 node: child,
                 sql,
                 ty,
                 counted: false,
+                chain: rendered.chain,
+                empty_free: rendered.empty_free || wrapped_text_column,
             })
         };
         let operands = |children: &'e [Expr]| -> Result<Vec<Operand<'e>>, UdfError> {
@@ -650,11 +804,14 @@ impl<'a> ScanTyping<'a> {
                 ..self
             };
             let (sql, ty) = counting.type_at(child, Position::Value)?;
+            size.charge_operand(&sql)?;
             Ok(Operand {
                 node: child,
                 sql,
                 ty,
                 counted: true,
+                chain: None,
+                empty_free: false,
             })
         };
         let compared_all = |children: &'e [Expr]| -> Result<Vec<Operand<'e>>, UdfError> {
@@ -668,17 +825,28 @@ impl<'a> ScanTyping<'a> {
                     short(node)
                 )));
             };
-            return Ok((seconds.sql(&argument.sql)?, seconds.inferred()));
+            return Ok(Rendered {
+                sql: seconds.sql(&argument.sql)?,
+                ty: seconds.inferred(),
+                chain: None,
+                empty_free: false,
+            });
         }
+        let mut chain = None;
+        let mut empty_free = false;
         let (sql, ty) = match node {
             Expr::Column(column) => (column_sql(column), self.column_type(column)),
-            Expr::Literal(literal) => (scan_sql::literal(literal)?, self.literal_type(literal)),
+            Expr::Literal(literal) => {
+                // Exasol sends `''` as `literal_null`, so no string literal is empty.
+                empty_free = true;
+                (scan_sql::literal(literal)?, self.literal_type(literal))
+            }
             Expr::And(items) => (
-                self.junction(node, items, position, " AND ", "TRUE")?,
+                self.junction(node, items, position, " AND ", "TRUE", &size)?,
                 BOOLEAN,
             ),
             Expr::Or(items) => (
-                self.junction(node, items, position, " OR ", "FALSE")?,
+                self.junction(node, items, position, " OR ", "FALSE", &size)?,
                 BOOLEAN,
             ),
             Expr::Not(inner) => {
@@ -709,7 +877,7 @@ impl<'a> ScanTyping<'a> {
                     (CompareOp::GreaterEqual, &low),
                     (CompareOp::LessEqual, &high),
                 ];
-                let sql = match self.compared_each(&expression, &pairs)? {
+                let sql = match self.compared_each(&expression, &pairs, &size)? {
                     Some(bounds) => junction_sql(bounds, " AND ", "TRUE"),
                     None => between_sql(&expression.sql, &low.sql, &high.sql),
                 };
@@ -730,7 +898,7 @@ impl<'a> ScanTyping<'a> {
                 let values = comparison.coerce_all(values)?;
                 let expression = comparison.coerce(expression)?;
                 let pairs: Vec<_> = values.iter().map(|v| (CompareOp::Equal, v)).collect();
-                let sql = match self.compared_each(&expression, &pairs)? {
+                let sql = match self.compared_each(&expression, &pairs, &size)? {
                     Some(equalities) => junction_sql(equalities, " OR ", "FALSE"),
                     None => {
                         let values: Vec<String> = values
@@ -780,7 +948,7 @@ impl<'a> ScanTyping<'a> {
                         let basis = comparison.coerce(basis)?;
                         let pairs: Vec<_> = whens.iter().map(|w| (CompareOp::Equal, w)).collect();
                         // Units that meet only through the unit rule turn it into a searched CASE.
-                        match self.compared_each(&basis, &pairs)? {
+                        match self.compared_each(&basis, &pairs, &size)? {
                             Some(conditions) => (None, conditions),
                             None => (
                                 Some(without_negative_zero(basis.sql, basis.ty)),
@@ -811,11 +979,15 @@ impl<'a> ScanTyping<'a> {
             }
             Expr::Cast { target, argument } => {
                 let argument = operand(argument)?;
+                empty_free = argument.empty_free || !argument.ty.is_text();
                 let ty = cast_type(*target, argument.ty);
                 (scan_cast(*target, argument)?, ty)
             }
             Expr::Scalar(call) => {
-                let arguments = operands(&call.arguments)?;
+                let arguments = concat_leaves(call)
+                    .into_iter()
+                    .map(&operand)
+                    .collect::<Result<Vec<_>, _>>()?;
                 let resolved = resolve(call, &types(&arguments));
                 let ty = self.resolved_type(call, &types(&arguments), resolved);
                 // Exasol 8 declares a nanosecond column TIMESTAMP(3), but the scan reads nanoseconds.
@@ -824,18 +996,18 @@ impl<'a> ScanTyping<'a> {
                     .get(1)
                     .and_then(Expr::as_column)
                     .and_then(|column| self.columns.source_digits(column));
-                (
-                    scan_scalar(
-                        node,
-                        call,
-                        resolved,
-                        arguments,
-                        ty,
-                        source_digits,
-                        self.counts,
-                    )?,
+                let scalar = scan_scalar(
+                    node,
+                    call,
+                    resolved,
+                    arguments,
                     ty,
-                )
+                    source_digits,
+                    self.counts,
+                )?;
+                chain = scalar.chain;
+                empty_free = scalar.empty_free;
+                (scalar.sql, ty)
             }
             Expr::Aggregate(call) => {
                 let arguments = operands(&call.arguments)?;
@@ -847,9 +1019,20 @@ impl<'a> ScanTyping<'a> {
                 )
             }
         };
-        Ok(match bare {
-            Some(bare) => (bare.apply(sql), ty),
-            None => (sql, ty),
+        let sql = match bare {
+            Some(bare) => {
+                chain = None;
+                empty_free = false;
+                bare.apply(sql)
+            }
+            None => sql,
+        };
+        within_size_budget(sql.len(), node)?;
+        Ok(Rendered {
+            sql,
+            ty,
+            chain,
+            empty_free,
         })
     }
 
@@ -987,21 +1170,33 @@ impl<'a> ScanTyping<'a> {
     }
 
     /// [`Self::compared`] for `subject` against each operand of `pairs`, or `None` when every
-    /// comparison renders as written, so the caller keeps its own form.
+    /// comparison renders as written, so the caller keeps its own compact form.
+    /// Each written comparison repeats `subject`, so each is charged to `size` before it is kept.
     fn compared_each(
         self,
         subject: &Operand,
         pairs: &[(CompareOp, &Operand)],
+        size: &NodeSize,
     ) -> Result<Option<Vec<String>>, UdfError> {
-        let compared: Vec<String> = pairs
+        let mut as_written = true;
+        for (op, other) in pairs {
+            let sql = self.compared(*op, subject, other)?;
+            if !is_compare_sql(&sql, *op, &subject.sql, &other.sql) {
+                as_written = false;
+                break;
+            }
+        }
+        if as_written {
+            return Ok(None);
+        }
+        pairs
             .iter()
-            .map(|(op, other)| self.compared(*op, subject, other))
-            .collect::<Result<_, _>>()?;
-        let as_written = pairs
-            .iter()
-            .zip(&compared)
-            .all(|((op, other), sql)| *sql == compare_sql(*op, &subject.sql, &other.sql));
-        Ok((!as_written).then_some(compared))
+            .map(|(op, other)| {
+                size.charge(subject.sql.len() + other.sql.len() + NodeSize::OWN_TEXT)?;
+                self.compared(*op, subject, other)
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     /// The `AND` or `OR` of `items`, which sit at its position.
@@ -1012,11 +1207,16 @@ impl<'a> ScanTyping<'a> {
         position: Position,
         op: &str,
         empty: &str,
+        size: &NodeSize,
     ) -> Result<String, UdfError> {
         let typed: Vec<Typed> = items
             .iter()
-            .map(|item| self.type_at(item, position))
-            .collect::<Result<_, _>>()?;
+            .map(|item| {
+                let typed = self.type_at(item, position)?;
+                size.charge(typed.0.len() + op.len())?;
+                Ok(typed)
+            })
+            .collect::<Result<_, UdfError>>()?;
         let (items, types): (Vec<String>, Vec<Inferred>) = typed.into_iter().unzip();
         refuse_implicit_text(node, &types)?;
         Ok(junction_sql(items, op, empty))
@@ -1332,7 +1532,7 @@ fn scan_scalar(
     ty: Inferred,
     source_digits: Option<u8>,
     counts: bool,
-) -> Result<String, UdfError> {
+) -> Result<ScalarSql, UdfError> {
     let function = call.function;
     let types = types(&arguments);
     let (result, form) = match resolved {
@@ -1348,8 +1548,21 @@ fn scan_scalar(
             )));
         }
     };
-    let arguments = convert_arguments(arguments, |i, argument| {
-        if function.takes_text(i) {
+    let checks_finite = may_compute_non_finite(function, form, &types);
+    let group = ChainGroup::of(call).filter(|_| matches!(form, ScanForm::Infix(_)) && !counts);
+    let continues_left = group.is_some_and(|group| {
+        arguments
+            .first()
+            .is_some_and(|left| continues_chain(left, group, checks_finite))
+    });
+    let arguments = convert_arguments(arguments, |i, mut argument| {
+        if i == 0 && continues_left {
+            let chain = argument
+                .chain
+                .take()
+                .expect("a continued operand is a chain");
+            Ok(argument.with_sql(chain.body))
+        } else if function.takes_text(i) {
             to_text(argument)
         } else if let Some(arg) = function.integer_arg(i) {
             to_integer_argument(argument, arg, function.name)
@@ -1359,6 +1572,7 @@ fn scan_scalar(
             at_exasol_type(argument)
         }
     })?;
+    let first_empty_free = arguments.first().is_some_and(|first| first.empty_free);
     let mut arguments = sqls(arguments);
     if result == ResultRule::Unified {
         let mut arguments = unify_branches(node, &call.arguments, arguments, &types, ty)?;
@@ -1368,10 +1582,11 @@ fn scan_scalar(
                 .map(|argument| without_negative_zero(argument, ty))
                 .collect();
         }
-        return scan_sql::scalar(call, form, &arguments);
+        return scan_sql::scalar(call, form, &arguments).map(ScalarSql::plain);
     }
     if let ScanForm::Rewrite(ScanRewrite::EpochDifference { unit_seconds }) = form {
-        return time_difference(node, unit_seconds, &call.arguments, arguments, &types);
+        return time_difference(node, unit_seconds, &call.arguments, arguments, &types)
+            .map(ScalarSql::plain);
     }
     if !matches!(form, ScanForm::DayCount { .. } | ScanForm::DateAddition(_)) {
         let converted: Vec<Inferred> = types
@@ -1387,7 +1602,9 @@ fn scan_scalar(
         refuse_implicit_text(node, &converted)?;
     }
     match form {
-        ScanForm::DateTrunc => return date_trunc(node, call, &arguments, &types, source_digits),
+        ScanForm::DateTrunc => {
+            return date_trunc(node, call, &arguments, &types, source_digits).map(ScalarSql::plain);
+        }
         ScanForm::DayCount { date, subtracts } => {
             let count = 1 - date;
             arguments = date_addition(
@@ -1443,36 +1660,95 @@ fn scan_scalar(
         }
         _ => {}
     }
+    if let (Some(group), ScanForm::Infix(operator)) = (group, form) {
+        let body = infix_body(operator, &arguments);
+        let bare = format!("({body})");
+        let sql = match checks_finite {
+            true => scan_sql::checked_finite(&bare, function.name),
+            false => bare,
+        };
+        let chain = Chain {
+            group,
+            body,
+            checked: checks_finite,
+        };
+        return Ok(ScalarSql {
+            sql,
+            chain: Some(chain),
+            empty_free: false,
+        });
+    }
     let scalar = scan_sql::scalar(call, form, &arguments)?;
     if counts {
-        return Ok(scan_sql::nanosecond_count_call(&scalar));
+        return Ok(ScalarSql::plain(scan_sql::nanosecond_count_call(&scalar)));
     }
     if result == ResultRule::Text {
-        Ok(scan_sql::empty_as_null(&scalar))
-    } else if may_compute_non_finite(function, form, &types) {
-        Ok(scan_sql::checked_finite(&scalar, function.name))
-    } else {
-        Ok(scalar)
+        let sql = match function.keeps_non_empty && first_empty_free {
+            true => scalar,
+            false => scan_sql::empty_as_null(&scalar),
+        };
+        return Ok(ScalarSql {
+            sql,
+            chain: None,
+            empty_free: true,
+        });
     }
+    Ok(ScalarSql::plain(match checks_finite {
+        true => scan_sql::checked_finite(&scalar, function.name),
+        false => scalar,
+    }))
+}
+
+/// A scalar call's SQL, and its chain body when it is an `ADD`/`SUB` or `MULT`.
+struct ScalarSql {
+    sql: String,
+    chain: Option<Chain>,
+    empty_free: bool,
+}
+
+impl ScalarSql {
+    fn plain(sql: String) -> Self {
+        Self {
+            sql,
+            chain: None,
+            empty_free: false,
+        }
+    }
+}
+
+/// Whether `left`, the left operand of an operation of `group`, continues it without parentheses.
+/// A DOUBLE operation already computes in DOUBLE, so it skips its CAST; an exact integer keeps the
+/// CAST that pins its DECIMAL precision, and so its parentheses. A checked operand continues only
+/// into a checked operation, which checks the whole chain.
+fn continues_chain(left: &Operand, group: ChainGroup, checks_finite: bool) -> bool {
+    left.chain
+        .as_ref()
+        .is_some_and(|chain| chain.group == group && (checks_finite || !chain.checked))
+        && (left.ty == DOUBLE || !casts_to_exasol_type(left))
 }
 
 /// `operand` in the Exasol type of its value, so the stored Arrow type (`INT8`, a 32-bit `FLOAT`)
 /// never reaches a calculation. A literal or a CAST already renders in its own type.
 fn at_exasol_type(operand: Operand) -> Result<Operand, UdfError> {
-    if operand.node.as_literal().is_some() || matches!(operand.node, Expr::Cast { .. }) {
-        return Ok(operand);
-    }
     match operand.ty {
-        Inferred::Exact(ty @ ExasolType::Decimal(d)) if d.scale() == 0 => {
-            let sql = scan_sql::cast(&operand.sql, ty)?;
-            Ok(operand.with_sql(sql))
-        }
-        Inferred::Exact(ty @ ExasolType::DoublePrecision) => {
+        Inferred::Exact(ty) if casts_to_exasol_type(&operand) => {
             let sql = scan_sql::cast(&operand.sql, ty)?;
             Ok(operand.with_sql(sql))
         }
         _ => Ok(operand),
     }
+}
+
+/// Whether [`at_exasol_type`] casts `operand`.
+fn casts_to_exasol_type(operand: &Operand) -> bool {
+    let literal_or_cast =
+        operand.node.as_literal().is_some() || matches!(operand.node, Expr::Cast { .. });
+    let exact_integer_or_double = match operand.ty {
+        Inferred::Exact(ExasolType::Decimal(d)) => d.scale() == 0,
+        Inferred::Exact(ExasolType::DoublePrecision) => true,
+        _ => false,
+    };
+    exact_integer_or_double && !literal_or_cast
 }
 
 /// `sql` plus 0 where it can hold -0.0, which that turns into 0: DataFusion's `nullif` and simple
@@ -1910,6 +2186,8 @@ impl Comparison {
             sql,
             ty,
             counted,
+            chain,
+            empty_free,
         } = operand;
         let sql = match node.as_string_literal() {
             Some(digits) if self.digits_as_numbers => integer_literal(digits),
@@ -1924,6 +2202,8 @@ impl Comparison {
             sql,
             ty,
             counted,
+            chain,
+            empty_free,
         })
     }
 

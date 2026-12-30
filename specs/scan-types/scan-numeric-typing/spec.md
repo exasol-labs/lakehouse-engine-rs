@@ -56,5 +56,6 @@ The scan evaluates pushed numeric expressions with Exasol's typing rules, so a p
 * *WHEN* the scan evaluates it in the select list, `WHERE`, `GROUP BY`, or an aggregate argument
 * *THEN* the scan SHALL cast each argument that is not a literal and that the typed pass derives as an exact integer type or as DOUBLE to that Exasol type before the call, so `ABS(t)` is `128`, `f + 1` is `1.119999997317791`, `f * 3` is `0.35999999195337296`, `ROUND(f, 2)` is `0.12`, and `TRUNC(f, 2)` is `0.11`, as native Exasol returns
 * *AND* a literal SHALL keep its rendering, and a bare column compared with a literal or another column SHALL stay uncast, so file and row-group pruning on it are unchanged
+* *AND* a DOUBLE `ADD` or `SUB` that is the left operand of an `ADD` or `SUB`, and a DOUBLE `MULT` that is the left operand of a `MULT`, SHALL stay uncast, because DataFusion computes it over operands already cast to DOUBLE and so already holds it in DOUBLE, so a DOUBLE chain adds no nesting per term
 * *AND* `WHERE f + 1 = CAST(f AS DOUBLE) + 1` SHALL return every non-NULL row, as native Exasol does
 * *AND* a DECIMAL or integer of more than 15 significant digits that the scan combines with a DOUBLE, as in `n + f` or `SQRT(ABS(n))`, MAY differ from native Exasol in the last digits, as `docs/semantic-differences.md` states
