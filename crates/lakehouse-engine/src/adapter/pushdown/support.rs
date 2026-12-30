@@ -613,25 +613,28 @@ impl<'a> ScanTranslator<'a> {
             .ok()
     }
 
-    fn conjunct(self, conjunct: &Expr) -> Option<String> {
-        self.typing()
-            .render_conjunct(&compare_binary_bytes(conjunct.clone(), self.columns))
-            .ok()
-    }
-
     /// The one per-conjunct rule: each top-level conjunct of `filter` renders on its own, nested
     /// `AND` nodes flattened and each `OR` or `NOT` kept whole. Returns the scan filter of the
     /// conjuncts that render and the `AND` of the raw conjuncts that decline. `scanned` maps a raw
-    /// conjunct to the tree the scan renders, so a declined conjunct keeps its original form.
+    /// conjunct to the tree the scan renders, so a declined conjunct keeps its original form. A
+    /// filter past the scan SQL size budget declines whole.
     pub(super) fn screen_conjuncts(
         self,
         filter: &Expr,
         scanned: impl Fn(&Expr) -> Expr,
     ) -> (Option<String>, Option<Expr>) {
+        let conjuncts = filter.conjuncts();
+        let trees: Vec<Expr> = conjuncts
+            .iter()
+            .map(|conjunct| compare_binary_bytes(scanned(conjunct), self.columns))
+            .collect();
+        let Some(screened) = self.typing().render_conjuncts(&trees) else {
+            return (None, Some(filter.clone()));
+        };
         let mut rendered = Vec::new();
         let mut declined = Vec::new();
-        for conjunct in filter.conjuncts() {
-            match self.conjunct(&scanned(conjunct)) {
+        for (conjunct, sql) in conjuncts.into_iter().zip(screened) {
+            match sql {
                 Some(sql) => rendered.push(sql),
                 None => declined.push(conjunct.clone()),
             }

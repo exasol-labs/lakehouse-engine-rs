@@ -34,7 +34,7 @@ pub use scalar_functions::{AggregateFunction, Clock, ExtractField, scalar_functi
 pub use scan_sql::{
     ADD_DAYS_FN, ADD_HOURS_FN, ADD_MINUTES_FN, ADD_WEEKS_FN, CHECKED_FINITE_FN,
     CHECKED_FLOAT_DIV_FN, CHECKED_INT_DIV_FN, DATE_TRUNC_FN, NANOSECOND_COUNT_SUFFIX,
-    TO_TIMESTAMP_FN,
+    SCAN_SQL_NESTING_CAP, SCAN_SQL_PARSER_LIMIT, SCAN_SQL_SIZE_BUDGET, TO_TIMESTAMP_FN,
 };
 pub use scan_typing::{ColumnTypeLookup, ScanTyping, is_session_free_integer_text};
 use scan_typing::{Inferred, null_like_as_null};
@@ -66,6 +66,17 @@ pub(crate) fn column_sql(column: &Column) -> String {
 
 pub(crate) fn compare_sql(op: CompareOp, left: &str, right: &str) -> String {
     format!("({left} {} {right})", op.sql())
+}
+
+/// Whether `sql` is [`compare_sql`] of the same parts, without writing that string.
+pub(crate) fn is_compare_sql(sql: &str, op: CompareOp, left: &str, right: &str) -> bool {
+    sql.strip_prefix('(')
+        .and_then(|rest| rest.strip_prefix(left))
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|rest| rest.strip_prefix(op.sql()))
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|rest| rest.strip_prefix(right))
+        == Some(")")
 }
 
 /// The most operands one flat `AND` or `OR` joins. DataFusion parses a flat junction into a chain
@@ -272,7 +283,13 @@ fn exasol_sql(expr: &Expr) -> Result<String, UdfError> {
 
 /// `(<a> <operator> <b>)`, over any number of arguments.
 pub(crate) fn infix_sql(operator: &str, args: &[String]) -> String {
-    format!("({})", args.join(&format!(" {operator} ")))
+    format!("({})", infix_body(operator, args))
+}
+
+/// [`infix_sql`] without its parentheses, which a chained left operand of the same precedence
+/// leaves out: DataFusion's left associativity gives the same tree.
+pub(crate) fn infix_body(operator: &str, args: &[String]) -> String {
+    args.join(&format!(" {operator} "))
 }
 
 pub(crate) fn negation_sql(args: &[String]) -> String {

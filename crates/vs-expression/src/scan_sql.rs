@@ -4,6 +4,8 @@
 use std::cmp::Ordering;
 
 use exasol_udf_sdk::error::UdfError;
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::{Parser, ParserError};
 
 use crate::datetime_format::{FormatTarget, strftime_pattern};
 use crate::exasol_type::ExasolType;
@@ -12,12 +14,43 @@ use crate::json_value::{
     Fallback, JSON_VALUE_BOOLEAN_FN, JSON_VALUE_TEXT_FN, Returning, ScanJsonValue,
 };
 use crate::scalar_functions::{ExtractField, ScanForm, ScanRewrite};
-use crate::scan_typing::seconds_type;
+use crate::scan_typing::{decline, seconds_type};
 use crate::timestamp::{TimestampLiteral, TimestampUnit};
 use crate::{
     exasol_literal, infix_sql, interleaved_case_sql, negation_sql, quote_literal, sql_escape,
     unfolded_clock,
 };
+
+/// The most levels of DataFusion's parser recursion one rendered scan expression may take. A
+/// deeper expression declines, so the path's fallback computes it in Exasol.
+pub const SCAN_SQL_NESTING_CAP: usize = 128;
+
+/// The scan session's `datafusion.sql_parser.recursion_limit`: the cap plus the levels of the
+/// scan statement that wraps an expression (statement, subquery, aggregate call, CAST, junctions).
+pub const SCAN_SQL_PARSER_LIMIT: usize = SCAN_SQL_NESTING_CAP + 64;
+
+/// The most bytes of scan SQL one rendered node may take. Some renderings repeat an operand, so
+/// nesting or widening them would otherwise grow the SQL past any memory.
+pub const SCAN_SQL_SIZE_BUDGET: usize = 1 << 20;
+
+/// The most times a fixed-arity rendering below writes one operand: `ScanRewrite::Substr` writes
+/// its start five times. A rendering that writes an operand more often raises it.
+pub(crate) const MAX_OPERAND_COPIES: usize = 5;
+
+/// Declines `sql` when DataFusion's parser, which is sqlparser over its generic dialect, would
+/// read it past [`SCAN_SQL_NESTING_CAP`]. Any other parse failure is the scan's to report.
+pub(crate) fn within_nesting_cap(sql: &str) -> Result<(), UdfError> {
+    let parsed = Parser::new(&GenericDialect {})
+        .with_recursion_limit(SCAN_SQL_NESTING_CAP)
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_expr());
+    match parsed {
+        Err(ParserError::RecursionLimitExceeded) => Err(decline(format!(
+            "its scan SQL nests past {SCAN_SQL_NESTING_CAP} levels"
+        ))),
+        _ => Ok(()),
+    }
+}
 
 /// The scalar UDF the scan renders `FLOAT_DIV` as, registered by `lakehouse-engine`. It MUST take
 /// two arguments coerced to `Float64` (Exasol's `FN_FLOAT_DIV` is always float division), return

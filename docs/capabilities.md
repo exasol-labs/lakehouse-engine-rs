@@ -115,6 +115,8 @@ The adapter replaces each clock function with a `DATE` or `TIMESTAMP` literal, r
 
 Arithmetic operators and math functions run in the scan only over arguments whose number type the adapter knows. A call over other types, such as `ABS(flag)` over a `BOOLEAN` or `SQRT(d)` over a `DATE`, runs in Exasol SQL. The scan computes every integer or `DOUBLE` argument in the type Exasol gives it, so a column stored as an 8-bit integer or a 32-bit `float` computes as native Exasol does: `ABS(t)` over an 8-bit `t` holding -128 returns 128.
 
+An expression whose scan SQL nests past 128 levels, or grows past 1 MiB, runs in Exasol SQL, and the scan still applies the other conditions of the `AND`.
+
 A `CAST` to `INTERVAL`, `GEOMETRY`, `HASHTYPE`, or `TIMESTAMP WITH LOCAL TIME ZONE` runs in Exasol SQL. A cast that converts text by the session's NLS settings also does, see [Text and session settings](#text-and-session-settings).
 
 `TO_DATE` and `TO_TIMESTAMP` run in the scan with a string-literal format built from `YYYY`, `MM`, and `DD` once each, in any letter case. `TO_TIMESTAMP` also accepts `HH24` and `MI`, then optionally `SS`, then optionally one `.FF3`, `.FF6`, or `.FF9`. The separators are `-` `/` `.` `,` `;` `:` `_` and space. Other formats run in Exasol SQL. From Exasol 2025, `.FF9` parses more than 6 fractional digits, see [`TIMESTAMP(9)` values](#timestamp9-values).

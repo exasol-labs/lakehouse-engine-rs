@@ -385,6 +385,9 @@ pub(crate) struct ScalarFunction {
     /// DataFusion returns a NaN or an infinity for an argument outside its domain or for an
     /// overflow, where Exasol raises, so the scan checks its result (#394).
     pub(crate) checks_finite: bool,
+    /// The text result is non-empty whenever its first argument is, so the scan reads no empty
+    /// result as NULL over an argument already free of empty strings.
+    pub(crate) keeps_non_empty: bool,
     /// The fewest and the most arguments an Exasol call of the function carries.
     min_arguments: usize,
     max_arguments: usize,
@@ -419,6 +422,7 @@ impl ScalarFunction {
             integer_args: &[],
             parameters: &[],
             checks_finite: false,
+            keeps_non_empty: false,
             min_arguments: *arguments.start(),
             max_arguments: *arguments.end(),
         }
@@ -469,6 +473,13 @@ impl ScalarFunction {
 
     const fn parameters(self, parameters: &'static [usize]) -> Self {
         Self { parameters, ..self }
+    }
+
+    const fn keeps_non_empty(self) -> Self {
+        Self {
+            keeps_non_empty: true,
+            ..self
+        }
     }
 
     const fn checks_finite(self) -> Self {
@@ -846,8 +857,12 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
             E::Call,
             over_numbers!(S::Call("atan2"), NUMBER, NUMBER),
         ),
-        F::call("LOWER", 1..=1, S::Call("lower")).typed(T::First, R::Text),
-        F::call("UPPER", 1..=1, S::Call("upper")).typed(T::First, R::Text),
+        F::call("LOWER", 1..=1, S::Call("lower"))
+            .typed(T::First, R::Text)
+            .keeps_non_empty(),
+        F::call("UPPER", 1..=1, S::Call("upper"))
+            .typed(T::First, R::Text)
+            .keeps_non_empty(),
         F::call("SUBSTR", 2..=3, S::Rewrite(W::Substr))
             .typed(T::First, R::Text)
             .integer_args(SUBSTR_ARGS),
@@ -858,7 +873,9 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("REPEAT", 2..=2, S::Call("repeat"))
             .typed(T::First, R::Text)
             .integer_args(COUNT_ARG),
-        F::call("REVERSE", 1..=1, S::Call("reverse")).typed(T::First, R::Text),
+        F::call("REVERSE", 1..=1, S::Call("reverse"))
+            .typed(T::First, R::Text)
+            .keeps_non_empty(),
         F::call("LPAD", 2..=3, S::Call("lpad"))
             .typed(T::Pad, R::Text)
             .integer_args(LENGTH_ARG),
@@ -869,7 +886,9 @@ pub(crate) static SCALAR_FUNCTIONS: &[ScalarFunction] = {
         F::call("CHR", 1..=1, S::Call("chr"))
             .typed(T::Never, R::Text)
             .integer_args(CODE_ARG),
-        F::call("INITCAP", 1..=1, S::Call("initcap")).typed(T::First, R::Text),
+        F::call("INITCAP", 1..=1, S::Call("initcap"))
+            .typed(T::First, R::Text)
+            .keeps_non_empty(),
         F::call("LEFT", 2..=2, S::Call("left"))
             .typed(T::First, R::Text)
             .integer_args(LENGTH_ARG),

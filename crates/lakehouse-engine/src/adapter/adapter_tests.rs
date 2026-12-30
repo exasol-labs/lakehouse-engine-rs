@@ -1337,3 +1337,38 @@ fn only_the_lakekeeper_kind_writes_a_generic_note_and_only_for_delta_and_parquet
         assert_eq!(note(kind, TableFormat::Parquet), json!({"name": "ns.t"}));
     }
 }
+
+/// A request `depth` levels deep: an object around nested arrays, with brackets inside a string.
+fn request_nested(depth: usize) -> String {
+    let arrays = depth - 1;
+    format!(
+        r#"{{"type":"dropVirtualSchema","text":"[{{\"[","deep":{}{}}}"#,
+        "[".repeat(arrays),
+        "]".repeat(arrays)
+    )
+}
+
+/// Scenario: A pushdown request nested past the adapter's JSON depth limit fails naming the limit
+#[test]
+fn a_request_past_the_json_depth_limit_is_refused_naming_it() {
+    // The adapter VM runs a request on a stack it grows, as `adapter_call` does.
+    let (at_limit, past_limit) = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let mut ctx = DefaultsCtx;
+            let at = adapter_call(&mut ctx, &request_nested(REQUEST_DEPTH_LIMIT));
+            let past = adapter_call(&mut ctx, &request_nested(REQUEST_DEPTH_LIMIT + 1));
+            (at, past)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    assert_eq!(at_limit.unwrap(), r#"{"type":"dropVirtualSchema"}"#);
+    let refused = past_limit.unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("{} levels", REQUEST_DEPTH_LIMIT + 1))
+            && refused.contains(&format!("limit of {REQUEST_DEPTH_LIMIT}")),
+        "{refused}"
+    );
+}

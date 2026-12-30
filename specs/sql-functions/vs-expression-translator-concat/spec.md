@@ -7,7 +7,7 @@ Renders `CONCAT`, the wire encoding of Exasol's `||` operator, so the DataFusion
 * Exasol's `||` treats a NULL operand as the empty string. DataFusion's `||` propagates NULL. DataFusion's `concat()` ignores NULL arguments.
 * Exasol's VARCHAR domain has no empty string: `'' IS NULL` is TRUE, and `CONCAT(NULL, NULL) IS NULL` is TRUE. DataFusion's `concat()` returns a non-NULL `''` for an all-NULL argument list. The `nullif(concat(...), '')` wrapper reproduces Exasol. DataFusion evaluates filters and GROUP BY keys before any value crosses the EMITS boundary, so the wrapper matters in those positions, while it is unobservable in the value position.
 * The scan's typed pass renders every BOOLEAN operand, a column included, as `(CASE <expr> WHEN TRUE THEN 'TRUE' WHEN FALSE THEN 'FALSE' ELSE NULL END)` before assembly, so a NULL boolean stays NULL. A bare `concat()` would skip that NULL, while `nullif(concat(...), '')` preserves it.
-* Exasol sends `a || b || c` as nested `CONCAT` nodes: `id || '-' || c_decimal_a` arrives as `CONCAT("ID", CONCAT('-', "C_DECIMAL_A"))`. Each level renders its own `nullif(concat(...), '')`. An inner level that collapses to NULL is an ignorable NULL operand for the outer level, as in Exasol.
+* Exasol sends `a || b || c` as nested `CONCAT` nodes: `id || '-' || c_decimal_a` arrives as `CONCAT("ID", CONCAT('-', "C_DECIMAL_A"))`. An inner level that collapses to NULL is an ignorable NULL operand for the outer level, as in Exasol, so splicing the inner level's arguments into the outer call gives the same value.
 * `pushdown-types/pushdown-planning-scan-text-conversion` owns which argument types reach this rendering.
 
 ## Scenarios
@@ -22,7 +22,7 @@ Renders `CONCAT`, the wire encoding of Exasol's `||` operator, so the DataFusion
 * *AND* the wrapper MUST NOT be omitted on the grounds that the VALUE position cannot observe it: the FILTER and GROUP-BY-key positions are evaluated inside DataFusion before any value crosses the EMITS boundary, and the NULL-boolean group label depends on it
 * *AND* a BOOLEAN argument, a column included, SHALL render as `(CASE <arg> WHEN TRUE THEN 'TRUE' WHEN FALSE THEN 'FALSE' ELSE NULL END)` before assembly, so Exasol's `TRUE`/`FALSE` casing survives and a NULL boolean still yields NULL rather than lowercase `true`/`false`, the string `'NULL'`, or a coerced `'FALSE'`
 * *AND* each argument SHALL be rendered exactly ONCE and referenced exactly once, so no sub-expression is walked or evaluated twice
-* *AND* a nested `CONCAT` argument SHALL render its own `nullif(concat(...), '')`, because Exasol sends `a || b || c` as nested `CONCAT` nodes, so that every level reproduces Exasol's own per-level semantics
+* *AND* an argument that is itself a `CONCAT` node SHALL contribute its own arguments, in order, to the enclosing `concat(...)` call, at any depth, so `a || b || c` renders as one `nullif(concat(<a>, <b>, <c>), '')` and a chain of n terms adds no nesting per term
 * *AND* a single-argument call SHALL render `nullif(concat(<a1>), '')`, which is Exasol's own single-argument behavior, `CONCAT('a')` is `'a'` and a single NULL argument yields NULL, both captured live
 * *AND* `render_expression_exasol` SHALL render `(<a1> || <a2> ...)`, chained `||`, parenthesized, carrying NO `nullif`/`concat` wrapper and NO boolean rewrite
 * *AND* `capabilities.rs` SHALL keep advertising `FN_CONCAT` unchanged, so the fix restores the semantics at the rendering site rather than withdrawing the pushdown

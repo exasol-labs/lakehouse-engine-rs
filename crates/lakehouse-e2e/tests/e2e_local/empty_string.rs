@@ -83,6 +83,28 @@ fn text_function_empty_result_is_null() {
     ]);
 }
 
+/// Scenario: A function that keeps its argument non-empty adds no empty-string wrapper
+#[test]
+fn a_non_empty_preserving_function_adds_no_wrapper() {
+    let nested_lower = r#"lower(lower(lower(nullif(\"S\", ''''))))"#;
+    assert_match_native(&[
+        ("SELECT ID, LOWER(LOWER(LOWER(S))) FROM {T}", nested_lower),
+        (
+            "SELECT COUNT(*) FROM {T} WHERE LOWER(LOWER(LOWER(S))) IS NULL",
+            nested_lower,
+        ),
+        (
+            "SELECT ID, UPPER(INITCAP(REVERSE(S))) FROM {T}",
+            r#"upper(initcap(reverse(nullif(\"S\", ''''))))"#,
+        ),
+        // RTRIM can return '', so UPPER keeps the wrapper RTRIM's result reads through.
+        (
+            "SELECT ID, UPPER(RTRIM(S, S)) FROM {T}",
+            "upper(nullif(rtrim(",
+        ),
+    ]);
+}
+
 /// Scenario: A stored empty string reads as NULL in every computed expression
 #[test]
 fn stored_empty_string_reads_as_null() {
@@ -152,7 +174,7 @@ fn null_test_over_string_column_keeps_the_bare_column() {
     ]);
     cases.push((
         "SELECT ID FROM {T} WHERE UPPER(S) IS NULL".into(),
-        r#"(nullif(upper(nullif(\"S\", '''')), '''') IS NULL)"#.into(),
+        r#"(upper(nullif(\"S\", '''')) IS NULL)"#.into(),
     ));
     assert_match_native(&cases);
 }

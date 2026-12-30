@@ -1,7 +1,10 @@
 use super::*;
 use crate::ExasolVersion;
 use crate::test_support::*;
-use crate::{CHECKED_FINITE_FN, CHECKED_INT_DIV_FN, SqlFragment};
+use crate::{
+    CHECKED_FINITE_FN, CHECKED_INT_DIV_FN, SCAN_SQL_NESTING_CAP, SCAN_SQL_SIZE_BUDGET, SqlFragment,
+    conjoin_scan_filters,
+};
 use serde_json::Value as Json;
 
 fn columns() -> TypedColumns {
@@ -191,7 +194,7 @@ fn integer_and_text_sources_keep_their_pushdown() {
     );
     assert_eq!(
         render(&scalar_fn("UPPER", [col("I")])).unwrap(),
-        r#"nullif(upper(CAST(CAST("I" AS DECIMAL(38,0)) AS VARCHAR)), '')"#
+        r#"upper(CAST(CAST("I" AS DECIMAL(38,0)) AS VARCHAR))"#
     );
 }
 
@@ -2250,7 +2253,7 @@ fn a_text_function_result_reads_empty_as_null() {
         ),
         (
             scalar_fn("LENGTH", [scalar_fn("UPPER", [col("S")])]),
-            r#"character_length(nullif(upper(nullif("S", '')), ''))"#,
+            r#"character_length(upper(nullif("S", '')))"#,
         ),
     ];
     for (expr, expected) in cases {
@@ -2310,7 +2313,7 @@ fn a_filter_over_a_bare_string_column_keeps_the_bare_column() {
         ),
         (
             predicate_equal(s(), scalar_fn("UPPER", [col("S10")])),
-            r#"(nullif("S", '') = nullif(upper(nullif("S10", '')), ''))"#,
+            r#"(nullif("S", '') = upper(nullif("S10", '')))"#,
         ),
         (
             not(predicate_equal(s(), x())),
@@ -3518,5 +3521,307 @@ fn integer_arithmetic_derives_exasol_precision() {
     assert_eq!(
         inferred(&scalar_fn("ADD", [col("F"), col("I")])),
         Inferred::Exact(ExasolType::DoublePrecision)
+    );
+}
+
+/// `function` applied `depth` times around `leaf`, each call taking the previous one and `extra`.
+fn nested_calls(function: &str, depth: usize, leaf: Json, extra: &[Json]) -> Json {
+    (0..depth).fold(leaf, |inner, _| {
+        scalar_fn(
+            function,
+            std::iter::once(inner).chain(extra.iter().cloned()),
+        )
+    })
+}
+
+/// Runs `test` on a 64 MiB stack, the stack the adapter types a pushdown request on.
+fn on_adapter_stack(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(test)
+        .expect("spawn a test thread")
+        .join()
+        .expect("the test thread passes");
+}
+
+/// Scenario: An expression nested past the nesting cap runs in Exasol
+#[test]
+fn an_expression_past_the_nesting_cap_declines() {
+    on_adapter_stack(an_expression_past_the_nesting_cap_declines_body);
+}
+
+fn an_expression_past_the_nesting_cap_declines_body() {
+    // Each ABS takes two levels: its call and the CAST of its integer argument.
+    let within = nested_calls("ABS", 50, col("I"), &[]);
+    let past = nested_calls("ABS", 150, col("I"), &[]);
+
+    assert!(
+        render(&within).is_ok(),
+        "50 nested ABS calls stay in the scan"
+    );
+    let error = render(&past).unwrap_err().to_string();
+    assert!(
+        error.contains("the scan cannot compute this expression")
+            && error.contains(&format!("nests past {SCAN_SQL_NESTING_CAP} levels")),
+        "{error}"
+    );
+    let filter = compare("predicate_greater", past, num_lit(0));
+    assert!(
+        ScanTyping::new(&columns(), ExasolVersion::Exasol2025)
+            .render_filter(&ast(&filter))
+            .is_err(),
+        "a filter root declines too"
+    );
+}
+
+fn passes_size_budget(error: &UdfError) -> bool {
+    error.to_string().contains(&format!(
+        "passes the scan SQL size budget of {SCAN_SQL_SIZE_BUDGET} bytes"
+    ))
+}
+
+/// Scenario: An expression whose scan SQL outgrows the size budget runs in Exasol
+#[test]
+fn a_duplicating_rewrite_declines_at_the_size_budget() {
+    on_adapter_stack(|| {
+        // GREATEST writes each argument into its NULL guard and its call, so 40 levels would
+        // take 2^40 copies of the column.
+        let deep = nested_calls("GREATEST", 40, col("I"), &[num_lit(1)]);
+        let error = render(&deep).unwrap_err();
+        assert!(passes_size_budget(&error), "{error}");
+        assert!(render(&nested_calls("GREATEST", 4, col("I"), &[num_lit(1)])).is_ok());
+    });
+}
+
+/// Scenario: An expression whose scan SQL outgrows the size budget runs in Exasol
+#[test]
+fn a_wide_node_declines_before_assembling_past_the_size_budget() {
+    let long = "x".repeat(4096);
+    let long_operands = || (0..300).map(|_| str_lit(&long));
+    let long_subject = || scalar_fn("CONCAT", [col("S"), str_lit(&"y".repeat(30_000))]);
+    // A TIMESTAMP(9) subject meets each TIMESTAMP(6) value in nanoseconds, one comparison each.
+    let long_nanos = || case_of(long_subject(), [str_lit("v")], [col("TS9"), col("TS9")]);
+    let cases = [
+        ("GREATEST", scalar_fn("GREATEST", long_operands())),
+        ("CONCAT", scalar_fn("CONCAT", long_operands())),
+        ("IN list", in_list(long_nanos(), (0..40).map(|_| col("TS")))),
+        (
+            "simple CASE",
+            case_of(
+                long_nanos(),
+                (0..40).map(|_| col("TS")),
+                (0..41).map(|_| num_lit(1)),
+            ),
+        ),
+    ];
+    for (shape, expr) in cases {
+        match render(&expr) {
+            Err(error) if passes_size_budget(&error) => {}
+            Err(error) => panic!("{shape} declined for another reason: {error}"),
+            Ok(sql) => panic!("{shape} rendered {} bytes past the size budget", sql.len()),
+        }
+    }
+    let short_chain = scalar_fn("CONCAT", (0..2000).map(|_| col("S")));
+    assert!(
+        render(&short_chain).is_ok(),
+        "2,000 short operands fit the budget"
+    );
+}
+
+/// Scenario: A filter past the size budget runs whole in Exasol
+#[test]
+fn a_list_written_as_is_charges_no_expanded_comparisons() {
+    let values = || (2..1_102).map(num_lit);
+    let in_sql = render(&in_list(col("I"), values())).expect("a compact IN list fits the budget");
+    assert!(in_sql.starts_with(r#"("I" IN (2, 3,"#), "{in_sql}");
+    let cased = case_of(col("I"), values(), (0..1_101).map(|_| num_lit(1)));
+    assert!(
+        render(&cased).is_ok(),
+        "a compact simple CASE fits the budget"
+    );
+}
+
+/// Scenario: A filter past the size budget runs whole in Exasol
+#[test]
+fn a_budget_decline_keeps_the_whole_filter_in_exasol() {
+    let typed = columns();
+    let typing = ScanTyping::new(&typed, ExasolVersion::Exasol2025);
+    let guard = || compare("predicate_greater", col("I"), num_lit(1));
+    let declined_like = || date_like(col("N"));
+    assert_eq!(
+        typing.render_conjuncts(&[ast(&guard()), ast(&declined_like())]),
+        Some(vec![Some(r#"("I" > 1)"#.to_string()), None]),
+        "another decline costs only its own conjunct"
+    );
+    on_adapter_stack(move || {
+        let past_budget = compare(
+            "predicate_notequal",
+            nested_calls("GREATEST", 40, col("I"), &[num_lit(1)]),
+            num_lit(1),
+        );
+        let typed = columns();
+        let typing = ScanTyping::new(&typed, ExasolVersion::Exasol2025);
+        assert_eq!(
+            typing.render_conjuncts(&[ast(&past_budget), ast(&guard())]),
+            None,
+            "a conjunct past the budget keeps its neighbours beside it in Exasol"
+        );
+    });
+    let long = "z".repeat(150_000);
+    let wide: Vec<Expr> = (0..8)
+        .map(|_| ast(&compare("predicate_notequal", col("S"), str_lit(&long))))
+        .collect();
+    assert!(typing.render_conjuncts(&wide[..1]).is_some());
+    assert_eq!(
+        typing.render_conjuncts(&wide),
+        None,
+        "conjuncts that together pass the budget run in Exasol"
+    );
+
+    // Conjuncts whose own sizes fit the budget but whose `AND` joining and grouping pass it.
+    let near = ast(&compare(
+        "predicate_notequal",
+        col("S"),
+        str_lit(&"z".repeat(1_000)),
+    ));
+    let size = typing
+        .render_conjuncts(std::slice::from_ref(&near))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .len();
+    let joined = |count: usize| conjoin_scan_filters(vec!["x".repeat(size); count]).unwrap();
+    let over = SCAN_SQL_SIZE_BUDGET / size;
+    assert!(
+        joined(over).len() > SCAN_SQL_SIZE_BUDGET,
+        "the joining passes the budget"
+    );
+    assert_eq!(typing.render_conjuncts(&vec![near.clone(); over]), None);
+    let fits = SCAN_SQL_SIZE_BUDGET / (size + " AND ".len() + 2);
+    let kept = typing
+        .render_conjuncts(&vec![near; fits])
+        .expect("the joined filter fits");
+    let kept = conjoin_scan_filters(kept.into_iter().flatten().collect()).unwrap();
+    assert!(kept.len() <= SCAN_SQL_SIZE_BUDGET, "{}", kept.len());
+}
+
+/// Scenario: CONCAT translates to a NULL-skipping DataFusion concat call
+#[test]
+fn a_concat_chain_renders_one_flat_concat_call() {
+    // Exasol sends `s || '-' || i || b` as nested CONCAT nodes.
+    let nested = scalar_fn(
+        "CONCAT",
+        [
+            col("S"),
+            scalar_fn(
+                "CONCAT",
+                [str_lit("-"), scalar_fn("CONCAT", [col("I"), col("B")])],
+            ),
+        ],
+    );
+    let flat = scalar_fn("CONCAT", [col("S"), str_lit("-"), col("I"), col("B")]);
+
+    let sql = render(&nested).unwrap();
+    assert_eq!(sql, render(&flat).unwrap());
+    assert_eq!(sql.matches("concat(").count(), 1, "{sql}");
+    assert!(
+        sql.starts_with("nullif(concat(") && sql.ends_with("), '')"),
+        "{sql}"
+    );
+}
+
+/// Scenario: Arithmetic operators translate to binary SQL expressions
+#[test]
+fn an_arithmetic_chain_renders_without_per_step_parentheses() {
+    let add = |a: Json, b: Json| scalar_fn("ADD", [a, b]);
+    let sub = |a: Json, b: Json| scalar_fn("SUB", [a, b]);
+    let two = render(&add(col("F"), col("G"))).unwrap();
+    let (f, g) = two[1..two.len() - 1].split_once(" + ").unwrap();
+
+    assert_eq!(
+        render(&sub(add(col("F"), col("G")), col("F"))).unwrap(),
+        format!("({f} + {g} - {f})")
+    );
+    assert_eq!(
+        render(&sub(col("F"), sub(col("G"), col("F")))).unwrap(),
+        format!("({f} - CAST(({g} - {f}) AS DOUBLE))"),
+        "a right operand keeps its own rendering"
+    );
+    let integers = render(&add(add(col("I"), col("I")), col("I"))).unwrap();
+    assert!(
+        integers.starts_with("(CAST((") && integers.contains(") AS DECIMAL(10,0)) + "),
+        "an exact-integer left operand keeps its CAST while its precision is at most 36: {integers}"
+    );
+}
+
+/// Scenario: A stored integer or 32-bit float computes in its Exasol type
+#[test]
+fn a_double_chain_casts_only_its_leaves() {
+    let chain = (0..3).fold(col("F"), |left, _| scalar_fn("ADD", [left, col("G")]));
+    let sql = render(&chain).unwrap();
+    assert_eq!(sql.matches("CAST(").count(), 4, "one CAST per leaf: {sql}");
+    assert_eq!(sql.matches(" + ").count(), 3, "{sql}");
+    assert!(!sql.contains("(("), "no parentheses per step: {sql}");
+}
+
+/// Scenario: A pushed function whose result is not finite fails the query
+#[test]
+fn a_double_multiplication_chain_checks_only_its_outermost_product() {
+    let mult = |a: Json, b: Json| scalar_fn("MULT", [a, b]);
+    let two = render(&mult(col("F"), col("G"))).unwrap();
+    let body = two
+        .strip_prefix(&format!("{CHECKED_FINITE_FN}(("))
+        .and_then(|rest| rest.strip_suffix("), 'MULT')"))
+        .unwrap();
+    let (f, g) = body.split_once(" * ").unwrap();
+
+    assert_eq!(
+        render(&mult(mult(col("F"), col("G")), col("F"))).unwrap(),
+        format!("{CHECKED_FINITE_FN}(({f} * {g} * {f}), 'MULT')")
+    );
+    let integers = render(&mult(mult(col("I"), col("I")), col("I"))).unwrap();
+    assert!(!integers.contains(CHECKED_FINITE_FN), "{integers}");
+}
+
+/// Scenario: A function that keeps its argument non-empty adds no empty-string wrapper
+#[test]
+fn a_function_that_keeps_its_argument_non_empty_adds_no_wrapper() {
+    let call = |name: &str, argument: Json| scalar_fn(name, [argument]);
+    let nested_lower = call("LOWER", call("LOWER", call("LOWER", col("S"))));
+    assert_eq!(
+        render(&nested_lower).unwrap(),
+        r#"lower(lower(lower(nullif("S", ''))))"#
+    );
+    for name in ["UPPER", "LOWER", "INITCAP", "REVERSE"] {
+        let sql = render(&call(name, col("S"))).unwrap();
+        assert_eq!(
+            sql,
+            format!(r#"{}(nullif("S", ''))"#, name.to_lowercase()),
+            "{name}"
+        );
+    }
+    let rtrimmed = scalar_fn("RTRIM", [col("S"), col("S")]);
+    let over_wrapped = render(&call("UPPER", rtrimmed.clone())).unwrap();
+    assert!(
+        over_wrapped.starts_with("upper(nullif(rtrim(") && !over_wrapped.starts_with("nullif("),
+        "{over_wrapped}"
+    );
+    assert!(
+        render(&rtrimmed).unwrap().starts_with("nullif(rtrim("),
+        "a function that can return '' keeps its wrapper"
+    );
+    let over_text = render(&call("UPPER", col("I"))).unwrap();
+    assert!(over_text.starts_with("upper(CAST("), "{over_text}");
+    let over_case = render(&call(
+        "UPPER",
+        case_when(
+            [compare("predicate_equal", col("I"), num_lit(1))],
+            [col("S")],
+        ),
+    ))
+    .unwrap();
+    assert!(
+        over_case.starts_with("nullif(upper("),
+        "an argument not known free of '' keeps the wrapper: {over_case}"
     );
 }

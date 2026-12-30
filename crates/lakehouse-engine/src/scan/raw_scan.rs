@@ -4,11 +4,13 @@ use datafusion::common::parquet_config::DFTimeUnit;
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{ListingOptions, ListingTableUrl};
+use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::sql::sqlparser::parser::ParserError;
 use exasol_udf_sdk::context::UdfContext;
 use exasol_udf_sdk::error::UdfError;
 use std::sync::Arc;
@@ -70,9 +72,18 @@ pub(super) async fn plan_sql(
     sql: &str,
     label: &str,
 ) -> Result<DataFrame, UdfError> {
-    ctx.sql(sql)
-        .await
-        .map_err(|e| UdfError::User(format!("{label}: {e}")))
+    ctx.sql(sql).await.map_err(|e| match e.find_root() {
+        DataFusionError::SQL(parse, _)
+            if matches!(**parse, ParserError::RecursionLimitExceeded) =>
+        {
+            UdfError::User(format!(
+                "{label}: the pushed expression nests deeper than the scan's parser limit of {} \
+                 levels",
+                vs_expression::SCAN_SQL_PARSER_LIMIT
+            ))
+        }
+        _ => UdfError::User(format!("{label}: {e}")),
+    })
 }
 
 pub(super) async fn physical_plan(df: DataFrame) -> Result<Arc<dyn ExecutionPlan>, UdfError> {

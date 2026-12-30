@@ -232,3 +232,35 @@ fn non_finite_function_result_fails_the_query() {
         assert!(mismatch.is_none(), "{}", mismatch.unwrap_or_default());
     }
 }
+
+/// Scenario: A pushed function whose result is not finite fails the query
+#[test]
+fn an_overflowing_double_multiplication_chain_fails_like_native() {
+    double_nan_vs();
+    let mut conn = exa_conn();
+    create_native_copy(&mut conn, &table(), "VAL, K");
+    let table = table();
+
+    let overflowing = "SELECT ID, VAL * 1e300 * 1e300 FROM {T}";
+    query_error(&mut conn, &overflowing.replace("{T}", NATIVE_COPY));
+    let error = query_error(&mut conn, &overflowing.replace("{T}", &table));
+    assert!(
+        error.contains("numeric value out of range") && error.contains("MULT"),
+        "`{overflowing}` must fail naming the range and MULT: {error}"
+    );
+    let pushed = isolated_pushdown_statement(&mut conn, &overflowing.replace("{T}", &table));
+    assert_eq!(
+        pushed.matches("vs_checked_finite(").count(),
+        1,
+        "the chain checks only its outermost product: {pushed}"
+    );
+
+    // Pinned deviation: the intermediate overflow meets a NULL operand before the one check.
+    let nulled = "SELECT ID, VAL * 1e300 * 1e300 * NULLIF(ID, ID) FROM {T}";
+    query_error(&mut conn, &nulled.replace("{T}", NATIVE_COPY));
+    let rows = sorted_rows(&mut conn, &nulled.replace("{T}", &table));
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| row[1] == "null"),
+        "`{nulled}` returns NULL through the virtual schema: {rows:?}"
+    );
+}

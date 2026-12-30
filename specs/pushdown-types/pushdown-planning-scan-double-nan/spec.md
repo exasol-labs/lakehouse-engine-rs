@@ -49,6 +49,7 @@ The scan reads a stored NaN as NULL wherever it computes with it, and fails the 
 * *THEN* the query SHALL fail with an error that contains `numeric value out of range` and names the function
 * *AND* native Exasol SHALL fail the same query over the native copy
 * *AND* a NULL argument SHALL yield NULL and SHALL NOT fail the query
+* *AND* a chain of DOUBLE `MULT` nodes, each the left operand of the next, SHALL check only its outermost product, because a product that turns non-finite stays non-finite under a further multiplication by a non-NULL operand, so an intermediate product that overflows in a row where a later operand is NULL SHALL yield NULL for that row; this needs a product beyond about 1.8e308, an input mission Core Capability 12 counts as no deviation, so `docs/semantic-differences.md` does not list it
 * *AND* a call over exact numbers only, such as a DECIMAL `MULT`, SHALL render unchecked, because DataFusion raises on its overflow itself
 * *AND* an `EXP`, `SINH`, `COSH`, or `DEGREES` call, or a DOUBLE `ADD` or `SUB`, that overflows SHALL fail the query only where its infinity reaches a projected value or an aggregate, and a filter SHALL compare the infinity, as native Exasol does
 

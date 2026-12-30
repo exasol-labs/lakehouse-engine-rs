@@ -1089,9 +1089,9 @@ fn multi_argument_string_calls() -> [(Json, &'static str, &'static str); 6] {
 /// Scenario: String scalar functions translate to DataFusion string calls
 #[test]
 fn renders_string_scalar_functions() {
-    let text_results = [
-        "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM", "REVERSE", "INITCAP",
-    ];
+    // These four keep a non-empty argument non-empty, so they add no wrapper over a column.
+    let kept_non_empty = ["LOWER", "UPPER", "REVERSE", "INITCAP"];
+    let text_results = ["TRIM", "LTRIM", "RTRIM"];
     for (expr, _, scan) in multi_argument_string_calls() {
         assert_eq!(typed_scan(&expr).unwrap(), scan, "{expr}");
     }
@@ -1100,6 +1100,14 @@ fn renders_string_scalar_functions() {
         assert_eq!(
             typed_scan(&expr).unwrap(),
             format!(r#"nullif({}(nullif("S", '')), '')"#, name.to_lowercase()),
+            "failed for {name}"
+        );
+    }
+    for name in kept_non_empty {
+        let expr = scalar_fn(name, [col("s")]);
+        assert_eq!(
+            typed_scan(&expr).unwrap(),
+            format!(r#"{}(nullif("S", ''))"#, name.to_lowercase()),
             "failed for {name}"
         );
     }
@@ -1179,7 +1187,7 @@ fn renders_concat_as_chained_pipe_operator_in_exasol_dialect() {
 }
 
 #[test]
-fn renders_nested_concat_wrapper_per_level() {
+fn renders_nested_concat_as_one_flat_call() {
     let expr = scalar_fn(
         "CONCAT",
         [
@@ -1189,7 +1197,7 @@ fn renders_nested_concat_wrapper_per_level() {
     );
     assert_eq!(
         typed_scan(&expr).unwrap(),
-        r#"nullif(concat(nullif(concat('a', 'b'), ''), 'c'), '')"#
+        r#"nullif(concat('a', 'b', 'c'), '')"#
     );
     assert_eq!(render_expression_exasol(&expr), r#"(('a' || 'b') || 'c')"#);
 }
@@ -1794,18 +1802,19 @@ fn renders_string_family_verbatim_in_exasol_dialect() {
     // Each takes the text column `S` or the integer column `N`. The scan reads the column's
     // and a text result's empty string as NULL.
     let text_result = |call: &str| format!("nullif({call}(nullif(\"S\", '')), '')");
+    let kept_non_empty = |call: &str| format!("{call}(nullif(\"S\", ''))");
     let integer_result = |call: &str| format!("{call}(nullif(\"S\", ''))");
     let from_code = |call: &str| format!("nullif({call}(CAST(\"N\" AS BIGINT)), '')");
     let one_arg = [
-        ("LOWER", "s", text_result("lower")),
-        ("UPPER", "s", text_result("upper")),
+        ("LOWER", "s", kept_non_empty("lower")),
+        ("UPPER", "s", kept_non_empty("upper")),
         ("TRIM", "s", text_result("trim")),
         ("LTRIM", "s", text_result("ltrim")),
         ("RTRIM", "s", text_result("rtrim")),
-        ("REVERSE", "s", text_result("reverse")),
+        ("REVERSE", "s", kept_non_empty("reverse")),
         ("ASCII", "s", integer_result("ascii")),
         ("CHR", "n", from_code("chr")),
-        ("INITCAP", "s", text_result("initcap")),
+        ("INITCAP", "s", kept_non_empty("initcap")),
         ("LENGTH", "s", integer_result("character_length")),
         ("OCTET_LENGTH", "s", integer_result("octet_length")),
         ("UNICODE", "s", integer_result("ascii")),

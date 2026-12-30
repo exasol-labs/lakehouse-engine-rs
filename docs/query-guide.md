@@ -387,3 +387,8 @@ Regular expressions, session functions such as `SESSIONTIMEZONE`, geospatial fun
 everything the [Capability matrix](capability-matrix.md) lists as not advertised run in Exasol,
 on the rows the engine returns. [Handled by Exasol](capabilities.md#handled-by-exasol) explains
 why.
+
+A very deeply nested expression, such as a function nested more than about a hundred deep, also
+runs in Exasol: the engine computes an expression only while its scan SQL nests at most 128
+levels and stays under 1 MiB. Long chains of `||`, `+`, `-`, `*`, `AND`, and `OR` stay flat and
+run in the engine.
